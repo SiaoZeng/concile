@@ -1,0 +1,8 @@
+{
+  "name": "concile",
+  "version": "0.4.1",
+  "description": "Standalone Multi-Provider Chat (Antigravity + ChatGPT/Codex + Claude Code + Hermes) as a full-page tab in the Antigravity sidebar (EN / 繁體中文 / DE).",
+  "author": {
+    "name": "Jan"
+  }
+}

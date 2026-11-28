@@ -1,0 +1,596 @@
+"""Standalone optional Hermes Agent adapter (`hermes chat --format stream-json`).
+
+Pure Python 3.9+ stdlib — auto-discovers Hermes CLI and profiles in `~/.hermes`
+with zero external runtime dependencies.
+"""
+
+from __future__ import annotations
+
+import collections
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Deque, Dict, List, Optional
+
+from concile.i18n import current_locale, t
+from concile.proc_utils import popen_group_kwargs, reap_after_stream, terminate_tree
+from concile.redaction import (
+    SessionResumeError,
+    TurnCancelledError,
+    TurnExecutionError,
+    TurnTimeoutError,
+    is_session_not_found_error,
+    redact_text,
+    truncate_text,
+    validate_cli_token,
+)
+
+DeltaCallback = Callable[[str, str], None]
+StatusCallback = Callable[[str], None]
+
+HERMES_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _hermes_root() -> Path:
+    env = (os.environ.get("HERMES_HOME") or "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    return (Path.home() / ".hermes").resolve()
+
+
+def find_hermes_bin() -> Optional[str]:
+    override = (os.environ.get("HERMES_CLI_BIN") or os.environ.get("CONCILE_HERMES_BIN") or "").strip()
+    if override and Path(override).is_file():
+        return override
+    found = shutil.which("hermes")
+    if found:
+        return found
+    for candidate in (
+        Path.home() / ".local" / "bin" / "hermes",
+        Path("/opt/homebrew/bin/hermes"),
+        _hermes_root() / "hermes-agent" / ".hermes" / "bin" / "hermes",
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def _parse_default_model_from_config(config_path: Path) -> str:
+    """Lightweight stdlib YAML extractor for `model.default` in a Hermes config.yaml."""
+    if not config_path.is_file():
+        return ""
+    try:
+        lines = config_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    in_model = False
+    for raw in lines:
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if not raw.startswith((" ", "\t")):
+            in_model = raw.strip().startswith("model:")
+            if in_model:
+                rest = raw.split(":", 1)[1].strip().strip("'\"")
+                if rest:
+                    return rest
+            continue
+        if in_model:
+            s = raw.strip()
+            if s.startswith("default:"):
+                return s.split(":", 1)[1].strip().strip("'\"")
+    return ""
+
+
+def resolve_hermes_access_policy(access_mode: str) -> Dict[str, Any]:
+    """Return configured vs. effective access policy for Hermes (`hermes chat`).
+
+    Hermes `--safe-mode` is a troubleshooting flag (disables config/AGENTS.md/memory/plugins/MCP),
+    NEVER a read-only sandbox, and the built-in `file` toolset bundles read+write together.
+    Without a verified write-proof filter or approval bridge, `read-only` and `workspace-edit`
+    are honestly reported as `unavailable` / blocked (P0-A3 / D3).
+    """
+    norm = (access_mode or "read-only").strip().lower()
+    if norm in ("full-access", "turbo", "danger-full-access"):
+        return {
+            "configured_access_mode": norm,
+            "effective_access_mode": "full-access",
+            "enforceable": True,
+            "blocked": False,
+            "enforcement": "hermes_yolo",
+            "blocks_file_writes": False,
+            "blocks_shell": False,
+            "blocks_mcp_mutations": False,
+            "reason_key": "",
+        }
+    if norm == "read-only":
+        return {
+            "configured_access_mode": "read-only",
+            "effective_access_mode": "unavailable",
+            "enforceable": False,
+            "blocked": True,
+            "enforcement": "none",
+            "blocks_file_writes": False,
+            "blocks_shell": False,
+            "blocks_mcp_mutations": False,
+            "reason_key": "policy.hermes_read_only_unavailable",
+        }
+    return {
+        "configured_access_mode": "workspace-edit",
+        "effective_access_mode": "unavailable",
+        "enforceable": False,
+        "blocked": True,
+        "enforcement": "none",
+        "blocks_file_writes": False,
+        "blocks_shell": False,
+        "blocks_mcp_mutations": False,
+        "reason_key": "policy.hermes_workspace_edit_unavailable",
+    }
+
+
+class HermesAdapter:
+    """Drives optional local Hermes Agent profiles with `--in`, `--reasoning`, and live NDJSON streaming."""
+
+    supports_warm_followup: bool = False
+    supports_mid_turn_steering: bool = False
+
+    def __init__(self, hermes_bin: Optional[str] = None) -> None:
+        self._hermes_bin = hermes_bin
+        self._procs_lock = threading.Lock()
+        self._active_procs: Dict[str, subprocess.Popen[str]] = {}
+        self._cancelled_keys: set[str] = set()
+        self._probed_caps: Optional[Dict[str, Any]] = None
+
+    def list_native_schedules(self, *, room_id: str, seat_handle: str, profile: str = "") -> List[Dict[str, Any]]:
+        """Read Hermes' per-profile schedule inventory without exposing prompts or delivery settings."""
+        root = _hermes_root()
+        if profile and profile not in ("default", "hermes"):
+            if not _PROFILE_NAME_RE.fullmatch(profile):
+                raise ValueError("Invalid Hermes schedule profile.")
+            root = root / "profiles" / profile
+        try:
+            with (root / "cron" / "jobs.json").open("rb") as stream:
+                raw = stream.read(4 * 1024 * 1024 + 1)
+        except FileNotFoundError:
+            return []
+        if len(raw) > 4 * 1024 * 1024:
+            raise ValueError("Hermes schedule inventory exceeds the scan limit.")
+        payload = json.loads(raw.decode("utf-8-sig"))
+        jobs = payload.get("jobs") if isinstance(payload, dict) else payload
+        if isinstance(jobs, dict):
+            jobs = list(jobs.values())
+        if not isinstance(jobs, list):
+            raise ValueError("Invalid Hermes schedule inventory.")
+        rows = []
+        for job in jobs:
+            if not isinstance(job, dict):
+                raise ValueError("Invalid Hermes schedule record.")
+            if not job.get("enabled", True) or job.get("state") in ("paused", "completed"):
+                continue
+            timing = job.get("schedule")
+            if not isinstance(timing, dict):
+                raise ValueError("Unrecognized Hermes schedule timing.")
+            due = job.get("next_run_at") or timing.get("run_at")
+            expr = timing.get("expr") or timing.get("run_at") or timing.get("display")
+            if not expr:
+                raise ValueError("Unrecognized Hermes schedule timing.")
+            rows.append({"room_id": room_id, "seat_handle": seat_handle, "execution_owner": "provider:hermes",
+                         "expr": expr, "next_run_at": due})
+        return rows
+
+    def probe_capabilities(self, *, force_refresh: bool = False) -> Dict[str, Any]:
+        """Verify local Hermes CLI stream-json / ACP / goal capabilities before unlocking native controls (P1-C4)."""
+        if self._probed_caps is not None and not force_refresh:
+            return dict(self._probed_caps)
+        cli = self._hermes_bin or find_hermes_bin()
+        caps: Dict[str, Any] = {
+            "provider": "hermes",
+            "available": bool(cli),
+            "supports_stream_json": False,
+            "supports_acp": False,
+            "supports_native_goal": False,
+            "supports_warm_followup": False,
+            "supports_mid_turn_steering": False,
+        }
+        if cli:
+            try:
+                p_chat = subprocess.run([cli, "chat", "--help"], capture_output=True, text=True, timeout=6)
+                out_chat = (p_chat.stdout or "") + (p_chat.stderr or "")
+                caps["supports_stream_json"] = "stream-json" in out_chat
+            except Exception:
+                pass
+            try:
+                p_acp = subprocess.run([cli, "acp", "--check"], capture_output=True, text=True, timeout=6)
+                caps["supports_acp"] = p_acp.returncode == 0
+            except Exception:
+                pass
+        self._probed_caps = dict(caps)
+        return caps
+
+    def resolve_access_policy(self, access_mode: str) -> Dict[str, Any]:
+        return resolve_hermes_access_policy(access_mode)
+
+    def is_available(self) -> bool:
+        return bool(self._hermes_bin or find_hermes_bin())
+
+    def health(self) -> Dict[str, Any]:
+        cli = self._hermes_bin or find_hermes_bin()
+        return {"available": bool(cli), "binary": cli}
+
+    def list_seats(self) -> List[Dict[str, Any]]:
+        root = _hermes_root()
+        if not root.is_dir() and not self.is_available():
+            return []
+        seats: List[Dict[str, Any]] = [
+            {
+                "handle": "hermes",
+                "kind": "hermes_profile",
+                "target": "default",
+                "model": _parse_default_model_from_config(root / "config.yaml"),
+                "available": self.is_available(),
+            }
+        ]
+        profiles_dir = root / "profiles"
+        if profiles_dir.is_dir():
+            try:
+                for entry in sorted(profiles_dir.iterdir()):
+                    if entry.is_dir() and _PROFILE_NAME_RE.fullmatch(entry.name):
+                        seats.append(
+                            {
+                                "handle": entry.name,
+                                "kind": "hermes_profile",
+                                "target": entry.name,
+                                "model": _parse_default_model_from_config(entry / "config.yaml"),
+                                "available": self.is_available(),
+                            }
+                        )
+            except OSError:
+                pass
+        return seats
+
+    def list_models(self) -> List[Dict[str, Any]]:
+        models: List[Dict[str, Any]] = []
+        seen = set()
+        for seat in self.list_seats():
+            mid = seat["model"] or ""
+            key = f"{seat['target']}:{mid}"
+            if key in seen:
+                continue
+            seen.add(key)
+            label = f"{seat['handle']} ({mid})" if mid else seat["handle"]
+            models.append(
+                {
+                    "id": mid,
+                    "profile": seat["target"],
+                    "displayName": label,
+                    "defaultEffort": "medium",
+                    "efforts": list(HERMES_EFFORTS),
+                }
+            )
+        return models or [
+            {
+                "id": "",
+                "profile": "default",
+                "displayName": "Hermes Default",
+                "defaultEffort": "medium",
+                "efforts": list(HERMES_EFFORTS),
+            }
+        ]
+
+    def cancel(self, key: str) -> bool:
+        with self._procs_lock:
+            proc = self._active_procs.get(key)
+            if proc is None or proc.poll() is not None:
+                return False
+            self._cancelled_keys.add(key)
+        return terminate_tree(proc, grace=1.5)
+
+    def close(self) -> None:
+        """Terminate every in-flight provider process tree (server shutdown)."""
+        with self._procs_lock:
+            procs = list(self._active_procs.items())
+            for key, _proc in procs:
+                self._cancelled_keys.add(key)
+        for _key, proc in procs:
+            terminate_tree(proc, grace=1.5)
+
+    def run_turn(
+        self,
+        prompt: str,
+        *,
+        run_key: str = "",
+        workspace_path: str = "",
+        profile: Optional[str] = None,
+        model: Optional[str] = None,
+        effort: Optional[str] = None,
+        access_mode: str = "read-only",
+        session_id: Optional[str] = None,
+        timeout: int = 1800,
+        idle_timeout: int = 600,
+        on_delta: Optional[DeltaCallback] = None,
+        on_thinking: Optional[DeltaCallback] = None,
+        on_status: Optional[StatusCallback] = None,
+        on_session_bound: Optional[Callable[[str, str], None]] = None,
+        on_context_delivered: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, Any]:
+        turn_locale = current_locale()
+        cli = self._hermes_bin or find_hermes_bin()
+        if not cli:
+            raise RuntimeError(t("hermes.not_found", turn_locale))
+
+        clean_profile = None if (not profile or profile in ("default", "hermes")) else validate_cli_token(profile, "profile")
+        clean_model = validate_cli_token(model, "model") if model else None
+        clean_effort = (effort or "").strip().lower()
+        if clean_effort not in HERMES_EFFORTS:
+            clean_effort = ""
+        clean_prompt = redact_text(prompt)
+
+        mode_norm = (access_mode or "read-only").strip().lower()
+        policy = self.resolve_access_policy(mode_norm)
+        if policy.get("blocked"):
+            raise PermissionError(t(policy.get("reason_key") or "policy.hermes_read_only_unavailable", turn_locale))
+        ws = workspace_path if workspace_path and Path(workspace_path).is_dir() else ""
+        eff_timeout = max(1, int(timeout))
+        eff_idle = max(1, min(int(idle_timeout), eff_timeout))
+
+        cmd: List[str] = [cli]
+        if clean_profile:
+            cmd.extend(["-p", clean_profile])
+        cmd.extend(["chat", "--query-file", "-", "-Q", "--format", "stream-json"])
+        if ws:
+            cmd.extend(["--in", ws])
+        if clean_model:
+            cmd.append(f"--model={clean_model}")
+        if clean_effort:
+            cmd.extend(["--reasoning", clean_effort])
+        if session_id:
+            cmd.append(f"--resume={session_id}")
+        # Only explicit full-access reaches here; `--safe-mode` is troubleshooting only, never read-only.
+        cmd.append("--yolo")
+
+        proc = subprocess.Popen(
+            cmd,
+            cwd=ws or None,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            **popen_group_kwargs(),
+        )
+        if run_key:
+            with self._procs_lock:
+                self._cancelled_keys.discard(run_key)
+                self._active_procs[run_key] = proc
+
+        stderr_chunks: Deque[str] = collections.deque(maxlen=80)
+        start_ts = time.monotonic()
+        deadline = start_ts + float(eff_timeout)
+        last_activity = [start_ts]
+        timeout_reason = [""]
+        stop_watchdog = threading.Event()
+
+        def _drain_stderr() -> None:
+            if proc.stderr is None:
+                return
+            try:
+                for ln in proc.stderr:
+                    last_activity[0] = time.monotonic()
+                    stderr_chunks.append(ln)
+            except Exception:
+                pass
+
+        def _watchdog() -> None:
+            while not stop_watchdog.wait(0.5):
+                if proc.poll() is not None:
+                    return
+                now = time.monotonic()
+                if now > deadline:
+                    timeout_reason[0] = t("hermes.timeout_total", turn_locale, timeout=eff_timeout)
+                    terminate_tree(proc)
+                    return
+                if now - last_activity[0] > float(eff_idle):
+                    timeout_reason[0] = t("hermes.timeout_idle", turn_locale, idle=eff_idle)
+                    terminate_tree(proc)
+                    return
+
+        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        err_thread.start()
+        wd_thread = threading.Thread(target=_watchdog, daemon=True, name="concile-hermes-watchdog")
+        wd_thread.start()
+
+        text_parts: List[str] = []
+        thought_parts: List[str] = []
+        final_text = ""
+        execution_started = False
+        delivered_emitted = False
+
+        def _mark_delivered() -> None:
+            nonlocal execution_started, delivered_emitted
+            execution_started = True
+            if not delivered_emitted:
+                delivered_emitted = True
+                if on_context_delivered is not None:
+                    on_context_delivered()
+        result_error = ""
+        result_status = ""
+        detected_sid = session_id or ""
+        bound_sid = ""
+        detected_model = clean_model or (clean_profile or "hermes")
+        last_delta_cb = 0.0
+        last_think_cb = 0.0
+
+        try:
+            assert proc.stdin is not None
+            try:
+                proc.stdin.write(clean_prompt)
+                proc.stdin.close()
+            except (BrokenPipeError, OSError):
+                # CLI exited early (bad flag, auth error): fall through and surface its stderr.
+                pass
+
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                last_activity[0] = time.monotonic()
+                if timeout_reason[0]:
+                    break
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if not line.startswith("{"):
+                    if line.startswith("Session:"):
+                        cand = line.split(":", 1)[1].strip()
+                        if cand:
+                            detected_sid = cand
+                            if detected_sid != bound_sid:
+                                bound_sid = detected_sid
+                                if on_session_bound is not None:
+                                    on_session_bound(detected_sid, "hermes_stream_json")
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+
+                mtype = str(obj.get("type") or "")
+                if obj.get("session_id"):
+                    detected_sid = str(obj["session_id"]).strip()
+                    if detected_sid and detected_sid != bound_sid:
+                        bound_sid = detected_sid
+                        if on_session_bound is not None:
+                            on_session_bound(detected_sid, "hermes_stream_json")
+                if obj.get("model"):
+                    detected_model = str(obj["model"])
+
+                if mtype == "text":
+                    _mark_delivered()
+                    chunk = str(obj.get("text") or "")
+                    if chunk:
+                        text_parts.append(chunk)
+                        now = time.monotonic()
+                        if on_delta is not None and (now - last_delta_cb >= 0.15):
+                            last_delta_cb = now
+                            try:
+                                on_delta("".join(text_parts), chunk)
+                            except Exception:
+                                pass
+                elif mtype in ("thinking", "reasoning"):
+                    _mark_delivered()
+                    chunk = str(obj.get("text") or obj.get("thinking") or "")
+                    if chunk:
+                        thought_parts.append(chunk)
+                        now = time.monotonic()
+                        if on_thinking is not None and (now - last_think_cb >= 0.2):
+                            last_think_cb = now
+                            try:
+                                on_thinking("".join(thought_parts), chunk)
+                            except Exception:
+                                pass
+                elif "tool" in mtype:
+                    _mark_delivered()
+                    if on_status is not None:
+                        tname = str(obj.get("name") or obj.get("tool") or mtype)
+                        try:
+                            on_status(f"Hermes: {tname}")
+                        except Exception:
+                            pass
+                elif mtype == "error":
+                    result_error = str(obj.get("error") or obj.get("message") or obj.get("text") or "Hermes error")
+                    result_status = "error"
+                elif mtype == "result":
+                    r_stat = str(obj.get("status") or "").strip().lower()
+                    if r_stat:
+                        result_status = r_stat
+                    if obj.get("is_error") or obj.get("error") or r_stat in ("error", "failed", "interrupted", "cancelled"):
+                        result_error = str(obj.get("error") or obj.get("message") or r_stat or "Hermes result error")
+                    if isinstance(obj.get("text"), str) and obj["text"].strip():
+                        final_text = obj["text"].strip()
+
+            reap_after_stream(proc, timeout=10)
+        finally:
+            stop_watchdog.set()
+            if proc.poll() is None:
+                terminate_tree(proc, grace=2.0)
+            was_cancelled = False
+            if run_key:
+                with self._procs_lock:
+                    if self._active_procs.get(run_key) is proc:
+                        self._active_procs.pop(run_key, None)
+                    was_cancelled = run_key in self._cancelled_keys
+                    self._cancelled_keys.discard(run_key)
+            err_thread.join(timeout=1.0)
+            wd_thread.join(timeout=1.0)
+
+        combined_text = (final_text or "".join(text_parts)).strip()
+        combined_thinking = "".join(thought_parts).strip()
+        redacted_partial = truncate_text(redact_text(combined_text), 120_000) if combined_text else ""
+        redacted_thinking = truncate_text(redact_text(combined_thinking), 16_000) if combined_thinking else ""
+        if on_delta is not None and combined_text:
+            try:
+                on_delta(combined_text, "")
+            except Exception:
+                pass
+        if on_thinking is not None and combined_thinking:
+            try:
+                on_thinking(combined_thinking, "")
+            except Exception:
+                pass
+
+        if was_cancelled:
+            raise TurnCancelledError(
+                t("hermes.cancelled", turn_locale),
+                partial_text=redacted_partial,
+                partial_thinking=redacted_thinking,
+                thread_id=detected_sid,
+            )
+        if timeout_reason[0]:
+            raise TurnTimeoutError(
+                timeout_reason[0],
+                partial_text=redacted_partial,
+                partial_thinking=redacted_thinking,
+                thread_id=detected_sid,
+            )
+
+        if proc.returncode != 0 or result_error:
+            err_str = redact_text((result_error or "".join(stderr_chunks)).strip())[:800]
+            if (
+                session_id
+                and not execution_started
+                and not redacted_partial
+                and not redacted_thinking
+                and is_session_not_found_error(err_str, expected_session_id=session_id)
+            ):
+                raise SessionResumeError(f"Hermes-Session {session_id} nicht mehr auffindbar: {err_str}")
+            term_status = "interrupted" if result_status in ("interrupted", "cancelled") else "error"
+            msg = (
+                f"hermes CLI exited {proc.returncode}: {err_str or 'no output'}"
+                if proc.returncode != 0
+                else f"hermes CLI error: {err_str}"
+            )
+            raise TurnExecutionError(
+                msg,
+                partial_text=redacted_partial,
+                partial_thinking=redacted_thinking,
+                thread_id=detected_sid,
+                terminal_status=term_status,
+                exit_code=proc.returncode,
+            )
+
+        return {
+            "transport": "hermes_stream_json",
+            "thread_id": detected_sid,
+            "session_id": detected_sid,
+            "model": detected_model,
+            "effort": clean_effort,
+            "thinking": redacted_thinking,
+            "response": redacted_partial,
+        }

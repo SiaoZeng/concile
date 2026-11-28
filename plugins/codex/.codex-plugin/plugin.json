@@ -1,0 +1,23 @@
+{
+  "name": "concile",
+  "version": "0.4.1",
+  "description": "Standalone Multi-Provider Chat (Antigravity + ChatGPT/Codex + Claude Code + Hermes) with shared workspace access and synchronized history.",
+  "author": {
+    "name": "Jan"
+  },
+  "mcpServers": "./.mcp.json",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Concile",
+    "shortDescription": "Multi-Provider Chat (Antigravity, Codex, Claude, Hermes)",
+    "longDescription": "Run Antigravity, ChatGPT/Codex, Claude Code, and Hermes side by side on your local repository with per-model thinking effort, @mentions, and synchronized SQLite WAL chat history.",
+    "category": "Productivity",
+    "capabilities": ["Interactive", "Read", "Write"],
+    "defaultPrompt": [
+      "Open Concile for the current workspace",
+      "開啟 Concile 多模型協作對話",
+      "Öffne den Concile Multi-Provider Chat"
+    ],
+    "brandColor": "#1A73E8"
+  }
+}

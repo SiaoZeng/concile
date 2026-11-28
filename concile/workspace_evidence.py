@@ -1,0 +1,488 @@
+"""Workspace Truth Anchors for Git (incl. subdirs & linked worktrees) and Non-Git directories.
+
+Implements Spec v2 P0-B5 & R4 using pure Python 3.9+ stdlib:
+- Git workspaces are detected via `git rev-parse --show-toplevel` (correctly handling
+  nested subdirectories and linked `git worktree` checkouts where `.git` is a file).
+- Captures compact, redacted cryptographic hashes (`HEAD`, `git diff`, status, modified and
+  untracked file SHA-256s) — NEVER stores raw file contents, bulk copies, or secrets in SQLite.
+- Non-Git workspaces build a bounded content-hash manifest (`max_files`, `max_file_bytes`),
+  rechecking content on each observation and marking truncated / omitted
+  observations explicitly as `coverage_incomplete` so reconciliation fails closed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from concile.redaction import normalize_workspace_path, redact_text
+
+DEFAULT_MAX_FILES = 500
+DEFAULT_MAX_FILE_BYTES = 2_000_000
+_IGNORED_DIRS: Set[str] = {
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".concile",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".nox",
+    "dist",
+    "build",
+}
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path, *, max_bytes: int = DEFAULT_MAX_FILE_BYTES) -> Tuple[str, bool]:
+    """Return `(digest_or_marker, truncated_flag)` without following symlinks."""
+    try:
+        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+        with os.fdopen(os.open(path, flags), "rb") as fh:
+            before = os.fstat(fh.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                return "<nonfile>", True
+            if before.st_size > max_bytes:
+                return f"<oversize:{before.st_size}>", True
+            data = fh.read(max_bytes + 1)
+            after = os.fstat(fh.fileno())
+            if len(data) != before.st_size or before.st_ctime_ns != after.st_ctime_ns:
+                return "<changed during capture>", True
+            return _sha256_bytes(data), False
+    except OSError:
+        return "<unreadable>", True
+
+
+def _canonical_hash(payload: Dict[str, Any]) -> str:
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return _sha256_bytes(raw)
+
+
+def _run_git(cwd: Path, args: List[str], *, timeout: float = 10.0) -> Tuple[int, bytes]:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout
+    except Exception:
+        return -1, b""
+
+
+def detect_git_root(workspace_path: str) -> Optional[Path]:
+    """Resolve canonical Git worktree root via Git itself (handles subdirs and linked worktrees)."""
+    norm = normalize_workspace_path(workspace_path)
+    if not norm:
+        return None
+    ws = Path(norm)
+    rc, out = _run_git(ws, ["rev-parse", "--show-toplevel"])
+    if rc != 0:
+        return None
+    root_str = out.decode("utf-8", errors="replace").strip()
+    if not root_str:
+        return None
+    try:
+        return Path(root_str).resolve()
+    except OSError:
+        return Path(root_str)
+
+
+def _rewind_status(ws: Path) -> Tuple[str, List[bytes]]:
+    # --branch binds status and HEAD in one observation. Ignore untracked files:
+    # the reverse patch below only contains tracked changes under this directory.
+    code, output = _run_git(ws, ["status", "--porcelain=v2", "--branch", "-z",
+                                 "--untracked-files=no", "--no-renames", "--", "."])
+    if code:
+        return "", []
+    entries = output.split(b"\0")
+    head = next((e[13:].decode("ascii") for e in entries if e.startswith(b"# branch.oid ")), "")
+    if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", head):
+        return "", []
+    return head, [e for e in entries if e and not e.startswith(b"#")]
+
+
+def capture_rewind_base(workspace: str) -> str:
+    """A clean tracked state has an existing immutable Git object for this event."""
+    if not workspace:
+        return ""
+    ws = Path(workspace)
+    # Avoid spawning git on every message in non-Git rooms.
+    if not any((parent / ".git").exists() for parent in (ws, *ws.parents)):
+        return ""
+    head, changes = _rewind_status(ws)
+    if not head or changes:
+        return ""
+    rc, flags = _run_git(ws, ["ls-files", "-v", "-z", "--", "."])
+    if rc or any(entry[:1] != b"H" for entry in flags.split(b"\0") if entry):
+        return ""
+    return head
+
+
+def rewind_patch(workspace: str, base_head: str) -> Optional[Tuple[Path, List[str], bytes]]:
+    """Return the exact reversible workspace patch. Leave the index and other paths alone."""
+    if not workspace or not base_head:
+        return None
+    ws = Path(workspace).resolve()
+    root = detect_git_root(str(ws))
+    if root is None:
+        return None
+    head, changes = _rewind_status(ws)
+    if head != base_head:
+        return None
+    paths = []
+    for line in changes:
+        fields = line.split(b" ", 8)
+        # Decline staged, unmerged, renamed, submodule, and type changes.
+        if (len(fields) != 9 or fields[0] != b"1" or fields[1] not in (b".M", b".D")
+                or fields[2] != b"N..." or fields[3] not in (b"100644", b"100755")):
+            return None
+        try:
+            path = fields[8].decode("utf-8")
+            relative = (root / path).relative_to(ws)
+        except (UnicodeError, ValueError):
+            return None
+        if redact_text(path) != path or ".." in relative.parts:
+            return None
+        paths.append(str(relative))
+    spec = str(ws.relative_to(root))
+    rc, patch = _run_git(root, ["--literal-pathspecs", "diff", "--binary", "--no-ext-diff",
+                               "--no-textconv", "--no-renames", "--no-color", "--src-prefix=a/",
+                               "--dst-prefix=b/", base_head, "--", spec])
+    if rc or bool(patch) != bool(paths):
+        return None
+    return root, sorted(paths), patch
+
+
+def apply_rewind_patch(root: Path, patch: bytes) -> None:
+    if not patch:
+        return
+    # git apply checks the preimage, has all-or-nothing conflict semantics, and
+    # leaves staged files alone. Never invoke a repository-wide checkout.
+    proc = subprocess.run(["git", "apply", "--reverse", "--binary", "--whitespace=nowarn", "-"],
+                          cwd=str(root), input=patch, capture_output=True, timeout=30)
+    if proc.returncode:
+        raise RuntimeError(redact_text(proc.stderr.decode("utf-8", "replace"))[:400])
+
+
+def _capture_git_anchor(
+    ws: Path,
+    git_root: Path,
+    *,
+    max_files: int,
+    max_file_bytes: int,
+) -> Dict[str, Any]:
+    rc_head, out_head = _run_git(git_root, ["rev-parse", "--verify", "HEAD"])
+    head = out_head.decode("utf-8", errors="replace").strip() if rc_head == 0 else ""
+
+    if head:
+        rc_diff, out_diff = _run_git(git_root, ["diff", "--binary", "HEAD"])
+        tracked_diff_sha = _sha256_bytes(out_diff) if rc_diff == 0 else ""
+    else:
+        rc_d1, out_d1 = _run_git(git_root, ["diff", "--binary"])
+        rc_d2, out_d2 = _run_git(git_root, ["diff", "--binary", "--cached"])
+        tracked_diff_sha = _sha256_bytes((out_d1 if rc_d1 == 0 else b"") + b"\x00" + (out_d2 if rc_d2 == 0 else b""))
+
+    rc_st, out_st = _run_git(git_root, ["status", "--porcelain=v1", "--ignored=matching", "-z", "-uall"])
+    status_lines: List[str] = []
+    tracked_modified_hashes: Dict[str, str] = {}
+    untracked_hashes: Dict[str, str] = {}
+    truncated = False
+    unobserved_count = 0
+
+    if rc_st == 0 and out_st:
+        tokens = out_st.split(b"\x00")
+        idx = 0
+        seen_count = 0
+        while idx < len(tokens):
+            entry = tokens[idx]
+            idx += 1
+            if not entry:
+                continue
+            text = entry.decode("utf-8", errors="replace")
+            if len(text) < 4:
+                continue
+            xy = text[:2]
+            rel_path = text[3:]
+            # Renamed/copied entries in `-z` porcelain emit an extra NUL-terminated source path.
+            if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
+                if idx < len(tokens):
+                    idx += 1
+            if xy == "!!":
+                truncated = True
+                unobserved_count += 1
+                continue
+            safe_rel = redact_text(rel_path)
+            seen_count += 1
+            if seen_count > max_files:
+                truncated = True
+                unobserved_count += 1
+                continue
+            status_lines.append(f"{xy} {safe_rel}")
+            full_path = git_root / rel_path
+            if xy == "??":
+                if full_path.exists() or os.path.islink(full_path):
+                    dig, over = _sha256_file(full_path, max_bytes=max_file_bytes)
+                    if over:
+                        truncated = True
+                    untracked_hashes[safe_rel] = dig
+                else:
+                    untracked_hashes[safe_rel] = "<missing>"
+            else:
+                if full_path.exists() or os.path.islink(full_path):
+                    dig, over = _sha256_file(full_path, max_bytes=max_file_bytes)
+                    if over:
+                        truncated = True
+                    tracked_modified_hashes[safe_rel] = dig
+                else:
+                    tracked_modified_hashes[safe_rel] = "<deleted>"
+    elif rc_st != 0:
+        truncated = True
+
+    status_lines.sort()
+    hash_basis = {
+        "kind": "git",
+        "git_root": str(git_root),
+        "head": head,
+        "tracked_diff_sha256": tracked_diff_sha,
+        "status_lines": status_lines,
+        "tracked_modified_hashes": tracked_modified_hashes,
+        "untracked_hashes": untracked_hashes,
+        "truncated": truncated,
+        "unobserved_paths_count": unobserved_count,
+    }
+    return {
+        **hash_basis,
+        "workspace_path": str(ws),
+        "captured_at": time.time(),
+        "captured_at_ns": time.time_ns(),
+        "anchor_hash": _canonical_hash(hash_basis),
+    }
+
+
+def _capture_non_git_anchor(
+    ws: Path,
+    *,
+    max_files: int,
+    max_file_bytes: int,
+    prior_anchor: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    file_hashes: Dict[str, str] = {}
+    file_meta: Dict[str, List[int]] = {}
+    truncated = False
+    unobserved_count = 0
+
+    if not ws.is_dir():
+        truncated = True
+        unobserved_count += 1
+
+    def on_walk_error(_error: OSError) -> None:
+        nonlocal truncated, unobserved_count
+        truncated = True
+        unobserved_count += 1
+
+    for root, dirs, files in os.walk(ws, followlinks=False, onerror=on_walk_error):
+        omitted = sum(d in _IGNORED_DIRS or os.path.islink(os.path.join(root, d)) for d in dirs)
+        if omitted:
+            truncated = True
+            unobserved_count += omitted
+        dirs[:] = sorted(d for d in dirs if d not in _IGNORED_DIRS and not os.path.islink(os.path.join(root, d)))
+        for fname in sorted(files):
+            full = Path(root) / fname
+            if os.path.islink(full):
+                truncated = True
+                unobserved_count += 1
+                continue
+            try:
+                rel = str(full.relative_to(ws))
+            except ValueError:
+                continue
+            safe_rel = redact_text(rel)
+            if len(file_hashes) >= max_files:
+                truncated = True
+                unobserved_count += 1
+                continue
+            try:
+                st = os.lstat(full)
+            except OSError:
+                file_hashes[safe_rel] = "<unreadable>"
+                truncated = True
+                continue
+            size = int(st.st_size)
+            mtime_ns = int(st.st_mtime_ns)
+            file_meta[safe_rel] = [size, mtime_ns]
+
+            dig, over = _sha256_file(full, max_bytes=max_file_bytes)
+            if over:
+                truncated = True
+            file_hashes[safe_rel] = dig
+
+    hash_basis = {
+        "kind": "non_git",
+        "workspace_path": str(ws),
+        "file_hashes": file_hashes,
+        "truncated": truncated,
+        "unobserved_paths_count": unobserved_count,
+    }
+    return {
+        **hash_basis,
+        "file_meta": file_meta,
+        "captured_at": time.time(),
+        "captured_at_ns": time.time_ns(),
+        "anchor_hash": _canonical_hash(hash_basis),
+    }
+
+
+def capture_workspace_anchor(
+    workspace_path: str,
+    *,
+    max_files: int = DEFAULT_MAX_FILES,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    prior_anchor: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Capture a redacted, bounded truth anchor for a Git or Non-Git workspace."""
+    norm = normalize_workspace_path(workspace_path)
+    if not norm:
+        return {
+            "kind": "none",
+            "workspace_path": "",
+            "truncated": True,
+            "unobserved_paths_count": 0,
+            "captured_at": time.time(),
+            "captured_at_ns": time.time_ns(),
+            "anchor_hash": "",
+        }
+    ws = Path(norm)
+    cap_files = max(1, min(int(max_files), 2000))
+    cap_bytes = max(1024, min(int(max_file_bytes), 10_000_000))
+    git_root = detect_git_root(norm)
+    if git_root is not None:
+        return _capture_git_anchor(ws, git_root, max_files=cap_files, max_file_bytes=cap_bytes)
+    return _capture_non_git_anchor(ws, max_files=cap_files, max_file_bytes=cap_bytes, prior_anchor=prior_anchor)
+
+
+def _has_external_effects(effects: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(effects, dict) or not effects:
+        return False
+    if effects.get("unobserved_side_effects") or effects.get("unobserved_paths"):
+        return True
+    for key in ("shell_commands", "mcp_writes", "network_calls", "external_tools"):
+        val = effects.get(key)
+        if isinstance(val, (list, dict, set)) and len(val) > 0:
+            return True
+        if isinstance(val, (int, float)) and val > 0:
+            return True
+        if isinstance(val, bool) and val:
+            return True
+    return False
+
+
+def compare_anchors(
+    before: Optional[Dict[str, Any]],
+    after: Optional[Dict[str, Any]],
+    *,
+    external_effects: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Compare before/after workspace truth anchors and summarize observed/unobserved changes."""
+    b = before if isinstance(before, dict) else {}
+    a = after if isinstance(after, dict) else {}
+    before_hash = str(b.get("anchor_hash") or "")
+    after_hash = str(a.get("anchor_hash") or "")
+    b_kind = str(b.get("kind") or "none")
+    a_kind = str(a.get("kind") or "none")
+
+    coverage_incomplete = bool(
+        not b
+        or not a
+        or b_kind == "none"
+        or a_kind == "none"
+        or b_kind != a_kind
+        or b.get("truncated")
+        or a.get("truncated")
+        or int(b.get("unobserved_paths_count") or 0) > 0
+        or int(a.get("unobserved_paths_count") or 0) > 0
+    )
+    ext_present = _has_external_effects(external_effects)
+
+    changed_set: Set[str] = set()
+    untracked_changed: Set[str] = set()
+    head_changed = False
+
+    if b_kind == "git" and a_kind == "git":
+        head_changed = str(b.get("head") or "") != str(a.get("head") or "")
+        b_mod = b.get("tracked_modified_hashes") if isinstance(b.get("tracked_modified_hashes"), dict) else {}
+        a_mod = a.get("tracked_modified_hashes") if isinstance(a.get("tracked_modified_hashes"), dict) else {}
+        for p in set(b_mod) | set(a_mod):
+            if b_mod.get(p) != a_mod.get(p):
+                changed_set.add(str(p))
+
+        b_unt = b.get("untracked_hashes") if isinstance(b.get("untracked_hashes"), dict) else {}
+        a_unt = a.get("untracked_hashes") if isinstance(a.get("untracked_hashes"), dict) else {}
+        for p in set(b_unt) | set(a_unt):
+            if b_unt.get(p) != a_unt.get(p):
+                changed_set.add(str(p))
+                untracked_changed.add(str(p))
+
+        # Also catch status-only transitions (e.g., staged vs unstaged) if diff hash shifted.
+        if not changed_set and (b.get("status_lines") != a.get("status_lines")):
+            for line in (set(a.get("status_lines") or []) ^ set(b.get("status_lines") or [])):
+                parts = str(line).split(" ", 1)
+                if len(parts) == 2:
+                    changed_set.add(parts[1].strip())
+    elif b_kind == "non_git" and a_kind == "non_git":
+        b_files = b.get("file_hashes") if isinstance(b.get("file_hashes"), dict) else {}
+        a_files = a.get("file_hashes") if isinstance(a.get("file_hashes"), dict) else {}
+        for p in set(b_files) | set(a_files):
+            if b_files.get(p) != a_files.get(p):
+                changed_set.add(str(p))
+
+    changed_files = sorted(changed_set)[:200]
+    untracked_sorted = sorted(untracked_changed)[:200]
+    changed = bool(
+        (before_hash and after_hash and before_hash != after_hash)
+        or changed_files
+        or head_changed
+    )
+
+    parts: List[str] = []
+    if head_changed:
+        parts.append("Git HEAD changed")
+    if changed_files:
+        preview = ", ".join(changed_files[:8])
+        if len(changed_files) > 8:
+            preview += f" (+{len(changed_files) - 8} more)"
+        parts.append(f"Changed files ({len(changed_files)}): {preview}")
+    if coverage_incomplete:
+        parts.append("Workspace coverage incomplete (truncated or non-observed paths)")
+    if ext_present:
+        parts.append("Potential unobserved external side effects recorded")
+    if not parts:
+        parts.append("No workspace changes detected")
+
+    return {
+        "kind": a_kind,
+        "changed": changed,
+        "changed_files": changed_files,
+        "untracked_changed": untracked_sorted,
+        "head_changed": head_changed,
+        "coverage_incomplete": coverage_incomplete,
+        "external_effects_present": ext_present,
+        "before_hash": before_hash,
+        "after_hash": after_hash,
+        "summary": redact_text("; ".join(parts)),
+    }

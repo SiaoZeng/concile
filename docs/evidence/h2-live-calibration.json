@@ -1,0 +1,62 @@
+{
+  "purpose": "Pretrial provider limit and end-to-end harness calibration. Excluded from scored trials.",
+  "pi_version": "1.6.0",
+  "probed_limits": {
+    "max_prompt_tokens": 48,
+    "max_output_tokens": 16,
+    "observed_prompt_tokens": 48,
+    "observed_output_tokens": 16,
+    "finish_reason": "length"
+  },
+  "earlier_infrastructure_checks": [
+    {
+      "route": "Pi built-in openai-codex",
+      "status": "OAuth not ready for model inference; no scored comparison on this route."
+    },
+    {
+      "route": "Experimental SDK relay",
+      "status": "Native Pi did not reach the relay. Replaced with the native direct provider route before any scored trial."
+    },
+    {
+      "route": "Synthetic smoke case",
+      "status": "First smoke case used identical candidate files and correctly tripped the different-patch assertion. Distinct semantically equivalent candidates were used for the final smoke check."
+    }
+  ],
+  "smoke": [
+    {
+      "arm": "discuss",
+      "valid": true,
+      "responding_seats": [
+        "beta",
+        "alpha",
+        "judge"
+      ],
+      "distinct_sessions": 3,
+      "workspace_inputs_verified": true,
+      "observed_while_running": [
+        true,
+        true
+      ]
+    },
+    {
+      "arm": "bridge",
+      "valid": true,
+      "responding_seats": [
+        "alpha",
+        "beta",
+        "judge"
+      ],
+      "distinct_sessions": 3,
+      "workspace_inputs_verified": true,
+      "observed_while_running": [
+        true
+      ],
+      "workflow_status": "completed",
+      "verifier_verdict": "approved",
+      "completed_builders": [
+        "alpha",
+        "beta"
+      ]
+    }
+  ]
+}

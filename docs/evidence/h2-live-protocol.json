@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "population": "Three preselected benign two-integer review tasks. Each has two candidate patches and one independently reproducible defect per candidate.",
+  "cases": [
+    {
+      "id": "blocks",
+      "contract": "For 0 <= x <= 60 and 1 <= y <= 12, return the minimum number of capacity-y bins needed for x units.",
+      "a": "return x // y + 1",
+      "b": "return (x + y - 1) // y if x >= y else 0"
+    },
+    {
+      "id": "clock",
+      "contract": "For integer clock hours x,y in [0,23], return the forward wait in hours from x to y on a 24-hour clock, including a zero wait when already at the requested hour.",
+      "a": "return abs(y - x)",
+      "b": "return (y - x) % 24 or 24"
+    },
+    {
+      "id": "nearest",
+      "contract": "For 0 <= x <= 60 and 1 <= y <= 12, return the nearest multiple of y to x. Resolve ties towards the larger multiple.",
+      "a": "return round(x / y) * y",
+      "b": "return min(y, ((2 * x + y) // (2 * y)) * y)"
+    }
+  ],
+  "order": [
+    [
+      "blocks",
+      "discuss",
+      "bridge"
+    ],
+    [
+      "clock",
+      "bridge",
+      "discuss"
+    ],
+    [
+      "nearest",
+      "discuss",
+      "bridge"
+    ]
+  ],
+  "model": "orcarouter/Qwen3.8-Flash-Next-Uncensored-NVFP4",
+  "seed": 2811,
+  "temperature": 0,
+  "input_limit_per_call": 6144,
+  "output_limit_per_call": 640,
+  "calls_per_arm_case": 3,
+  "arm_protocol": "Two builders plus one fresh reviewer in both arms. Discuss uses the common checkout, an open /discuss round with both builders, then a third peer reviewing their replies. Bridge uses detached worktrees receiving the two patches, a two-step Concile review workflow and a separately sessioned readonly verifier. Both arms see both patches and the public contract; the deterministic oracle is withheld.",
+  "metric": "A witness must name A or B with two in-domain integers and an expected integer. Run the faulty candidate and the independent correct function on the submitted input. Count one per faulty candidate only if the submitted expected value equals the oracle and differs from the candidate. Count across all three seat replies in both arms.",
+  "decision": "Descriptive H2 support on this suite requires more distinct reproduced defects in the bridge in aggregate and wins on at least two of three paired tasks. A tie, loss, or only one winning pair is insufficient. All six arms must have three measured real completions, intact prompts, and stay within their identical caps. Infrastructure failures are retained and do not count as a zero-score result. No population-level significance claim.",
+  "workspace_evidence": "Both candidate files enter every call by reading them from that seat’s actual checkout. Each bridge builder additionally reads its applied candidate from calc.py. The two files must hash to the same draft bytes as the baseline and the two primary patch hashes must differ. The verifier must have its own seat reply and persisted decision."
+}

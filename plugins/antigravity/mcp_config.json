@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "concile": {
+      "command": "/usr/bin/python3",
+      "args": [
+        "/Users/jan/gh/concile/concile_server.py",
+        "--data-dir",
+        "/Users/jan/.concile"
+      ]
+    }
+  }
+}

@@ -1,0 +1,371 @@
+{
+  "date": "2026-11-28",
+  "timezone": "Asia/Taipei",
+  "codex_worker_reattach": {
+    "attempt_status": "completed",
+    "authenticated": true,
+    "cli": "codex-cli 0.171.0",
+    "goal_status": "completed",
+    "goal_tokens": 26859,
+    "model": "gpt-6.2-sol",
+    "native_goal_status": "complete",
+    "one_attempt": true,
+    "only_original_root": true,
+    "provider_turn_count": 1,
+    "reattached_stage": 2,
+    "run_status": "completed",
+    "same_run": true,
+    "same_thread": true,
+    "same_turn": true,
+    "test_thread_archived": true,
+    "worker_boot_changed": true
+  },
+  "authenticated_cold_restarts": {
+    "codex_stdio": {
+      "distinct_process": true,
+      "passed": true,
+      "same_session": true,
+      "turns": [
+        {
+          "account_type": "chatgpt",
+          "exact_reply": true,
+          "model": "gpt-6.2-sol",
+          "used_tools": false
+        },
+        {
+          "account_type": "chatgpt",
+          "exact_reply": true,
+          "model": "gpt-6.2-sol",
+          "used_tools": false
+        }
+      ],
+      "version": "0.171.0"
+    },
+    "claude_code_messages": {
+      "attempts": [
+        {
+          "adapter_reported_model": "orcarouter/Qwen3.8-Flash-Next-Uncensored-NVFP4",
+          "fresh_process": true,
+          "phase": 1,
+          "process_ended": true,
+          "reply_matches": true,
+          "seconds": 1.62,
+          "session_matches": true,
+          "transport": "claude_stream_json"
+        },
+        {
+          "adapter_reported_model": "orcarouter/Qwen3.8-Flash-Next-Uncensored-NVFP4",
+          "fresh_process": true,
+          "phase": 2,
+          "process_ended": true,
+          "reply_matches": true,
+          "seconds": 1.08,
+          "session_matches": true,
+          "transport": "claude_stream_json"
+        }
+      ],
+      "cli_logged_in": true,
+      "cli_version": "2.1.330 (Claude Code)",
+      "model_requested": "orcarouter/Qwen3.8-Flash-Next-Uncensored-NVFP4",
+      "provider": "claude",
+      "result": "passed",
+      "route": "configured_messages_backend",
+      "unauthenticated_http_status": 401
+    },
+    "antigravity_print_and_warm": {
+      "attempts": [
+        {
+          "adapter_reported_model": "gemini-4-neon-low",
+          "fresh_process": true,
+          "phase": 1,
+          "process_ended": true,
+          "reply_matches": true,
+          "seconds": 26.14,
+          "session_matches": true,
+          "transport": "agy_stream_json"
+        },
+        {
+          "adapter_reported_model": "gemini-4-neon-low",
+          "fresh_process": true,
+          "phase": 2,
+          "process_ended": true,
+          "reply_matches": true,
+          "seconds": 25.58,
+          "session_matches": true,
+          "transport": "agy_warm_stream_json"
+        },
+        {
+          "adapter_reported_model": "gemini-4-neon-low",
+          "fresh_process": true,
+          "phase": 3,
+          "process_ended": true,
+          "reply_matches": true,
+          "seconds": 26.34,
+          "session_matches": true,
+          "transport": "agy_warm_stream_json"
+        }
+      ],
+      "cli_version": "1.5.19",
+      "fresh_profile_control": {
+        "exit_code": null,
+        "login_prompt": true,
+        "timed_out": true
+      },
+      "model_requested": "gemini-4-neon-low",
+      "provider": "antigravity",
+      "result": "passed"
+    },
+    "hermes_native": {
+      "distinct_exited_gateways": true,
+      "distinct_exited_processes": true,
+      "inference_provider": "openai-codex",
+      "marker_recalled_without_replay": true,
+      "provider": "hermes",
+      "requested_model": "gpt-6.2-sol",
+      "same_session": true,
+      "status": "passed",
+      "validated_turns": 2
+    },
+    "pi_rpc": {
+      "anonymous_catalog_rejected": true,
+      "authenticated_catalog_confirmed": true,
+      "distinct_exited_processes": true,
+      "inference_provider": "configured-private",
+      "marker_recalled_without_replay": true,
+      "provider": "pi",
+      "requested_model": "orcarouter/Qwen3.8-Flash-Next-Uncensored-NVFP4",
+      "same_session": true,
+      "status": "passed",
+      "validated_turns": 2,
+      "picker_route_confirmed": true
+    },
+    "antigravity_acp": {
+      "acp_agent_version": "1.5.19",
+      "advertises_load": true,
+      "advertises_resume": true,
+      "auth_evidence": "fresh_profile_auth_required",
+      "authenticated_restart": true,
+      "cli_version": "1.5.19",
+      "distinct_process": true,
+      "phase": "complete",
+      "provider": "agy_acp",
+      "restart_recall": true,
+      "same_session": true,
+      "turns": [
+        {
+          "end_turn": true,
+          "exact_match": true,
+          "model": "gemini-4-neon",
+          "tool_calls": 0,
+          "usage": {
+            "inputTokens": 23664,
+            "outputTokens": 115,
+            "totalTokens": 23779
+          }
+        },
+        {
+          "end_turn": true,
+          "exact_match": true,
+          "model": "gemini-4-neon",
+          "tool_calls": 0,
+          "usage": {
+            "inputTokens": 2404,
+            "outputTokens": 98,
+            "totalTokens": 24109
+          }
+        }
+      ]
+    },
+    "hermes_acp": {
+      "acp_agent_version": "0.22.5",
+      "advertises_load": true,
+      "advertises_resume": true,
+      "auth_evidence": "confirmed_codex_route_and_hermes_login",
+      "authenticated_restart": true,
+      "cli_version": "0.23.0+14676.gd8601da",
+      "distinct_process": true,
+      "phase": "complete",
+      "provider": "hermes_acp",
+      "restart_recall": true,
+      "same_session": true,
+      "turns": [
+        {
+          "end_turn": true,
+          "exact_match": true,
+          "model": "openai-codex:gpt-6.2-sol",
+          "tool_calls": 0,
+          "usage": {
+            "inputTokens": 14011,
+            "outputTokens": 5,
+            "totalTokens": 14016
+          }
+        },
+        {
+          "end_turn": true,
+          "exact_match": true,
+          "model": "openai-codex:gpt-6.2-sol",
+          "tool_calls": 0,
+          "usage": {
+            "inputTokens": 14238,
+            "outputTokens": 19,
+            "totalTokens": 28081
+          }
+        }
+      ]
+    },
+    "opencode_acp": {
+      "acp_agent_version": "2.3.2",
+      "advertises_load": true,
+      "advertises_resume": true,
+      "anonymous_inference_http_status": 401,
+      "auth_evidence": "matching_backend_and_anonymous_inference_denied",
+      "authenticated_restart": true,
+      "backend": "configured_custom_openai_compatible",
+      "cli_version": "2.3.2",
+      "distinct_process": true,
+      "phase": "complete",
+      "provider": "opencode",
+      "restart_recall": true,
+      "same_session": true,
+      "turns": [
+        {
+          "end_turn": true,
+          "exact_match": true,
+          "model": "livebench/selected",
+          "tool_calls": 0,
+          "usage": {
+            "inputTokens": 5845,
+            "outputTokens": 4,
+            "totalTokens": 5870
+          }
+        },
+        {
+          "end_turn": true,
+          "exact_match": true,
+          "model": "livebench/selected",
+          "tool_calls": 0,
+          "usage": {
+            "inputTokens": 5911,
+            "outputTokens": 19,
+            "totalTokens": 5953
+          }
+        }
+      ]
+    }
+  },
+  "other_routes": {
+    "claude_code_default": {
+      "attempts": [
+        {
+          "fresh_process": true,
+          "phase": 1,
+          "process_ended": true,
+          "seconds": 0.77
+        }
+      ],
+      "cli_logged_in": false,
+      "cli_version": "2.1.330 (Claude Code)",
+      "model_requested": "haiku",
+      "provider": "claude",
+      "reason": "authentication_unavailable",
+      "result": "failed"
+    },
+    "pi_default_openai_codex": {
+      "error": "oauth_refresh_http_401",
+      "error_type": "TurnExecutionError",
+      "provider": "pi",
+      "requested_model": "openai-codex/gpt-6.2-sol",
+      "status": "failed",
+      "validated_turns": 0
+    },
+    "opencode_public": {
+      "acp_agent_version": "2.3.2",
+      "advertises_load": true,
+      "advertises_resume": true,
+      "auth_evidence": "no_registered_opencode_account",
+      "authenticated_restart": false,
+      "cli_version": "2.3.2",
+      "distinct_process": true,
+      "phase": "complete",
+      "provider": "opencode",
+      "restart_recall": true,
+      "same_session": true,
+      "turns": [
+        {
+          "end_turn": true,
+          "exact_match": true,
+          "model": "opencode/big-pickle",
+          "tool_calls": 0,
+          "usage": {
+            "inputTokens": 2561,
+            "outputTokens": 4,
+            "totalTokens": 6430
+          }
+        },
+        {
+          "end_turn": true,
+          "exact_match": true,
+          "model": "opencode/big-pickle",
+          "tool_calls": 0,
+          "usage": {
+            "inputTokens": 68,
+            "outputTokens": 12,
+            "totalTokens": 6515
+          }
+        }
+      ]
+    }
+  },
+  "codex_reattach_followup": {
+    "new_question_after_worker_restart": {
+      "attempt_status": "completed",
+      "authenticated": true,
+      "cli": "codex-cli 0.171.0",
+      "goal_status": "completed",
+      "goal_tokens": 27285,
+      "model": "gpt-6.2-sol",
+      "native_goal_status": "complete",
+      "one_attempt": true,
+      "only_original_root": true,
+      "post_restart_questions_answered": 1,
+      "provider_turn_count": 1,
+      "reattached_stage": 2,
+      "run_status": "completed",
+      "same_run": true,
+      "same_thread": true,
+      "same_turn": true,
+      "test_thread_archived": true,
+      "worker_boot_changed": true
+    },
+    "native_child_with_explicit_root": {
+      "authenticated": true,
+      "bound_child_attached": true,
+      "cli": "codex-cli 0.171.0",
+      "goal_tokens": 635,
+      "model": "gpt-6.2-sol",
+      "native_child_root_matches_original": true,
+      "native_goal_status": "complete",
+      "native_turns": 2,
+      "new_native_question_answered": true,
+      "observed_turn_status": "completed",
+      "proof_scope": "native adapter and explicitly linked turns",
+      "test_thread_archived": true
+    },
+    "native_continuation_without_proven_root": {
+      "result": "needs_reconcile",
+      "stage": 4,
+      "reason_class": "An independent Codex turn followed",
+      "native_turns": [
+        {
+          "status": "completed",
+          "binding": "original"
+        },
+        {
+          "status": "inProgress",
+          "binding": "different_or_absent_root"
+        }
+      ],
+      "native_goal_status": "active"
+    }
+  }
+}

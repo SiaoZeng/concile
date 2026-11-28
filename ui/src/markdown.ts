@@ -1,0 +1,365 @@
+/**
+ * Pi-inspired streaming Markdown + MathML renderer for Concile:
+ * - Safe GFM via `marked` (HTML escaped, scrollable table wrappers, clean file:// & customization:// chips).
+ * - Native MathML LaTeX via `katex` (`output: "mathml"` — zero external fonts, 100% CSP `default-src 'none'` safe!).
+ * - Protects LaTeX (`$$...$$`, `\[...\]`, `\(...\)`, `$...$`) from Markdown `_` / `*` / `\` mangling.
+ * - `trimPartialClosingFence` & `splitStableMarkdownPrefix` (modeled on pi-tui & oh-my-pi).
+ */
+import katex from 'katex';
+import { Marked, type Tokens } from 'marked';
+import { t } from './i18n';
+
+export function escapeHtml(s: string): string {
+  return s
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+function safeWebHref(href: string): string | null {
+  const trimmed = (href || '').trim();
+  if (/^(?:https?:|mailto:)/i.test(trimmed)) return trimmed;
+  return null;
+}
+
+function looksLikeMath(expr: string): boolean {
+  const s = expr.trim();
+  if (!s) return false;
+  // Avoid false positives on currency like `$100` or shell vars like `$HOME`.
+  if (/^\d[\d.,\s]*$/.test(s)) return false;
+  return /\\[A-Za-z]+|[_^=<>±≤≥≠≈∈→⇒∞∫∑√]|^[A-Za-z](\s*[+\-*/=<>]\s*[A-Za-z0-9]+)+$|^[A-Za-z]_[A-Za-z0-9{}]+$|^[A-Za-z]\([A-Za-z0-9, _^\\]+\)$|^[A-Za-z]{1,2}$/.test(
+    s,
+  );
+}
+
+function renderLatexToMathMl(expr: string, displayMode: boolean): string {
+  try {
+    const mathml = katex.renderToString(expr.trim(), {
+      output: 'mathml',
+      displayMode,
+      throwOnError: false,
+      strict: false,
+    });
+    return displayMode ? `<div class="md-math-block">${mathml}</div>` : `<span class="md-math-inline">${mathml}</span>`;
+  } catch {
+    return `<code>${escapeHtml(expr)}</code>`;
+  }
+}
+
+interface MathSlot {
+  html: string;
+  src: string;
+}
+
+/** Unpredictable per-render placeholder nonce: user/LLM text can never forge a slot marker. */
+function makeNonce(): string {
+  try {
+    const buf = new Uint32Array(2);
+    crypto.getRandomValues(buf);
+    return `${buf[0].toString(36)}${buf[1].toString(36)}`.toUpperCase();
+  } catch {
+    return Math.random().toString(36).slice(2, 12).toUpperCase();
+  }
+}
+
+/**
+ * Extract math expressions OUTSIDE fenced/inline code spans into unique placeholders
+ * before `marked` runs so `_`, `*`, and `\` inside LaTeX are never corrupted.
+ */
+function extractMathPlaceholders(src: string, nonce: string): { text: string; slots: MathSlot[] } {
+  const slots: MathSlot[] = [];
+  const stash = (expr: string, displayMode: boolean): string => {
+    const idx = slots.length;
+    slots.push({ html: renderLatexToMathMl(expr, displayMode), src: expr });
+    return `CONCILEMATH${nonce}X${idx}END`;
+  };
+
+  // Preserve fenced code blocks and inline code spans untouched.
+  const codeSegments = src.split(/(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)/g);
+  const processed = codeSegments.map((seg, i) => {
+    if (i % 2 === 1) return seg; // Inside code: never touch math.
+
+    let out = seg;
+    // 1. Display math: $$...$$ and \[...\]
+    out = out.replace(/\$\$([\s\S]+?)\$\$/g, (_, expr) => stash(expr, true));
+    out = out.replace(/\\\[([\s\S]+?)\\\]/g, (_, expr) => stash(expr, true));
+    // 2. Inline math: \(...\)
+    out = out.replace(/\\\(([^\n]+?)\\\)/g, (_, expr) => stash(expr, false));
+    // 3. Inline math: $...$ (single line, not preceded by backslash, not space-padded)
+    out = out.replace(/(?<!\\)\$(?!\s)([^$\n]+?)(?<!\s)\$/g, (full, expr) => {
+      if (!looksLikeMath(expr)) return full;
+      return stash(expr, false);
+    });
+    return out;
+  });
+
+  return { text: processed.join(''), slots };
+}
+
+/**
+ * Re-insert rendered math ONLY in text content. A placeholder that ended up inside a tag
+ * (e.g. `$x$` within a link URL/title attribute) gets the escaped TeX source instead of
+ * markup, so attribute values can never be broken out of.
+ */
+function restoreMathPlaceholders(html: string, slots: MathSlot[], nonce: string): string {
+  if (slots.length === 0) return html;
+  const re = new RegExp(`CONCILEMATH${nonce}X(\\d+)END`, 'g');
+  const pick = (rawIdx: string): MathSlot | null => {
+    const idx = Number(rawIdx);
+    return Number.isInteger(idx) && idx >= 0 && idx < slots.length ? slots[idx] : null;
+  };
+  return html.replace(/(<[^>]*>)|([^<]+)/g, (_m, tag: string | undefined, text: string | undefined) => {
+    if (tag !== undefined) {
+      return tag.replace(re, (_x, rawIdx) => escapeHtml(pick(rawIdx)?.src ?? ''));
+    }
+    return (text ?? '').replace(re, (_x, rawIdx) => pick(rawIdx)?.html ?? '');
+  });
+}
+
+function buildMarked(breaks: boolean): Marked {
+  return new Marked({
+    gfm: true,
+    breaks,
+    renderer: {
+      html({ text }) {
+        return escapeHtml(text);
+      },
+      table(this: any, token: Tokens.Table) {
+        let header = '';
+        let cell = '';
+        for (let j = 0; j < token.header.length; j++) {
+          const align = token.align[j] ? ` style="text-align:${token.align[j]}"` : '';
+          cell += `<th${align}>${this.parser.parseInline(token.header[j].tokens)}</th>`;
+        }
+        header += `<tr>${cell}</tr>`;
+
+        let body = '';
+        for (let j = 0; j < token.rows.length; j++) {
+          const row = token.rows[j];
+          cell = '';
+          for (let k = 0; k < row.length; k++) {
+            const align = token.align[k] ? ` style="text-align:${token.align[k]}"` : '';
+            cell += `<td${align}>${this.parser.parseInline(row[k].tokens)}</td>`;
+          }
+          body += `<tr>${cell}</tr>`;
+        }
+        return `<div class="md-table-wrap"><table><thead>${header}</thead><tbody>${body}</tbody></table></div>`;
+      },
+      image({ href, title, text }: Tokens.Image) {
+        // Never auto-load remote images from agent output (tracking / prompt-injection data
+        // exfiltration via image URLs). Render a clickable chip instead.
+        const url = safeWebHref(href || '');
+        const label = escapeHtml(text || title || t('md.imageFallback'));
+        if (url === null) return `<span class="md-image-chip">🖼 ${label}</span>`;
+        return `<a class="md-image-chip" href="${escapeHtml(url)}" data-ext-href="${escapeHtml(url)}" title="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">🖼 ${label}</a>`;
+      },
+      link(this: any, { href, title, tokens }: Tokens.Link) {
+        const inner = this.parser.parseInline(tokens);
+        const trimmed = (href || '').trim();
+        if (/^file:\/\//i.test(trimmed)) {
+          const cleanPath = trimmed.replace(/^file:\/\//i, '');
+          return `<span class="md-file-chip" data-file-uri="${escapeHtml(trimmed)}" title="${escapeHtml(cleanPath)}">${inner}</span>`;
+        }
+        if (/^customization:\/\//i.test(trimmed)) {
+          return `<span class="md-plugin-chip" title="${escapeHtml(trimmed)}">${inner}</span>`;
+        }
+        const url = safeWebHref(trimmed);
+        if (url === null) return inner;
+        const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
+        return `<a href="${escapeHtml(url)}" data-ext-href="${escapeHtml(url)}"${titleAttr} target="_blank" rel="noopener noreferrer">${inner}</a>`;
+      },
+    },
+  });
+}
+
+const mdDoc = buildMarked(false);
+const mdChat = buildMarked(true);
+
+function hasStructuredMarkdown(text: string): boolean {
+  return /(?:^|\n)(?:#{1,6}\s|---+\s*$|>\s|\|[^|\n]+\|\s*\n\s*\|[\s:-]+\||```)/m.test(text);
+}
+
+/**
+ * Trim a partial closing code fence (e.g. lone `` ` `` or `` `` `` at the end
+ * of an open fenced block) so streaming code blocks never flicker.
+ */
+export function trimPartialClosingFence(src: string): string {
+  const lines = src.split('\n');
+  let openMarker: string | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trimStart();
+    if (openMarker === null) {
+      const m = /^(`{3,}|~{3,})/.exec(trimmed);
+      if (m) openMarker = m[1];
+    } else {
+      const closeRe = new RegExp(`^${openMarker[0]}{${openMarker.length},}\\s*$`);
+      if (closeRe.test(trimmed)) {
+        openMarker = null;
+      }
+    }
+  }
+  if (openMarker !== null && lines.length > 0) {
+    const last = lines[lines.length - 1].trimStart();
+    if (last.length > 0 && last.length < openMarker.length && last === openMarker[0].repeat(last.length)) {
+      lines.pop();
+      return lines.join('\n');
+    }
+  }
+  return src;
+}
+
+/**
+ * Split streaming markdown into immutable frozen top-level blocks + active mutable tail.
+ */
+export function splitStableMarkdownPrefix(src: string): { frozen: string; tail: string } {
+  const lines = src.split('\n');
+  let openMarker: string | null = null;
+  let lastSafeBreakLine = -1;
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trimStart();
+    if (openMarker === null) {
+      const m = /^(`{3,}|~{3,})/.exec(trimmed);
+      if (m) {
+        openMarker = m[1];
+        continue;
+      }
+      if (trimmed === '' && i > 0 && i < lines.length - 1) {
+        const prev = lines[i - 1].trim();
+        const next = lines[i + 1].trim();
+        if (!prev.startsWith('|') && !next.startsWith('|')) {
+          lastSafeBreakLine = i;
+        }
+      }
+    } else {
+      const closeRe = new RegExp(`^${openMarker[0]}{${openMarker.length},}\\s*$`);
+      if (closeRe.test(trimmed)) {
+        openMarker = null;
+        if (i < lines.length - 1) {
+          lastSafeBreakLine = i;
+        }
+      }
+    }
+  }
+
+  if (lastSafeBreakLine < 0) {
+    return { frozen: '', tail: src };
+  }
+  return {
+    frozen: lines.slice(0, lastSafeBreakLine + 1).join('\n'),
+    tail: lines.slice(lastSafeBreakLine + 1).join('\n'),
+  };
+}
+
+/**
+ * Collapse long pasted Antigravity tool-activity preambles (`Analyzed ...`, `Ran ...`,
+ * `Edited ...`, `Created ...`, `Searched ...`) into a clean collapsible block so the
+ * actual report content immediately starts cleanly.
+ */
+function collapseActivityLogBlocks(src: string, nonce: string): { text: string; logBlocks: string[] } {
+  const lines = src.split('\n');
+  const logLineRe = /^"?(?:Analyzed|Ran|Edited|Created|Searched|Deleted|Viewed|Checked)\s+.+$/;
+  const out: string[] = [];
+  const logBlocks: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (logLineRe.test(lines[i].trim())) {
+      let j = i;
+      while (j < lines.length && logLineRe.test(lines[j].trim())) {
+        j++;
+      }
+      if (j - i >= 5) {
+        const chunk = lines.slice(i, j);
+        const idx = logBlocks.length;
+        logBlocks.push(
+          `<details class="md-log-collapse"><summary>${escapeHtml(t('md.activityLogSummary', { count: chunk.length }))}</summary><pre><code>${escapeHtml(chunk.join('\n'))}</code></pre></details>`,
+        );
+        out.push(`CONCILELOG${nonce}X${idx}END`);
+        i = j;
+        continue;
+      }
+    }
+    out.push(lines[i]);
+    i++;
+  }
+  return { text: out.join('\n'), logBlocks };
+}
+
+export function renderMarkdownHtml(text: string, isStreaming = false): string {
+  const input = isStreaming ? trimPartialClosingFence(text) : text;
+  if (!input.trim()) return '';
+  try {
+    const nonce = makeNonce();
+    const { text: withoutLogs, logBlocks } = isStreaming
+      ? { text: input, logBlocks: [] as string[] }
+      : collapseActivityLogBlocks(input, nonce);
+    const { text: withMathSlots, slots } = extractMathPlaceholders(withoutLogs, nonce);
+    const parser = hasStructuredMarkdown(withMathSlots) ? mdDoc : mdChat;
+    let html = String(parser.parse(withMathSlots, { async: false }));
+    html = restoreMathPlaceholders(html, slots, nonce);
+    if (logBlocks.length > 0) {
+      const logRe = new RegExp(`(?:<p>)?CONCILELOG${nonce}X(\\d+)END(?:<\\/p>)?`, 'g');
+      html = html.replace(logRe, (_, rawIdx) => {
+        const idx = Number(rawIdx);
+        return Number.isInteger(idx) && idx >= 0 && idx < logBlocks.length ? logBlocks[idx] : '';
+      });
+    }
+    return html;
+  } catch {
+    return `<p>${escapeHtml(input)}</p>`;
+  }
+}
+
+export class StreamingMarkdownView {
+  readonly el: HTMLDivElement;
+  private readonly frozenEl: HTMLDivElement;
+  private readonly tailEl: HTMLDivElement;
+  private cachedFrozen = '';
+  private cachedTail = '';
+
+  constructor() {
+    this.el = document.createElement('div');
+    this.el.className = 'md-root';
+    this.frozenEl = document.createElement('div');
+    this.frozenEl.className = 'md-frozen';
+    this.tailEl = document.createElement('div');
+    this.tailEl.className = 'md-tail';
+    this.el.append(this.frozenEl, this.tailEl);
+  }
+
+  update(fullText: string, streaming = true): void {
+    if (!streaming) {
+      if (this.cachedFrozen !== fullText || this.cachedTail !== '') {
+        this.cachedFrozen = fullText;
+        this.cachedTail = '';
+        this.frozenEl.innerHTML = renderMarkdownHtml(fullText, false);
+        this.tailEl.innerHTML = '';
+      }
+      return;
+    }
+    const { frozen, tail } = splitStableMarkdownPrefix(fullText);
+    if (frozen !== this.cachedFrozen) {
+      const prev = this.cachedFrozen;
+      if (prev && frozen.startsWith(prev) && frozen.charAt(prev.length) === '\n') {
+        // Append-only: render just the newly frozen blocks (O(delta) instead of re-rendering
+        // the whole growing answer on every completed paragraph).
+        const delta = frozen.slice(prev.length + 1);
+        if (delta.trim()) {
+          const chunk = document.createElement('div');
+          chunk.className = 'md-chunk';
+          chunk.innerHTML = renderMarkdownHtml(delta, false);
+          this.frozenEl.appendChild(chunk);
+        }
+      } else {
+        this.frozenEl.innerHTML = frozen ? renderMarkdownHtml(frozen, false) : '';
+      }
+      this.cachedFrozen = frozen;
+    }
+    if (tail !== this.cachedTail) {
+      this.cachedTail = tail;
+      this.tailEl.innerHTML = tail ? renderMarkdownHtml(tail, true) : '';
+    }
+  }
+}

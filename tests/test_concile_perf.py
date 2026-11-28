@@ -1,0 +1,619 @@
+"""Regression tests for the v0.4.1 performance & robustness refactor.
+
+Covers: linear-time redaction, pooled SQLite access with coalesced streaming writes, change tokens
+and long-poll, compact/unchanged state polls, parallel + stale-while-revalidate provider catalog,
+race-free and cross-process Stop, process-tree termination, HTTP keep-alive/ETag/guards, the
+Hermes plugin port handling, and XSS hardening of the streaming Markdown renderer.
+"""
+
+from __future__ import annotations
+
+import http.client
+import importlib.util
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import concile_server  # noqa: E402
+from concile import event_log as event_log_mod  # noqa: E402
+from concile.event_log import EventLog  # noqa: E402
+from concile.orchestrator import ConcileOrchestrator  # noqa: E402
+from concile.proc_utils import popen_group_kwargs, terminate_tree  # noqa: E402
+from concile.redaction import clear_redaction_cache, redact_text  # noqa: E402
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class _QuietAdapter:
+    def __init__(self, delay: float = 0.0, models=None):
+        self.delay = delay
+        self.calls = []
+        self.models = models if models is not None else [{"id": "m1", "displayName": "M1", "defaultEffort": "high", "efforts": ["high"]}]
+
+    def is_available(self):
+        return True
+
+    def list_models(self, force_refresh=False):
+        self.calls.append(force_refresh)
+        time.sleep(self.delay)
+        return list(self.models)
+
+    def cancel(self, key):
+        return False
+
+    def close(self):
+        pass
+
+
+class _QuietHermes(_QuietAdapter):
+    def list_models(self):  # Hermes adapter has no force_refresh kwarg
+        self.calls.append(False)
+        time.sleep(self.delay)
+        return [{"id": "", "profile": "default", "displayName": "Hermes Default", "defaultEffort": "medium", "efforts": ["medium"]}]
+
+    def list_seats(self):
+        return [{"handle": "hermes", "target": "default", "model": "", "available": True}]
+
+
+# --------------------------------------------------------------------------- redaction
+
+
+def test_redaction_is_linear_on_long_word_runs_and_still_redacts():
+    clear_redaction_cache()
+    blob = "x" * 200_000
+    t0 = time.monotonic()
+    assert redact_text(blob) == blob
+    assert time.monotonic() - t0 < 1.0  # was O(n²): ~7 s for only 23 KB before the fix
+
+    sample_env = "GITHUB_TOKEN=" + "abcdefghijklmnop1234"
+    out = redact_text(f"prefix {sample_env} suffix " + "y" * 400)
+    assert "abcdefghijklmnop1234" not in out
+    assert "GITHUB_TOKEN=<REDACTED>" in out
+    val = "sk123456" + "7890abc"
+    assert redact_text(f"my_api_key: '{val}'") == "my_api_key: '<REDACTED>'"
+    # Memoised result is identical on repeated calls.
+    long_text = "secret_token=abcdefgh123 " + "z" * 1000
+    assert redact_text(long_text) == redact_text(long_text)
+    assert "abcdefgh123" not in redact_text(long_text)
+
+
+# --------------------------------------------------------------------------- event log
+
+
+def test_event_log_pools_connections_and_migrates_idempotently(tmp_path):
+    db = tmp_path / "concile.db"
+    log = EventLog(db_path=db)
+    room = log.ensure_room(title="Pool", workspace_path=str(tmp_path))
+
+    def _reader():
+        for _ in range(60):
+            log.list_rooms()
+            log.list_events(room["room_id"])
+
+    threads = [threading.Thread(target=_reader) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(log._idle) <= event_log_mod._POOL_MAX_IDLE
+    assert len(log._open_conns) <= event_log_mod._POOL_MAX_IDLE + 6
+
+    # Re-opening the same DB re-runs migrations without errors and keeps data.
+    log2 = EventLog(db_path=db)
+    assert log2.get_room(room["room_id"])["title"] == "Pool"
+    import sqlite3
+
+    con = sqlite3.connect(str(db))
+    cols = {r[1] for r in con.execute("PRAGMA table_info(runs)").fetchall()}
+    idx = {r[1] for r in con.execute("PRAGMA index_list(runs)").fetchall()}
+    con.close()
+    assert {"owner_pid", "cancel_requested"} <= cols
+    assert "idx_runs_running" in idx
+    log.close()
+    log2.close()
+
+
+def test_streaming_seat_updates_are_coalesced_but_visible_instantly(tmp_path):
+    db = tmp_path / "concile.db"
+    log = EventLog(db_path=db)
+    peer = EventLog(db_path=db)  # simulates another host process on the shared DB
+    room = log.ensure_room(title="Stream", workspace_path=str(tmp_path))
+    run = log.create_run(
+        room_id=room["room_id"], round_id="rnd1", mode="chat", prompt_preview="hi", seat_configs=room["seat_configs"][:1]
+    )
+    handle = room["seat_configs"][0]["handle"]
+    log.update_run_seat(run["run_id"], handle, {"status": "running", "partial_text": ""})
+
+    writes = []
+    orig_write = log._write
+
+    def _counting_write():
+        writes.append(1)
+        return orig_write()
+
+    log._write = _counting_write  # type: ignore[method-assign]
+    text = ""
+    for i in range(200):
+        text += f"tok{i} "
+        log.update_run_seat(run["run_id"], handle, {"status": "streaming", "partial_text": text})
+        # Same-process readers see every delta immediately (in-memory overlay).
+        assert log.get_run(run["run_id"])["seat_states"][handle]["partial_text"] == text
+    assert len(writes) <= 5, f"expected coalesced flushes, got {len(writes)} transactions for 200 deltas"
+
+    # Peer processes catch up within ~one flush interval.
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if peer.get_run(run["run_id"])["seat_states"][handle]["partial_text"] == text:
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError("peer never observed flushed streaming state")
+
+    # Secrets in partials never reach storage/egress.
+    log.update_run_seat(run["run_id"], handle, {"status": "streaming", "partial_text": text + " password=hunter2hunter2"})
+    assert "hunter2hunter2" not in log.get_run(run["run_id"])["seat_states"][handle]["partial_text"]
+
+    log.update_run_seat(run["run_id"], handle, {"status": "completed", "partial_text": "final answer"})
+    log.finish_run(run["run_id"], status="completed")
+    fin = peer.get_run(run["run_id"])
+    assert fin["status"] == "completed"
+    assert fin["seat_states"][handle]["status"] == "completed"
+    assert fin["seat_states"][handle]["partial_text"] == "final answer"
+    assert run["run_id"] not in log._live_runs
+    log.close()
+    peer.close()
+
+
+def test_change_token_and_long_poll_wakeups(tmp_path):
+    db = tmp_path / "concile.db"
+    log = EventLog(db_path=db)
+    peer = EventLog(db_path=db)
+    room = log.ensure_room(title="Tok")
+    t1 = log.change_token()
+    assert log.change_token() == t1  # stable while nothing changes
+
+    peer.append_event(room["room_id"], author_seat="user", kind="question", content="from peer")
+    assert log.change_token() != t1  # commit by another connection/process is detected
+
+    # Long-poll wakes quickly on a local write and times out when idle.
+    tok = log.change_token()
+    threading.Timer(0.15, lambda: log.append_event(room["room_id"], author_seat="user", kind="question", content="local")).start()
+    t0 = time.monotonic()
+    new_tok = log.wait_for_change(tok, 5.0)
+    assert new_tok != tok and time.monotonic() - t0 < 2.0
+
+    idle_tok = log.change_token()
+    t0 = time.monotonic()
+    assert log.wait_for_change(idle_tok, 0.4) == idle_tok
+    assert 0.3 <= time.monotonic() - t0 < 2.0
+    log.close()
+    peer.close()
+
+
+# --------------------------------------------------------------------------- server state polls
+
+
+def _call(srv, name, args):
+    reply = srv.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})
+    assert reply["result"]["isError"] is False, reply
+    return reply["result"]["structuredContent"]
+
+
+def test_state_poll_versions_unchanged_long_poll_compact_and_rooms_hash(tmp_path):
+    log = EventLog(db_path=tmp_path / "concile.db")
+    orch = ConcileOrchestrator(event_log=log, agy=_QuietAdapter(), codex=_QuietAdapter(), claude=_QuietAdapter(), hermes=_QuietHermes())
+    srv = concile_server.ConcileServer(orch)
+    try:
+        room = log.ensure_room(title="Poll", workspace_path=str(tmp_path))
+        rid = room["room_id"]
+        log.append_event(rid, author_seat="user", kind="question", content="hello")
+
+        # Legacy call shape is unchanged (plus additive fields).
+        legacy = _call(srv, "concile_app_state", {"room_id": rid})
+        assert legacy["room"]["room_id"] == rid and "unchanged" not in legacy
+        assert isinstance(legacy["rooms"], list) and legacy["events"][-1]["content"] == "hello"
+        assert legacy["state_version"] and legacy["rooms_hash"]
+
+        cursor = legacy["events"][-1]["seq"]
+        args = {"room_id": rid, "after_seq": cursor, "known_version": legacy["state_version"]}
+        same = _call(srv, "concile_app_state", args)
+        assert same["unchanged"] is True and same["events"] == []
+
+        # A boot poll without room_id yields a version scoped to the resolved room, so the
+        # follow-up poll naming that room short-circuits immediately.
+        boot = _call(srv, "concile_app_state", {})
+        assert boot["room"]["room_id"] == rid and boot["state_version"].startswith(f"{rid}|")
+        follow = _call(srv, "concile_app_state", {"room_id": rid, "after_seq": boot["events"][-1]["seq"], "known_version": boot["state_version"]})
+        assert follow["unchanged"] is True
+
+        # Long-poll returns as soon as something changes.
+        threading.Timer(0.2, lambda: log.append_event(rid, author_seat="user", kind="question", content="news")).start()
+        t0 = time.monotonic()
+        changed = _call(srv, "concile_app_state", {**args, "wait_ms": 5000, "known_rooms_hash": legacy["rooms_hash"]})
+        assert time.monotonic() - t0 < 3.0
+        assert changed.get("unchanged") is None
+        assert [e["content"] for e in changed["events"]] == ["news"]
+
+        # Long-poll times out cleanly with `unchanged` when idle.
+        cur2 = changed["events"][-1]["seq"]
+        t0 = time.monotonic()
+        idle = _call(srv, "concile_app_state", {"room_id": rid, "after_seq": cur2, "known_version": changed["state_version"], "wait_ms": 300})
+        assert idle["unchanged"] is True and time.monotonic() - t0 >= 0.25
+
+        # Rooms list omitted when the client already has the same rooms hash.
+        h = _call(srv, "concile_app_state", {"room_id": rid})["rooms_hash"]
+        slim = _call(srv, "concile_app_state", {"room_id": rid, "known_rooms_hash": h})
+        assert "rooms" not in slim and slim["room"]["room_id"] == rid
+
+        # `compact` strips duplicated partials of finished runs only.
+        run = log.create_run(room_id=rid, round_id="r9", mode="chat", prompt_preview="p", seat_configs=room["seat_configs"][:1])
+        hd = room["seat_configs"][0]["handle"]
+        log.update_run_seat(run["run_id"], hd, {"status": "completed", "partial_text": "LONG FINAL TEXT"})
+        log.finish_run(run["run_id"], status="completed")
+        full = _call(srv, "concile_app_state", {"room_id": rid})
+        compact = _call(srv, "concile_app_state", {"room_id": rid, "compact": True})
+        pick = lambda snap: next(r for r in snap["runs"] if r["run_id"] == run["run_id"])  # noqa: E731
+        assert pick(full)["seat_states"][hd]["partial_text"] == "LONG FINAL TEXT"
+        assert pick(compact)["seat_states"][hd]["partial_text"] == ""
+    finally:
+        orch.close()
+        log.close()
+
+
+# --------------------------------------------------------------------------- catalog
+
+
+def test_catalog_loads_providers_in_parallel_and_serves_stale_while_revalidating(tmp_path):
+    log = EventLog(db_path=tmp_path / "concile.db")
+    agy, codex, claude, hermes = _QuietAdapter(0.5), _QuietAdapter(0.5), _QuietAdapter(0.5), _QuietHermes(0.5)
+    opencode, pi, acp = _QuietAdapter(0.5), _QuietAdapter(0.5), _QuietAdapter(0.5)
+    orch = ConcileOrchestrator(
+        event_log=log,
+        agy=agy,
+        codex=codex,
+        claude=claude,
+        hermes=hermes,
+        opencode=opencode,
+        pi=pi,
+        acp=acp,
+    )
+    try:
+        t0 = time.monotonic()
+        cat = orch.get_catalog()
+        elapsed = time.monotonic() - t0
+        assert set(cat["providers"]) == {"antigravity", "codex", "claude", "hermes", "opencode", "pi", "acp", "hermes_acp"}
+        assert cat["providers"]["hermes"]["profiles"] == ["default"]
+        assert elapsed < 1.5, f"provider catalogs must load in parallel (took {elapsed:.2f}s)"
+
+        t0 = time.monotonic()
+        orch.get_catalog()
+        assert time.monotonic() - t0 < 0.3  # cached
+
+        # Expire the cache: answer immediately from stale data, refresh in the background.
+        orch._catalog_ts -= 10_000
+        t0 = time.monotonic()
+        stale = orch.get_catalog()
+        assert time.monotonic() - t0 < 0.3
+        assert stale["refreshing"] is True
+        deadline = time.monotonic() + 3.0
+        while orch._catalog_refreshing and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert orch._catalog_refreshing is False
+        assert agy.calls[-1] is True  # background refresh bypasses adapter caches
+    finally:
+        orch.close()
+        log.close()
+
+
+# --------------------------------------------------------------------------- stop / cancel
+
+
+class _BlockingAgy(_QuietAdapter):
+    """Turn blocks until cancelled; registers itself only after a delay (Stop race)."""
+
+    def __init__(self, register_delay: float = 0.0):
+        super().__init__()
+        self.register_delay = register_delay
+        self.registered = threading.Event()
+        self.cancelled = threading.Event()
+        self.active_key = ""
+        self.cancel_calls = 0
+
+    def run_turn(self, prompt, **kw):
+        time.sleep(self.register_delay)
+        self.active_key = kw.get("run_key", "")
+        self.registered.set()
+        if not self.cancelled.wait(10):
+            return {"transport": "fake", "thread_id": "t", "model": "m", "response": "done"}
+        from concile.redaction import TurnCancelledError
+
+        raise TurnCancelledError("cancelled")
+
+    def cancel(self, key):
+        self.cancel_calls += 1
+        if self.registered.is_set() and key == self.active_key:
+            self.cancelled.set()
+            return True
+        return False
+
+
+def _only_agy_room(log, tmp_path):
+    room = log.ensure_room(title="Stop", workspace_path=str(tmp_path))
+    seats = [dict(s, enabled=(s["handle"] == "antigravity"), access_mode="turbo") for s in room["seat_configs"]]
+    return log.ensure_room(room_id=room["room_id"], seat_configs=seats)
+
+
+def _wait_status(log, run_id, timeout=6.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        run = log.get_run(run_id)
+        if run and run["status"] != "running":
+            return run
+        time.sleep(0.05)
+    raise AssertionError("run did not finish")
+
+
+def test_stop_pressed_before_provider_registers_still_cancels(tmp_path):
+    log = EventLog(db_path=tmp_path / "concile.db")
+    agy = _BlockingAgy(register_delay=0.6)
+    orch = ConcileOrchestrator(event_log=log, agy=agy, codex=_QuietAdapter(), claude=_QuietAdapter(), hermes=_QuietHermes())
+    try:
+        room = _only_agy_room(log, tmp_path)
+        res = orch.send_message(room_id=room["room_id"], prompt="@antigravity lange Aufgabe")
+        time.sleep(0.15)  # turn is in flight but the provider has not registered its process yet
+        orch.stop_room_run(room["room_id"])
+        run = _wait_status(log, res["run_id"])
+        assert agy.cancelled.is_set(), "retry loop must cancel the late-registering turn"
+        assert run["seat_states"]["antigravity"]["status"] == "cancelled"
+        assert run["status"] == "cancelled"
+    finally:
+        orch.close()
+        log.close()
+
+
+def test_stop_from_peer_process_cancels_owner_run(tmp_path):
+    db = tmp_path / "concile.db"
+    owner_log = EventLog(db_path=db)
+    agy = _BlockingAgy()
+    owner = ConcileOrchestrator(event_log=owner_log, agy=agy, codex=_QuietAdapter(), claude=_QuietAdapter(), hermes=_QuietHermes())
+    peer_log = EventLog(db_path=db)
+    peer = ConcileOrchestrator(event_log=peer_log, agy=_QuietAdapter(), codex=_QuietAdapter(), claude=_QuietAdapter(), hermes=_QuietHermes())
+    try:
+        room = _only_agy_room(owner_log, tmp_path)
+        res = owner.send_message(room_id=room["room_id"], prompt="@antigravity lange Aufgabe")
+        assert agy.registered.wait(3)
+        t0 = time.monotonic()
+        peer.stop_room_run(room["room_id"])  # e.g. Stop clicked in the Hermes browser tab
+        assert agy.cancelled.wait(3), "owner process must honour the cross-process Stop flag"
+        assert time.monotonic() - t0 < 2.5
+        assert _wait_status(owner_log, res["run_id"])["status"] == "cancelled"
+    finally:
+        owner.close()
+        peer.close()
+        owner_log.close()
+        peer_log.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX-only")
+def test_terminate_tree_kills_grandchildren():
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c", "sleep 30 & echo $!; wait"],
+        stdout=subprocess.PIPE,
+        text=True,
+        **popen_group_kwargs(),
+    )
+    grandchild = int(proc.stdout.readline().strip())
+    assert terminate_tree(proc, grace=1.0, wait=True) is True
+    assert proc.poll() is not None
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(grandchild, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError("grandchild survived terminate_tree (would leak / hold pipes open)")
+
+
+def test_codex_never_reruns_a_started_turn_via_exec_fallback(monkeypatch):
+    from concile.codex_adapter import CodexAdapter
+
+    adapter = CodexAdapter(codex_bin="/bin/true")
+
+    def _started_then_failed(*_a, **kw):
+        kw["on_turn_started"]("thr_1", "turn_1")
+        raise RuntimeError("Codex turn failed: model overloaded")
+
+    monkeypatch.setattr(adapter._client, "run_turn", _started_then_failed)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("exec fallback must not re-run a started turn"))
+    with pytest.raises(RuntimeError, match="overloaded"):
+        adapter.run_turn("hi", access_mode="full-access", room_id="room_x", run_key="room_x:codex")
+
+
+# --------------------------------------------------------------------------- HTTP transport
+
+
+def test_http_keepalive_etag_and_security_guards(tmp_path, monkeypatch):
+    html = tmp_path / "concile.html"
+    html.write_text("<!doctype html><html><body>v1</body></html>", encoding="utf-8")
+    monkeypatch.setenv("CONCILE_APP_HTML", str(html))
+    log = EventLog(db_path=tmp_path / "concile.db")
+    orch = ConcileOrchestrator(event_log=log, agy=_QuietAdapter(), codex=_QuietAdapter(), claude=_QuietAdapter(), hermes=_QuietHermes())
+    srv = concile_server.ConcileServer(orch)
+    port = _free_port()
+    httpd = concile_server.make_http_server(srv, host="127.0.0.1", port=port)
+    t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    t.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/")
+        r1 = conn.getresponse()
+        body = r1.read().decode()
+        etag = r1.getheader("ETag")
+        assert r1.status == 200 and "v1" in body and etag
+        assert "default-src 'none'" in (r1.getheader("Content-Security-Policy") or "")
+        sock_before = conn.sock
+
+        conn.request("GET", "/", headers={"If-None-Match": etag})
+        r2 = conn.getresponse()
+        r2.read()
+        assert r2.status == 304
+        assert conn.sock is sock_before, "HTTP/1.1 keep-alive must reuse the TCP connection"
+
+        payload = json.dumps({"name": "concile_app_state", "arguments": {}})
+        # Unauthenticated tool call MUST return 401 (D6)
+        conn.request("POST", "/api/tool", body=payload, headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"})
+        r_unauth = conn.getresponse()
+        r_unauth.read()
+        assert r_unauth.status == 401
+
+        # Bootstrap worker-bound session via one-time capability exchange
+        cap = srv.session_manager.mint_capability()["capability"]
+        conn.request(
+            "POST",
+            "/api/session/exchange",
+            body=json.dumps({"capability": cap}),
+            headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
+        )
+        r_ex = conn.getresponse()
+        proof = json.loads(r_ex.read())["session_proof"]
+        assert r_ex.status == 200
+        cookie_hdr = (r_ex.getheader("Set-Cookie") or "").split(";", 1)[0]
+
+        conn.request(
+            "POST",
+            "/api/tool",
+            body=payload,
+            headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}", "Cookie": cookie_hdr, "X-Concile-Proof": proof},
+        )
+        r3 = conn.getresponse()
+        data = json.loads(r3.read())
+        assert r3.status == 200 and data["structuredContent"]["room"]["room_id"]
+        assert conn.sock is sock_before
+
+        # Rebuilt bundle (new size/mtime) is picked up without restart.
+        time.sleep(0.01)
+        html.write_text("<!doctype html><html><body>v2 rebuilt</body></html>", encoding="utf-8")
+        assert "v2 rebuilt" in concile_server.load_app_html()
+        conn.close()
+
+        def _raw(method, path, headers, body=None):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request(method, path, body=body, headers=headers)
+            resp = c.getresponse()
+            resp.read()
+            c.close()
+            return resp.status
+
+        assert _raw("POST", "/api/tool", {"Content-Type": "application/json", "Cookie": cookie_hdr, "X-Concile-Proof": proof}, payload) == 403
+        assert _raw("POST", "/api/tool", {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}", "Cookie": cookie_hdr}, payload) == 401
+        assert _raw("GET", "/health", {"Host": "evil.example:8787"}) == 403  # DNS rebinding
+        assert _raw("POST", "/api/tool", {"Content-Type": "text/plain", "Origin": f"http://127.0.0.1:{port}", "Cookie": cookie_hdr, "X-Concile-Proof": proof}, payload) == 415
+        assert _raw("POST", "/api/tool", {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}", "Cookie": cookie_hdr, "X-Concile-Proof": proof}, "[1,2]") == 400
+        assert _raw("POST", "/api/tool", {"Content-Type": "application/json", "Origin": "null", "Cookie": cookie_hdr, "X-Concile-Proof": proof}, payload) == 403
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        orch.close()
+        log.close()
+
+
+# --------------------------------------------------------------------------- Hermes plugin
+
+
+def _load_hermes_plugin(monkeypatch, port: int):
+    monkeypatch.setenv("CONCILE_HTTP_PORT", str(port))
+    spec = importlib.util.spec_from_file_location(f"concile_hermes_plugin_{port}", ROOT / "plugins" / "hermes" / "__init__.py")
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_hermes_plugin_detects_foreign_port_and_ignores_proxies(monkeypatch, tmp_path):
+    import http.server
+
+    class _Foreign(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            return
+
+        def do_GET(self):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    port = _free_port()
+    foreign = http.server.HTTPServer(("127.0.0.1", port), _Foreign)
+    threading.Thread(target=foreign.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")  # would break naive urllib health checks
+        monkeypatch.setenv("CONCILE_DATA_DIR", str(tmp_path))
+        plugin = _load_hermes_plugin(monkeypatch, port)
+        assert plugin.CONCILE_PORT == port
+        t0 = time.monotonic()
+        ok, msg = plugin._ensure_http_server()
+        assert ok is False and any(tok in msg for tok in ("already used", "belegt", "已被其他服務佔用"))
+        assert time.monotonic() - t0 < 5.0
+    finally:
+        foreign.shutdown()
+        foreign.server_close()
+
+    bad = _load_hermes_plugin(monkeypatch, 0)
+    assert bad.CONCILE_PORT == 8787  # invalid port falls back to the default
+
+
+# --------------------------------------------------------------------------- Markdown XSS (Node)
+
+
+_NODE = shutil.which("node")
+_ESBUILD = ROOT / "ui" / "node_modules" / ".bin" / "esbuild"
+
+
+@pytest.mark.skipif(not (_NODE and _ESBUILD.exists()), reason="node/esbuild not available")
+def test_markdown_renderer_blocks_attribute_breakout_and_remote_images(tmp_path):
+    bundle = tmp_path / "md.cjs"
+    subprocess.run(
+        [str(_ESBUILD), str(ROOT / "ui" / "src" / "markdown.ts"), "--bundle", "--platform=node", "--format=cjs", f"--outfile={bundle}"],
+        check=True,
+        capture_output=True,
+        cwd=str(ROOT / "ui"),
+    )
+    script = tmp_path / "check.cjs"
+    script.write_text(
+        f"""
+const md = require({json.dumps(str(bundle))});
+const cases = {{
+  mathInLink: md.renderMarkdownHtml('[click](http://x.example/$\\\\alpha$) and $\\\\beta$'),
+  image: md.renderMarkdownHtml('![pixel](https://evil.example/leak?d=secret)'),
+  rawHtml: md.renderMarkdownHtml('<img src=x onerror=alert(1)><script>alert(2)</script>'),
+  jsLink: md.renderMarkdownHtml('[x](javascript:alert(1))'),
+  forgedSlot: md.renderMarkdownHtml('CONCILEMATHSLOT0END $x^2$'),
+}};
+process.stdout.write(JSON.stringify(cases));
+""",
+        encoding="utf-8",
+    )
+    out = json.loads(subprocess.run([_NODE, str(script)], check=True, capture_output=True, text=True).stdout)
+    href = out["mathInLink"].split('href="', 1)[1].split('"', 1)[0]
+    assert "<" not in href and "math" not in href.lower()
+    assert "<math" in out["mathInLink"]  # inline math in text still renders
+    assert "<img" not in out["image"] and "md-image-chip" in out["image"]
+    assert "<img" not in out["rawHtml"] and "<script" not in out["rawHtml"]
+    assert "javascript:" not in out["jsLink"]
+    assert "CONCILEMATHSLOT0END" in out["forgedSlot"]  # literal text stays literal

@@ -1,0 +1,5 @@
+name: concile
+version: 0.4.1
+description: Start and open the Concile Multi-Provider Chat (Antigravity, Codex, Claude Code, Hermes · EN / 繁體中文 / DE) in Hermes Desktop / browser
+provides_commands:
+  - concile

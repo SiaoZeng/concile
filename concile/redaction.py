@@ -1,0 +1,370 @@
+"""Standalone secret redaction, error types, token validation, and path containment guards.
+
+Pure Python 3.9+ standard library — zero external runtime dependencies.
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+MAX_RESULT_CHARS = 32_000
+_SAFE_CLI_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
+_ID_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$")
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
+_LEASE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,191}$")
+_SEAT_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+# Conservative egress redaction patterns so secrets never leak across app boundaries.
+_SECRET_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1<REDACTED>"),
+    (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{16,}"), r"\1<REDACTED>"),
+    (
+        re.compile(
+            r"\b(?:"
+            r"sk-[A-Za-z0-9_-]{16,}|"
+            r"gh[pousr]_[A-Za-z0-9]{20,}|"
+            r"AIza[0-9A-Za-z_-]{20,}|"
+            r"(?:AKIA|ASIA)[0-9A-Z]{16}|"
+            r"xox[baprs]-[A-Za-z0-9-]{10,}|"
+            r"\d{8,10}:[A-Za-z0-9_-]{35}|"
+            r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+            r")\b"
+        ),
+        "<REDACTED>",
+    ),
+    (re.compile(r"(https?://)([^:@/\s]+):([^@/\s]+)@"), r"\1\2:<REDACTED>@"),
+    (re.compile(r"(?i)(#cap=)[A-Za-z0-9._~+/=-]{8,}"), r"\1<REDACTED>"),
+    (re.compile(r"(?i)(\bconcile_session(?:_\d+)?=)[A-Za-z0-9._~+/=-]{8,}"), r"\1<REDACTED>"),
+    (
+        # NOTE: no leading `[A-Za-z0-9_]*` identifier prefix. That prefix made the pattern O(n²)
+        # on long word-character runs (base64 blobs, hashes, minified code: 7 s for 23 KB) while
+        # matching exactly the same spans at the keyword; the untouched prefix (e.g. `GITHUB_`)
+        # stays in the output either way, so redaction results are identical.
+        re.compile(
+            r"(?i)((?:api[_-]?key|token|secret|password|private[_-]?key|session[_-]?proof|capability)\b\s*[:=]\s*['\"]?)"
+            r"([^\s'\",;}{&]{8,})"
+        ),
+        r"\1<REDACTED>",
+    ),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+ PRIVATE KEY-----"), "<REDACTED_KEY>"),
+)
+
+VALID_EVENT_KINDS = frozenset({
+    "question",
+    "proposal",
+    "critique",
+    "decision",
+    "artifact_ref",
+    "system_note",
+})
+
+VALID_MODES = frozenset({"blind", "critique", "direct"})
+
+
+class SessionResumeError(RuntimeError):
+    """Raised ONLY when a provider confirms an external thread/session ID cannot be resumed."""
+
+
+class TurnCancelledError(RuntimeError):
+    """Raised when an active or queued turn was cancelled explicitly via Stop."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        partial_text: str = "",
+        partial_thinking: str = "",
+        thread_id: str = "",
+        turn_id: str = "",
+        terminal_status: str = "cancelled",
+        outcome_unknown: bool = False,
+        usage: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.partial_text = partial_text
+        self.partial_thinking = partial_thinking
+        self.thread_id = thread_id
+        self.turn_id = turn_id
+        self.terminal_status = terminal_status
+        self.outcome_unknown = bool(outcome_unknown)
+        self.usage: Dict[str, Any] = dict(usage) if isinstance(usage, dict) else {}
+
+
+class TurnTimeoutError(TimeoutError):
+    """TimeoutError carrying any partial output and thread identity observed before expiry."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        partial_text: str = "",
+        partial_thinking: str = "",
+        thread_id: str = "",
+        turn_id: str = "",
+        terminal_status: str = "interrupted",
+        outcome_unknown: bool = False,
+        usage: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.partial_text = partial_text
+        self.partial_thinking = partial_thinking
+        self.thread_id = thread_id
+        self.turn_id = turn_id
+        self.terminal_status = terminal_status
+        self.outcome_unknown = bool(outcome_unknown)
+        self.usage: Dict[str, Any] = dict(usage) if isinstance(usage, dict) else {}
+
+
+class TurnExecutionError(RuntimeError):
+    """Provider failure/interruption carrying partial output separately from terminal status."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        partial_text: str = "",
+        partial_thinking: str = "",
+        thread_id: str = "",
+        turn_id: str = "",
+        terminal_status: str = "error",
+        exit_code: Optional[int] = None,
+        outcome_unknown: bool = False,
+        usage: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.partial_text = partial_text
+        self.partial_thinking = partial_thinking
+        self.thread_id = thread_id
+        self.turn_id = turn_id
+        self.terminal_status = terminal_status
+        self.exit_code = exit_code
+        self.outcome_unknown = bool(outcome_unknown)
+        self.usage: Dict[str, Any] = dict(usage) if isinstance(usage, dict) else {}
+
+
+_SESSION_NOT_FOUND_RE = re.compile(
+    r"(?:conversation|session|thread)(?:\s+id)?(?:\s+['\"`]?(?P<id>[A-Za-z0-9._:-]+)['\"`]?)?\s+"
+    r"(?:(?:is|was)\s+)?(?:not found|does not exist|unknown|expired|invalid|missing)|"
+    r"no such (?:conversation|session|thread)(?:\s+['\"`]?(?P<id2>[A-Za-z0-9._:-]+)['\"`]?)?|"
+    r"unknown (?:conversation|session|thread)(?:\s+['\"`]?(?P<id3>[A-Za-z0-9._:-]+)['\"`]?)?|"
+    r"cannot resume.*(?:not found|missing|invalid|unknown)",
+    re.IGNORECASE,
+)
+
+_AUTH_ERROR_RE = re.compile(
+    r"\b(?:auth(?:entication|orization)?|unauthorized|forbidden|login|oauth|credential|api[\s_-]?key|access[\s_-]?token|401)\b",
+    re.IGNORECASE,
+)
+
+
+def is_session_not_found_error(message: str, *, expected_session_id: Optional[str] = None) -> bool:
+    """Return True only when an error clearly reports the requested session ID is unresumable."""
+    text = message or ""
+    m = _SESSION_NOT_FOUND_RE.search(text)
+    if not m:
+        return False
+    mentioned_id = m.group("id") or m.group("id2") or m.group("id3")
+    if _AUTH_ERROR_RE.search(text) and not mentioned_id:
+        return False
+    if expected_session_id:
+        exp = str(expected_session_id).strip()
+        if mentioned_id:
+            clean_mentioned = mentioned_id.strip().strip("'\"`")
+            if clean_mentioned.lower() not in ("id", "is", "was") and clean_mentioned != exp:
+                return False
+    return True
+
+
+def _redact_uncached(text: str) -> str:
+    cleaned = text
+    for pattern, repl in _SECRET_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    return cleaned
+
+
+# Bounded LRU memo for long strings. State polls re-serialize the same (already redacted) chat
+# messages and streaming partials many times per second; hashing a string is ~50-100x cheaper
+# than running all secret regexes over it again. Output is a pure function of the input.
+_REDACT_MEMO_MIN_CHARS = 256
+_REDACT_MEMO_MAX_ITEMS = 4096
+_REDACT_MEMO_MAX_CHARS = 12_000_000
+_redact_memo: "OrderedDict[str, str]" = OrderedDict()
+_redact_memo_chars = 0
+_redact_memo_lock = threading.Lock()
+
+
+def _memo_cost(src: str, out: str) -> int:
+    return len(src) if out is src or out == src else len(src) + len(out)
+
+
+def redact_text(text: str) -> str:
+    """Scrub common credential patterns before returning text across app boundaries."""
+    global _redact_memo_chars
+    if not isinstance(text, str):
+        text = str(text)
+    if len(text) < _REDACT_MEMO_MIN_CHARS:
+        return _redact_uncached(text)
+    with _redact_memo_lock:
+        hit = _redact_memo.get(text)
+        if hit is not None:
+            _redact_memo.move_to_end(text)
+            return hit
+    out = _redact_uncached(text)
+    # Never retain unredacted secret inputs as keys in process-global memory.
+    if out != text:
+        return out
+    cost = _memo_cost(text, out)
+    if cost > _REDACT_MEMO_MAX_CHARS // 4:
+        return out
+    with _redact_memo_lock:
+        if text not in _redact_memo:
+            # Store the canonical (identical) object when nothing was redacted to halve memory.
+            _redact_memo[text] = text if out == text else out
+            _redact_memo_chars += cost
+            while _redact_memo and (
+                len(_redact_memo) > _REDACT_MEMO_MAX_ITEMS or _redact_memo_chars > _REDACT_MEMO_MAX_CHARS
+            ):
+                old_src, old_out = _redact_memo.popitem(last=False)
+                _redact_memo_chars -= _memo_cost(old_src, old_out)
+    return out
+
+
+def clear_redaction_cache() -> None:
+    global _redact_memo_chars
+    with _redact_memo_lock:
+        _redact_memo.clear()
+        _redact_memo_chars = 0
+
+
+def truncate_text(text: str, limit: int = MAX_RESULT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    safe_limit = max(60, int(limit))
+    return text[: safe_limit - 40] + f"\n... [truncated {len(text) - safe_limit + 40} chars]"
+
+
+def validate_cli_token(value: Optional[str], field: str) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    if not _SAFE_CLI_TOKEN_RE.fullmatch(cleaned) or ".." in cleaned:
+        raise ValueError(f"Invalid `{field}` value: {cleaned!r}")
+    return cleaned
+
+
+def validate_id(value: Optional[str], field: str) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    if not _ID_TOKEN_RE.fullmatch(cleaned) or ".." in cleaned:
+        raise ValueError(f"Invalid `{field}` identifier: {cleaned!r}")
+    return cleaned
+
+
+def validate_request_id(value: Optional[str], field: str = "client_request_id") -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    if not _REQUEST_ID_RE.fullmatch(cleaned) or ".." in cleaned:
+        raise ValueError(f"Invalid `{field}` identifier: {cleaned!r}")
+    return cleaned
+
+
+def validate_lease_key(value: Optional[str], field: str = "lease_key") -> str:
+    cleaned = str(value or "").strip()
+    if not cleaned or not _LEASE_KEY_RE.fullmatch(cleaned) or ".." in cleaned:
+        raise ValueError(f"Invalid `{field}` value: {cleaned!r}")
+    return cleaned
+
+
+def normalize_seat_handle(raw: Any) -> str:
+    cleaned = str(raw or "").strip().lstrip("@").lower()
+    if cleaned == "default":
+        cleaned = "hermes"
+    if not cleaned or not _SEAT_HANDLE_RE.fullmatch(cleaned) or ".." in cleaned:
+        raise ValueError(f"Invalid seat handle: {raw!r}")
+    return cleaned
+
+
+def normalize_workspace_path(raw: Optional[str]) -> str:
+    if raw is None:
+        return ""
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("file://"):
+        cleaned = cleaned[7:]
+    p = Path(cleaned).expanduser()
+    try:
+        resolved = p.resolve()
+    except OSError:
+        return ""
+    if resolved.is_dir():
+        return str(resolved)
+    return ""
+
+
+def redact_nested(obj: Any) -> Any:
+    """Recursively redact strings inside dicts/lists/tuples for safe storage and egress."""
+    if isinstance(obj, str):
+        return redact_text(obj)
+    if isinstance(obj, dict):
+        return {str(k): redact_nested(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [redact_nested(v) for v in obj]
+    return obj
+
+
+_FILE_REF_RE = re.compile(
+    r"(?:file://)?(/[A-Za-z0-9._/@-]+\.[A-Za-z0-9]{1,10}|"
+    r"\b[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]{1,10}\b)"
+)
+_FILE_REF_MAX_CANDIDATES = 300
+
+
+def extract_file_refs(text: str, workspace_path: str = "", limit: int = 12) -> List[str]:
+    """Extract plausible local file paths mentioned in text for clickable UI links."""
+    if not text:
+        return []
+    found: List[str] = []
+    seen = set()
+    checked = set()
+    try:
+        ws = Path(workspace_path).resolve() if workspace_path else None
+    except OSError:
+        ws = None
+    # Bound filesystem syscalls: huge provider replies can contain thousands of path-like tokens.
+    for m in _FILE_REF_RE.finditer(text):
+        raw = m.group(1)
+        if raw.startswith("http") or "//" in raw or raw in checked:
+            continue
+        checked.add(raw)
+        if len(checked) > _FILE_REF_MAX_CANDIDATES:
+            break
+        p = Path(raw)
+        if not p.is_absolute():
+            if ws is None:
+                continue
+            p = (ws / raw)
+        try:
+            rp = p.resolve()
+        except OSError:
+            continue
+        if rp.is_file():
+            s = str(rp)
+            if s not in seen:
+                seen.add(s)
+                found.append(s)
+                if len(found) >= limit:
+                    break
+    return found

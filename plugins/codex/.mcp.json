@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "concile": {
+      "command": "/usr/bin/python3",
+      "args": [
+        "/Users/jan/gh/concile/concile_server.py",
+        "--data-dir",
+        "/Users/jan/.concile"
+      ],
+      "startup_timeout_sec": 15,
+      "tool_timeout_sec": 3600
+    }
+  }
+}

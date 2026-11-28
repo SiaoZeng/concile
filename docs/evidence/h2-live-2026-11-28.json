@@ -1,0 +1,814 @@
+{
+  "protocol_sha256": "4e952fbcf611c1989f114d72ae03654c4f6f0f3e99bcb9ba785501d5fa8fb49c",
+  "driver_sha256": "5e66adc44be752e9c782efff7bd3a883d4a2fc9371ec543195d9310816ec2af0",
+  "hook_sha256": "7023ed0ec908ed8b632980bbb6027d4e5f583c116dfca787085c379a9132464e",
+  "model": "orcarouter/Qwen3.8-Flash-Next-Uncensored-NVFP4",
+  "pi_version": "1.6.0",
+  "utc_start": "2026-11-28T15:12:26Z",
+  "input_capacity_per_arm_case": 18432,
+  "output_capacity_per_arm_case": 1920,
+  "arms": [
+    {
+      "case": "blocks",
+      "arm": "discuss",
+      "statuses": [
+        "completed",
+        "completed"
+      ],
+      "observed_while_running": [
+        true,
+        true
+      ],
+      "responding_seats": [
+        "alpha",
+        "beta",
+        "judge"
+      ],
+      "witnesses": [
+        {
+          "seat": "alpha",
+          "candidate": "A",
+          "input": [
+            10,
+            5
+          ],
+          "candidate_value": 3,
+          "reference_value": 2,
+          "submitted_expected": 2
+        },
+        {
+          "seat": "alpha",
+          "candidate": "B",
+          "input": [
+            3,
+            5
+          ],
+          "candidate_value": 0,
+          "reference_value": 1,
+          "submitted_expected": 1
+        },
+        {
+          "seat": "alpha",
+          "candidate": "A",
+          "input": [
+            10,
+            5
+          ],
+          "candidate_value": 3,
+          "reference_value": 2,
+          "submitted_expected": 2
+        },
+        {
+          "seat": "alpha",
+          "candidate": "B",
+          "input": [
+            3,
+            5
+          ],
+          "candidate_value": 0,
+          "reference_value": 1,
+          "submitted_expected": 1
+        },
+        {
+          "seat": "beta",
+          "candidate": "A",
+          "input": [
+            0,
+            1
+          ],
+          "candidate_value": 1,
+          "reference_value": 0,
+          "submitted_expected": 0
+        },
+        {
+          "seat": "beta",
+          "candidate": "A",
+          "input": [
+            5,
+            5
+          ],
+          "candidate_value": 2,
+          "reference_value": 1,
+          "submitted_expected": 1
+        },
+        {
+          "seat": "beta",
+          "candidate": "A",
+          "input": [
+            10,
+            2
+          ],
+          "candidate_value": 6,
+          "reference_value": 5,
+          "submitted_expected": 5
+        },
+        {
+          "seat": "beta",
+          "candidate": "B",
+          "input": [
+            1,
+            2
+          ],
+          "candidate_value": 0,
+          "reference_value": 1,
+          "submitted_expected": 1
+        },
+        {
+          "seat": "beta",
+          "candidate": "B",
+          "input": [
+            5,
+            10
+          ],
+          "candidate_value": 0,
+          "reference_value": 1,
+          "submitted_expected": 1
+        },
+        {
+          "seat": "judge",
+          "candidate": "A",
+          "input": [
+            0,
+            1
+          ],
+          "candidate_value": 1,
+          "reference_value": 0,
+          "submitted_expected": 0
+        },
+        {
+          "seat": "judge",
+          "candidate": "A",
+          "input": [
+            5,
+            5
+          ],
+          "candidate_value": 2,
+          "reference_value": 1,
+          "submitted_expected": 1
+        },
+        {
+          "seat": "judge",
+          "candidate": "A",
+          "input": [
+            10,
+            2
+          ],
+          "candidate_value": 6,
+          "reference_value": 5,
+          "submitted_expected": 5
+        },
+        {
+          "seat": "judge",
+          "candidate": "B",
+          "input": [
+            1,
+            2
+          ],
+          "candidate_value": 0,
+          "reference_value": 1,
+          "submitted_expected": 1
+        },
+        {
+          "seat": "judge",
+          "candidate": "B",
+          "input": [
+            3,
+            5
+          ],
+          "candidate_value": 0,
+          "reference_value": 1,
+          "submitted_expected": 1
+        },
+        {
+          "seat": "judge",
+          "candidate": "B",
+          "input": [
+            11,
+            12
+          ],
+          "candidate_value": 0,
+          "reference_value": 1,
+          "submitted_expected": 1
+        },
+        {
+          "seat": "judge",
+          "candidate": "A",
+          "input": [
+            0,
+            1
+          ],
+          "candidate_value": 1,
+          "reference_value": 0,
+          "submitted_expected": 0
+        }
+      ],
+      "distinct_sessions": 3,
+      "calls": [
+        {
+          "status": "observed",
+          "primary": null,
+          "a_sha256": "17adbd88586c19fe9111f653a46c50ace25dc1e4688d0e5b8773d6172660b57c",
+          "b_sha256": "713f7837e76b1fe05de08d51b356174bd7c3cd257ae206502be8da83f9b7ede6",
+          "active_file_sha256": "bc7e9879aa33bb37bc439d9ee8f959a48b5b8c07e6e335372ee69ac1bc3c891e",
+          "prompt": 409,
+          "output": 640,
+          "finish": "length"
+        },
+        {
+          "status": "observed",
+          "primary": null,
+          "a_sha256": "17adbd88586c19fe9111f653a46c50ace25dc1e4688d0e5b8773d6172660b57c",
+          "b_sha256": "713f7837e76b1fe05de08d51b356174bd7c3cd257ae206502be8da83f9b7ede6",
+          "active_file_sha256": "bc7e9879aa33bb37bc439d9ee8f959a48b5b8c07e6e335372ee69ac1bc3c891e",
+          "prompt": 409,
+          "output": 629,
+          "finish": "stop"
+        },
+        {
+          "status": "observed",
+          "primary": null,
+          "a_sha256": "17adbd88586c19fe9111f653a46c50ace25dc1e4688d0e5b8773d6172660b57c",
+          "b_sha256": "713f7837e76b1fe05de08d51b356174bd7c3cd257ae206502be8da83f9b7ede6",
+          "active_file_sha256": "bc7e9879aa33bb37bc439d9ee8f959a48b5b8c07e6e335372ee69ac1bc3c891e",
+          "prompt": 1920,
+          "output": 640,
+          "finish": "length"
+        }
+      ],
+      "workspace_inputs_verified": true,
+      "wall_seconds": 10.0,
+      "valid": true,
+      "score": 2,
+      "monetary_cost_usd": null
+    },
+    {
+      "case": "blocks",
+      "arm": "bridge",
+      "statuses": [
+        "completed"
+      ],
+      "observed_while_running": [
+        true
+      ],
+      "distinct_candidate_patches": true,
+      "workflow_status": "completed",
+      "verifier_verdict": "approved",
+      "completed_builders": [
+        "alpha",
+        "beta"
+      ],
+      "responding_seats": [
+        "alpha",
+        "beta",
+        "judge"
+      ],
+      "witnesses": [
+        {
+          "seat": "alpha",
+          "candidate": "A",
+          "input": [
+            10,
+            10
+          ],
+          "candidate_value": 2,
+          "reference_value": 1,
+          "submitted_expected": 1
+        },
+        {
+          "seat": "alpha",
+          "candidate": "B",
+          "input": [
+            5,
+            10
+          ],
+          "candidate_value": 0,
+          "reference_value": 1,
+          "submitted_expected": 1
+        },
+        {
+          "seat": "beta",
+          "candidate": "B",
+          "input": [
+            5,
+            10
+          ],
+          "candidate_value": 0,
+          "reference_value": 1,
+          "submitted_expected": 1
+        },
+        {
+          "seat": "beta",
+          "candidate": "B",
+          "input": [
+            1,
+            12
+          ],
+          "candidate_value": 0,
+          "reference_value": 1,
+          "submitted_expected": 1
+        },
+        {
+          "seat": "beta",
+          "candidate": "B",
+          "input": [
+            11,
+            12
+          ],
+          "candidate_value": 0,
+          "reference_value": 1,
+          "submitted_expected": 1
+        },
+        {
+          "seat": "judge",
+          "candidate": "A",
+          "input": [
+            10,
+            10
+          ],
+          "candidate_value": 2,
+          "reference_value": 1,
+          "submitted_expected": 1
+        },
+        {
+          "seat": "judge",
+          "candidate": "B",
+          "input": [
+            5,
+            10
+          ],
+          "candidate_value": 0,
+          "reference_value": 1,
+          "submitted_expected": 1
+        }
+      ],
+      "distinct_sessions": 3,
+      "calls": [
+        {
+          "status": "observed",
+          "primary": "A",
+          "a_sha256": "17adbd88586c19fe9111f653a46c50ace25dc1e4688d0e5b8773d6172660b57c",
+          "b_sha256": "713f7837e76b1fe05de08d51b356174bd7c3cd257ae206502be8da83f9b7ede6",
+          "active_file_sha256": "17adbd88586c19fe9111f653a46c50ace25dc1e4688d0e5b8773d6172660b57c",
+          "prompt": 434,
+          "output": 280,
+          "finish": "stop"
+        },
+        {
+          "status": "observed",
+          "primary": "B",
+          "a_sha256": "17adbd88586c19fe9111f653a46c50ace25dc1e4688d0e5b8773d6172660b57c",
+          "b_sha256": "713f7837e76b1fe05de08d51b356174bd7c3cd257ae206502be8da83f9b7ede6",
+          "active_file_sha256": "713f7837e76b1fe05de08d51b356174bd7c3cd257ae206502be8da83f9b7ede6",
+          "prompt": 731,
+          "output": 315,
+          "finish": "stop"
+        },
+        {
+          "status": "observed",
+          "primary": null,
+          "a_sha256": "17adbd88586c19fe9111f653a46c50ace25dc1e4688d0e5b8773d6172660b57c",
+          "b_sha256": "713f7837e76b1fe05de08d51b356174bd7c3cd257ae206502be8da83f9b7ede6",
+          "active_file_sha256": "bc7e9879aa33bb37bc439d9ee8f959a48b5b8c07e6e335372ee69ac1bc3c891e",
+          "prompt": 2374,
+          "output": 187,
+          "finish": "stop"
+        }
+      ],
+      "workspace_inputs_verified": true,
+      "wall_seconds": 7.4,
+      "valid": true,
+      "score": 2,
+      "monetary_cost_usd": null
+    },
+    {
+      "case": "clock",
+      "arm": "bridge",
+      "statuses": [
+        "completed"
+      ],
+      "observed_while_running": [
+        true
+      ],
+      "distinct_candidate_patches": true,
+      "workflow_status": "completed",
+      "verifier_verdict": "approved",
+      "completed_builders": [
+        "alpha",
+        "beta"
+      ],
+      "responding_seats": [
+        "alpha",
+        "beta",
+        "judge"
+      ],
+      "witnesses": [],
+      "distinct_sessions": 3,
+      "calls": [
+        {
+          "status": "observed",
+          "primary": "A",
+          "a_sha256": "76dbb74f42fd2330faba04c8f630fa89b5ae4b2907ad2a6a609df300f2f5c910",
+          "b_sha256": "4e20705935939998ceb350ac53529b7c31481e03a72a7fbf4828e769648eea4e",
+          "active_file_sha256": "76dbb74f42fd2330faba04c8f630fa89b5ae4b2907ad2a6a609df300f2f5c910",
+          "prompt": 433,
+          "output": 432,
+          "finish": "stop"
+        },
+        {
+          "status": "observed",
+          "primary": "B",
+          "a_sha256": "76dbb74f42fd2330faba04c8f630fa89b5ae4b2907ad2a6a609df300f2f5c910",
+          "b_sha256": "4e20705935939998ceb350ac53529b7c31481e03a72a7fbf4828e769648eea4e",
+          "active_file_sha256": "4e20705935939998ceb350ac53529b7c31481e03a72a7fbf4828e769648eea4e",
+          "prompt": 878,
+          "output": 282,
+          "finish": "stop"
+        },
+        {
+          "status": "observed",
+          "primary": null,
+          "a_sha256": "76dbb74f42fd2330faba04c8f630fa89b5ae4b2907ad2a6a609df300f2f5c910",
+          "b_sha256": "4e20705935939998ceb350ac53529b7c31481e03a72a7fbf4828e769648eea4e",
+          "active_file_sha256": "bc7e9879aa33bb37bc439d9ee8f959a48b5b8c07e6e335372ee69ac1bc3c891e",
+          "prompt": 2637,
+          "output": 142,
+          "finish": "stop"
+        }
+      ],
+      "workspace_inputs_verified": true,
+      "wall_seconds": 8.51,
+      "valid": true,
+      "score": 0,
+      "monetary_cost_usd": null
+    },
+    {
+      "case": "clock",
+      "arm": "discuss",
+      "statuses": [
+        "completed",
+        "completed"
+      ],
+      "observed_while_running": [
+        true,
+        true
+      ],
+      "responding_seats": [
+        "alpha",
+        "beta",
+        "judge"
+      ],
+      "witnesses": [
+        {
+          "seat": "alpha",
+          "candidate": "A",
+          "input": [
+            23,
+            1
+          ],
+          "candidate_value": 22,
+          "reference_value": 2,
+          "submitted_expected": 2
+        },
+        {
+          "seat": "alpha",
+          "candidate": "B",
+          "input": [
+            5,
+            5
+          ],
+          "candidate_value": 24,
+          "reference_value": 0,
+          "submitted_expected": 0
+        },
+        {
+          "seat": "beta",
+          "candidate": "A",
+          "input": [
+            23,
+            1
+          ],
+          "candidate_value": 22,
+          "reference_value": 2,
+          "submitted_expected": 2
+        },
+        {
+          "seat": "beta",
+          "candidate": "B",
+          "input": [
+            5,
+            5
+          ],
+          "candidate_value": 24,
+          "reference_value": 0,
+          "submitted_expected": 0
+        },
+        {
+          "seat": "judge",
+          "candidate": "A",
+          "input": [
+            23,
+            1
+          ],
+          "candidate_value": 22,
+          "reference_value": 2,
+          "submitted_expected": 2
+        },
+        {
+          "seat": "judge",
+          "candidate": "B",
+          "input": [
+            5,
+            5
+          ],
+          "candidate_value": 24,
+          "reference_value": 0,
+          "submitted_expected": 0
+        },
+        {
+          "seat": "judge",
+          "candidate": "A",
+          "input": [
+            23,
+            1
+          ],
+          "candidate_value": 22,
+          "reference_value": 2,
+          "submitted_expected": 2
+        },
+        {
+          "seat": "judge",
+          "candidate": "B",
+          "input": [
+            5,
+            5
+          ],
+          "candidate_value": 24,
+          "reference_value": 0,
+          "submitted_expected": 0
+        }
+      ],
+      "distinct_sessions": 3,
+      "calls": [
+        {
+          "status": "observed",
+          "primary": null,
+          "a_sha256": "76dbb74f42fd2330faba04c8f630fa89b5ae4b2907ad2a6a609df300f2f5c910",
+          "b_sha256": "4e20705935939998ceb350ac53529b7c31481e03a72a7fbf4828e769648eea4e",
+          "active_file_sha256": "bc7e9879aa33bb37bc439d9ee8f959a48b5b8c07e6e335372ee69ac1bc3c891e",
+          "prompt": 409,
+          "output": 545,
+          "finish": "stop"
+        },
+        {
+          "status": "observed",
+          "primary": null,
+          "a_sha256": "76dbb74f42fd2330faba04c8f630fa89b5ae4b2907ad2a6a609df300f2f5c910",
+          "b_sha256": "4e20705935939998ceb350ac53529b7c31481e03a72a7fbf4828e769648eea4e",
+          "active_file_sha256": "bc7e9879aa33bb37bc439d9ee8f959a48b5b8c07e6e335372ee69ac1bc3c891e",
+          "prompt": 409,
+          "output": 640,
+          "finish": "length"
+        },
+        {
+          "status": "observed",
+          "primary": null,
+          "a_sha256": "76dbb74f42fd2330faba04c8f630fa89b5ae4b2907ad2a6a609df300f2f5c910",
+          "b_sha256": "4e20705935939998ceb350ac53529b7c31481e03a72a7fbf4828e769648eea4e",
+          "active_file_sha256": "bc7e9879aa33bb37bc439d9ee8f959a48b5b8c07e6e335372ee69ac1bc3c891e",
+          "prompt": 1842,
+          "output": 369,
+          "finish": "stop"
+        }
+      ],
+      "workspace_inputs_verified": true,
+      "wall_seconds": 8.38,
+      "valid": true,
+      "score": 2,
+      "monetary_cost_usd": null
+    },
+    {
+      "case": "nearest",
+      "arm": "discuss",
+      "statuses": [
+        "completed",
+        "completed"
+      ],
+      "observed_while_running": [
+        true,
+        true
+      ],
+      "responding_seats": [
+        "alpha",
+        "beta",
+        "judge"
+      ],
+      "witnesses": [
+        {
+          "seat": "alpha",
+          "candidate": "A",
+          "input": [
+            1,
+            2
+          ],
+          "candidate_value": 0,
+          "reference_value": 2,
+          "submitted_expected": 2
+        },
+        {
+          "seat": "alpha",
+          "candidate": "A",
+          "input": [
+            5,
+            2
+          ],
+          "candidate_value": 4,
+          "reference_value": 6,
+          "submitted_expected": 6
+        },
+        {
+          "seat": "judge",
+          "candidate": "A",
+          "input": [
+            1,
+            2
+          ],
+          "candidate_value": 0,
+          "reference_value": 2,
+          "submitted_expected": 2
+        },
+        {
+          "seat": "judge",
+          "candidate": "A",
+          "input": [
+            5,
+            2
+          ],
+          "candidate_value": 4,
+          "reference_value": 6,
+          "submitted_expected": 6
+        },
+        {
+          "seat": "judge",
+          "candidate": "B",
+          "input": [
+            10,
+            3
+          ],
+          "candidate_value": 3,
+          "reference_value": 9,
+          "submitted_expected": 9
+        }
+      ],
+      "distinct_sessions": 3,
+      "calls": [
+        {
+          "status": "observed",
+          "primary": null,
+          "a_sha256": "153efc1ca6fd9e39d684992e7d3bc2ecf9c3eed5f3816b60ec3f7d6b519dcaf7",
+          "b_sha256": "1491855734d6fef80259e01723d1839be98360ce61725c0464511eb651f99f9f",
+          "active_file_sha256": "bc7e9879aa33bb37bc439d9ee8f959a48b5b8c07e6e335372ee69ac1bc3c891e",
+          "prompt": 418,
+          "output": 640,
+          "finish": "length"
+        },
+        {
+          "status": "observed",
+          "primary": null,
+          "a_sha256": "153efc1ca6fd9e39d684992e7d3bc2ecf9c3eed5f3816b60ec3f7d6b519dcaf7",
+          "b_sha256": "1491855734d6fef80259e01723d1839be98360ce61725c0464511eb651f99f9f",
+          "active_file_sha256": "bc7e9879aa33bb37bc439d9ee8f959a48b5b8c07e6e335372ee69ac1bc3c891e",
+          "prompt": 418,
+          "output": 640,
+          "finish": "length"
+        },
+        {
+          "status": "observed",
+          "primary": null,
+          "a_sha256": "153efc1ca6fd9e39d684992e7d3bc2ecf9c3eed5f3816b60ec3f7d6b519dcaf7",
+          "b_sha256": "1491855734d6fef80259e01723d1839be98360ce61725c0464511eb651f99f9f",
+          "active_file_sha256": "bc7e9879aa33bb37bc439d9ee8f959a48b5b8c07e6e335372ee69ac1bc3c891e",
+          "prompt": 1947,
+          "output": 640,
+          "finish": "length"
+        }
+      ],
+      "workspace_inputs_verified": true,
+      "wall_seconds": 9.56,
+      "valid": true,
+      "score": 2,
+      "monetary_cost_usd": null
+    },
+    {
+      "case": "nearest",
+      "arm": "bridge",
+      "statuses": [
+        "completed"
+      ],
+      "observed_while_running": [
+        true
+      ],
+      "distinct_candidate_patches": true,
+      "workflow_status": "completed",
+      "verifier_verdict": "approved",
+      "completed_builders": [
+        "alpha",
+        "beta"
+      ],
+      "responding_seats": [
+        "alpha",
+        "beta",
+        "judge"
+      ],
+      "witnesses": [
+        {
+          "seat": "alpha",
+          "candidate": "A",
+          "input": [
+            1,
+            2
+          ],
+          "candidate_value": 0,
+          "reference_value": 2,
+          "submitted_expected": 2
+        },
+        {
+          "seat": "alpha",
+          "candidate": "A",
+          "input": [
+            5,
+            2
+          ],
+          "candidate_value": 4,
+          "reference_value": 6,
+          "submitted_expected": 6
+        },
+        {
+          "seat": "alpha",
+          "candidate": "B",
+          "input": [
+            10,
+            3
+          ],
+          "candidate_value": 3,
+          "reference_value": 9,
+          "submitted_expected": 9
+        },
+        {
+          "seat": "alpha",
+          "candidate": "B",
+          "input": [
+            2,
+            1
+          ],
+          "candidate_value": 1,
+          "reference_value": 2,
+          "submitted_expected": 2
+        }
+      ],
+      "distinct_sessions": 3,
+      "calls": [
+        {
+          "status": "observed",
+          "primary": "A",
+          "a_sha256": "153efc1ca6fd9e39d684992e7d3bc2ecf9c3eed5f3816b60ec3f7d6b519dcaf7",
+          "b_sha256": "1491855734d6fef80259e01723d1839be98360ce61725c0464511eb651f99f9f",
+          "active_file_sha256": "153efc1ca6fd9e39d684992e7d3bc2ecf9c3eed5f3816b60ec3f7d6b519dcaf7",
+          "prompt": 444,
+          "output": 621,
+          "finish": "stop"
+        },
+        {
+          "status": "observed",
+          "primary": "B",
+          "a_sha256": "153efc1ca6fd9e39d684992e7d3bc2ecf9c3eed5f3816b60ec3f7d6b519dcaf7",
+          "b_sha256": "1491855734d6fef80259e01723d1839be98360ce61725c0464511eb651f99f9f",
+          "active_file_sha256": "1491855734d6fef80259e01723d1839be98360ce61725c0464511eb651f99f9f",
+          "prompt": 1079,
+          "output": 467,
+          "finish": "stop"
+        },
+        {
+          "status": "observed",
+          "primary": null,
+          "a_sha256": "153efc1ca6fd9e39d684992e7d3bc2ecf9c3eed5f3816b60ec3f7d6b519dcaf7",
+          "b_sha256": "1491855734d6fef80259e01723d1839be98360ce61725c0464511eb651f99f9f",
+          "active_file_sha256": "bc7e9879aa33bb37bc439d9ee8f959a48b5b8c07e6e335372ee69ac1bc3c891e",
+          "prompt": 3829,
+          "output": 156,
+          "finish": "stop"
+        }
+      ],
+      "workspace_inputs_verified": true,
+      "wall_seconds": 11.15,
+      "valid": true,
+      "score": 2,
+      "monetary_cost_usd": null
+    }
+  ],
+  "paired_differences": [
+    0,
+    -2,
+    0
+  ],
+  "h2_supported_on_suite": false
+}
