@@ -1067,15 +1067,6 @@ def test_stage1_batched_heartbeat_no_notify_and_fast_worktree_lightweight(tmp_pa
     assert len(wts) == 1 and wts[0]["clean"] is True and wts[0]["diff_text"] == ""
 
 
-def test_stage1_codex_daemon_vectorized_ws_mask_matches_reference():
-    payload = os.urandom(4099)
-    mask = os.urandom(4)
-    ref = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-    mask_rep = (mask * ((len(payload) + 3) // 4))[: len(payload)]
-    fast = (int.from_bytes(payload, "big") ^ int.from_bytes(mask_rep, "big")).to_bytes(len(payload), "big")
-    assert fast == ref
-
-
 def test_gate1_worktree_symlink_dir_rejected_and_git_anchor_ignored_subdir_marks_truncated(tmp_path):
     from concile.workspace_evidence import capture_workspace_anchor
     from concile.worktree_manager import WorktreeManager, WorktreeSecurityError

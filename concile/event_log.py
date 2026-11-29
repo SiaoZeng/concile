@@ -70,6 +70,10 @@ class EventLog(EventLogRoomsMixin, EventLogRunsMixin):
         self._live_runs: Dict[str, Dict[str, Any]] = {}
         self._flusher: Optional[threading.Thread] = None
         self._closed_live = False
+        self._meta_lock = threading.Lock()
+        self._meta_cache: Dict[str, str] = {}
+        self._meta_cache_dv = -1
+        self._meta_gen = 0
         self._prepare_storage()
         self._ensure_schema()
 

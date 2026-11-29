@@ -47,6 +47,7 @@ from concile.workspace_evidence import (
     _filter_ignored_paths,
     _has_top_level_ignored,
     capture_workspace_anchor,
+    clear_git_root_cache,
     detect_git_root,
 )
 
@@ -161,6 +162,7 @@ class WorktreeManager:
         self._dispatch_cache: Dict[Tuple[str, str, str, str], Tuple[float, str]] = {}
 
     def _invalidate_caches(self, room_id: Optional[str] = None, seat_handle: Optional[str] = None) -> None:
+        clear_git_root_cache()
         with self._lock:
             if room_id is None:
                 self._inspect_cache.clear()

@@ -956,7 +956,7 @@ class OrchestratorTurnMixin:
                     # Acquire stage-1 cross-process fencing lease (`seat:<room>:<seat>`).
                     # I6: Never blindly reclaim an expired lease; require verified dead PID + no open attempt!
                     s_key = seat_lease_key(room_id, handle)
-                    can_reclaim_seat = (not bool(seat_goal_id)) and self._can_safely_reclaim_expired_lease(s_key)
+                    can_reclaim_seat = (lambda _cur, k=s_key: self._can_safely_reclaim_expired_lease(k)) if not seat_goal_id else False
                     try:
                         seat_lease = self.ledger.acquire_seat_lease(
                             room_id=room_id,
@@ -994,7 +994,7 @@ class OrchestratorTurnMixin:
                             writer_lease = self.ledger.acquire_workspace_lease(
                                 writer_key, room_id=room_id, seat_handle=handle, owner_id=self._owner_id,
                                 owner_pid=os.getpid(), run_id=run_id, attempt_id=seat_attempt_id,
-                                reclaim_expired=self._can_safely_reclaim_expired_lease(writer_key),
+                                reclaim_expired=(lambda _cur, k=writer_key: self._can_safely_reclaim_expired_lease(k)),
                             )
                             writer_fence = (writer_key, self._owner_id, writer_lease["generation"])
                     session_fence_box: List[Optional[tuple]] = [None]
@@ -1007,25 +1007,22 @@ class OrchestratorTurnMixin:
                             for fence in fences:
                                 self.ledger._assert_fence_locked(conn, fence)
 
-                    def _heartbeat_loop() -> None:
-                        while not heartbeat_stop.wait(10.0):
-                            try:
-                                hb_fences: List[Any] = []
-                                if seat_lease is not None:
-                                    hb_fences.append((seat_lease["lease_key"], self._owner_id, seat_lease["generation"]))
-                                if writer_fence:
-                                    hb_fences.append(writer_fence)
-                                cur_sess = session_lease
-                                if cur_sess is not None:
-                                    hb_fences.append((cur_sess["lease_key"], self._owner_id, cur_sess["generation"]))
-                                if hb_fences:
-                                    self.ledger.heartbeat_leases(hb_fences, ttl_seconds=45.0)
-                            except StaleLeaseOwnerError:
-                                return
-                            except Exception:
-                                continue
+                    hb_slot_id = f"{run_id}:{handle}:{uuid.uuid4().hex[:6]}"
 
-                    threading.Thread(target=_heartbeat_loop, daemon=True, name="concile-lease-hb").start()
+                    def _current_hb_fences() -> List[Any]:
+                        if heartbeat_stop.is_set():
+                            return []
+                        out_f: List[Any] = []
+                        if seat_lease is not None:
+                            out_f.append((seat_lease["lease_key"], self._owner_id, seat_lease["generation"]))
+                        if writer_fence:
+                            out_f.append(writer_fence)
+                        cur_sess = session_lease
+                        if cur_sess is not None:
+                            out_f.append((cur_sess["lease_key"], self._owner_id, cur_sess["generation"]))
+                        return out_f
+
+                    self._register_hb_slot(hb_slot_id, _current_hb_fences)
 
                     # Build projection AFTER acquiring the seat lock so we always see the
                     # latest external_thread_id, last_projected_seq, and peer replies.
@@ -1035,6 +1032,7 @@ class OrchestratorTurnMixin:
                         mode=mode,
                         current_round_id=round_id,
                         parallel_writers=effective_parallel,
+                        room=room,
                     )
                     agy_native_slash_active = bool(
                         provider == "antigravity"
@@ -1055,7 +1053,7 @@ class OrchestratorTurnMixin:
                         turn_projected_seqs = []
                     context_delivered_flag = [False]
 
-                    sess = self.log.get_seat_session(room_id, handle) or {}
+                    sess = proj.get("session") if isinstance(proj.get("session"), dict) else (self.log.get_seat_session(room_id, handle) or {})
                     ext_tid = str((seat_goal or {}).get("external_thread_id") or sess.get("external_thread_id") or "")
                     if (seat_goal and seat_goal["checkpoint"].get("handover_interaction_id")
                             and not seat_goal.get("external_thread_id")):
@@ -1080,28 +1078,15 @@ class OrchestratorTurnMixin:
                         {"status": "running", "partial_text": "", "partial_thinking": "", "activity": "", "event_id": ""},
                     )
 
-                    last_stream_fence_ts = [0.0]
                     last_status_ts = [0.0]
                     last_status_text = [""]
 
-                    def _assert_streaming_fences() -> None:
-                        now_f = time.monotonic()
-                        if (now_f - last_stream_fence_ts[0]) >= 1.0:
-                            _assert_active_fences()
-                            last_stream_fence_ts[0] = now_f
-
                     def _on_delta(full_text: str, _chunk: str) -> None:
-                        if seat_finished.is_set():
-                            return
-                        _assert_streaming_fences()
                         if seat_finished.is_set():
                             return
                         self.log.update_run_seat(run_id, handle, {"status": "streaming", "partial_text": full_text})
 
                     def _on_thinking(full_think: str, _chunk: str) -> None:
-                        if seat_finished.is_set():
-                            return
-                        _assert_streaming_fences()
                         if seat_finished.is_set():
                             return
                         self.log.update_run_seat(run_id, handle, {"status": "streaming", "partial_thinking": full_think})
@@ -1114,20 +1099,17 @@ class OrchestratorTurnMixin:
                             return
                         if (now_s - last_status_ts[0]) < 0.25 and activity and last_status_text[0]:
                             return
-                        _assert_streaming_fences()
-                        if seat_finished.is_set():
-                            return
                         last_status_text[0] = activity
                         last_status_ts[0] = now_s
                         self.log.update_run_seat(run_id, handle, {"activity": activity})
 
                     def _bind_run_session(clean_tid: str) -> None:
                         nonlocal session_lease
-                        self.ledger.assert_fence(seat_fence)
+                        _assert_active_fences()
                         if session_lease is not None and session_lease["external_thread_id"] != clean_tid:
                             raise LeaseConflictError("Adapter returned a different session from the fenced run.")
                         sess_key = session_lease_key(provider, self._session_instance(cfg), clean_tid)
-                        can_reclaim_sess = (not bool(seat_goal_id)) and self._can_safely_reclaim_expired_lease(sess_key)
+                        can_reclaim_sess = (lambda _cur, k=sess_key: self._can_safely_reclaim_expired_lease(k)) if not seat_goal_id else False
                         session_lease = self.ledger.bind_session_lease(
                             room_id=room_id,
                             seat_handle=handle,
@@ -1167,17 +1149,16 @@ class OrchestratorTurnMixin:
                         # I7: Acknowledge ONLY the exact events projected into this turn AFTER provider confirms input receipt!
                         if context_delivered_flag[0]:
                             return
-                        _assert_active_fences()
-                        context_delivered_flag[0] = True
                         if turn_projected_seqs:
                             self.log.acknowledge_delivered_events(room_id, handle, turn_projected_seqs, guard=_assert_active_fences)
+                        else:
+                            _assert_active_fences()
+                        context_delivered_flag[0] = True
 
-                    daemon_attempt = False
-                    saved_daemon_evidence: Dict[str, Any] = {}
                     saved_mutating_method = ""
 
                     def _on_mutating_send(_method: str) -> None:
-                        nonlocal daemon_attempt, saved_daemon_evidence, saved_mutating_method
+                        nonlocal saved_mutating_method
                         if _is_seat_cancelled() and _method != "thread/settings/update:restore":
                             raise TurnCancelledError(t("error.cancelled_queued", run_locale))
                         # I6: Pre-send fenced journal & lease check MUST NOT swallow errors!
@@ -1190,29 +1171,9 @@ class OrchestratorTurnMixin:
                             self.log.record_provider_send(
                                 run_id, handle, _method, session_lease["external_thread_id"], _assert_active_fences)
                         if seat_attempt_id:
-                            identity = getattr(self.codex, "daemon_identity", None) if provider == "codex" else None
-                            daemon_id = identity() if callable(identity) else ""
-                            fences = (seat_fence, writer_fence, session_fence_box[0])
-                            daemon_evidence = {}
-                            if daemon_id and _method == "turn/start":
-                                if not session_lease:
-                                    raise LeaseError("The Codex daemon turn has no bound session.")
-                                bound_tid = session_lease["external_thread_id"]
-                                native = self.codex.get_goal(bound_tid).get("goal") or {}
-                                created = native.get("createdAt")
-                                if (native.get("threadId") != bound_tid or not goal_objective_matches(seat_goal, native.get("objective"))
-                                        or type(created) is not int or created <= 0):
-                                    raise TurnExecutionError("The Codex daemon goal binding could not be verified.",
-                                                             outcome_unknown=True)
-                                daemon_attempt = True
-                                daemon_evidence = {"codex_daemon": daemon_id, "daemon_goal_created_at": created,
-                                                   "daemon_policy_hash": dispatch_policy_hashes[handle],
-                                                   "daemon_lease_keys": [f[0] for f in fences if f]}
-                                saved_daemon_evidence = dict(daemon_evidence)
                             self.ledger.update_attempt(
                                 seat_attempt_id,
                                 external_effects={
-                                    **daemon_evidence,
                                     "access_mode": effective_access_mode,
                                     "configured_access_mode": access_mode,
                                     "effective_access_mode": effective_access_mode,
@@ -1232,13 +1193,7 @@ class OrchestratorTurnMixin:
                         _assert_active_fences()
                         self.log.update_run_seat(run_id, handle, {"thread_id": t_id, "turn_id": trn_id})
                         if seat_attempt_id and trn_id:
-                            if daemon_attempt:
-                                # Keep the first acknowledgement as the root of the recoverable chain.
-                                with self.log._write(_assert_active_fences) as conn:
-                                    conn.execute("UPDATE goal_attempts SET external_turn_id=? WHERE attempt_id=? "
-                                                 "AND external_turn_id=''", (trn_id, seat_attempt_id))
-                            else:
-                                self.ledger.update_attempt(seat_attempt_id, external_turn_id=trn_id, fence=seat_fence)
+                            self.ledger.update_attempt(seat_attempt_id, external_turn_id=trn_id, fence=seat_fence)
 
                     def _on_provider_interaction(req_info: Dict[str, Any]) -> Dict[str, Any]:
                         return self._request_provider_interaction(
@@ -1513,7 +1468,6 @@ class OrchestratorTurnMixin:
                             ext_tid = ""
                             out = _invoke_provider(full_proj["text"], None)
 
-                    _assert_active_fences()
                     elapsed_ms = int((time.monotonic() - started) * 1000)
                     new_tid = str(out.get("thread_id") or ext_tid)
                     if new_tid and (session_lease is None or session_lease["external_thread_id"] != new_tid):
@@ -1587,18 +1541,15 @@ class OrchestratorTurnMixin:
                         ack_seqs = [*turn_projected_seqs, int(ev["seq"])]
                     else:
                         ack_seqs = ([int(question_ev["seq"])] if question_ev else []) + [int(ev["seq"])]
+                    has_usage = bool(tot_toks or cost_raw is not None or usage_raw)
                     self.log.acknowledge_delivered_events(
                         room_id,
                         handle,
                         ack_seqs, guard=_assert_active_fences,
                         external_thread_id=new_tid,
                         transport=transport,
+                        last_usage=telemetry_usage if has_usage else None,
                     )
-                    if tot_toks or cost_raw is not None or usage_raw:
-                        try:
-                            self.log.update_seat_session_meta(room_id, handle, last_usage=telemetry_usage, guard=_assert_active_fences)
-                        except Exception:
-                            pass
                     if seat_goal_id and seat_attempt_id:
                         tok_delta = tot_toks
                         state = out.get("goal_state") if isinstance(out.get("goal_state"), dict) else {}
@@ -1702,7 +1653,6 @@ class OrchestratorTurnMixin:
                             cur_g = self.ledger.get_goal(seat_goal_id)
                             after_anchor = capture_workspace_anchor(seat_ws, prior_anchor=seat_before_anchor)
                             effects_rec = {
-                                **saved_daemon_evidence,
                                 "access_mode": effective_access_mode,
                                 "configured_access_mode": access_mode,
                                 "effective_access_mode": effective_access_mode,
@@ -1779,19 +1729,16 @@ class OrchestratorTurnMixin:
                     try:
                         with control_lock:
                             heartbeat_stop.set()
-                            if writer_fence and not hold_for_recovery:
+                            if "hb_slot_id" in locals():
+                                self._unregister_hb_slot(hb_slot_id)
+                            if not hold_for_recovery:
+                                to_release = [
+                                    writer_fence,
+                                    (session_lease["lease_key"], self._owner_id, session_lease["generation"]) if session_lease is not None else None,
+                                    (seat_lease["lease_key"], self._owner_id, seat_lease["generation"]) if seat_lease is not None else None,
+                                ]
                                 try:
-                                    self.ledger.release_lease(*writer_fence)
-                                except Exception:
-                                    pass
-                            if session_lease is not None and not hold_for_recovery:
-                                try:
-                                    self.ledger.release_lease(session_lease["lease_key"], self._owner_id, session_lease["generation"])
-                                except Exception:
-                                    pass
-                            if seat_lease is not None and not hold_for_recovery:
-                                try:
-                                    self.ledger.release_lease(seat_lease["lease_key"], self._owner_id, seat_lease["generation"])
+                                    self.ledger.release_leases(to_release)
                                 except Exception:
                                     pass
                             with self._run_lock:

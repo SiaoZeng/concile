@@ -11,6 +11,25 @@ import {
 
 export function updateBanners(): void {
   const latestDissent = S.latestRuns[0]?.dissent;
+  const hasActivePreview = Boolean(
+    S.worktreePatchPreview && S.currentRoom && S.worktreePatchPreview.room_id === S.currentRoom.room_id,
+  );
+  // O(1) fast path for normal rooms with no active errors, interactions, workflows, worktrees, or dissent.
+  if (
+    !S.httpAuthRequired &&
+    !S.statusError &&
+    !latestDissent?.detected &&
+    S.pendingInteractions.length === 0 &&
+    S.roomWorkflows.length === 0 &&
+    S.roomWorktrees.length === 0 &&
+    !hasActivePreview
+  ) {
+    if (S.lastBannerKey !== '__empty__') {
+      S.lastBannerKey = '__empty__';
+      D.elBannerSlot.innerHTML = '';
+    }
+    return;
+  }
   const recoveryItems = S.pendingInteractions.filter((it) => it.kind === 'reconcile_confirm' && it.status === 'pending');
   const interactiveItems = S.pendingInteractions.filter(
     (it) => (it.kind === 'approval' || it.kind === 'user_input') && it.status === 'pending',

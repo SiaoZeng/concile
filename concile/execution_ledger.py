@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import threading
+from typing import Any, Dict
+
 from concile.event_log import EventLog
 from concile.ledger_common import (  # noqa: F401 (re-exported)
     VALID_GOAL_STATUSES,
@@ -39,3 +43,6 @@ class ExecutionLedger(LedgerLeaseMixin, LedgerGoalMixin, LedgerInteractionMixin)
 
     def __init__(self, event_log: EventLog) -> None:
         self.log = event_log
+        self._dedup_cache_lock = threading.Lock()
+        self._dedup_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._dedup_cache_dv = -1

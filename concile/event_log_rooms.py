@@ -524,8 +524,28 @@ class EventLogRoomsMixin:
         clean_key = str(key or "").strip()[:64]
         if not clean_key:
             return default
+        meta_lock = getattr(self, "_meta_lock", None)
+        cache = getattr(self, "_meta_cache", None)
+        dv_fn = getattr(self, "_data_version", None)
+        dv_before = dv_fn(max_age=0.0) if callable(dv_fn) else -1
+        gen_before = 0
+        if meta_lock is not None and cache is not None:
+            with meta_lock:
+                if dv_before >= 0 and self._meta_cache_dv == dv_before and clean_key in cache:
+                    val = cache[clean_key]
+                    return val if val != "" else default
+                gen_before = self._meta_gen
         with self._read() as conn:
             val = self._get_meta_conn(conn, clean_key)
+        if meta_lock is not None and cache is not None and dv_before >= 0 and callable(dv_fn):
+            dv_after = dv_fn(max_age=0.0)
+            if dv_after == dv_before:
+                with meta_lock:
+                    if self._meta_gen == gen_before:
+                        if self._meta_cache_dv != dv_before:
+                            cache.clear()
+                            self._meta_cache_dv = dv_before
+                        cache[clean_key] = val
         return val if val != "" else default
 
     def set_meta(self, key: str, value: str) -> str:
@@ -542,6 +562,13 @@ class EventLogRoomsMixin:
                 """,
                 (clean_key, clean_val, now),
             )
+        meta_lock = getattr(self, "_meta_lock", None)
+        cache = getattr(self, "_meta_cache", None)
+        if meta_lock is not None and cache is not None:
+            with meta_lock:
+                self._meta_gen += 1
+                cache.clear()
+                self._meta_cache_dv = -1
         return clean_val
 
     def get_locale(self) -> str:
@@ -850,6 +877,7 @@ class EventLogRoomsMixin:
         connection: Optional[sqlite3.Connection] = None,
         external_thread_id: Optional[str] = None,
         transport: Optional[str] = None,
+        last_usage: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Record ONLY confirmed delivered event seqs for `seat_handle` without skipping parallel peer events (I7).
 
@@ -901,23 +929,45 @@ class EventLogRoomsMixin:
 
             new_tid = (str(external_thread_id).strip() if external_thread_id is not None else "") or old_tid
             new_tr = (str(transport).strip() if transport is not None else "") or old_tr
-            conn.execute(
-                """
-                INSERT INTO seat_sessions (
-                    room_id, seat_handle, external_thread_id, transport,
-                    last_projected_seq, delivered_seqs_json, updated_at
+            redacted_usage: Optional[Dict[str, Any]] = None
+            if last_usage is not None:
+                redacted_usage = redact_nested(last_usage)
+                usage_json = json.dumps(redacted_usage, ensure_ascii=False)
+                conn.execute(
+                    """
+                    INSERT INTO seat_sessions (
+                        room_id, seat_handle, external_thread_id, transport,
+                        last_projected_seq, delivered_seqs_json, last_usage_json, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(room_id, seat_handle) DO UPDATE SET
+                        external_thread_id = excluded.external_thread_id,
+                        transport = excluded.transport,
+                        last_projected_seq = excluded.last_projected_seq,
+                        delivered_seqs_json = excluded.delivered_seqs_json,
+                        last_usage_json = excluded.last_usage_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (rid, handle, new_tid, new_tr, new_watermark, json.dumps(remaining), usage_json, now),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(room_id, seat_handle) DO UPDATE SET
-                    external_thread_id = excluded.external_thread_id,
-                    transport = excluded.transport,
-                    last_projected_seq = excluded.last_projected_seq,
-                    delivered_seqs_json = excluded.delivered_seqs_json,
-                    updated_at = excluded.updated_at
-                """,
-                (rid, handle, new_tid, new_tr, new_watermark, json.dumps(remaining), now),
-            )
-        return {
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO seat_sessions (
+                        room_id, seat_handle, external_thread_id, transport,
+                        last_projected_seq, delivered_seqs_json, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(room_id, seat_handle) DO UPDATE SET
+                        external_thread_id = excluded.external_thread_id,
+                        transport = excluded.transport,
+                        last_projected_seq = excluded.last_projected_seq,
+                        delivered_seqs_json = excluded.delivered_seqs_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (rid, handle, new_tid, new_tr, new_watermark, json.dumps(remaining), now),
+                )
+        out: Dict[str, Any] = {
             "room_id": rid,
             "seat_handle": handle,
             "external_thread_id": new_tid,
@@ -926,3 +976,6 @@ class EventLogRoomsMixin:
             "delivered_seqs": remaining,
             "updated_at": now,
         }
+        if redacted_usage is not None:
+            out["last_usage"] = redacted_usage
+        return out

@@ -68,6 +68,23 @@ def build_agy_read_only_settings() -> Dict[str, Any]:
     }
 
 
+def _extract_step_thinking_and_status(su: Dict[str, Any]) -> Tuple[List[str], str]:
+    """Extract thinking deltas and optional tool/step status label from one AGY `step_update` frame."""
+    thoughts = [
+        str(su[tk])
+        for tk in ("thought_delta", "thinking_delta", "reasoning_delta")
+        if isinstance(su.get(tk), str) and su.get(tk)
+    ]
+    step_type = str(su.get("step_type") or "").strip()
+    status_msg = ""
+    if step_type and step_type.lower() not in ("user_input", "system_message", "agent_response"):
+        tname = str(su.get("tool_name") or "").strip()
+        label = f"{step_type}: {tname}" if tname else step_type
+        st_val = str(su.get("state") or "").strip()
+        status_msg = f"{label} ({st_val})" if st_val else label
+    return thoughts, status_msg
+
+
 def build_agy_mcp_settings(mcp_profile: str = "lean") -> Dict[str, Any]:
     """Session-only `--settings` policy for child AGY seats.
 
@@ -1012,17 +1029,12 @@ class AgyAdapter:
                             chunks.append(delta)
                             if on_delta:
                                 pending_deltas.append(delta)
-                        for tk in ("thought_delta", "thinking_delta", "reasoning_delta"):
-                            th = su.get(tk)
-                            if isinstance(th, str) and th:
-                                thought_parts.append(th)
-                                if on_thinking:
-                                    pending_thinking.append(th)
-                        if on_status and step_type and step_type_low not in ("user_input", "system_message", "agent_response"):
-                            tname = str(su.get("tool_name") or "").strip()
-                            label = f"{step_type}: {tname}" if tname else step_type
-                            st_val = str(su.get("state") or "").strip()
-                            status_msg = f"{label} ({st_val})" if st_val else label
+                        thoughts, status_msg = _extract_step_thinking_and_status(su)
+                        for th in thoughts:
+                            thought_parts.append(th)
+                            if on_thinking:
+                                pending_thinking.append(th)
+                        if on_status and status_msg:
                             try:
                                 on_status(status_msg)
                             except Exception:
@@ -1534,21 +1546,18 @@ class AgyAdapter:
                                     on_delta(delta_to_emit, td)
                                 except Exception:
                                     pass
-                        for tk in ("thought_delta", "thinking_delta", "reasoning_delta"):
-                            th = su.get(tk)
-                            if isinstance(th, str) and th:
-                                thought_parts.append(th)
-                                now = time.monotonic()
-                                if on_thinking is not None and (now - last_think_cb[0] >= 0.2):
-                                    last_think_cb[0] = now
-                                    try:
-                                        on_thinking("".join(thought_parts), th)
-                                    except Exception:
-                                        pass
-                        if step_type and step_type not in ("user_input", "system_message", "agent_response"):
-                            tname = str(su.get("tool_name") or "").strip()
-                            label = f"{step_type}: {tname}" if tname else step_type
-                            _emit_status(f"{label} ({su.get('state', '')})".strip())
+                        thoughts, status_msg = _extract_step_thinking_and_status(su)
+                        for th in thoughts:
+                            thought_parts.append(th)
+                            now = time.monotonic()
+                            if on_thinking is not None and (now - last_think_cb[0] >= 0.2):
+                                last_think_cb[0] = now
+                                try:
+                                    on_thinking("".join(thought_parts), th)
+                                except Exception:
+                                    pass
+                        if status_msg:
+                            _emit_status(status_msg)
                     elif ev_type == "result":
                         res_obj = obj.get("result") if isinstance(obj.get("result"), dict) else {}
                         if res_obj.get("conversation_id"):

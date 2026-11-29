@@ -1,18 +1,15 @@
-"""Durable /goal control, Codex daemon observation/reattach, and startup goal reconciliation."""
+"""Durable /goal control and startup goal reconciliation."""
 
 from __future__ import annotations
 
 import contextlib
-import json
 import os
-import threading
 import time
 import uuid
 from typing import Any, Dict, List, Optional
 
 from concile.codex_recovery import (
     ACTIVE_TURN_STATES,
-    active_goal_turn,
     goal_turn_lineage,
     read_codex_turn_pages,
     validate_turn_history,
@@ -465,14 +462,6 @@ class OrchestratorGoalMixin:
         }
         if not thread_id:
             return out
-        pinned = ((attempt or {}).get("external_effects") or {}).get("codex_daemon")
-        if pinned:
-            try:
-                if getattr(self.codex, "daemon_identity", lambda: "")() != pinned:
-                    raise ValueError("The original Codex daemon is unavailable.")
-            except (OSError, RuntimeError, ValueError) as exc:
-                out["error"] = redact_text(str(exc))
-                return out
         read_fn = getattr(self.codex, "read_thread", None)
         get_goal_fn = getattr(self.codex, "get_goal", None)
         list_turns_fn = getattr(self.codex, "list_turns", None)
@@ -538,190 +527,6 @@ class OrchestratorGoalMixin:
             return False
         prior_turn = str((attempt or {}).get("external_turn_id") or "")
         return not prior_turn or any(turn.get("id") == prior_turn for turn in turns)
-
-    def _reattach_daemon(self, goal, attempt, probe):
-        if (self._closed or not attempt or goal["status"] not in ("active", "waiting_input", "waiting_approval")
-                or attempt["status"] != "running"
-                or not getattr(self.codex, "supports_daemon_reattach", False)):
-            return False
-        effects = attempt["external_effects"]
-        identity, goal_created = effects.get("codex_daemon"), effects.get("daemon_goal_created_at")
-        tid, turn = goal["external_thread_id"], attempt["external_turn_id"]
-        objective = (probe.get("goal") or {}).get("objective", goal["objective"])
-        if (not identity or type(goal_created) is not int or goal_created <= 0 or not tid or not turn
-                or tid != attempt["external_thread_id"]
-                or probe.get("error") or not probe.get("goal_observed") or not probe.get("turns_observed")
-                or not goal_objective_matches(goal, objective)
-                or not active_goal_turn(probe["turns"], turn)):
-            return False
-        handle, rid, run_id = goal["seat_handle"], goal["room_id"], attempt["run_id"]
-        seat_lock = self._get_seat_lock(rid, handle)
-        if not seat_lock.acquire(blocking=False):
-            return False
-        fences = []
-        attached = ""
-        allocated = threading.Event()
-        stop_requests = threading.Event()
-        cancel, done = threading.Event(), threading.Event()
-        policy = effects.get("daemon_policy_hash") or ""
-
-        def on_request(req):
-            # The adapter calls this on a request thread. Never forward a decision
-            # before the replacement worker owns the run and every resource fence.
-            denied = {"decision": "deny", "cancelled": True}
-            if (not allocated.wait(timeout=10) or stop_requests.is_set() or cancel.is_set() or self._closed or not fences or not policy
-                    or req.get("provider") != "codex" or req.get("thread_id") != tid
-                    or not req.get("turn_id") or not req.get("method") or not req.get("provider_request_id")):
-                return denied
-
-            def guard(conn, iid):
-                for fence in fences:
-                    self.ledger._assert_fence_locked(conn, fence)
-                old = conn.execute(
-                    "SELECT payload_json FROM pending_interactions WHERE run_id=? AND seat_handle=? "
-                    "AND external_turn_id=? AND provider_request_id=? AND interaction_id<>?",
-                    (run_id, handle, req["turn_id"], req["provider_request_id"], iid),
-                ).fetchall()
-                for row in old:
-                    payload = json.loads(row[0])
-                    if payload.get("thread_id") == tid and payload.get("method") == req["method"]:
-                        raise StaleInteractionError("Duplicate Codex daemon request.")
-
-            try:
-                if self.codex.daemon_identity() != identity:
-                    return denied
-                answer = self._request_provider_interaction(
-                    room_id=rid, run_id=run_id, goal_id=goal["goal_id"], seat_handle=handle,
-                    req_info=req, dispatch_policy_hash=policy, cancel_ev=cancel, seat_cancel_ev=stop_requests,
-                    journal_guard=guard,
-                )
-                if stop_requests.is_set() or cancel.is_set() or self._closed or self.codex.daemon_identity() != identity:
-                    return denied
-                for fence in fences:
-                    self.ledger.assert_fence(fence)
-                return answer
-            except (RuntimeError, OSError, ValueError):
-                return denied
-
-        try:
-            if self.codex.daemon_identity() != identity:
-                return False
-            attached = self.codex.attach_turn(tid, turn, daemon_identity=identity, objective=objective,
-                                              goal_created_at=goal_created, on_server_request=on_request)
-            if not isinstance(attached, str) or not attached:
-                return False
-            fences = self.ledger.claim_daemon_observation(goal, attempt, identity, self._owner_id)
-            if not fences:
-                return False
-        except (RuntimeError, OSError, ValueError, TimeoutError):
-            return False
-        finally:
-            if not fences:
-                stop_requests.set()
-                allocated.set()
-                if attached:
-                    self.codex.detach_turn(tid)
-                seat_lock.release()
-
-        key = f"{rid}:{handle}"
-        control_lock = threading.Lock()
-        with self._run_lock:
-            self._observer_done.add(done)
-            self._run_events[run_id] = done
-            self._room_cancel_events.setdefault(rid, []).append(cancel)
-            self._inflight_runs[run_id] = {"room_id": rid, "cancel_ev": cancel, "seat_cancel_evs": {handle: cancel},
-                                           "cancelled_seats": set()}
-            self._active_seats[key] = {"provider": "codex", "room_id": rid, "run_id": run_id,
-                                       "seat_handle": handle, "control_lock": control_lock}
-        self.codex.register_active_turn(room_id=rid, seat_handle=handle, run_id=run_id, thread_id=tid, turn_id=attached)
-        allocated.set()
-        self._ensure_cancel_watcher()
-
-        def observe():
-            failure = ""
-            terminal = None
-            snapshot = {}
-            anchor_before = attempt["workspace_anchor_before"]
-            end_time = attempt["started_at"] + max(1, (goal["budget_seconds"] - goal["used_seconds"])
-                                                    if goal.get("budget_seconds") is not None else 28800)
-            next_heartbeat = time.monotonic() + 10
-            try:
-                try:
-                    while not self._observer_stop.is_set():
-                        if time.monotonic() >= next_heartbeat:
-                            for fence in fences:
-                                self.ledger.heartbeat_lease(*fence, ttl_seconds=45)
-                            next_heartbeat = time.monotonic() + 10
-                        snapshot = self.codex.observe_attached_turn(tid, turn, daemon_identity=identity,
-                                                                   objective=objective, goal_created_at=goal_created)
-                        if snapshot.get("thread_id") != tid or snapshot.get("turn_id") != turn:
-                            raise RuntimeError("The observed daemon turn no longer matches the journal.")
-                        active = snapshot.get("active_turn_id")
-                        if active:
-                            self.codex.register_active_turn(room_id=rid, seat_handle=handle, run_id=run_id,
-                                                            thread_id=tid, turn_id=active)
-                        else:
-                            self.codex.unregister_active_turn(room_id=rid, seat_handle=handle, run_id=run_id)
-                        turn_status = str(snapshot.get("turn_status") or "").lower()
-                        if turn_status in ("failed", "interrupted", "cancelled", "canceled"):
-                            raise RuntimeError("The observed daemon turn was interrupted or failed.")
-                        status = self._map_codex_goal_status(snapshot.get("goal_status"))
-                        if not active and turn_status == "completed" and status and status != "active":
-                            terminal = status
-                            break
-                        if time.time() >= end_time:
-                            if active:
-                                self.codex.cancel(key)
-                            raise TimeoutError("The recovered goal reached its observation deadline.")
-                        self._observer_stop.wait(0.4)
-                except Exception as exc:
-                    failure = redact_text(str(exc))[:400] or "Codex daemon observation failed."
-                if self._observer_stop.is_set():
-                    return
-                try:
-                    anchor = capture_workspace_anchor(str(anchor_before.get("workspace_path") or ""), prior_anchor=anchor_before)
-                except (OSError, RuntimeError, ValueError):
-                    anchor, terminal, failure = {}, None, "The recovered workspace could not be observed."
-                with control_lock:
-                    final = self.ledger.settle_daemon_observation(
-                        goal, attempt, fences, goal_status=terminal, response=snapshot.get("response") or "",
-                        reason=failure, tokens=snapshot.get("goal_tokens"), anchor=anchor,
-                    )
-                    with self._run_lock:
-                        self._active_seats.pop(key, None)
-                if final == "needs_reconcile":
-                    current = self.ledger.get_goal(goal["goal_id"])
-                    diff = compare_anchors(anchor_before, anchor, external_effects=attempt["external_effects"])
-                    self._ensure_reconcile_interaction(room_id=rid, goal=current, attempt=attempt, diff=diff, reason=failure)
-            finally:
-                stop_requests.set()
-                try:
-                    with control_lock:
-                        try:
-                            self.codex.detach_turn(tid)
-                        except Exception:
-                            pass
-                        try:
-                            self.codex.unregister_active_turn(room_id=rid, seat_handle=handle, run_id=run_id)
-                        except Exception:
-                            pass
-                        with self._run_lock:
-                            self._observer_done.discard(done)
-                            self._active_seats.pop(key, None)
-                            self._inflight_runs.pop(run_id, None)
-                            self._run_events.pop(run_id, None)
-                            self._cancelled_runs.discard(run_id)
-                            events = self._room_cancel_events.get(rid, [])
-                            if cancel in events:
-                                events.remove(cancel)
-                            if not events:
-                                self._room_cancel_events.pop(rid, None)
-                finally:
-                    seat_lock.release()
-                    done.set()
-
-        self._coord_pool.submit(observe)
-        return True
 
     def recover_before_dispatch(self) -> None:
         """An owner must finish startup recovery before exposing mutating entry points."""
@@ -803,11 +608,6 @@ class OrchestratorGoalMixin:
             effects = (att or {}).get("external_effects") or {}
             diff = compare_anchors(before_anchor, after_anchor, external_effects=effects)
             probe = self._probe_codex_readonly(tid, att) if goal.get("provider") == "codex" and tid else {"probed": False}
-
-            # Stage 2: Observable active turn re-attach ONLY if adapter has verified daemon reattach
-            if self._reattach_daemon(goal, att, probe):
-                reconciled.append({"goal_id": gid, "stage": 2, "status": "active", "reason": "reattached"})
-                continue
 
             # Stage 3: Proven clean pre-mutation stop / proven strict read-only completion.
             # I11 Recheck: NEVER infer read-only protection from the room's configured `access_mode` or
@@ -891,8 +691,8 @@ class OrchestratorGoalMixin:
                 reason_parts.append("Workspace coverage incomplete")
             if diff["external_effects_present"] or effects.get("mutating_sent"):
                 reason_parts.append("Write/mutating execution interrupted before verified acknowledgement")
-            if probe.get("active_turn_id") and not getattr(self.codex, "supports_daemon_reattach", False):
-                reason_parts.append("Provider turn active without verified daemon reattach")
+            if probe.get("active_turn_id"):
+                reason_parts.append("Provider turn still active and requires reconciliation")
             if not reason_parts:
                 reason_parts.append("Interrupted attempt outcome could not be verified as side-effect-free")
             reason_text = "; ".join(reason_parts)

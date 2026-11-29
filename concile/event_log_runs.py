@@ -716,9 +716,10 @@ class EventLogRunsMixin:
         prompt_override: str = "",
         parallel_writers: int = 1,
         force_full_history: bool = False,
+        room: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Build a compact group-chat context projection tailored for one seat."""
-        room = self.get_room(room_id)
+        room = room if (isinstance(room, dict) and room.get("room_id") == room_id) else self.get_room(room_id)
         if room is None:
             raise ValueError(f"Unknown room_id: {room_id}")
         seat = normalize_seat_handle(target_seat)
@@ -856,4 +857,5 @@ class EventLogRunsMixin:
             "max_seq": max_seq,
             "projected_seqs": projected_seqs,
             "included_events": len(projected_seqs) + len(decisions),
+            "session": session,
         }

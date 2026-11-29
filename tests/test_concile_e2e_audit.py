@@ -485,37 +485,7 @@ def test_e2e_workflow_dispatch_handover_and_ledger_guards(tmp_path):
         )
         assert denied["approved"] is False
 
-        # 3i. ExecutionLedger: settle_daemon_observation confirms pause_requested -> paused,
-        #     and resolve_interaction catches stale expected_provider_request_id even when stored is "".
-        g_pause = orch.ledger.create_goal(room_id=rid, seat_handle="codex", provider="codex", objective="Pause test")
-        p_seats = [s for s in _make_seats() if s["handle"] == "codex"]
-        p_run = log.create_run(
-            room_id=rid, round_id="rnd_p", mode="chat", prompt_preview="p", seat_configs=p_seats, goal_id=g_pause["goal_id"]
-        )
-        p_att = orch.ledger.create_attempt(
-            goal_id=g_pause["goal_id"], run_id=p_run["run_id"], seat_handle="codex", status="running"
-        )
-        with log._write() as conn:
-            conn.execute("UPDATE runs SET attempt_id = ? WHERE run_id = ?", (p_att["attempt_id"], p_run["run_id"]))
-        p_lease = orch.ledger.acquire_seat_lease(
-            room_id=rid, seat_handle="codex", owner_id="obs_1", owner_pid=os.getpid(),
-            ttl_seconds=60.0, run_id=p_run["run_id"], attempt_id=p_att["attempt_id"],
-        )
-        orch.ledger.transition_goal(g_pause["goal_id"], status="pause_requested", last_reconcile={"observer_id": "obs_1"})
-        fences = [(p_lease["lease_key"], "obs_1", p_lease["generation"])]
-        settled = orch.ledger.settle_daemon_observation(
-            orch.ledger.get_goal(g_pause["goal_id"]),
-            p_att,
-            fences,
-            goal_status="paused",
-            response="",
-            reason="pause_confirmed",
-            tokens=0,
-            anchor={},
-        )
-        assert settled == "paused"
-        assert orch.ledger.get_goal(g_pause["goal_id"])["status"] == "paused"
-
+        # 3i. ExecutionLedger: resolve_interaction catches stale expected_provider_request_id even when stored is "".
         inter_empty = orch.ledger.create_interaction(
             room_id=rid, seat_handle="codex", kind="approval", payload={}, scope={}
         )

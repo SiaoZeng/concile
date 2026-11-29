@@ -22,7 +22,6 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
-from concile.codex_daemon import CodexDaemonSocket, socket_identity
 from concile.i18n import current_locale, t
 from concile.proc_utils import child_seat_env, popen_group_kwargs, terminate_tree
 from concile.redaction import (
@@ -260,8 +259,6 @@ class _TurnTracker:
         self.on_goal_event = on_goal_event
         self.on_turn_started = on_turn_started
         self.on_server_request = on_server_request
-        self.recovery_validate: Optional[Callable[[str], bool]] = None
-        self.recovery_connection: Optional[CodexDaemonSocket] = None
         self.interview = interview
         self.input_lock = threading.Lock()
         self.question_batches = 0
@@ -400,12 +397,10 @@ class CodexAppServerClient:
     """Persistent, thread-safe JSON-RPC 2.0 client over stdio JSONL."""
 
     def __init__(self, codex_bin: Optional[str] = None, *, approval_bridge_enabled: bool = True,
-                 daemon_socket: Optional[Path] = None, mcp_profile: str = "lean") -> None:
+                 mcp_profile: str = "lean") -> None:
         self._codex_bin = codex_bin or find_codex_bin()
         self._approval_bridge_enabled = bool(approval_bridge_enabled)
         self._mcp_profile = "full" if str(mcp_profile or "lean").strip().lower() == "full" else "lean"
-        self.daemon_socket = daemon_socket
-        self._daemon: Optional[CodexDaemonSocket] = None
         self._connect_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._interview_supported: Optional[bool] = None
@@ -423,12 +418,10 @@ class CodexAppServerClient:
 
     def is_connected(self) -> bool:
         with self._state_lock:
-            return self._daemon is not None or (self._proc is not None and self._proc.poll() is None)
+            return self._proc is not None and self._proc.poll() is None
 
     def _teardown_proc(self) -> None:
         with self._state_lock:
-            daemon = self._daemon
-            self._daemon = None
             proc = self._proc
             self._proc = None
             self._transport_name = ""
@@ -447,8 +440,6 @@ class CodexAppServerClient:
                     comp.error = comp.error or "Codex app-server connection closed"
                     comp.done.set()
             self._compactions_by_thread.clear()
-        if daemon is not None:
-            daemon.close()
         if proc is not None:
             try:
                 if proc.stdin:
@@ -513,19 +504,8 @@ class CodexAppServerClient:
     def connect(self) -> str:
         with self._connect_lock:
             with self._state_lock:
-                if self._daemon is not None or (self._proc is not None and self._proc.poll() is None):
+                if self._proc is not None and self._proc.poll() is None:
                     return self._transport_name
-            if self.daemon_socket is not None:
-                daemon = CodexDaemonSocket(self.daemon_socket)
-                with self._state_lock:
-                    self._daemon = daemon
-                    self._transport_name = "codex_app_server_daemon"
-                    self._interview_supported = None
-                self._reader_thread = threading.Thread(target=self._reader_loop, args=(None, daemon), daemon=True,
-                                                       name="concile-codex-daemon-reader")
-                self._reader_thread.start()
-                self._initialize()
-                return "codex_app_server_daemon"
             errors: List[str] = []
             mcp_args = build_codex_mcp_override_args(self._mcp_profile)
             for args, name in ((["app-server", "--stdio", *mcp_args], "codex_app_server_stdio"),):
@@ -536,18 +516,11 @@ class CodexAppServerClient:
                     errors.append(f"{name}: {exc}")
             raise RuntimeError("Failed to connect to codex app-server: " + "; ".join(errors))
 
-    def _write_json(self, payload: Dict[str, Any], *, recovered: Optional[_TurnTracker] = None) -> None:
+    def _write_json(self, payload: Dict[str, Any]) -> None:
         line = json.dumps(payload, ensure_ascii=False) + "\n"
         with self._write_lock:
             with self._state_lock:
-                daemon = self._daemon
                 proc = self._proc
-                if recovered is not None and (daemon is None or daemon is not recovered.recovery_connection
-                        or self._turns_by_thread.get(recovered.thread_id) is not recovered or recovered.done.is_set()):
-                    raise ConnectionError("Recovered Codex request no longer has its original connection.")
-            if daemon is not None:
-                daemon.write_message(line.rstrip("\n"))
-                return
             if proc is None or proc.stdin is None or proc.poll() is not None:
                 raise RuntimeError("Codex app-server process is not running.")
             proc.stdin.write(line)
@@ -586,10 +559,10 @@ class CodexAppServerClient:
         res = box.get("result")
         return res if isinstance(res, dict) else {}
 
-    def _reader_loop(self, proc: Optional[subprocess.Popen[str]], daemon: Optional[CodexDaemonSocket] = None) -> None:
-        assert daemon is not None or (proc is not None and proc.stdout is not None)
+    def _reader_loop(self, proc: subprocess.Popen[str]) -> None:
+        assert proc.stdout is not None
         try:
-            for raw in daemon.messages() if daemon is not None else proc.stdout:
+            for raw in proc.stdout:
                 line = raw.strip()
                 if not line:
                     continue
@@ -599,15 +572,14 @@ class CodexAppServerClient:
                     continue
                 if isinstance(msg, dict):
                     with self._state_lock:
-                        if self._proc is not proc or self._daemon is not daemon:
+                        if self._proc is not proc:
                             break
                     self._handle_incoming(msg)
         except Exception:
             pass
         finally:
             with self._state_lock:
-                if self._proc is proc and self._daemon is daemon:
-                    self._daemon = None
+                if self._proc is proc:
                     self._proc = None
                     self._transport_name = ""
                     for ev, box in list(self._pending.values()):
@@ -623,8 +595,6 @@ class CodexAppServerClient:
                             comp.error = comp.error or "Codex app-server exited before compaction completed"
                             comp.done.set()
 
-            if daemon is not None:
-                daemon.close()
             if proc is not None and proc.poll() is None:
                 terminate_tree(proc, grace=1.0, wait=False)
 
@@ -678,9 +648,6 @@ class CodexAppServerClient:
                 if tr and (tr.done.is_set() or (req_tid and req_tid != tr.thread_id)
                            or (req_turn and req_turn != tr.turn_id)):
                     tr = None
-                recovered = self._turns_by_thread.get(req_tid)
-                if recovered is not None and recovered.recovery_validate is not None:
-                    tr = recovered if req_turn and self._daemon is recovered.recovery_connection else None
                 if tr and tr.interview and req_method == "item/tool/requestUserInput" and not (req_tid and req_turn):
                     tr = None
             supported = req_method in {
@@ -768,8 +735,7 @@ class CodexAppServerClient:
             elif tracker is None and method == "account/rateLimits/updated" and len(self._turns_by_thread) == 1:
                 tracker = next(iter(self._turns_by_thread.values()))
 
-        if tracker is None or tracker.recovery_validate is not None:
-            # The recovered observer reads native lineage and terminal states from the daemon.
+        if tracker is None:
             return
         if thread_id and thread_id != tracker.thread_id:
             return
@@ -974,13 +940,7 @@ class CodexAppServerClient:
         tracker.begin_user_input()
         try:
             assert tracker.on_server_request is not None
-            if tracker.recovery_validate is not None and not tracker.recovery_validate(req_info["turn_id"]):
-                resp = {"decision": "deny"}
-            else:
-                resp = tracker.on_server_request(req_info) or {}
-                if (tracker.recovery_validate is not None and resp.get("decision") in ("approve", "accept", "allow", "submit")
-                        and not tracker.recovery_validate(req_info["turn_id"])):
-                    resp = {"decision": "deny"}
+            resp = tracker.on_server_request(req_info) or {}
         except Exception as exc:
             resp = {"decision": "deny", "error": redact_text(str(exc))}
         finally:
@@ -988,7 +948,7 @@ class CodexAppServerClient:
         with self._state_lock:
             if (self._turns_by_thread.get(tracker.thread_id) is not tracker or tracker.done.is_set()
                     or tracker.stop_requested_turn or not self._approval_bridge_enabled
-                    or (not tracker.recovery_validate and params.get("turnId") and params["turnId"] != tracker.turn_id)):
+                    or (params.get("turnId") and params["turnId"] != tracker.turn_id)):
                 resp = {"decision": "deny"}
         dec = str(resp.get("decision") or "deny").strip().lower()
         if method == "item/tool/requestUserInput":
@@ -1025,10 +985,7 @@ class CodexAppServerClient:
                     if complete:
                         tracker.answered_batches += 1
             else:
-                if tracker.recovery_validate is not None:
-                    self._write_json({"id": req_id, "result": rpc_result}, recovered=tracker)
-                else:
-                    self._write_json({"id": req_id, "result": rpc_result})
+                self._write_json({"id": req_id, "result": rpc_result})
         except Exception:
             pass
 
@@ -1039,7 +996,7 @@ class CodexAppServerClient:
         with self._state_lock:
             if self._interview_supported is not None:
                 return self._interview_supported
-            conn_ref = (self._proc, self._daemon)
+            conn_ref = self._proc
         try:
             result = self._request("collaborationMode/list", {}, timeout=5.0)
         except CodexRpcRejectedError as exc:
@@ -1048,7 +1005,7 @@ class CodexAppServerClient:
             result = {}
         supported = any(isinstance(m, dict) and m.get("mode") == "plan" for m in result.get("data", []))
         with self._state_lock:
-            if (self._proc, self._daemon) == conn_ref:
+            if self._proc is conn_ref:
                 self._interview_supported = supported
         return supported
 
@@ -1975,16 +1932,13 @@ class CodexAdapter:
         prefer_app_server: bool = True,
         *,
         approval_bridge_enabled: bool = True,
-        daemon_socket: Optional[Path] = None,
     ) -> None:
-        configured_socket = daemon_socket or os.environ.get("CONCILE_CODEX_DAEMON_SOCKET")
         self._codex_bin = codex_bin
         self._prefer_app_server = prefer_app_server
         self._approval_bridge_enabled = bool(approval_bridge_enabled)
         self._client = CodexAppServerClient(
             codex_bin=codex_bin,
             approval_bridge_enabled=self._approval_bridge_enabled,
-            daemon_socket=Path(configured_socket) if configured_socket else None,
             mcp_profile="lean",
         )
         self._full_client: Optional[CodexAppServerClient] = None
@@ -2000,112 +1954,9 @@ class CodexAdapter:
         self._cache_lock = threading.Lock()
         self._models_fetch_lock = threading.Lock()
 
-    @property
-    def supports_daemon_reattach(self) -> bool:
-        return self._prefer_app_server and self._client.daemon_socket is not None
-
-    def daemon_identity(self) -> str:
-        if not self.supports_daemon_reattach:
-            return ""
-        identity = socket_identity(self._client.daemon_socket)
-        with self._client._state_lock:
-            connection = self._client._daemon
-            if connection is not None and connection.identity != identity:
-                raise ConnectionError("Configured Codex daemon changed while connected.")
-        return identity
-
-    def observe_attached_turn(self, thread_id: str, turn_id: str, *, daemon_identity: str, objective: str,
-                              goal_created_at: int) -> Dict[str, Any]:
-        """Observe a known turn and its goal without issuing a turn or changing execution policy."""
-        if not thread_id or not turn_id or not daemon_identity or self.daemon_identity() != daemon_identity:
-            raise ValueError("Codex daemon or recovery identity mismatch.")
-        thread = self.read_thread(thread_id, include_turns=True).get("thread") or {}
-        if thread.get("id") != thread_id:
-            raise RuntimeError("Codex did not return the recorded thread.")
-        from concile.codex_recovery import active_goal_turn, read_codex_turn_pages, validate_turn_history
-        turns = validate_turn_history(thread.get("turns") or [])
-        if not any(isinstance(item, dict) and item.get("id") == turn_id for item in turns):
-            turns = read_codex_turn_pages(self.list_turns, thread_id)
-        original = next((t for t in turns if isinstance(t, dict) and t.get("id") == turn_id), None)
-        if not original:
-            raise RuntimeError("Recorded Codex turn is unavailable on this daemon.")
-        goal = self.get_goal(thread_id).get("goal")
-        if (not isinstance(goal, dict) or goal.get("threadId") != thread_id or not objective
-                or goal.get("objective") != objective or type(goal_created_at) is not int
-                or goal_created_at <= 0 or goal.get("createdAt") != goal_created_at or not isinstance(goal.get("status"), str)):
-            raise RuntimeError("Recorded Codex goal is unavailable on this daemon.")
-        # Independent turns can share a thread. Only the native `rootTurnId` lineage
-        # establishes authority to observe, display or interrupt a later turn.
-        lineage = turns[turns.index(original):]
-        if any(not isinstance(t, dict) or t.get("rootTurnId") != turn_id for t in lineage[1:]):
-            raise RuntimeError("An independent Codex turn followed the journaled turn.")
-        active = [t.get("id") for t in lineage if
-                  str(t.get("status")).lower() in {"inprogress", "in_progress", "active", "running"}]
-        if len(active) > 1 or (active and active_goal_turn(turns, turn_id) != active[0]):
-            raise RuntimeError("Codex reported ambiguous active turns.")
-        if self.daemon_identity() != daemon_identity:
-            raise ConnectionError("Codex daemon changed during recovery.")
-        completed_text = [_extract_item_text(item) for t in lineage for item in t.get("items", [])
-                          if isinstance(item, dict) and item.get("type") == "agentMessage"]
-        terminal_failure = next((str(t["status"]) for t in reversed(lineage)
-                                 if str(t.get("status")).lower() in {"interrupted", "failed", "cancelled", "canceled"}), "")
-        return {
-            "thread_id": thread_id, "turn_id": turn_id, "active_turn_id": active[0] if active else "",
-            "turn_status": terminal_failure or str(lineage[-1].get("status") or ""), "goal_status": goal["status"],
-            "goal_tokens": goal.get("tokensUsed"), "response": truncate_text(redact_text("\n".join(completed_text)), 120_000),
-        }
-
-    def attach_turn(self, thread_id: str, turn_id: str, *, daemon_identity: str, objective: str,
-                    goal_created_at: int, on_server_request: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None):
-        """Subscribe to the original native execution and register its new interaction handler."""
-        def snapshot():
-            return self.observe_attached_turn(thread_id, turn_id, daemon_identity=daemon_identity,
-                                              objective=objective, goal_created_at=goal_created_at)
-
-        proof = snapshot()
-        if not proof["active_turn_id"] or proof["goal_status"].lower() != "active":
-            return False
-        tracker = None
-        if on_server_request is not None:
-            tracker = _TurnTracker(thread_id, None, None, None, goal_mode=True, on_server_request=on_server_request)
-            tracker.turn_id = proof["active_turn_id"]
-            def validate_request(candidate: str) -> bool:
-                current = snapshot()
-                return current["active_turn_id"] == candidate and current["goal_status"].lower() == "active"
-            tracker.recovery_validate = validate_request
-            with self._client._state_lock:
-                connection = self._client._daemon
-                if (connection is None or connection.identity != daemon_identity
-                        or thread_id in self._client._turns_by_thread):
-                    raise RuntimeError("Codex recovery cannot bind a handler to this connection.")
-                tracker.recovery_connection = connection
-                # The daemon may emit a server request before the thread/resume ACK.
-                self._client._turns_by_thread[thread_id] = tracker
-        try:
-            resumed = self._client._request("thread/resume", {"threadId": thread_id})
-            if (resumed.get("thread") or {}).get("id") != thread_id or self.daemon_identity() != daemon_identity:
-                raise RuntimeError("Codex failed to attach the requested thread.")
-            after = snapshot()
-            if after["active_turn_id"]:
-                return after["active_turn_id"]
-            if after["turn_status"].lower() not in ("completed", "failed", "interrupted", "cancelled", "canceled"):
-                raise RuntimeError("Codex turn identity changed during subscription.")
-            return proof["active_turn_id"]
-        except BaseException:
-            if tracker is not None:
-                self.detach_turn(thread_id)
-            raise
-
-    def detach_turn(self, thread_id: str) -> None:
-        with self._client._state_lock:
-            tracker = self._client._turns_by_thread.get(thread_id)
-            if tracker is not None and tracker.recovery_validate is not None:
-                tracker.done.set()
-                self._client._turns_by_thread.pop(thread_id)
-
     def _client_for_profile(self, mcp_profile: str = "lean") -> CodexAppServerClient:
         norm = "full" if str(mcp_profile or "lean").strip().lower() == "full" else "lean"
-        if norm != "full" or self._client.daemon_socket is not None:
+        if norm != "full":
             return self._client
         with self._profile_client_lock:
             if self._full_client is None:
@@ -2297,7 +2148,7 @@ class CodexAdapter:
         authority_failed = False
         bound_thread_id = thread_id
         slash_name = str((slash_command or {}).get("name") or "").strip().lower()
-        forbid_exec_fallback = bool(self.supports_daemon_reattach or (slash_command or {}).get("skill_path") or output_schema or attachment_inputs or goal_mode or slash_name in ("goal", "compact", "review", "grill-me"))
+        forbid_exec_fallback = bool((slash_command or {}).get("skill_path") or output_schema or attachment_inputs or goal_mode or slash_name in ("goal", "compact", "review", "grill-me"))
 
         def _on_bound(tid: str, transport: str) -> None:
             nonlocal authority_failed, bound_thread_id

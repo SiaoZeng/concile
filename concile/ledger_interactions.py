@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import sqlite3
 import time
@@ -59,6 +60,62 @@ class LedgerInteractionMixin:
             "expires_at": row["expires_at"],
         }
 
+    _DEDUP_CACHE_MAX = 512
+
+    def _current_dedup_dv(self) -> int:
+        dv_fn = getattr(self.log, "_data_version", None)
+        return dv_fn(max_age=0.0) if callable(dv_fn) else -1
+
+    def _dedup_cache_get(self, req_id: str) -> Optional[Dict[str, Any]]:
+        lock = getattr(self, "_dedup_cache_lock", None)
+        cache = getattr(self, "_dedup_cache", None)
+        if lock is None or cache is None:
+            return None
+        dv = self._current_dedup_dv()
+        if dv < 0:
+            return None
+        with lock:
+            if getattr(self, "_dedup_cache_dv", -1) != dv:
+                cache.clear()
+                self._dedup_cache_dv = dv
+                return None
+            rec = cache.get(req_id)
+            if rec is not None:
+                cache.move_to_end(req_id)
+                return copy.deepcopy(rec)
+        return None
+
+    def _dedup_cache_put(self, record: Dict[str, Any], *, expected_dv: int) -> None:
+        # Cache ONLY immutable terminal receipts (`completed`/`failed`) verified against a stable PRAGMA data_version.
+        if expected_dv < 0 or record.get("status") not in ("completed", "failed"):
+            return
+        lock = getattr(self, "_dedup_cache_lock", None)
+        cache = getattr(self, "_dedup_cache", None)
+        if lock is None or cache is None:
+            return
+        req_id = str(record.get("client_request_id") or "")
+        if not req_id:
+            return
+        if self._current_dedup_dv() != expected_dv:
+            return
+        stored = copy.deepcopy(record)
+        with lock:
+            if getattr(self, "_dedup_cache_dv", -1) != expected_dv:
+                cache.clear()
+                self._dedup_cache_dv = expected_dv
+            cache[req_id] = stored
+            cache.move_to_end(req_id)
+            while len(cache) > self._DEDUP_CACHE_MAX:
+                cache.popitem(last=False)
+
+    def _dedup_cache_clear(self) -> None:
+        lock = getattr(self, "_dedup_cache_lock", None)
+        cache = getattr(self, "_dedup_cache", None)
+        if lock is not None and cache is not None:
+            with lock:
+                cache.clear()
+                self._dedup_cache_dv = -1
+
     def reserve_request(
         self,
         client_request_id: str,
@@ -79,8 +136,20 @@ class LedgerInteractionMixin:
         if not clean_action:
             raise ValueError("`action` is required.")
         digest = compute_payload_sha256(payload)
-        now = time.time()
 
+        cached = self._dedup_cache_get(req_id)
+        if cached is not None:
+            if str(cached["scope_room_id"]) != rid:
+                raise DedupScopeError(f"Request ID {req_id!r} does not belong to room {rid!r}.")
+            if str(cached["action"]) != clean_action or str(cached["payload_sha256"]) != digest:
+                raise DedupConflictError(f"Request ID {req_id!r} was already used with a different action or payload.")
+            return {"created": False, "record": cached}
+
+        now = time.time()
+        clean_att = str(attempt_id or "")
+        clean_run = str(run_id or "")
+        dv_before = self._current_dedup_dv()
+        existing_rec: Optional[Dict[str, Any]] = None
         with self.log._write() as conn:
             cur = conn.execute(
                 "SELECT * FROM request_dedup WHERE client_request_id = ?",
@@ -95,29 +164,48 @@ class LedgerInteractionMixin:
                     raise DedupConflictError(
                         f"Request ID {req_id!r} was already used with a different action or payload."
                     )
-                return {"created": False, "record": self._row_to_dedup(cur)}
-
-            conn.execute(
-                """
-                INSERT INTO request_dedup (
-                    client_request_id, scope_room_id, action, payload_sha256,
-                    status, attempt_id, run_id, result_json, created_at, updated_at
+                existing_rec = self._row_to_dedup(cur)
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO request_dedup (
+                        client_request_id, scope_room_id, action, payload_sha256,
+                        status, attempt_id, run_id, result_json, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, 'reserved', ?, ?, '{}', ?, ?)
+                    """,
+                    (req_id, rid, clean_action, digest, clean_att, clean_run, now, now),
                 )
-                VALUES (?, ?, ?, ?, 'reserved', ?, ?, '{}', ?, ?)
-                """,
-                (req_id, rid, clean_action, digest, str(attempt_id or ""), str(run_id or ""), now, now),
-            )
-            row = conn.execute(
-                "SELECT * FROM request_dedup WHERE client_request_id = ?",
-                (req_id,),
-            ).fetchone()
-        return {"created": True, "record": self._row_to_dedup(row)}
+        if existing_rec is not None:
+            self._dedup_cache_put(existing_rec, expected_dv=dv_before)
+            return {"created": False, "record": existing_rec}
+        return {
+            "created": True,
+            "record": {
+                "client_request_id": req_id,
+                "scope_room_id": rid,
+                "action": clean_action,
+                "payload_sha256": digest,
+                "status": "reserved",
+                "attempt_id": clean_att,
+                "run_id": clean_run,
+                "result": {},
+                "created_at": now,
+                "updated_at": now,
+            },
+        }
 
     def get_request(self, client_request_id: str, *, scope_room_id: str) -> Optional[Dict[str, Any]]:
         req_id = validate_request_id(client_request_id, "client_request_id")
         rid = _request_scope(scope_room_id)
         if not req_id or not rid:
             return None
+        cached = self._dedup_cache_get(req_id)
+        if cached is not None:
+            if str(cached["scope_room_id"]) != rid:
+                raise DedupScopeError(f"Request ID {req_id!r} does not belong to room {rid!r}.")
+            return cached
+        dv_before = self._current_dedup_dv()
         with self.log._read() as conn:
             row = conn.execute(
                 "SELECT * FROM request_dedup WHERE client_request_id = ?",
@@ -127,7 +215,9 @@ class LedgerInteractionMixin:
             return None
         if str(row["scope_room_id"]) != rid:
             raise DedupScopeError(f"Request ID {req_id!r} does not belong to room {rid!r}.")
-        return self._row_to_dedup(row)
+        rec = self._row_to_dedup(row)
+        self._dedup_cache_put(rec, expected_dv=dv_before)
+        return rec
 
     def update_request(
         self,
@@ -145,7 +235,14 @@ class LedgerInteractionMixin:
             raise ValueError("`client_request_id` and `scope_room_id` are required.")
         if status not in VALID_DEDUP_STATUSES:
             raise ValueError(f"Invalid request_dedup status: {status!r}")
+        cached = self._dedup_cache_get(req_id)
+        if cached is not None:
+            if str(cached["scope_room_id"]) != rid:
+                raise DedupScopeError(f"Request ID {req_id!r} does not belong to room {rid!r}.")
+            return cached
         now = time.time()
+        dv_before = self._current_dedup_dv()
+        noop_rec: Optional[Dict[str, Any]] = None
         with self.log._write() as conn:
             cur = conn.execute(
                 "SELECT * FROM request_dedup WHERE client_request_id = ?",
@@ -158,33 +255,45 @@ class LedgerInteractionMixin:
             if (cur["status"] in ("completed", "failed")
                     or (cur["status"] == "outcome_unknown" and status in ("reserved", "in_flight"))
                     or (cur["status"] == "in_flight" and status == "reserved")):
-                return self._row_to_dedup(cur)
-            conn.execute(
-                """
-                UPDATE request_dedup
-                SET status = ?,
-                    run_id = ?,
-                    attempt_id = ?,
-                    result_json = ?,
-                    updated_at = ?
-                WHERE client_request_id = ?
-                """,
-                (
-                    status,
-                    str(run_id) if run_id is not None else str(cur["run_id"]),
-                    str(attempt_id) if attempt_id is not None else str(cur["attempt_id"]),
-                    json.dumps(redact_nested(result), ensure_ascii=False)
-                    if result is not None
-                    else cur["result_json"],
-                    now,
-                    req_id,
-                ),
-            )
-            row = conn.execute(
-                "SELECT * FROM request_dedup WHERE client_request_id = ?",
-                (req_id,),
-            ).fetchone()
-        return self._row_to_dedup(row)
+                noop_rec = self._row_to_dedup(cur)
+            else:
+                new_run = str(run_id) if run_id is not None else str(cur["run_id"])
+                new_att = str(attempt_id) if attempt_id is not None else str(cur["attempt_id"])
+                if result is not None:
+                    redacted_res = redact_nested(result)
+                    new_res_json = json.dumps(redacted_res, ensure_ascii=False)
+                else:
+                    new_res_json = str(cur["result_json"] or "{}")
+                    redacted_res = _safe_json_loads(new_res_json, {})
+                conn.execute(
+                    """
+                    UPDATE request_dedup
+                    SET status = ?,
+                        run_id = ?,
+                        attempt_id = ?,
+                        result_json = ?,
+                        updated_at = ?
+                    WHERE client_request_id = ?
+                    """,
+                    (status, new_run, new_att, new_res_json, now, req_id),
+                )
+                rec = {
+                    "client_request_id": req_id,
+                    "scope_room_id": rid,
+                    "action": str(cur["action"]),
+                    "payload_sha256": str(cur["payload_sha256"]),
+                    "status": status,
+                    "attempt_id": new_att,
+                    "run_id": new_run,
+                    "result": redacted_res if isinstance(redacted_res, dict) else {},
+                    "created_at": cur["created_at"],
+                    "updated_at": now,
+                }
+        if noop_rec is not None:
+            self._dedup_cache_put(noop_rec, expected_dv=dv_before)
+            return noop_rec
+        self._dedup_cache_clear()
+        return rec
 
     def cleanup_expired_dedup(self, *, max_age_seconds: float = 86_400.0) -> int:
         """Delete ONLY terminal (`completed`/`failed`) dedup entries older than the retry window.
@@ -200,7 +309,10 @@ class LedgerInteractionMixin:
                 """,
                 (cutoff,),
             )
-            return int(cur.rowcount or 0)
+            deleted = int(cur.rowcount or 0)
+        if deleted:
+            self._dedup_cache_clear()
+        return deleted
 
     def create_interaction(
         self,

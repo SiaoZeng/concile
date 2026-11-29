@@ -17,6 +17,7 @@ import os
 import re
 import stat
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -26,6 +27,34 @@ from concile.redaction import normalize_workspace_path, redact_text
 
 DEFAULT_MAX_FILES = 500
 DEFAULT_MAX_FILE_BYTES = 2_000_000
+_GIT_ROOT_TTL_S = 15.0
+_GIT_ROOT_CACHE_LOCK = threading.Lock()
+_GIT_ROOT_CACHE: Dict[str, Tuple[float, Optional[Path]]] = {}
+_GIT_ENV_OVERRIDE_KEYS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+)
+
+
+def clear_git_root_cache() -> None:
+    with _GIT_ROOT_CACHE_LOCK:
+        _GIT_ROOT_CACHE.clear()
+
+
+def _has_closer_git_marker(ws: Path, root: Path) -> bool:
+    """Return True if any directory from `ws` up to (excluding) `root` contains `.git`, or `ws` is not inside `root`."""
+    cur = ws
+    while True:
+        if cur == root:
+            return False
+        if (cur / ".git").exists():
+            return True
+        parent = cur.parent
+        if parent == cur:
+            return True
+        cur = parent
 _IGNORED_DIRS: Set[str] = {
     ".git",
     "node_modules",
@@ -81,16 +110,44 @@ def detect_git_root(workspace_path: str) -> Optional[Path]:
     if not norm:
         return None
     ws = Path(norm)
+    env_override = any(k in os.environ for k in _GIT_ENV_OVERRIDE_KEYS)
+    now = time.monotonic()
+    if not env_override:
+        with _GIT_ROOT_CACHE_LOCK:
+            cached = _GIT_ROOT_CACHE.get(norm)
+            if cached is not None and (now - cached[0]) < _GIT_ROOT_TTL_S:
+                cached_root = cached[1]
+                if (
+                    cached_root is not None
+                    and ws.is_dir()
+                    and (cached_root / ".git" / "HEAD").is_file()
+                    and not _has_closer_git_marker(ws, cached_root)
+                ):
+                    return cached_root
+                if (
+                    cached_root is None
+                    and ws.is_dir()
+                    and not any((p / ".git").exists() for p in (ws, *ws.parents))
+                ):
+                    return None
     rc, out = _run_git(ws, ["rev-parse", "--show-toplevel"])
     if rc != 0:
-        return None
-    root_str = out.decode("utf-8", errors="replace").strip()
-    if not root_str:
-        return None
-    try:
-        return Path(root_str).resolve()
-    except OSError:
-        return Path(root_str)
+        resolved: Optional[Path] = None
+    else:
+        root_str = out.decode("utf-8", errors="replace").strip()
+        if not root_str:
+            resolved = None
+        else:
+            try:
+                resolved = Path(root_str).resolve()
+            except OSError:
+                resolved = Path(root_str)
+    if not env_override and (resolved is None or (resolved / ".git" / "HEAD").is_file()):
+        with _GIT_ROOT_CACHE_LOCK:
+            if len(_GIT_ROOT_CACHE) > 128:
+                _GIT_ROOT_CACHE.clear()
+            _GIT_ROOT_CACHE[norm] = (now, resolved)
+    return resolved
 
 
 def _rewind_status(ws: Path) -> Tuple[str, List[bytes]]:
@@ -333,22 +390,15 @@ def _capture_git_anchor(
                 continue
             status_lines.append(f"{xy} {safe_rel}")
             full_path = git_root / rel_path
-            if xy == "??":
-                if full_path.exists() or os.path.islink(full_path):
-                    dig, over = _sha256_file(full_path, max_bytes=max_file_bytes)
-                    if over:
-                        truncated = True
-                    untracked_hashes[safe_rel] = dig
-                else:
-                    untracked_hashes[safe_rel] = "<missing>"
+            dest = untracked_hashes if xy == "??" else tracked_modified_hashes
+            missing_marker = "<missing>" if xy == "??" else "<deleted>"
+            if full_path.exists() or os.path.islink(full_path):
+                dig, over = _sha256_file(full_path, max_bytes=max_file_bytes)
+                if over:
+                    truncated = True
+                dest[safe_rel] = dig
             else:
-                if full_path.exists() or os.path.islink(full_path):
-                    dig, over = _sha256_file(full_path, max_bytes=max_file_bytes)
-                    if over:
-                        truncated = True
-                    tracked_modified_hashes[safe_rel] = dig
-                else:
-                    tracked_modified_hashes[safe_rel] = "<deleted>"
+                dest[safe_rel] = missing_marker
 
         if deferred_walk_files:
             ignored_set, ignore_err = _filter_ignored_paths(git_root, [r for r, _ in deferred_walk_files])

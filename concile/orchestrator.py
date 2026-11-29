@@ -132,9 +132,12 @@ class ConcileOrchestrator(
         self._active_seats: Dict[str, Dict[str, Any]] = {}
         self._cancelled_runs: Set[str] = set()
         self._reconcile_lock = threading.RLock()
-        self._observer_stop = threading.Event()
-        self._observer_done: Set[threading.Event] = set()
         self._cancel_watcher: Optional[threading.Thread] = None
+        # Single shared worker-level lease heartbeat (avoids spawning an OS thread per seat turn).
+        self._hb_lock = threading.Lock()
+        self._hb_slots: Dict[str, Any] = {}
+        self._hb_stop = threading.Event()
+        self._hb_thread: Optional[threading.Thread] = None
         self._closed = False
         # Provider catalog cache (parallel load + stale-while-revalidate + background warmup).
         self._catalog_lock = threading.Lock()
@@ -217,6 +220,47 @@ class ConcileOrchestrator(
                 self._seat_locks[key] = lk
             return lk
 
+    def _register_hb_slot(self, slot_id: str, fences_fn: Any) -> None:
+        with self._hb_lock:
+            if self._closed:
+                return
+            self._hb_slots[slot_id] = fences_fn
+            if self._hb_thread is None or not self._hb_thread.is_alive():
+                self._hb_stop.clear()
+                t_hb = threading.Thread(target=self._shared_hb_loop, daemon=True, name="concile-lease-hb")
+                self._hb_thread = t_hb
+                t_hb.start()
+
+    def _unregister_hb_slot(self, slot_id: str) -> None:
+        with self._hb_lock:
+            self._hb_slots.pop(slot_id, None)
+
+    def _shared_hb_loop(self) -> None:
+        from concile.execution_ledger import StaleLeaseOwnerError
+
+        try:
+            while not self._hb_stop.wait(10.0):
+                with self._hb_lock:
+                    if self._closed or not self._hb_slots:
+                        if self._hb_thread is threading.current_thread():
+                            self._hb_thread = None
+                        return
+                    items = list(self._hb_slots.items())
+                for slot_id, fences_fn in items:
+                    try:
+                        fences = fences_fn()
+                        if fences:
+                            self.ledger.heartbeat_leases(fences, ttl_seconds=45.0)
+                    except StaleLeaseOwnerError:
+                        with self._hb_lock:
+                            self._hb_slots.pop(slot_id, None)
+                    except Exception:
+                        continue
+        finally:
+            with self._hb_lock:
+                if self._hb_thread is threading.current_thread():
+                    self._hb_thread = None
+
     def evict_room_locks(self, room_id: str) -> None:
         prefix = f"{room_id}:"
         with self._seat_locks_guard:
@@ -226,7 +270,13 @@ class ConcileOrchestrator(
     def close(self) -> None:
         with self._reconcile_lock:
             self._closed = True
-            self._observer_stop.set()
+        with self._hb_lock:
+            self._hb_stop.set()
+            self._hb_slots.clear()
+            hb_thread = self._hb_thread
+            self._hb_thread = None
+        if hb_thread is not None and hb_thread.is_alive() and hb_thread is not threading.current_thread():
+            hb_thread.join(timeout=1.0)
         try:
             self.scheduler.stop(timeout=2.0)
         except Exception:
@@ -246,10 +296,6 @@ class ConcileOrchestrator(
                     closer()
                 except Exception:
                     pass
-        with self._run_lock:
-            observers = tuple(self._observer_done)
-        for done in observers:
-            done.wait(timeout=4)
         try:
             self.log.flush_live_states()
         except Exception:

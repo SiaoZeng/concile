@@ -82,7 +82,7 @@ class LedgerLeaseMixin:
         ttl_seconds: float,
         run_id: str = "",
         attempt_id: str = "",
-        reclaim_expired: bool = False,
+        reclaim_expired: Any = False,
         control_goal_id: str = "",
     ) -> Dict[str, Any]:
         key = validate_lease_key(lease_key)
@@ -163,10 +163,12 @@ class LedgerLeaseMixin:
                         f"Lease {key!r} is currently held by owner {cur_owner!r} "
                         f"(room={cur['room_id']}, run={cur_run}, pid={cur['owner_pid']}, gen={cur_gen})."
                     )
-                if cur_owner and not reclaim_expired:
-                    raise LeaseExpiredNeedsRecoveryError(
-                        f"Lease {key!r} held by {cur_owner!r} (gen={cur_gen}) expired and requires recovery before new dispatch."
-                    )
+                if cur_owner:
+                    allow_reclaim = reclaim_expired(self._row_to_lease(cur)) if callable(reclaim_expired) else bool(reclaim_expired)
+                    if not allow_reclaim:
+                        raise LeaseExpiredNeedsRecoveryError(
+                            f"Lease {key!r} held by {cur_owner!r} (gen={cur_gen}) expired and requires recovery before new dispatch."
+                        )
                 # I6: Even with `reclaim_expired=True`, never reclaim while prior attempt is still open!
                 cur_att_id = str(cur["attempt_id"] or "")
                 if cur_att_id:
@@ -242,7 +244,7 @@ class LedgerLeaseMixin:
         run_id: str = "",
         attempt_id: str = "",
         external_thread_id: str = "",
-        reclaim_expired: bool = False,
+        reclaim_expired: Any = False,
         control_goal_id: str = "",
     ) -> Dict[str, Any]:
         return self._acquire_lease_key(
@@ -272,7 +274,7 @@ class LedgerLeaseMixin:
         ttl_seconds: float = 30.0,
         run_id: str = "",
         attempt_id: str = "",
-        reclaim_expired: bool = False,
+        reclaim_expired: Any = False,
         control_goal_id: str = "",
     ) -> Dict[str, Any]:
         return self._acquire_lease_key(
@@ -306,6 +308,21 @@ class LedgerLeaseMixin:
             else:
                 rows = conn.execute("SELECT * FROM seat_leases WHERE owner_id != '' ORDER BY acquired_at DESC").fetchall()
         return [self._row_to_lease(r) for r in rows]
+
+    def release_leases(self, fences: Sequence[Optional[Fence]]) -> int:
+        """Release multiple active leases in a single write transaction without waking UI long-polls."""
+        active = [(validate_lease_key(f[0]), f[1], int(f[2])) for f in fences if f is not None]
+        if not active:
+            return 0
+        released = 0
+        with self.log._write_quiet() as conn:
+            for key, owner_id, gen in active:
+                cur = conn.execute(
+                    self._RELEASE_LEASE + "WHERE lease_key = ? AND owner_id = ? AND generation = ?",
+                    (key, owner_id, gen),
+                )
+                released += int(cur.rowcount or 0)
+        return released
 
     def heartbeat_lease(
         self,
@@ -362,127 +379,6 @@ class LedgerLeaseMixin:
         with self.log._read() as conn:
             for f in active:
                 self._assert_fence_locked(conn, f)
-
-    def claim_daemon_observation(self, goal, attempt, daemon_identity, owner_id):
-        """Transfer the complete fenced run of a dead worker, preserving the original IDs."""
-        rid, gid = goal["room_id"], goal["goal_id"]
-        handle, tid = goal["seat_handle"], goal["external_thread_id"]
-        aid, run_id = attempt["attempt_id"], attempt["run_id"]
-        with self.log._write() as conn:
-            row = conn.execute(
-                "SELECT a.*, g.status AS goal_status, g.revision, g.external_thread_id AS goal_thread, "
-                "r.owner_pid, r.status AS run_status, r.seat_states_json, r.room_id "
-                "FROM goal_attempts a JOIN goals g ON g.goal_id=a.goal_id "
-                "JOIN runs r ON r.run_id=a.run_id AND r.attempt_id=a.attempt_id AND r.goal_id=g.goal_id "
-                "WHERE a.goal_id=? ORDER BY a.started_at DESC, a.rowid DESC LIMIT 1", (gid,),
-            ).fetchone()
-            if (not row or row["attempt_id"] != aid or row["run_id"] != run_id or row["room_id"] != rid
-                    or row["seat_handle"] != handle or row["revision"] != goal["revision"]
-                    or row["goal_status"] not in ("active", "waiting_input", "waiting_approval") or row["status"] != "running"
-                    or not tid or tid != row["external_thread_id"] or tid != row["goal_thread"]
-                    or not row["external_turn_id"] or row["external_turn_id"] != attempt["external_turn_id"]
-                    or row["owner_pid"] <= 0 or self.log._pid_alive(row["owner_pid"]) or row["run_status"] != "error"):
-                return []
-            if conn.execute("SELECT 1 FROM pending_interactions WHERE run_id=? AND goal_id=? AND status='pending' "
-                            "AND kind IN ('approval','user_input') LIMIT 1", (run_id, gid)).fetchone():
-                return []
-            effects = json.loads(row["external_effects_json"])
-            expected = set(effects.get("daemon_lease_keys") or [])
-            required = {seat_lease_key(rid, handle), session_lease_key("codex", "default", tid)}
-            session = conn.execute("SELECT external_thread_id FROM seat_sessions WHERE room_id=? AND seat_handle=?",
-                                   (rid, handle)).fetchone()
-            leases = conn.execute("SELECT * FROM seat_leases WHERE attempt_id=? OR run_id=?", (aid, run_id)).fetchall()
-            if (not daemon_identity or effects.get("codex_daemon") != daemon_identity or not effects.get("mutating_sent")
-                    or not required.issubset(expected) or not session or session[0] != tid
-                    or {v["lease_key"] for v in leases} != expected or len({v["owner_id"] for v in leases}) != 1
-                    or any(not v["owner_id"] or v["owner_pid"] != row["owner_pid"] or v["attempt_id"] != aid
-                           or v["run_id"] != run_id or v["room_id"] != rid or v["seat_handle"] != handle for v in leases)):
-                return []
-            states = json.loads(row["seat_states_json"])
-            if set(states) != {handle} or states[handle].get("status") != "interrupted":
-                return []
-            now = time.time()
-            states[handle].update(status="running", error="", thread_id=tid, turn_id=row["external_turn_id"])
-            conn.execute("UPDATE seat_leases SET owner_id=?,owner_pid=?,generation=generation+1,acquired_at=?,"
-                         "heartbeat_at=?,expires_at=? WHERE attempt_id=?", (owner_id, os.getpid(), now, now, now + 45, aid))
-            conn.execute("UPDATE runs SET owner_pid=?,status='running',seat_states_json=?,completed_at=NULL WHERE run_id=?",
-                         (os.getpid(), json.dumps(states), run_id))
-            conn.execute("UPDATE goals SET status='active',revision=revision+1,last_reconcile_json=?,updated_at=? WHERE goal_id=?",
-                         (json.dumps({"stage": 2, "reason": "reattached", "observer_id": owner_id, "reconciled_at": now}), now, gid))
-            return [(v["lease_key"], owner_id, v["generation"] + 1) for v in leases]
-
-    def settle_daemon_observation(self, goal, attempt, fences, *, goal_status, response, reason, tokens, anchor):
-        """Commit the observed provider outcome, run, receipt, and lease disposition together."""
-        rid, gid, handle = goal["room_id"], goal["goal_id"], goal["seat_handle"]
-        aid, run_id = attempt["attempt_id"], attempt["run_id"]
-        with self.log._write() as conn:
-            row = conn.execute(
-                "SELECT r.round_id,r.seat_states_json,g.status AS goal_status,g.used_tokens,g.last_reconcile_json,r.owner_pid,a.started_at "
-                "FROM runs r JOIN goal_attempts a ON a.attempt_id=r.attempt_id "
-                "JOIN goals g ON g.goal_id=a.goal_id WHERE r.run_id=? AND a.attempt_id=? AND g.goal_id=? "
-                "AND r.status='running' AND a.status='running'", (run_id, aid, gid),
-            ).fetchone()
-            if (not row or row["owner_pid"] != os.getpid()
-                    or json.loads(row["last_reconcile_json"]).get("observer_id") != fences[0][1]):
-                raise LeaseError("Another worker owns the observed goal attempt.")
-            try:
-                for fence in fences:
-                    self._assert_fence_locked(conn, fence)
-            except StaleLeaseOwnerError:
-                # Ownership of this run is still proven. Losing any resource fence
-                # closes observation as unknown and never releases a successor's lease.
-                goal_status, response, tokens = None, "", None
-                reason = "Codex daemon observation lost its resource lease."
-            # An explicit concurrent control takes precedence over an earlier goal snapshot.
-            sealed = row["goal_status"] in TERMINAL_GOAL_STATUSES
-            pending_control = row["goal_status"] in ("clear_requested", "pause_requested", "paused")
-            control_confirmed = (
-                (row["goal_status"] == "pause_requested" and goal_status == "paused")
-                or (row["goal_status"] == "clear_requested" and goal_status == "cancelled")
-            )
-            if pending_control and row["goal_status"] != goal_status and not control_confirmed:
-                goal_status, reason = None, "A concurrent goal control requires reconciliation."
-            unknown = goal_status is None
-            conflict = sealed and not unknown and row["goal_status"] != goal_status
-            if conflict:
-                reason = "The recorded terminal goal superseded the observed provider outcome."
-            run_status = "error" if unknown or conflict else "completed"
-            final_status = row["goal_status"] if sealed or (unknown and pending_control) else (goal_status or "needs_reconcile")
-            now = time.time()
-            elapsed = max(0, now - row["started_at"])
-            states = json.loads(row["seat_states_json"])
-            info = {"run_id": run_id, "goal_id": gid, "attempt_id": aid, "reattached": True}
-            if response and run_status == "completed":
-                event_id = "evt_" + uuid.uuid4().hex[:10]
-                content = truncate_text(redact_text(response), 120_000)
-                written = conn.execute("INSERT INTO events(event_id,room_id,round_id,author_seat,kind,target_seats_json,"
-                                       "content,metadata_json,created_at) VALUES(?,?,?,?,'proposal','[]',?,?,?)",
-                                       (event_id, rid, row["round_id"], handle, content, json.dumps(info), now))
-                self.log.acknowledge_delivered_events(rid, handle, [written.lastrowid], connection=conn)
-                states[handle].update(event_id=event_id, partial_text=content)
-            states[handle].update(status=run_status, error=reason, activity="", updated_at=now)
-            observed_tokens = max(0, int(tokens or 0))
-            additional_tokens = max(0, observed_tokens - row["used_tokens"])
-            conn.execute("UPDATE goal_attempts SET status=?,interrupt_reason=?,workspace_anchor_after_json=?,"
-                         "tokens_delta=?,duration_ms=?,ended_at=? WHERE attempt_id=?",
-                         ("outcome_unknown" if unknown else ("interrupted" if conflict else "completed"), reason, json.dumps(anchor), additional_tokens,
-                          round(elapsed * 1000), now, aid))
-            if not sealed:
-                conn.execute("UPDATE goals SET status=?,used_tokens=used_tokens+?,used_seconds=used_seconds+?,"
-                             "revision=revision+1,last_reconcile_json=?,updated_at=?,completed_at=? WHERE goal_id=?",
-                             (final_status, additional_tokens, round(elapsed), json.dumps({"stage": 4 if unknown else 2,
-                              "reason": reason or "observed_goal_end", "reconciled_at": now}), now,
-                              now if final_status in TERMINAL_GOAL_STATUSES else None, gid))
-            conn.execute("UPDATE runs SET status=?,seat_states_json=?,completed_at=? WHERE run_id=?",
-                         (run_status, json.dumps(states), now, run_id))
-            conn.execute("UPDATE rooms SET updated_at=? WHERE room_id=?", (now, rid))
-            receipt = {**info, "room_id": rid, "round_id": row["round_id"], "status": run_status}
-            conn.execute("UPDATE request_dedup SET status=?,result_json=?,updated_at=? WHERE run_id=? AND attempt_id=? "
-                         "AND status NOT IN ('completed','failed')",
-                         ("outcome_unknown" if unknown else ("failed" if conflict else "completed"), json.dumps(receipt), now, run_id, aid))
-            if not unknown:
-                conn.execute(self._RELEASE_LEASE + "WHERE run_id=? AND attempt_id=?", (run_id, aid))
-            return final_status
 
     def record_orphan_observation(self, goal, attempt, *, status, report, anchor=None):
         """Commit a read-only recovery probe only while its goal and orphan are still current."""
