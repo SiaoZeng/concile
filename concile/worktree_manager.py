@@ -630,6 +630,7 @@ class WorktreeManager:
                     updated_meta["branch"] = clean_branch
                 updated_meta["updated_at"] = now
                 self._write_meta(rid, seat, updated_meta)
+                self._invalidate_caches(rid, seat)
                 return self.inspect_worktree(rid, seat)
 
             # Brand-new linked worktree creation
@@ -767,7 +768,16 @@ class WorktreeManager:
                     raise WorktreeSecurityError(f"Refusing symlinked untracked directory in worktree: {rel}")
                 if dir_full.is_dir():
                     for root_d, subdirs, fnames in os.walk(dir_full, followlinks=False):
-                        subdirs[:] = sorted(d for d in subdirs if d != ".git")
+                        kept_subdirs: List[str] = []
+                        for d in sorted(subdirs):
+                            if d == ".git":
+                                continue
+                            d_full = Path(root_d) / d
+                            if d_full.is_symlink():
+                                d_rel = str(d_full.relative_to(wt_path))
+                                raise WorktreeSecurityError(f"Refusing symlinked untracked directory in worktree: {d_rel}")
+                            kept_subdirs.append(d)
+                        subdirs[:] = kept_subdirs
                         fnames.sort()
                         for fn in fnames:
                             try:
@@ -777,7 +787,10 @@ class WorktreeManager:
             else:
                 expanded_untracked.add(rel)
         if walk_candidates:
-            ignored_walk = _filter_ignored_paths(wt_path, walk_candidates)
+            try:
+                ignored_walk, _ = _filter_ignored_paths(wt_path, walk_candidates, fail_closed=True)
+            except RuntimeError as exc:
+                raise WorktreeError(f"Failed to check ignored untracked files in worktree: {exc}") from exc
             for f_rel in walk_candidates:
                 if f_rel not in ignored_walk:
                     expanded_untracked.add(f_rel)
@@ -1291,6 +1304,7 @@ class WorktreeManager:
                         if not wt_path.exists():
                             # Worktree already gone on disk; clean stale metadata only.
                             entry.unlink(missing_ok=True)
+                            self._invalidate_caches(rid, seat)
                             pruned.append(
                                 {
                                     "room_id": rid,

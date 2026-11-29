@@ -1026,6 +1026,8 @@ class PiAdapter:
         self._warm_clients: "collections.OrderedDict[Tuple[str, str, str, str], PiRpcClient]" = collections.OrderedDict()
         self._max_warm_clients = 16
         self._warm_idle_ttl_s = 600.0
+        # Refcounts of clients currently executing a turn (protects even `run_key == ""` from eviction).
+        self._in_use_counts: Dict[int, int] = {}
         # Currently executing clients keyed by `run_key`
         self._active_by_run_key: Dict[str, PiRpcClient] = {}
         self._active_by_session: Dict[str, PiRpcClient] = {}
@@ -1130,7 +1132,11 @@ class PiAdapter:
         now = time.monotonic()
         to_close: List[PiRpcClient] = []
         with self._clients_lock:
-            active_ids = {id(c) for c in self._active_by_run_key.values()}
+            active_ids = (
+                {id(c) for c in self._active_by_run_key.values()}
+                | {id(c) for c in self._active_by_session.values()}
+                | {cid for cid, cnt in self._in_use_counts.items() if cnt > 0}
+            )
             if exclude is not None:
                 active_ids.add(id(exclude))
             for wk, cand in list(self._warm_clients.items()):
@@ -1188,7 +1194,6 @@ class PiAdapter:
         want_sid = str(session_id or "").strip()
         clean_key = str(run_key or "").strip()
 
-        self._evict_warm_clients()
         client: Optional[PiRpcClient] = None
         if want_sid and not fork_session:
             warm_key = (want_sid, mode_norm, norm_ws, eff_session_dir)
@@ -1197,6 +1202,7 @@ class PiAdapter:
                 if cand is not None and cand.is_alive():
                     cand._last_used = time.monotonic()
                     self._warm_clients.move_to_end(warm_key)
+                    self._in_use_counts[id(cand)] = self._in_use_counts.get(id(cand), 0) + 1
                     client = cand
                 elif cand is not None:
                     self._warm_clients.pop(warm_key, None)
@@ -1214,6 +1220,9 @@ class PiAdapter:
                 thinking=eff_thinking or None,
                 env=self._env,
             )
+            with self._clients_lock:
+                self._in_use_counts[id(client)] = self._in_use_counts.get(id(client), 0) + 1
+        self._evict_warm_clients(exclude=client)
 
         bound_sid_box = [""]
 
@@ -1256,21 +1265,24 @@ class PiAdapter:
             res["cli_flags"] = list(policy["cli_flags"])
             return res
         finally:
-            if clean_key:
-                with self._clients_lock:
-                    if self._active_by_run_key.get(clean_key) is client:
-                        self._active_by_run_key.pop(clean_key, None)
-            if bound_sid_box[0]:
-                with self._clients_lock:
-                    if self._active_by_session.get(bound_sid_box[0]) is client:
-                        self._active_by_session.pop(bound_sid_box[0], None)
-            if no_session or not client.is_alive():
-                with self._clients_lock:
+            client._last_used = time.monotonic()
+            with self._clients_lock:
+                cid_int = id(client)
+                rem = self._in_use_counts.get(cid_int, 1) - 1
+                if rem <= 0:
+                    self._in_use_counts.pop(cid_int, None)
+                else:
+                    self._in_use_counts[cid_int] = rem
+                if clean_key and self._active_by_run_key.get(clean_key) is client:
+                    self._active_by_run_key.pop(clean_key, None)
+                if bound_sid_box[0] and self._active_by_session.get(bound_sid_box[0]) is client:
+                    self._active_by_session.pop(bound_sid_box[0], None)
+                if no_session or not client.is_alive():
                     for wk, wc in list(self._warm_clients.items()):
                         if wc is client:
                             self._warm_clients.pop(wk, None)
-                if no_session:
-                    client.close()
+            if no_session:
+                client.close()
 
     def steer(self, message: str, *, run_key: str = "", session_id: str = "") -> Dict[str, Any]:
         """Send a live mid-turn steering message via Pi RPC `steer`."""

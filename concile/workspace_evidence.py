@@ -204,10 +204,10 @@ def _has_top_level_ignored(git_root: Path) -> int:
     return 0
 
 
-def _filter_ignored_paths(git_root: Path, rel_paths: Sequence[str]) -> Set[str]:
-    """Return the subset of `rel_paths` ignored by git (respecting nested `.gitignore`)."""
+def _filter_ignored_paths(git_root: Path, rel_paths: Sequence[str], *, fail_closed: bool = False) -> Tuple[Set[str], bool]:
+    """Return `(ignored_subset, check_failed)` for `rel_paths` respecting nested `.gitignore`."""
     if not rel_paths:
-        return set()
+        return set(), False
     payload = ("\0".join(rel_paths) + "\0").encode("utf-8", errors="surrogateescape")
     try:
         proc = subprocess.run(
@@ -217,11 +217,18 @@ def _filter_ignored_paths(git_root: Path, rel_paths: Sequence[str]) -> Set[str]:
             capture_output=True,
             timeout=2.5,
         )
-    except Exception:
-        return set()
+    except Exception as exc:
+        if fail_closed:
+            raise RuntimeError(f"git check-ignore failed: {exc}") from exc
+        return set(), True
     if proc.returncode == 0 and proc.stdout:
-        return {tok.decode("utf-8", errors="replace") for tok in proc.stdout.split(b"\x00") if tok}
-    return set()
+        return {tok.decode("utf-8", errors="replace") for tok in proc.stdout.split(b"\x00") if tok}, False
+    if proc.returncode == 1:
+        # Exit code 1 means none of the candidate paths were ignored (normal git check-ignore contract).
+        return set(), False
+    if fail_closed:
+        raise RuntimeError(f"git check-ignore exited {proc.returncode}")
+    return set(), True
 
 
 def _capture_git_anchor(
@@ -301,7 +308,18 @@ def _capture_git_anchor(
                 if dir_full.is_dir() and not os.path.islink(dir_full):
                     walk_limit = max_files + 64
                     for root_d, subdirs, fnames in os.walk(dir_full, followlinks=False):
-                        subdirs[:] = sorted(d for d in subdirs if d not in _IGNORED_DIRS)
+                        kept_subdirs: List[str] = []
+                        for d in sorted(subdirs):
+                            if d == ".git":
+                                continue
+                            d_path = Path(root_d) / d
+                            if d in _IGNORED_DIRS or os.path.islink(d_path):
+                                # Fail-closed: skipping ignored-name subdirs or symlinked dirs marks coverage incomplete.
+                                truncated = True
+                                unobserved_count += 1
+                                continue
+                            kept_subdirs.append(d)
+                        subdirs[:] = kept_subdirs
                         fnames.sort()
                         for fn in fnames:
                             f_full = Path(root_d) / fn
@@ -343,7 +361,10 @@ def _capture_git_anchor(
                     tracked_modified_hashes[safe_rel] = "<deleted>"
 
         if deferred_walk_files:
-            ignored_set = _filter_ignored_paths(git_root, [r for r, _ in deferred_walk_files])
+            ignored_set, ignore_err = _filter_ignored_paths(git_root, [r for r, _ in deferred_walk_files])
+            if ignore_err:
+                truncated = True
+                unobserved_count += 1
             if ignored_set:
                 truncated = True
                 unobserved_count += len(ignored_set)

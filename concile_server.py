@@ -394,6 +394,9 @@ class ConcileServer:
                     build_lock = threading.Lock()
                     self._state_build_locks[cache_key] = build_lock
             with build_lock:
+                # Re-read authoritative post-lock token so a waiting thread never overwrites a
+                # newer cached snapshot (T2) with an older pre-lock token (T1).
+                token = self._state_token()
                 now_build = time.time()
                 with self._state_cache_lock:
                     hit2 = self._state_cache.get(cache_key)

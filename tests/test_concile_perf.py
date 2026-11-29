@@ -1073,3 +1073,35 @@ def test_stage1_codex_daemon_vectorized_ws_mask_matches_reference():
     mask_rep = (mask * ((len(payload) + 3) // 4))[: len(payload)]
     fast = (int.from_bytes(payload, "big") ^ int.from_bytes(mask_rep, "big")).to_bytes(len(payload), "big")
     assert fast == ref
+
+
+def test_gate1_worktree_symlink_dir_rejected_and_git_anchor_ignored_subdir_marks_truncated(tmp_path):
+    from concile.workspace_evidence import capture_workspace_anchor
+    from concile.worktree_manager import WorktreeManager, WorktreeSecurityError
+
+    repo = tmp_path / "sec_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+    (repo / "base.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "base.py"], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
+
+    # 1. Non-gitignored `new_pkg/build/out.py` inside untracked folder MUST set truncated=True fail-closed.
+    (repo / "new_pkg" / "build").mkdir(parents=True)
+    (repo / "new_pkg" / "build" / "out.py").write_text("y = 2\n", encoding="utf-8")
+    anchor = capture_workspace_anchor(str(repo))
+    assert anchor["truncated"] is True
+
+    # 2. Symlinked directory inside an untracked folder in a worktree MUST raise WorktreeSecurityError.
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("nope\n", encoding="utf-8")
+    wm = WorktreeManager(tmp_path / "wt_data")
+    info = wm.provision_worktree("room_sym", "codex", repo)
+    wt = Path(info["worktree_path"])
+    (wt / "untracked_pkg").mkdir()
+    (wt / "untracked_pkg" / "link_dir").symlink_to(outside)
+    with pytest.raises(WorktreeSecurityError):
+        wm.inspect_worktree("room_sym", "codex")

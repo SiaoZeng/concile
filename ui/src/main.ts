@@ -1305,9 +1305,17 @@ function deferPanelRefreshOnBlur(container: HTMLElement | null, refreshFn: () =>
       activeEl.dataset.concileBlurDeferred = '1';
       activeEl.addEventListener(
         'blur',
-        () => {
+        (ev: FocusEvent) => {
           delete activeEl.dataset.concileBlurDeferred;
-          window.setTimeout(refreshFn, 0);
+          // Delay refresh past mouseup/click settlement (~180ms) and skip if focus moved to
+          // another button/control inside the same panel (e.g. clicking Submit/Cancel in a banner).
+          const related = ev.relatedTarget as Node | null;
+          const delayMs = related && container.contains(related) ? 220 : 140;
+          window.setTimeout(() => {
+            if (!container.contains(document.activeElement)) {
+              refreshFn();
+            }
+          }, delayMs);
         },
         { once: true },
       );
@@ -1321,9 +1329,6 @@ function deferPanelRefreshOnBlur(container: HTMLElement | null, refreshFn: () =>
 function updateSidebar(): void {
   const sideCls = sidebarOpen ? 'sidebar' : 'sidebar collapsed';
   if (elSidebar.className !== sideCls) elSidebar.className = sideCls;
-  if (renamingRoomId && deferPanelRefreshOnBlur(elRoomList, () => { lastSidebarKey = ''; updateSidebar(); })) {
-    return;
-  }
   const isCurRunning = activeRuns.some((r) => r.status === 'running');
   const key = JSON.stringify({
     loc: getLocale(),
@@ -1346,6 +1351,9 @@ function updateSidebar(): void {
     ]),
   });
   if (key === lastSidebarKey) return;
+  if (renamingRoomId && deferPanelRefreshOnBlur(elRoomList, () => { lastSidebarKey = ''; updateSidebar(); })) {
+    return;
+  }
   lastSidebarKey = key;
 
   elRoomList.innerHTML = '';
@@ -1950,9 +1958,6 @@ function formatTargetPolicy(policy: any): string {
 }
 
 function updateBanners(): void {
-  if (deferPanelRefreshOnBlur(elBannerSlot, () => { lastBannerKey = ''; updateBanners(); })) {
-    return;
-  }
   const latestDissent = latestRuns[0]?.dissent;
   const recoveryItems = pendingInteractions.filter((it) => it.kind === 'reconcile_confirm' && it.status === 'pending');
   const interactiveItems = pendingInteractions.filter(
@@ -2009,6 +2014,9 @@ function updateBanners(): void {
     preview: activePreview ? [activePreview.seat_handle, activePreview.patch_sha256, activePreview.can_apply] : null,
   });
   if (key === lastBannerKey) return;
+  if (deferPanelRefreshOnBlur(elBannerSlot, () => { lastBannerKey = ''; updateBanners(); })) {
+    return;
+  }
   lastBannerKey = key;
 
   elBannerSlot.innerHTML = '';

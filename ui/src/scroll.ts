@@ -73,6 +73,13 @@ export class ScrollController {
   };
 
   private onKeyDown = (e: KeyboardEvent): void => {
+    const tgt = e.target as HTMLElement | null;
+    if (
+      tgt &&
+      (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA' || tgt.tagName === 'SELECT' || tgt.isContentEditable)
+    ) {
+      return;
+    }
     if (e.key === 'PageUp' || e.key === 'ArrowUp' || e.key === 'Home') {
       this.followingEnd = false;
       this.programmaticToken = 0;

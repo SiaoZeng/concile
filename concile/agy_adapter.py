@@ -521,7 +521,7 @@ class AgyAdapter:
             for key, slot in list(self._warm_procs.items()):
                 if key == exclude_key:
                     continue
-                if slot["lock"].locked():
+                if int(slot.get("in_use") or 0) > 0 or slot["lock"].locked():
                     continue
                 proc = slot.get("proc")
                 last_used = float(slot.get("last_used") or 0.0)
@@ -532,7 +532,7 @@ class AgyAdapter:
             while len(self._warm_procs) > self._max_warm_procs:
                 evicted = False
                 for key, slot in list(self._warm_procs.items()):
-                    if key == exclude_key or slot["lock"].locked():
+                    if key == exclude_key or int(slot.get("in_use") or 0) > 0 or slot["lock"].locked():
                         continue
                     self._warm_procs.pop(key, None)
                     proc = slot.get("proc")
@@ -677,15 +677,56 @@ class AgyAdapter:
         cwd = str(Path(workspace_path).resolve()) if workspace_path and Path(workspace_path).is_dir() else None
         model_id = self.resolve_model_id(model, effort)
         identity = (cwd, model_id, effort, access_mode)
-        self._evict_warm_procs(exclude_key=session_key)
         with self._warm_lock:
             slot = self._warm_procs.get(session_key)
             if slot is None:
-                slot = {"lock": threading.Lock(), "proc": None, "last_used": time.monotonic()}
+                slot = {"lock": threading.Lock(), "proc": None, "last_used": time.monotonic(), "in_use": 0}
                 self._warm_procs[session_key] = slot
             else:
                 slot["last_used"] = time.monotonic()
                 self._warm_procs.move_to_end(session_key)
+            slot["in_use"] = int(slot.get("in_use") or 0) + 1
+        self._evict_warm_procs(exclude_key=session_key)
+        try:
+            return self._run_warm_slot_turn(
+                slot,
+                binary=binary,
+                prompt=prompt,
+                cwd=cwd,
+                model_id=model_id,
+                effort=effort,
+                conversation_id=conversation_id,
+                identity=identity,
+                run_key=run_key,
+                timeout=timeout,
+                idle_timeout=idle_timeout,
+                on_delta=on_delta,
+                on_session_bound=on_session_bound,
+                on_context_delivered=on_context_delivered,
+            )
+        finally:
+            with self._warm_lock:
+                slot["in_use"] = max(0, int(slot.get("in_use") or 1) - 1)
+                slot["last_used"] = time.monotonic()
+
+    def _run_warm_slot_turn(
+        self,
+        slot: Dict[str, Any],
+        *,
+        binary: str,
+        prompt: str,
+        cwd: Optional[str],
+        model_id: str,
+        effort: Optional[str],
+        conversation_id: Optional[str],
+        identity: Tuple[Any, ...],
+        run_key: str,
+        timeout: int,
+        idle_timeout: Optional[int],
+        on_delta: Optional[DeltaCallback],
+        on_session_bound: Optional[Callable[[str, str], None]],
+        on_context_delivered: Optional[Callable[[], None]],
+    ) -> Dict[str, Any]:
         with slot["lock"]:
             proc = slot["proc"]
             if proc is not None and (proc.poll() is not None or slot["identity"] != identity or
@@ -806,8 +847,8 @@ class AgyAdapter:
                             chunks.append(delta)
                             if on_delta:
                                 pending_deltas.append(delta)
-                                if (time.monotonic() - last_delta_cb) >= 0.15:
-                                    _flush_pending_deltas()
+                    if pending_deltas and (time.monotonic() - last_delta_cb) >= 0.15:
+                        _flush_pending_deltas()
                     if event.get("event") != "result":
                         continue
                     _flush_pending_deltas()

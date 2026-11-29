@@ -635,30 +635,41 @@ class ConcileOrchestrator:
     def warm_catalog_async(self) -> threading.Thread:
         """Pre-load providers + slow discovery caches (`agy agents`, `codex skills`, workspaces) in parallel."""
         def _warm() -> None:
-            futs = [
-                self._coord_pool.submit(self._safe_call, self._get_providers, None, False),
-                self._coord_pool.submit(
-                    self._discovery_cache.get_or_load,
+            if self._closed:
+                return
+            try:
+                rooms = self.log.list_rooms(limit=20)
+                extra_ws = tuple(sorted({str(r.get("workspace_path") or "") for r in rooms if r.get("workspace_path")}))
+            except Exception:
+                extra_ws = ()
+            futs = []
+            for fn in (
+                lambda: self._safe_call(self._get_providers, None, False),
+                lambda: self._discovery_cache.get_or_load(
                     ("agy_agents", id(self.agy)),
                     lambda: getattr(self.agy, "list_agents")(),
                     fallback=[],
                     has_fallback=True,
                 ),
-                self._coord_pool.submit(
-                    self._discovery_cache.get_or_load,
+                lambda: self._discovery_cache.get_or_load(
                     ("codex_interview", id(self.codex)),
                     lambda: bool(getattr(self.codex, "supports_structured_interview")()),
                     fallback=False,
                     has_fallback=True,
                 ),
-                self._coord_pool.submit(
-                    self._discovery_cache.get_or_load,
-                    ("workspaces", ()),
-                    lambda: discover_workspaces([]),
+                lambda: self._discovery_cache.get_or_load(
+                    ("workspaces", extra_ws),
+                    lambda: discover_workspaces(extra_ws),
                     fallback=[],
                     has_fallback=True,
                 ),
-            ]
+            ):
+                if self._closed:
+                    return
+                try:
+                    futs.append(self._coord_pool.submit(fn))
+                except RuntimeError:
+                    return
             for f in futs:
                 try:
                     f.result(timeout=20.0)
