@@ -1323,3 +1323,53 @@ console.log('OK');
     )
     assert proc.returncode == 0, f"KaTeX MathML parity test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "OK" in proc.stdout
+
+
+def test_stage3_acyclic_module_dag_and_facade_budgets():
+    import ast
+    import re
+
+    repo_root = Path(__file__).resolve().parents[1]
+
+    # 1. Zero circular imports across concile/*.py
+    py_graph = {}
+    for p in sorted((repo_root / "concile").glob("*.py")):
+        tree = ast.parse(p.read_text(encoding="utf-8"))
+        deps = sorted({
+            n.module.split(".")[1]
+            for n in ast.walk(tree)
+            if isinstance(n, ast.ImportFrom) and n.module and n.module.startswith("concile.")
+        })
+        py_graph[p.stem] = deps
+
+    def _assert_acyclic(graph, label):
+        visited, stack = set(), set()
+
+        def dfs(node, path):
+            visited.add(node)
+            stack.add(node)
+            for nxt in graph.get(node, ()):
+                assert nxt not in stack, f"Circular import in {label}: {' -> '.join(path + [nxt])}"
+                if nxt not in visited:
+                    dfs(nxt, path + [nxt])
+            stack.remove(node)
+
+        for n in graph:
+            if n not in visited:
+                dfs(n, [n])
+
+    _assert_acyclic(py_graph, "concile/*.py")
+
+    # 2. Zero circular imports across ui/src/*.ts
+    ts_graph = {}
+    for p in sorted((repo_root / "ui" / "src").glob("*.ts")):
+        txt = p.read_text(encoding="utf-8")
+        ts_graph[p.stem] = sorted(set(re.findall(r"from\s+['\"]\.\/([^'\"]+)['\"]", txt)))
+    _assert_acyclic(ts_graph, "ui/src/*.ts")
+
+    # 3. Facade modules stay decomposed (prevent silent re-monolithization)
+    assert len((repo_root / "ui" / "src" / "main.ts").read_text(encoding="utf-8").splitlines()) < 300
+    assert len((repo_root / "concile" / "orchestrator.py").read_text(encoding="utf-8").splitlines()) < 350
+    assert len((repo_root / "concile" / "event_log.py").read_text(encoding="utf-8").splitlines()) < 450
+    assert len((repo_root / "concile" / "execution_ledger.py").read_text(encoding="utf-8").splitlines()) < 100
+    assert len((repo_root / "concile_server.py").read_text(encoding="utf-8").splitlines()) < 950

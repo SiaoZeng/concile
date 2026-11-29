@@ -1,0 +1,903 @@
+"""Room, event, metadata, and seat-session persistence methods for EventLog."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import sqlite3
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
+
+from concile.db_schema import (
+    MAX_EVENT_CHARS,
+    VALID_ACCESS_MODES,
+    VALID_LAYOUTS,
+    default_seat_configs,
+    sanitize_seat_configs,
+)
+from concile.i18n import normalize_locale, t
+from concile.redaction import (
+    VALID_EVENT_KINDS,
+    extract_file_refs,
+    normalize_seat_handle,
+    normalize_workspace_path,
+    redact_nested,
+    redact_text,
+    truncate_text,
+    validate_id,
+)
+from concile.workspace_evidence import capture_rewind_base
+
+class EventLogRoomsMixin:
+    """Room, event, metadata, and seat-session persistence methods for EventLog."""
+
+    @staticmethod
+    def _row_to_room(row: sqlite3.Row, *, has_running: bool = False) -> Dict[str, Any]:
+        try:
+            raw_cfgs = json.loads(row["seat_configs_json"] or "[]")
+        except (TypeError, ValueError):
+            raw_cfgs = []
+        if not raw_cfgs:
+            raw_cfgs = default_seat_configs()
+            try:
+                legacy_active = set(json.loads(row["active_seats_json"] or "[]"))
+            except (TypeError, ValueError):
+                legacy_active = set()
+            if legacy_active:
+                for c in raw_cfgs:
+                    c["enabled"] = c["handle"] in legacy_active
+        seat_configs = sanitize_seat_configs(raw_cfgs)
+        active_seats = [c["handle"] for c in seat_configs if c.get("enabled")]
+        keys = row.keys()
+        extra_dirs: List[str] = []
+        if "extra_dirs_json" in keys:
+            try:
+                raw_ed = json.loads(row["extra_dirs_json"] or "[]")
+                if isinstance(raw_ed, list):
+                    extra_dirs = [str(p) for p in raw_ed if isinstance(p, str) and p.strip()]
+            except (TypeError, ValueError):
+                extra_dirs = []
+        return {
+            "room_id": row["room_id"],
+            "title": row["title"],
+            "workspace_path": row["workspace_path"],
+            "conversation_id": row["conversation_id"],
+            "active_seats": active_seats,
+            "seat_configs": seat_configs,
+            "layout": row["layout"] if row["layout"] in VALID_LAYOUTS else "stream",
+            "default_access_mode": row["default_access_mode"] if row["default_access_mode"] in VALID_ACCESS_MODES else "full-access",
+            "pinned": bool(row["pinned"]) if "pinned" in keys else False,
+            "unread": bool(row["unread"]) if "unread" in keys else False,
+            "archived": bool(row["archived"]) if "archived" in keys else False,
+            "parent_room_id": str(row["parent_room_id"] or "") if "parent_room_id" in keys else "",
+            "parent_event_seq": int(row["parent_event_seq"] or 0) if "parent_event_seq" in keys else 0,
+            "worktree_enabled": bool(row["worktree_enabled"]) if "worktree_enabled" in keys else False,
+            "primary_writer": str(row["primary_writer"] or "") if "primary_writer" in keys else "",
+            "extra_dirs": extra_dirs,
+            "has_running": bool(has_running),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    @staticmethod
+    def _row_to_event(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "seq": row["seq"],
+            "event_id": row["event_id"],
+            "room_id": row["room_id"],
+            "round_id": row["round_id"],
+            "author_seat": row["author_seat"],
+            "kind": row["kind"],
+            "target_seats": json.loads(row["target_seats_json"] or "[]"),
+            "content": row["content"],
+            "metadata": json.loads(row["metadata_json"] or "{}"),
+            "created_at": row["created_at"],
+        }
+
+    @staticmethod
+    def _row_to_run(row: sqlite3.Row) -> Dict[str, Any]:
+        keys = row.keys()
+        return {
+            "run_id": row["run_id"],
+            "room_id": row["room_id"],
+            "round_id": row["round_id"],
+            "mode": row["mode"],
+            "status": row["status"],
+            "prompt_preview": row["prompt_preview"],
+            "seat_states": json.loads(row["seat_states_json"] or "{}"),
+            "dissent": json.loads(row["dissent_json"] or "{}"),
+            "goal_id": row["goal_id"] if "goal_id" in keys else "",
+            "attempt_id": row["attempt_id"] if "attempt_id" in keys else "",
+            "created_at": row["created_at"],
+            "completed_at": row["completed_at"],
+        }
+
+    @staticmethod
+    def _has_running(conn: sqlite3.Connection, rid: str) -> bool:
+        return (
+            conn.execute(
+                "SELECT 1 FROM runs WHERE room_id = ? AND status = 'running' LIMIT 1",
+                (rid,),
+            ).fetchone()
+            is not None
+        )
+
+    def list_rooms(self, limit: int = 80) -> List[Dict[str, Any]]:
+        limit = max(1, min(int(limit), 200))
+        with self._read() as conn:
+            running_ids = {
+                r["room_id"]
+                for r in conn.execute("SELECT DISTINCT room_id FROM runs WHERE status = 'running'").fetchall()
+            }
+            rows = conn.execute(
+                "SELECT * FROM rooms ORDER BY archived ASC, pinned DESC, updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [self._row_to_room(r, has_running=(r["room_id"] in running_ids)) for r in rows]
+
+    def get_room(self, room_id: str) -> Optional[Dict[str, Any]]:
+        rid = validate_id(room_id, "room_id")
+        if not rid:
+            return None
+        with self._read() as conn:
+            row = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+            if not row:
+                return None
+            has_run = self._has_running(conn, rid)
+        return self._row_to_room(row, has_running=has_run)
+
+    def latest_room(self) -> Optional[Dict[str, Any]]:
+        with self._read() as conn:
+            row = conn.execute("SELECT * FROM rooms ORDER BY updated_at DESC LIMIT 1").fetchone()
+            return self._row_to_room(row, has_running=self._has_running(conn, row["room_id"])) if row else None
+
+    @staticmethod
+    def assert_room_workspace(conn: sqlite3.Connection, room_id: str, expected_workspace: Optional[str]) -> None:
+        if expected_workspace is not None:
+            row = conn.execute("SELECT workspace_path FROM rooms WHERE room_id=?", (room_id,)).fetchone()
+            if row is None or row[0] != expected_workspace:
+                raise ValueError(t("dispatch.app.workspace_changed"))
+
+    def set_plan_mode(self, room_id: str, handles: Sequence[str], enabled: bool) -> None:
+        with self._write() as conn:
+            row = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (room_id,)).fetchone()
+            if row is None:
+                raise ValueError(f"Unknown room: {room_id}")
+            configs = self._row_to_room(row)["seat_configs"]
+            for cfg in configs:
+                if cfg["handle"] in handles:
+                    cfg["plan_mode"] = bool(enabled)
+            conn.execute("UPDATE rooms SET seat_configs_json=?, updated_at=? WHERE room_id=?",
+                         (json.dumps(configs, ensure_ascii=False), time.time(), room_id))
+
+    def set_room_flags(
+        self,
+        room_id: str,
+        *,
+        pinned: Optional[bool] = None,
+        unread: Optional[bool] = None,
+        archived: Optional[bool] = None,
+    ) -> Optional[Dict[str, Any]]:
+        rid = validate_id(room_id, "room_id")
+        if not rid:
+            return None
+        with self._write() as conn:
+            row = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+            if not row:
+                return None
+            new_pinned = int(row["pinned"]) if pinned is None else (1 if pinned else 0)
+            new_unread = int(row["unread"]) if unread is None else (1 if unread else 0)
+            new_archived = int(row["archived"]) if archived is None else (1 if archived else 0)
+            if new_archived:
+                new_pinned = 0
+            conn.execute(
+                "UPDATE rooms SET pinned = ?, unread = ?, archived = ? WHERE room_id = ?",
+                (new_pinned, new_unread, new_archived, rid),
+            )
+            updated = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+            has_run = self._has_running(conn, rid)
+        return self._row_to_room(updated, has_running=has_run)
+
+    def fork_room(
+        self,
+        source_room_id: str,
+        *,
+        title: Optional[str] = None,
+        layout: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        src = self.get_room(source_room_id)
+        if src is None:
+            raise ValueError(f"Unknown room_id: {source_room_id}")
+        clean_title = redact_text(str(title or "").strip())[:160] or f"{src['title']} (Split)"
+        clean_layout = layout if layout in VALID_LAYOUTS else src["layout"]
+        forked = self.create_room(
+            title=clean_title,
+            workspace_path=src["workspace_path"],
+            seat_configs=src["seat_configs"],
+            layout=clean_layout,
+            default_access_mode=src["default_access_mode"],
+        )
+        events = self.list_events(src["room_id"], limit=500)
+        parent_seq = int(events[-1]["seq"]) if events else 0
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE rooms SET parent_room_id = ?, parent_event_seq = ? WHERE room_id = ?",
+                (src["room_id"], parent_seq, forked["room_id"]),
+            )
+            if events:
+                conn.executemany(
+                    """
+                    INSERT INTO events (
+                        event_id, room_id, round_id, author_seat, kind,
+                        target_seats_json, content, metadata_json, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            f"evt_{uuid.uuid4().hex[:10]}",
+                            forked["room_id"],
+                            ev["round_id"],
+                            ev["author_seat"],
+                            ev["kind"],
+                            json.dumps(ev["target_seats"]),
+                            ev["content"],
+                            json.dumps(ev["metadata"], ensure_ascii=False),
+                            ev["created_at"],
+                        )
+                        for ev in events
+                    ],
+                )
+        return self.get_room(forked["room_id"]) or forked
+
+    def add_room_dir(self, room_id: str, extra_dir: str) -> Dict[str, Any]:
+        """Register an additional workspace directory on a room (`/add-dir`)."""
+        rid = validate_id(room_id, "room_id")
+        if not rid:
+            raise ValueError("`room_id` is required.")
+        norm_dir = normalize_workspace_path(extra_dir)
+        if not norm_dir or not Path(norm_dir).is_dir():
+            raise ValueError(f"Directory does not exist: {extra_dir!r}")
+        now = time.time()
+        with self._write() as conn:
+            row = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+            if row is None:
+                raise ValueError(f"Unknown room_id: {rid}")
+            room = self._row_to_room(row)
+            dirs = list(room.get("extra_dirs") or [])
+            if norm_dir not in dirs:
+                dirs.append(norm_dir)
+            conn.execute(
+                "UPDATE rooms SET extra_dirs_json = ?, updated_at = ? WHERE room_id = ?",
+                (json.dumps(dirs, ensure_ascii=False), now, rid),
+            )
+            updated = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+            return self._row_to_room(updated, has_running=self._has_running(conn, rid))
+
+    def worktree_binding(self, room_id: str, seat: str) -> str:
+        with self._read() as conn:
+            row = conn.execute("SELECT worktree_path FROM room_worktree_bindings WHERE room_id=? AND seat_handle=?",
+                               (room_id, seat)).fetchone()
+            return row[0] if row else ""
+
+    @contextlib.contextmanager
+    def worktree_change(self, room_id: str) -> Iterator[sqlite3.Connection]:
+        # Block concurrent create_run until provisioning/removal and its bindings agree.
+        with self._write() as conn:
+            if self._has_running(conn, room_id):
+                raise ValueError(t("worktree.busy"))
+            if conn.execute("SELECT 1 FROM goals WHERE room_id=? AND status NOT IN ('completed','cancelled','failed')",
+                            (room_id,)).fetchone():
+                raise ValueError(t("worktree.open_goal"))
+            yield conn
+
+    def set_room_worktree_enabled(self, room_id: str, enabled: bool, *, primary_writer: str = "",
+                                  bindings: Optional[Dict[str, str]] = None,
+                                  connection: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
+        rid = validate_id(room_id, "room_id")
+        if not rid:
+            raise ValueError("`room_id` is required.")
+        now = time.time()
+        transaction = self.worktree_change(rid) if connection is None else contextlib.nullcontext(connection)
+        with transaction as conn:
+            old = conn.execute("SELECT worktree_enabled, primary_writer FROM rooms WHERE room_id=?", (rid,)).fetchone()
+            if old is None:
+                raise ValueError(f"Unknown room_id: {rid}")
+            if bool(old[0]) != enabled or old[1] != primary_writer:
+                conn.execute("UPDATE seat_sessions SET external_thread_id='', last_projected_seq=0, "
+                             "delivered_seqs_json='[]' WHERE room_id=?", (rid,))
+            for handle, path in (bindings or {}).items():
+                conn.execute("INSERT OR REPLACE INTO room_worktree_bindings VALUES (?, ?, ?)", (rid, handle, path))
+                conn.execute(
+                    "INSERT INTO seat_sessions (room_id, seat_handle, worktree_path, updated_at) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(room_id, seat_handle) DO UPDATE SET worktree_path=excluded.worktree_path, "
+                    "external_thread_id='', last_projected_seq=0, delivered_seqs_json='[]' "
+                    "WHERE seat_sessions.worktree_path<>excluded.worktree_path", (rid, handle, path, now))
+            conn.execute(
+                "UPDATE rooms SET worktree_enabled=?, primary_writer=?, updated_at=? WHERE room_id=?",
+                (int(enabled), primary_writer, now, rid),
+            )
+            row = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+            if row is None:
+                raise ValueError(f"Unknown room_id: {rid}")
+            return self._row_to_room(row, has_running=self._has_running(conn, rid))
+
+    def rewind_preview(self, room_id: str, target_seq: int, workspace: str) -> Dict[str, Any]:
+        with self._read() as conn:
+            base = conn.execute(
+                "SELECT b.base_head FROM rewind_bases b JOIN events e ON e.seq=b.seq "
+                "WHERE e.room_id=? AND e.seq=? AND b.workspace_path=?",
+                (room_id, target_seq, workspace),
+            ).fetchone()
+            row = conn.execute("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM events WHERE room_id=? AND seq>?",
+                               (room_id, target_seq)).fetchone()
+        return {"base_head": base[0] if base else "", "count": row[0], "latest": row[1]}
+
+    def rewind_room_events(self, room_id: str, target_seq: int) -> Dict[str, Any]:
+        with self._write() as conn:
+            return self.rewind_room_events_in_transaction(conn, room_id, max(0, int(target_seq)))
+
+    @staticmethod
+    def rewind_room_events_in_transaction(conn: sqlite3.Connection, room_id: str, target_seq: int) -> Dict[str, Any]:
+        """Truncate and reset cursors in the same transaction as the user's confirmation."""
+        cur = conn.execute("DELETE FROM events WHERE room_id=? AND seq>?", (room_id, target_seq))
+        removed = cur.rowcount
+        now = time.time()
+        conn.execute("UPDATE seat_sessions SET last_projected_seq=MIN(last_projected_seq, ?), "
+                     "delivered_seqs_json='[]', updated_at=? WHERE room_id=?", (target_seq, now, room_id))
+        conn.execute("UPDATE rooms SET updated_at=? WHERE room_id=?", (now, room_id))
+        return {"room_id": room_id, "target_seq": target_seq, "removed_events": removed}
+
+    def export_room_markdown(self, room_id: str, *, last_round_only: bool = False) -> str:
+        room = self.get_room(room_id)
+        if room is None:
+            raise ValueError(f"Unknown room_id: {room_id}")
+        events = self.list_events(room_id, limit=500)
+        if last_round_only and events:
+            last_round = ""
+            for ev in reversed(events):
+                if ev.get("round_id"):
+                    last_round = ev["round_id"]
+                    break
+            if last_round:
+                events = [e for e in events if e.get("round_id") == last_round]
+            else:
+                events = events[-2:]
+        out: List[str] = [f"# {room['title']}"]
+        if room["workspace_path"]:
+            out.append(f"Workspace: `{room['workspace_path']}`")
+        out.append("")
+        for ev in events:
+            if ev["author_seat"] == "user":
+                tgts = ev.get("target_seats") or []
+                tpart = f" -> {', '.join('@' + t for t in tgts)}" if tgts else ""
+                who = f"User{tpart}"
+            else:
+                m = str((ev.get("metadata") or {}).get("model") or "").strip()
+                who = f"@{ev['author_seat']} ({m})" if m else f"@{ev['author_seat']}"
+            out.append(f"## {who}\n\n{ev['content']}\n")
+        return "\n".join(out).strip()
+
+    def ensure_room(
+        self,
+        *,
+        room_id: Optional[str] = None,
+        title: Optional[str] = None,
+        workspace_path: Optional[str] = None,
+        seat_configs: Optional[Sequence[Dict[str, Any]]] = None,
+        layout: Optional[str] = None,
+        default_access_mode: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        rid = validate_id(room_id, "room_id")
+        ws = normalize_workspace_path(workspace_path) if workspace_path is not None else None
+        clean_title = redact_text(str(title or "").strip())[:160]
+        clean_layout = layout if layout in VALID_LAYOUTS else None
+        clean_access = default_access_mode if default_access_mode in VALID_ACCESS_MODES else None
+        clean_cfgs = sanitize_seat_configs(seat_configs) if seat_configs is not None else None
+
+        with self._write() as conn:
+            existing: Optional[sqlite3.Row] = None
+            if rid:
+                existing = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+            else:
+                existing = conn.execute("SELECT * FROM rooms ORDER BY updated_at DESC LIMIT 1").fetchone()
+
+            now = time.time()
+            if existing is not None:
+                room = self._row_to_room(existing)
+                new_title = clean_title or room["title"]
+                new_ws = room["workspace_path"] if ws is None else ws
+                if new_ws != room["workspace_path"]:
+                    if (self._has_running(conn, room["room_id"]) or room.get("worktree_enabled") or conn.execute(
+                        "SELECT 1 FROM goals WHERE room_id=? AND status NOT IN ('completed','cancelled','failed') LIMIT 1",
+                        (room["room_id"],),
+                    ).fetchone()):
+                        raise ValueError(t("dispatch.app.workspace_busy"))
+                    conn.execute("DELETE FROM seat_sessions WHERE room_id=?", (room["room_id"],))
+                    conn.execute("UPDATE rooms SET extra_dirs_json='[]' WHERE room_id=?", (room["room_id"],))
+                new_cfgs = clean_cfgs if clean_cfgs is not None else room["seat_configs"]
+                new_active = [c["handle"] for c in new_cfgs if c.get("enabled")]
+                new_layout = clean_layout or room["layout"]
+                new_access = clean_access or room["default_access_mode"]
+                conn.execute(
+                    """
+                    UPDATE rooms
+                    SET title = ?, workspace_path = ?, active_seats_json = ?, seat_configs_json = ?,
+                        layout = ?, default_access_mode = ?, updated_at = ?
+                    WHERE room_id = ?
+                    """,
+                    (
+                        new_title,
+                        new_ws,
+                        json.dumps(new_active),
+                        json.dumps(new_cfgs, ensure_ascii=False),
+                        new_layout,
+                        new_access,
+                        now,
+                        room["room_id"],
+                    ),
+                )
+                row = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (room["room_id"],)).fetchone()
+                has_run = self._has_running(conn, room["room_id"])
+                return self._row_to_room(row, has_running=has_run)
+
+            new_rid = rid or f"room_{uuid.uuid4().hex[:8]}"
+            final_ws = ws or ""
+            final_title = clean_title or (Path(final_ws).name if final_ws else t("room.default_title", self._get_meta_conn(conn, "ui_locale") or None))
+            final_cfgs = clean_cfgs or default_seat_configs()
+            final_active = [c["handle"] for c in final_cfgs if c.get("enabled")]
+            conn.execute(
+                """
+                INSERT INTO rooms (
+                    room_id, title, workspace_path, conversation_id, active_seats_json,
+                    seat_configs_json, layout, default_access_mode, created_at, updated_at
+                )
+                VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_rid,
+                    final_title,
+                    final_ws,
+                    json.dumps(final_active),
+                    json.dumps(final_cfgs, ensure_ascii=False),
+                    clean_layout or "stream",
+                    clean_access or "read-only",
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (new_rid,)).fetchone()
+            return self._row_to_room(row)
+
+    def create_room(
+        self,
+        *,
+        title: Optional[str] = None,
+        workspace_path: Optional[str] = None,
+        seat_configs: Optional[Sequence[Dict[str, Any]]] = None,
+        layout: str = "stream",
+        default_access_mode: str = "read-only",
+    ) -> Dict[str, Any]:
+        new_rid = f"room_{uuid.uuid4().hex[:8]}"
+        return self.ensure_room(
+            room_id=new_rid,
+            title=title or t("room.default_title", self.get_locale() or None),
+            workspace_path=workspace_path or "",
+            seat_configs=seat_configs or default_seat_configs(),
+            layout=layout,
+            default_access_mode=default_access_mode,
+        )
+
+    @staticmethod
+    def _get_meta_conn(conn: sqlite3.Connection, key: str) -> str:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row is not None else ""
+
+    def get_meta(self, key: str, default: str = "") -> str:
+        clean_key = str(key or "").strip()[:64]
+        if not clean_key:
+            return default
+        with self._read() as conn:
+            val = self._get_meta_conn(conn, clean_key)
+        return val if val != "" else default
+
+    def set_meta(self, key: str, value: str) -> str:
+        clean_key = str(key or "").strip()[:64]
+        if not clean_key:
+            raise ValueError("meta key must be non-empty")
+        clean_val = str(value or "").strip()[:256]
+        now = time.time()
+        with self._write() as conn:
+            conn.execute(
+                """
+                INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (clean_key, clean_val, now),
+            )
+        return clean_val
+
+    def get_locale(self) -> str:
+        """Return persisted cross-host UI locale (`en`, `zh-TW`, `de`) or `''` if unset."""
+        raw = self.get_meta("ui_locale", "")
+        return normalize_locale(raw) or ""
+
+    def set_locale(self, locale: str) -> str:
+        """Validate and persist UI locale across all host surfaces sharing `concile.db`."""
+        norm = normalize_locale(locale)
+        if not norm:
+            raise ValueError(f"Unsupported locale: {locale!r}")
+        return self.set_meta("ui_locale", norm)
+
+    def delete_room(self, room_id: str) -> bool:
+        rid = validate_id(room_id, "room_id")
+        if not rid:
+            return False
+        with self._write() as conn:
+            conn.execute("DELETE FROM seat_leases WHERE room_id = ?", (rid,))
+            cur = conn.execute("DELETE FROM rooms WHERE room_id = ?", (rid,))
+            deleted = cur.rowcount > 0
+        if deleted:
+            with self._live_lock:
+                # Runs cascade-deleted with the room: drop their buffered streaming state too.
+                for run_id in [k for k, e in self._live_runs.items() if e.get("room_id") == rid]:
+                    self._live_runs.pop(run_id, None)
+        return deleted
+
+    def clear_seat_session(self, room_id: str, seat_handle: str, *, guard=None) -> None:
+        rid = validate_id(room_id, "room_id")
+        if not rid:
+            return
+        handle = normalize_seat_handle(seat_handle)
+        with self._write(guard) as conn:
+            conn.execute(
+                "DELETE FROM seat_sessions WHERE room_id = ? AND seat_handle = ?",
+                (rid, handle),
+            )
+
+    def clear_seat_sessions(self, room_id: str) -> None:
+        rid = validate_id(room_id, "room_id")
+        if not rid:
+            return
+        with self._write() as conn:
+            conn.execute("DELETE FROM seat_sessions WHERE room_id = ?", (rid,))
+
+    def append_event(
+        self,
+        room_id: str,
+        *,
+        guard: Optional[Callable[[sqlite3.Connection], None]] = None,
+        author_seat: str,
+        kind: str,
+        content: str,
+        round_id: str = "",
+        target_seats: Optional[Sequence[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        rid = validate_id(room_id, "room_id")
+        if not rid:
+            raise ValueError("`room_id` is required.")
+        author = normalize_seat_handle(author_seat)
+        clean_kind = str(kind or "").strip().lower()
+        if clean_kind not in VALID_EVENT_KINDS:
+            raise ValueError(f"Invalid event kind {kind!r}. Valid: {sorted(VALID_EVENT_KINDS)}")
+        clean_round = (validate_id(round_id, "round_id") or "") if round_id else ""
+        clean_content = truncate_text(redact_text(str(content or "").strip()), MAX_EVENT_CHARS)
+        if not clean_content:
+            raise ValueError("Event `content` must be non-empty.")
+
+        targets: List[str] = []
+        if target_seats:
+            for t in target_seats:
+                targets.append(normalize_seat_handle(t))
+
+        meta: Dict[str, Any] = redact_nested(dict(metadata or {}))
+        room = self.get_room(rid)
+        if room is None:
+            raise ValueError(f"Unknown room_id: {rid}")
+
+        if "file_refs" not in meta:
+            refs = extract_file_refs(clean_content, room.get("workspace_path", ""))
+            if refs:
+                meta["file_refs"] = refs
+
+        workspace = str(room.get("workspace_path") or "")
+        # `system_note` events (slash control/status replies, checkpoints) are never rewind anchors;
+        # skipping `capture_rewind_base()` avoids 2 synchronous git subprocesses per note.
+        base = capture_rewind_base(workspace) if clean_kind != "system_note" else None
+        eid = f"evt_{uuid.uuid4().hex[:10]}"
+        now = time.time()
+        with self._write(guard) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO events (event_id, room_id, round_id, author_seat, kind, target_seats_json, content, metadata_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    eid,
+                    rid,
+                    clean_round,
+                    author,
+                    clean_kind,
+                    json.dumps(targets),
+                    clean_content,
+                    json.dumps(meta, ensure_ascii=False),
+                    now,
+                ),
+            )
+            if base:
+                conn.execute("INSERT INTO rewind_bases VALUES (?, ?, ?)", (cur.lastrowid, workspace, base))
+            conn.execute("UPDATE rooms SET updated_at = ? WHERE room_id = ?", (now, rid))
+            row = conn.execute("SELECT * FROM events WHERE seq = ?", (cur.lastrowid,)).fetchone()
+        return self._row_to_event(row)
+
+    def list_events(self, room_id: str, *, after_seq: int = 0, limit: int = 200) -> List[Dict[str, Any]]:
+        rid = validate_id(room_id, "room_id")
+        if not rid:
+            return []
+        after = max(0, int(after_seq))
+        lim = max(1, min(int(limit), 500))
+        with self._read() as conn:
+            if after > 0:
+                rows = conn.execute(
+                    "SELECT * FROM events WHERE room_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+                    (rid, after, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM (
+                        SELECT * FROM events WHERE room_id = ? ORDER BY seq DESC LIMIT ?
+                    ) ORDER BY seq ASC
+                    """,
+                    (rid, lim),
+                ).fetchall()
+        return [self._row_to_event(r) for r in rows]
+
+    @staticmethod
+    def _row_to_session(row: sqlite3.Row) -> Dict[str, Any]:
+        keys = row.keys()
+        delivered_raw = row["delivered_seqs_json"] if "delivered_seqs_json" in keys else "[]"
+        try:
+            delivered_seqs = sorted({int(x) for x in json.loads(delivered_raw or "[]") if int(x) > 0})
+        except (TypeError, ValueError):
+            delivered_seqs = []
+        usage_raw = row["last_usage_json"] if "last_usage_json" in keys else "{}"
+        try:
+            last_usage = json.loads(usage_raw or "{}")
+            if not isinstance(last_usage, dict):
+                last_usage = {}
+        except (TypeError, ValueError):
+            last_usage = {}
+        return {
+            "room_id": row["room_id"],
+            "seat_handle": row["seat_handle"],
+            "external_thread_id": row["external_thread_id"],
+            "transport": row["transport"],
+            "last_projected_seq": row["last_projected_seq"],
+            "delivered_seqs": delivered_seqs,
+            "parent_thread_id": str(row["parent_thread_id"] or "") if "parent_thread_id" in keys else "",
+            "worktree_path": str(row["worktree_path"] or "") if "worktree_path" in keys else "",
+            "last_usage": last_usage,
+            "updated_at": row["updated_at"],
+        }
+
+    def update_seat_session_meta(
+        self,
+        room_id: str,
+        seat_handle: str,
+        *,
+        guard: Optional[Callable[[sqlite3.Connection], None]] = None,
+        parent_thread_id: Optional[str] = None,
+        worktree_path: Optional[str] = None,
+        last_usage: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Update additive metadata columns (`parent_thread_id`, `worktree_path`, `last_usage_json`) on a seat session."""
+        rid = validate_id(room_id, "room_id")
+        if not rid:
+            return None
+        handle = normalize_seat_handle(seat_handle)
+        now = time.time()
+        with self._write(guard) as conn:
+            cur = conn.execute(
+                "SELECT * FROM seat_sessions WHERE room_id = ? AND seat_handle = ?",
+                (rid, handle),
+            ).fetchone()
+            if cur is None:
+                conn.execute(
+                    """
+                    INSERT INTO seat_sessions (
+                        room_id, seat_handle, external_thread_id, transport, last_projected_seq,
+                        parent_thread_id, worktree_path, last_usage_json, updated_at
+                    )
+                    VALUES (?, ?, '', '', 0, ?, ?, ?, ?)
+                    """,
+                    (
+                        rid,
+                        handle,
+                        str(parent_thread_id or ""),
+                        str(worktree_path or ""),
+                        json.dumps(redact_nested(last_usage or {}), ensure_ascii=False),
+                        now,
+                    ),
+                )
+            else:
+                keys = cur.keys()
+                new_parent = str(parent_thread_id) if parent_thread_id is not None else (str(cur["parent_thread_id"] or "") if "parent_thread_id" in keys else "")
+                new_wt = str(worktree_path) if worktree_path is not None else (str(cur["worktree_path"] or "") if "worktree_path" in keys else "")
+                new_usage = (
+                    json.dumps(redact_nested(last_usage), ensure_ascii=False)
+                    if last_usage is not None
+                    else (str(cur["last_usage_json"] or "{}") if "last_usage_json" in keys else "{}")
+                )
+                conn.execute(
+                    """
+                    UPDATE seat_sessions
+                    SET parent_thread_id = ?, worktree_path = ?, last_usage_json = ?, updated_at = ?
+                    WHERE room_id = ? AND seat_handle = ?
+                    """,
+                    (new_parent, new_wt, new_usage, now, rid, handle),
+                )
+            row = conn.execute(
+                "SELECT * FROM seat_sessions WHERE room_id = ? AND seat_handle = ?",
+                (rid, handle),
+            ).fetchone()
+        return self._row_to_session(row) if row else None
+
+    def get_seat_session(self, room_id: str, seat_handle: str) -> Optional[Dict[str, Any]]:
+        rid = validate_id(room_id, "room_id")
+        handle = normalize_seat_handle(seat_handle)
+        if not rid:
+            return None
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT * FROM seat_sessions WHERE room_id = ? AND seat_handle = ?",
+                (rid, handle),
+            ).fetchone()
+        return self._row_to_session(row) if row else None
+
+    def list_seat_sessions(self, room_id: str) -> Dict[str, Dict[str, Any]]:
+        rid = validate_id(room_id, "room_id")
+        if not rid:
+            return {}
+        with self._read() as conn:
+            rows = conn.execute("SELECT * FROM seat_sessions WHERE room_id = ?", (rid,)).fetchall()
+        return {row["seat_handle"]: self._row_to_session(row) for row in rows}
+
+    def upsert_seat_session(
+        self,
+        room_id: str,
+        seat_handle: str,
+        *,
+        guard: Optional[Callable[[sqlite3.Connection], None]] = None,
+        external_thread_id: Optional[str] = None,
+        transport: Optional[str] = None,
+        last_projected_seq: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        rid = validate_id(room_id, "room_id")
+        if not rid:
+            raise ValueError("`room_id` is required.")
+        handle = normalize_seat_handle(seat_handle)
+        now = time.time()
+        with self._write(guard) as conn:
+            cur = conn.execute(
+                "SELECT * FROM seat_sessions WHERE room_id = ? AND seat_handle = ?",
+                (rid, handle),
+            ).fetchone()
+            old_tid = cur["external_thread_id"] if cur else ""
+            old_tr = cur["transport"] if cur else ""
+            old_seq = cur["last_projected_seq"] if cur else 0
+            cand_tid = "" if external_thread_id is None else str(external_thread_id).strip()
+            new_tid = cand_tid or old_tid
+            cand_tr = "" if transport is None else str(transport).strip()
+            new_tr = cand_tr or old_tr
+            new_seq = old_seq if last_projected_seq is None else max(old_seq, int(last_projected_seq))
+            conn.execute(
+                """
+                INSERT INTO seat_sessions (room_id, seat_handle, external_thread_id, transport, last_projected_seq, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(room_id, seat_handle) DO UPDATE SET
+                    external_thread_id = excluded.external_thread_id,
+                    transport = excluded.transport,
+                    last_projected_seq = excluded.last_projected_seq,
+                    updated_at = excluded.updated_at
+                """,
+                (rid, handle, new_tid, new_tr, new_seq, now),
+            )
+        return {
+            "room_id": rid,
+            "seat_handle": handle,
+            "external_thread_id": new_tid,
+            "transport": new_tr,
+            "last_projected_seq": new_seq,
+            "updated_at": now,
+        }
+
+    def acknowledge_delivered_events(
+        self,
+        room_id: str,
+        seat_handle: str,
+        seqs: Sequence[int],
+        *,
+        guard: Optional[Callable[[sqlite3.Connection], None]] = None,
+        connection: Optional[sqlite3.Connection] = None,
+        external_thread_id: Optional[str] = None,
+        transport: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Record ONLY confirmed delivered event seqs for `seat_handle` without skipping parallel peer events (I7).
+
+        Maintains `last_projected_seq` strictly as a contiguous watermark over non-decision room events:
+        any gap (e.g. a concurrent peer event written while this seat was thinking) halts watermark
+        advancement while storing acknowledged higher seqs in `delivered_seqs_json` so they are never
+        re-injected and parallel events are never skipped.
+        """
+        rid = validate_id(room_id, "room_id")
+        if not rid:
+            raise ValueError("`room_id` is required.")
+        handle = normalize_seat_handle(seat_handle)
+        ack_set = {int(s) for s in (seqs or []) if int(s) > 0}
+        now = time.time()
+        transaction = self._write() if connection is None else contextlib.nullcontext(connection)
+        with transaction as conn:
+            if guard is not None:
+                guard(conn)
+            cur = conn.execute(
+                "SELECT * FROM seat_sessions WHERE room_id = ? AND seat_handle = ?",
+                (rid, handle),
+            ).fetchone()
+            old_tid = str(cur["external_thread_id"]) if cur else ""
+            old_tr = str(cur["transport"]) if cur else ""
+            old_watermark = int(cur["last_projected_seq"]) if cur else 0
+            try:
+                old_delivered = {
+                    int(x)
+                    for x in json.loads((cur["delivered_seqs_json"] if cur and "delivered_seqs_json" in cur.keys() else "[]") or "[]")
+                    if int(x) > old_watermark
+                }
+            except (TypeError, ValueError):
+                old_delivered = set()
+
+            merged = {s for s in (old_delivered | ack_set) if s > old_watermark}
+            # Compact contiguous watermark forward ONLY across room events already confirmed delivered (or decisions).
+            rows = conn.execute(
+                "SELECT seq, kind FROM events WHERE room_id = ? AND seq > ? ORDER BY seq ASC",
+                (rid, old_watermark),
+            ).fetchall()
+            new_watermark = old_watermark
+            for erow in rows:
+                s = int(erow["seq"])
+                if erow["kind"] == "decision" or s in merged:
+                    new_watermark = s
+                else:
+                    break
+            remaining = sorted(s for s in merged if s > new_watermark)[-250:]
+
+            new_tid = (str(external_thread_id).strip() if external_thread_id is not None else "") or old_tid
+            new_tr = (str(transport).strip() if transport is not None else "") or old_tr
+            conn.execute(
+                """
+                INSERT INTO seat_sessions (
+                    room_id, seat_handle, external_thread_id, transport,
+                    last_projected_seq, delivered_seqs_json, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(room_id, seat_handle) DO UPDATE SET
+                    external_thread_id = excluded.external_thread_id,
+                    transport = excluded.transport,
+                    last_projected_seq = excluded.last_projected_seq,
+                    delivered_seqs_json = excluded.delivered_seqs_json,
+                    updated_at = excluded.updated_at
+                """,
+                (rid, handle, new_tid, new_tr, new_watermark, json.dumps(remaining), now),
+            )
+        return {
+            "room_id": rid,
+            "seat_handle": handle,
+            "external_thread_id": new_tid,
+            "transport": new_tr,
+            "last_projected_seq": new_watermark,
+            "delivered_seqs": remaining,
+            "updated_at": now,
+        }

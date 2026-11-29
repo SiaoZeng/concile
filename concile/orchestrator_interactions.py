@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -584,7 +585,8 @@ class OrchestratorInteractionMixin:
                 if (patch is None or base[0] != payload.get("base_head")
                         or hashlib.sha256(patch[2]).hexdigest() != bound_hash):
                     raise StaleInteractionError(t("rewind.workspace", self._effective_locale()))
-                apply_rewind_patch(patch[0], patch[2])
+                apply_fn = getattr(sys.modules.get("concile.orchestrator"), "apply_rewind_patch", apply_rewind_patch)
+                apply_fn(patch[0], patch[2])
             rw_res.update(self.log.rewind_room_events_in_transaction(conn, room_id, target_seq))
 
         resolved_inter = self.ledger.resolve_interaction(

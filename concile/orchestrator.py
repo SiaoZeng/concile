@@ -25,6 +25,7 @@ from concile.slash_commands import parse_slash_command
 from concile.workflows import WorkflowEngine
 from concile.worktree_manager import WorktreeManager
 from concile.execution_ledger import StaleLeaseOwnerError  # noqa: F401 (re-exported)
+from concile.workspace_evidence import apply_rewind_patch  # noqa: F401 (re-exported)
 from concile.orchestrator_cancel import OrchestratorCancelMixin
 from concile.orchestrator_catalog import OrchestratorCatalogMixin
 from concile.orchestrator_common import (
