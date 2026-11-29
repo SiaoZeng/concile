@@ -23,7 +23,11 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
-CONCILE_REPO = Path(os.environ.get("CONCILE_REPO_DIR") or "/Users/jan/gh/concile")
+_DEFAULT_REPO_HINT = "__CONCILE_REPO_DIR__"
+CONCILE_REPO = Path(
+    os.environ.get("CONCILE_REPO_DIR")
+    or (_DEFAULT_REPO_HINT if _DEFAULT_REPO_HINT != "__CONCILE_REPO_DIR__" else str(Path(__file__).resolve().parents[2]))
+).expanduser()
 CONCILE_DATA_DIR = Path(os.environ.get("CONCILE_DATA_DIR") or (Path.home() / ".concile")).expanduser()
 CONCILE_HOST = "127.0.0.1"
 

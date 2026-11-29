@@ -12,6 +12,7 @@ import base64
 import http.client
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -1231,8 +1232,8 @@ def test_e2e_ui_bundle_and_contract_fixes():
     ):
         assert marker in ui_ts_all, f"Missing UI fix marker in ui/src/*.ts: {marker}"
 
-    # No hardcoded personal workspace path in German i18n placeholder.
-    assert "/Users/jan/" not in i18n_ts
+    # No hardcoded personal home path in i18n placeholders or built UI bundle.
+    assert not re.search(r"/Users/[^/]+/", i18n_ts)
 
     # Styles include hermes_acp and banner-close styling.
     assert ".prov-hermes_acp" in styles_css
@@ -1241,4 +1242,4 @@ def test_e2e_ui_bundle_and_contract_fixes():
     # Built HTML bundle contains the updated UI fixes (non-minified string/CSS markers).
     for dist_marker in ("steer_seat", "prov-hermes_acp", "banner-close", "requires_single_seat"):
         assert dist_marker in dist_html, f"Missing built UI marker in dist/concile.html: {dist_marker}"
-    assert "/Users/jan/" not in dist_html
+    assert not re.search(r"/Users/[^/]+/", dist_html)

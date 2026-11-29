@@ -18,7 +18,7 @@ from concile.i18n import t
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 SERVER_NAME = "concile"
-SERVER_VERSION = "0.4.1"
+SERVER_VERSION = "1.0.0"
 _MAX_HTML_BYTES = 9_500_000
 
 

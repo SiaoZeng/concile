@@ -150,7 +150,13 @@ if [[ "$DO_HERMES" -eq 1 ]]; then
   HERMES_DEST="$HOME/.hermes/plugins/concile"
   mkdir -p "$HERMES_DEST"
   cp "$REPO_ROOT/plugins/hermes/plugin.yaml" "$HERMES_DEST/plugin.yaml"
-  sed "s|/Users/jan/gh/concile|$REPO_ROOT|g" "$REPO_ROOT/plugins/hermes/__init__.py" > "$HERMES_DEST/__init__.py"
+  /usr/bin/python3 - "$REPO_ROOT/plugins/hermes/__init__.py" "$HERMES_DEST/__init__.py" "$REPO_ROOT" <<'PY'
+import pathlib, sys
+src, dst, repo_root = sys.argv[1:4]
+text = pathlib.Path(src).read_text(encoding="utf-8")
+text = text.replace('__CONCILE_REPO_DIR__', repo_root, 1)
+pathlib.Path(dst).write_text(text, encoding="utf-8")
+PY
   # Enable plugin in ~/.hermes/config.yaml safely if present
   if [[ -f "$HOME/.hermes/config.yaml" ]]; then
     /usr/bin/python3 - "$HOME/.hermes/config.yaml" <<'PY'

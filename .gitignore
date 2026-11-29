@@ -1,5 +1,29 @@
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Node / UI build
 ui/node_modules/
+npm-debug.log*
+
+# Local runtime & SQLite state (NEVER commit user chat DBs or sockets)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.concile/
+run/
+*.sock
+*.lock
+
+# OS & Secrets
 .DS_Store
+.env
+.env.*

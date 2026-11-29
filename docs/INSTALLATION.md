@@ -1,0 +1,169 @@
+# Installation & Operations Guide — Concile v1.0.0
+
+> 🌐 Languages: [English README](../README.md) · [Deutsch](../README.de.md) · [繁體中文（台灣）](../README.zh-TW.md)
+
+Concile runs on pure **Python 3.9+ standard library** (zero external Python runtime dependencies) and ships with a pre-built, single-file, CSP-safe UI bundle (`ui/dist/concile.html`, `386.7 KiB`).  
+**Node.js is only required if you modify TypeScript/CSS sources under `ui/src/`** and want to rebuild the UI bundle.
+
+---
+
+## 1. Prerequisites
+
+| Requirement | Minimum | Notes |
+|---|---|---|
+| **OS** | macOS (primary) / Linux | Uses Unix Domain Sockets (`AF_UNIX`) with `0700`/`0600` permissions |
+| **Python** | `3.9+` (e.g. macOS `/usr/bin/python3`) | Zero external pip packages required at runtime |
+| **Git** | `2.30+` | Required for workspace anchors, `/rewind files`, and per-seat worktrees |
+| **Node.js** *(optional)* | `18+` | Only needed to rebuild `ui/dist/concile.html` from `ui/src/` |
+| **AI Provider CLIs** *(at least one)* | `agy`, `codex`, `claude`, `hermes`, `opencode`, `pi` | Concile auto-discovers installed CLIs at runtime |
+
+---
+
+## 2. Quick Install (Recommended — Update-Safe)
+
+Clone the repository and run the installer. It automatically prepares `~/.concile` (empty SQLite WAL database created on first start — **zero pre-seeded SQL data**), writes host configs pointing to your local checkout, and can be re-run safely after updates.
+
+```bash
+git clone <your-repo-url> concile
+cd concile
+chmod +x scripts/install.sh
+
+# Install for all supported hosts (Antigravity, Codex, Claude Desktop, Hermes)
+./scripts/install.sh --all --no-build
+```
+
+> **Tip:** Omit `--no-build` if you edited `ui/src/` and have run `npm --prefix ui install`. When `--no-build` is passed, the pre-built `ui/dist/concile.html` is used directly without needing Node.js.
+
+### Install for Specific Hosts Only
+
+```bash
+./scripts/install.sh --antigravity --no-build   # Google Antigravity Desktop
+./scripts/install.sh --codex --no-build         # ChatGPT / Codex Desktop (+ ~/.codex/config.toml)
+./scripts/install.sh --claude --no-build        # Claude Desktop (SEP-1865 MCP App)
+./scripts/install.sh --hermes --no-build        # Hermes Desktop & CLI (/concile & concile_open)
+```
+
+### Custom Data Directory
+
+By default, all hosts share a single user-private directory at `~/.concile` (mode `0700`) containing `concile.db` and `run/worker.sock` (mode `0600`). Override via:
+
+```bash
+CONCILE_DATA_DIR="$HOME/.concile-custom" ./scripts/install.sh --all --no-build
+```
+
+---
+
+## 3. What `install.sh` Configures
+
+| Host | Destination Path | Mechanism |
+|---|---|---|
+| **Google Antigravity** | `~/.gemini/config/plugins/concile/` (`plugin.json`, `mcp_config.json`) | Native SEP-1865 MCP App sidecar / full-page tab |
+| **ChatGPT / Codex Desktop** | `~/.codex/plugins/concile/` + `~/.codex/config.toml` (`[mcp_servers.concile]`) | MCP App server (`startup_timeout_sec = 15`, `tool_timeout_sec = 3600`) + `concile` skill |
+| **Claude Desktop** | `~/Library/Application Support/Claude/claude_desktop_config.json` | Native SEP-1865 MCP App (`mcpServers.concile`) |
+| **Hermes Desktop & CLI** | `~/.hermes/plugins/concile/` (`plugin.yaml`, `__init__.py`) + `~/.hermes/config.yaml` | `/concile` command & `concile_open` tool opening authenticated loopback browser session |
+
+### Manual MCP Host Configuration (Alternative)
+
+If you prefer registering Concile manually in any SEP-1865-compatible MCP host, add:
+
+```json
+{
+  "mcpServers": {
+    "concile": {
+      "command": "/usr/bin/python3",
+      "args": [
+        "/absolute/path/to/concile/concile_server.py",
+        "--data-dir",
+        "/absolute/path/to/.concile"
+      ]
+    }
+  }
+}
+```
+
+Templates are also provided under `plugins/antigravity/mcp_config.json`, `plugins/codex/.mcp.json`, and `plugins/claude-desktop/claude_mcp_snippet.json`.
+
+---
+
+## 4. Worker, Loopback HTTP Bridge & Standalone Web Mode
+
+Normally, the first MCP host invocation automatically starts and connects to the user-private Concile worker via `~/.concile/run/worker.sock`. You can also operate the worker and local HTTP UI directly:
+
+```bash
+# Start canonical worker + loopback HTTP bridge (127.0.0.1 only)
+/usr/bin/python3 concile_server.py --worker --http --host 127.0.0.1 --port 8787 --data-dir ~/.concile
+
+# Inspect worker health, active runs, and active goals
+/usr/bin/python3 concile_server.py --status --data-dir ~/.concile
+
+# Gracefully drain before an upgrade or rollback (rejects new mutations, waits for active work)
+/usr/bin/python3 concile_server.py --drain --data-dir ~/.concile
+```
+
+### How Loopback HTTP Authentication Works
+- `GET /` serves the public HTML shell with strict CSP (`default-src 'none'`).
+- Hermes or local launchers mint a short-lived, single-use UDS capability and open `http://127.0.0.1:8787/#cap=<token>`.
+- The UI immediately strips `#cap=...` from the URL bar and exchanges it via `POST /api/session/exchange` for a port-scoped `HttpOnly; SameSite=Strict` cookie plus a tab-scoped `sessionStorage` proof (`X-Concile-Proof`).
+- Every `POST /api/tool` request enforces cookie + `X-Concile-Proof` + exact loopback `Host` & `Origin`. Sessions expire automatically on worker restart.
+
+---
+
+## 5. Optional: Persistent Codex App-Server Daemon for Long-Horizon `/goal`
+
+To allow accepted Codex `/goal` turns to survive a Concile worker restart, run an external `codex app-server` in a dedicated terminal on a user-private Unix socket:
+
+```bash
+mkdir -p -m 700 "$HOME/.concile/codex-daemon"
+codex app-server --listen "unix://$HOME/.concile/codex-daemon/agent.sock"
+```
+
+Start the Concile worker pointing to that socket:
+
+```bash
+CONCILE_CODEX_DAEMON_SOCKET="$HOME/.concile/codex-daemon/agent.sock" \
+  /usr/bin/python3 concile_server.py --worker --data-dir "$HOME/.concile"
+```
+
+Without `CONCILE_CODEX_DAEMON_SOCKET`, Concile uses stdio `codex app-server` automatically.
+
+---
+
+## 6. Rebuilding the UI & Running Tests
+
+```bash
+# 1. Verify Python 3.9+ bytecode compilation
+/usr/bin/python3 -m compileall -q concile concile_server.py
+
+# 2. Rebuild the single-file UI bundle (only if editing ui/src/)
+npm --prefix ui install
+npm --prefix ui run build
+
+# 3. Run the complete 351-test suite
+uv run --with pytest pytest tests/ -q
+```
+
+---
+
+## 7. Safe Upgrade & Rollback Procedure
+
+1. Drain the running worker with its matching CLI:
+   ```bash
+   /usr/bin/python3 concile_server.py --drain --data-dir ~/.concile
+   /usr/bin/python3 concile_server.py --status --data-dir ~/.concile
+   ```
+2. Confirm `active_run_count == 0` and `active_goal_count == 0`.
+3. Back up `~/.concile/concile.db` via SQLite online backup (`sqlite3 ~/.concile/concile.db ".backup ~/.concile/concile.db.bak"`).
+4. Pull the new Concile version and re-run `./scripts/install.sh --all --no-build`.
+5. Restart the worker (or let your MCP host spawn it automatically on next open).
+6. **Rollback:** Follow the same drain procedure, restore the previous code commit + SQLite backup together.
+
+---
+
+## 8. Troubleshooting
+
+| Symptom | Cause & Fix |
+|---|---|
+| `Concile UI bundle missing` | Ensure `ui/dist/concile.html` exists, or run `npm --prefix ui install && npm --prefix ui run build`. |
+| New room blocks Antigravity / Codex / Hermes in default `read-only` mode | By design (fail-closed): these providers lack an enforceable read-only sandbox boundary. Switch the seat to `full-access`/`turbo` explicitly, or enable **Claude Code** / **Pi** for verified read-only turns. |
+| Worker protocol mismatch after update | Drain and stop the older worker (`--drain`), then let the updated `concile_server.py` spawn the new worker cleanly. |
+| Changing UI language | Use the header switcher (`🌐 EN` / `🌐 繁中` / `🌐 DE`), URL query `?lang=en|de|zh-TW`, Hermes `/concile lang <locale>`, or `CONCILE_LANG=zh-TW`. |

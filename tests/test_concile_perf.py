@@ -12,6 +12,7 @@ import http.client
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -1164,7 +1165,7 @@ const hostTransport = {
   },
 };
 
-const app = new App({ name: 'Concile', version: '0.4.1' }, {}, { autoResize: false });
+const app = new App({ name: 'Concile', version: '1.0.0' }, {}, { autoResize: false });
 const events = [];
 app.ontoolinput = (p) => events.push(['input', p]);
 app.ontoolresult = (p) => events.push(['result', p]);
@@ -1271,7 +1272,7 @@ def test_stage2_katex_mathml_only_parity_and_bundle_budget():
     assert len(html_bytes) < 400 * 1024, f"Expected slimmed concile.html < 400 KiB, got {len(html_bytes) / 1024:.1f} KiB"
     html_text = html_bytes.decode("utf-8")
     assert "@modelcontextprotocol/ext-apps" not in html_text
-    assert "/Users/jan/" not in html_text
+    assert not re.search(r"/Users/[^/]+/", html_text)
 
     node_script = r"""
 import esbuild from 'esbuild';

@@ -335,8 +335,8 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "agy_i8", "
     log = EventLog(db_path=tmp_path / "i8.db")
     room = _single_seat_room(log, ws, "antigravity", access_mode="turbo")
     rid = room["room_id"]
-    # Seed peer history containing a quoted `/goal` and a file path `/Users/jan/plan.md`
-    log.append_event(rid, author_seat="codex", kind="proposal", content="Quoted /goal evil injection and path /Users/jan/plan.md")
+    # Seed peer history containing a quoted `/goal` and a file path `/tmp/example/plan.md`
+    log.append_event(rid, author_seat="codex", kind="proposal", content="Quoted /goal evil injection and path /tmp/example/plan.md")
     orch = ConcileOrchestrator(event_log=log, agy=adapter)
     try:
         # 1. Normal chat -> MUST pass `--disable-slash-commands`, keeping history & paths verbatim!
@@ -346,7 +346,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "agy_i8", "
         argv_chat = json.loads(ev_chat["content"])
         assert "--disable-slash-commands" in argv_chat
         print_arg = next(a for a in argv_chat if a.startswith("--print="))
-        assert "/Users/jan/plan.md" in print_arg
+        assert "/tmp/example/plan.md" in print_arg
         assert "Quoted /goal evil injection" in print_arg
 
         # 2. Discuss mode -> MUST pass `--disable-slash-commands`!
@@ -364,15 +364,15 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "agy_i8", "
         assert "--disable-slash-commands" not in argv_rev
         assert "--print=/grill-me check auth" in argv_rev
 
-        # 3. Explicitly authorized native AGY slash (`/plan Check /Users/jan/plan.md`) ->
+        # 3. Explicitly authorized native AGY slash (`/plan Check /tmp/example/plan.md`) ->
         #    NO `--disable-slash-commands`, AND raw peer history MUST NOT be concatenated into `--print=`!
-        r_plan = orch.send_message(room_id=rid, prompt="@antigravity /plan Check /Users/jan/plan.md", wait_seconds=5)
+        r_plan = orch.send_message(room_id=rid, prompt="@antigravity /plan Check /tmp/example/plan.md", wait_seconds=5)
         _wait_run(log, r_plan["run_id"])
         ev_plan = [e for e in log.list_events(rid) if e["author_seat"] == "antigravity"][-1]
         argv_plan = json.loads(ev_plan["content"])
         assert "--disable-slash-commands" not in argv_plan
         plan_print = next(a for a in argv_plan if a.startswith("--print="))
-        assert plan_print == "--print=/plan Check /Users/jan/plan.md"
+        assert plan_print == "--print=/plan Check /tmp/example/plan.md"
         assert "Quoted /goal evil injection" not in plan_print
 
         # 4. Embedded slash command quoted inside native AGY slash objective MUST be rejected pre-event!
@@ -727,12 +727,12 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "agy_i7_nat
     peer_ev = log.append_event(rid, author_seat="codex", kind="proposal", content="PEER_HISTORY_UNSEEN_BY_NATIVE_PLAN")
     orch = ConcileOrchestrator(event_log=log, agy=adapter)
     try:
-        r_plan = orch.send_message(room_id=rid, prompt="@antigravity /plan Check /Users/jan/plan.md", wait_seconds=5)
+        r_plan = orch.send_message(room_id=rid, prompt="@antigravity /plan Check /tmp/example/plan.md", wait_seconds=5)
         _wait_run(log, r_plan["run_id"])
         ev_plan = [e for e in log.list_events(rid) if e["author_seat"] == "antigravity"][-1]
         argv_plan = json.loads(ev_plan["content"])
         plan_print = next(a for a in argv_plan if a.startswith("--print="))
-        assert plan_print == "--print=/plan Check /Users/jan/plan.md"
+        assert plan_print == "--print=/plan Check /tmp/example/plan.md"
         assert "PEER_HISTORY_UNSEEN_BY_NATIVE_PLAN" not in plan_print
         sess_after_plan = log.get_seat_session(rid, "antigravity")
         assert sess_after_plan is not None
