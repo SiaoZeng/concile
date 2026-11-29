@@ -492,7 +492,7 @@ class CodexAppServerClient:
         try:
             self._request(
                 "initialize",
-                {"clientInfo": {"name": "concile", "version": "1.0.0"},
+                {"clientInfo": {"name": "concile", "version": "1.0.1"},
                  "capabilities": {"experimentalApi": True}},
                 timeout=12.0,
             )

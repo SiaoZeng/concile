@@ -1,4 +1,4 @@
-# Architecture Overview — Concile v1.0.0
+# Architecture Overview — Concile v1.0.1
 
 > 🌐 Languages: [English README](../README.md) · [Deutsch](../README.de.md) · [繁體中文（台灣）](../README.zh-TW.md)
 
@@ -39,26 +39,26 @@ flowchart LR
 
 ---
 
-## 2. Backend Module DAG (`concile/` — 42 Strictly Acyclic Python Modules)
+## 2. Backend Module DAG (`concile/` — 41 Strictly Acyclic Python Modules)
 
 Every major subsystem is decomposed into focused, circular-import-free modules behind backward-compatible facades (verified automatically by `test_stage3_acyclic_module_dag_and_facade_budgets`):
 
 | Subsystem | Facade | Focused Modules |
 |---|---|---|
-| **MCP Server & HTTP** | [concile_server.py](../concile_server.py) (`840 LOC`) | [http_transport.py](../concile/http_transport.py) (HTML cache + loopback HTTP/1.1), [server_dispatch.py](../concile/server_dispatch.py) (journaled dispatch & validation), [worker.py](../concile/worker.py) (UDS v2 single-owner process) |
-| **Orchestrator** | [orchestrator.py](../concile/orchestrator.py) (`257 LOC`) | [orchestrator_common.py](../concile/orchestrator_common.py), [orchestrator_catalog.py](../concile/orchestrator_catalog.py), [orchestrator_slash.py](../concile/orchestrator_slash.py), [orchestrator_goals.py](../concile/orchestrator_goals.py), [orchestrator_interactions.py](../concile/orchestrator_interactions.py), [orchestrator_cancel.py](../concile/orchestrator_cancel.py), [orchestrator_turns.py](../concile/orchestrator_turns.py) |
-| **Event Log & SQLite** | [event_log.py](../concile/event_log.py) (`340 LOC`) | [db_schema.py](../concile/db_schema.py) (DDL, migrations, composite indexes), [event_log_rooms.py](../concile/event_log_rooms.py), [event_log_runs.py](../concile/event_log_runs.py) (buffered live streaming & context projection) |
-| **Execution Ledger** | [execution_ledger.py](../concile/execution_ledger.py) (`41 LOC`) | [ledger_common.py](../concile/ledger_common.py), [ledger_leases.py](../concile/ledger_leases.py), [ledger_goals.py](../concile/ledger_goals.py), [ledger_interactions.py](../concile/ledger_interactions.py) |
+| **MCP Server & HTTP** | [concile_server.py](../concile_server.py) (`860 LOC`) | [http_transport.py](../concile/http_transport.py) (HTML cache + loopback HTTP/1.1), [server_dispatch.py](../concile/server_dispatch.py) (journaled dispatch & validation), [worker.py](../concile/worker.py) (UDS v2 single-owner process) |
+| **Orchestrator** | [orchestrator.py](../concile/orchestrator.py) (`305 LOC`) | [orchestrator_common.py](../concile/orchestrator_common.py), [orchestrator_catalog.py](../concile/orchestrator_catalog.py), [orchestrator_slash.py](../concile/orchestrator_slash.py), [orchestrator_goals.py](../concile/orchestrator_goals.py), [orchestrator_interactions.py](../concile/orchestrator_interactions.py), [orchestrator_cancel.py](../concile/orchestrator_cancel.py), [orchestrator_turns.py](../concile/orchestrator_turns.py) |
+| **Event Log & SQLite** | [event_log.py](../concile/event_log.py) (`345 LOC`) | [db_schema.py](../concile/db_schema.py) (DDL, migrations, composite indexes), [event_log_rooms.py](../concile/event_log_rooms.py), [event_log_runs.py](../concile/event_log_runs.py) (buffered live streaming & context projection) |
+| **Execution Ledger** | [execution_ledger.py](../concile/execution_ledger.py) (`48 LOC`) | [ledger_common.py](../concile/ledger_common.py), [ledger_leases.py](../concile/ledger_leases.py), [ledger_goals.py](../concile/ledger_goals.py), [ledger_interactions.py](../concile/ledger_interactions.py) |
 | **Scheduler** | [scheduler.py](../concile/scheduler.py) (`861 LOC`) | [cron_expr.py](../concile/cron_expr.py), [scheduler_admission.py](../concile/scheduler_admission.py) |
 | **Workspace & Git** | [worktree_manager.py](../concile/worktree_manager.py), [workspace_evidence.py](../concile/workspace_evidence.py) | [git_utils.py](../concile/git_utils.py) (shared Git subprocess & SHA-256 helpers) |
-| **Workflows, Slash, I18N & Security** | — | [workflows.py](../concile/workflows.py), [slash_commands.py](../concile/slash_commands.py), [catalog_service.py](../concile/catalog_service.py), [attachments.py](../concile/attachments.py), [i18n.py](../concile/i18n.py), [redaction.py](../concile/redaction.py) |
-| **Provider Adapters** | — | [agy_adapter.py](../concile/agy_adapter.py), [codex_adapter.py](../concile/codex_adapter.py), [codex_daemon.py](../concile/codex_daemon.py), [codex_recovery.py](../concile/codex_recovery.py), [claude_adapter.py](../concile/claude_adapter.py), [pi_adapter.py](../concile/pi_adapter.py), [acp_adapter.py](../concile/acp_adapter.py), [hermes_adapter.py](../concile/hermes_adapter.py) |
+| **Workflows, Slash, I18N & Security** | — | [workflows.py](../concile/workflows.py), [slash_commands.py](../concile/slash_commands.py), [catalog_service.py](../concile/catalog_service.py), [attachments.py](../concile/attachments.py), [i18n.py](../concile/i18n.py), [redaction.py](../concile/redaction.py), [proc_utils.py](../concile/proc_utils.py) |
+| **Provider Adapters** | — | [agy_adapter.py](../concile/agy_adapter.py), [codex_adapter.py](../concile/codex_adapter.py), [codex_recovery.py](../concile/codex_recovery.py), [claude_adapter.py](../concile/claude_adapter.py), [pi_adapter.py](../concile/pi_adapter.py), [acp_adapter.py](../concile/acp_adapter.py), [hermes_adapter.py](../concile/hermes_adapter.py) |
 
 ---
 
 ## 3. Frontend UI Module DAG (`ui/src/` — 19 Strictly Acyclic TypeScript Modules)
 
-Bundled by [ui/build.mjs](../ui/build.mjs) into a single self-contained HTML artifact (`ui/dist/concile.html`, `386.7 KiB`, zero external network requests, CSP `default-src 'none'`):
+Bundled by [ui/build.mjs](../ui/build.mjs) into a single self-contained HTML artifact (`ui/dist/concile.html`, `393.5 KiB`, zero external network requests, CSP `default-src 'none'`):
 
 - **Layer 0 (Primitives, zero internal deps):** `types.ts`, `i18n.ts` (`en` / `de` / `zh-TW`), `markdown.ts` (`marked` + MathML-only `katex` + `O(delta)` `StreamingMarkdownView`), `scroll.ts` (Pi-style `follow: "end"` rAF controller), `mcp_app_bridge.ts` (zero-dependency SEP-1865 `postMessage` JSON-RPC 2.0 client).
 - **Layer 1 (Shared State & Pure Utils):** `state.ts` (central `S` state, `D` DOM refs, typed `H` hook registry), `utils.ts` (formatting, badges, slash parsing, blur-safe panel deferral, safe UUID/SHA-256).
