@@ -1099,6 +1099,7 @@ def test_gate1_worktree_symlink_dir_rejected_and_git_anchor_ignored_subdir_marks
         wm.inspect_worktree("room_sym", "codex")
 
 
+@pytest.mark.skipif(not (_NODE and _ESBUILD.exists()), reason="node/esbuild not available")
 def test_stage2_mcp_app_bridge_protocol_parity():
     ui_dir = Path(__file__).resolve().parents[1] / "ui"
     node_script = r"""
@@ -1264,6 +1265,8 @@ def test_stage2_katex_mathml_only_parity_and_bundle_budget():
     html_text = html_bytes.decode("utf-8")
     assert "@modelcontextprotocol/ext-apps" not in html_text
     assert not re.search(r"/Users/[^/]+/", html_text)
+    if not (_NODE and _ESBUILD.exists()):
+        return
 
     node_script = r"""
 import esbuild from 'esbuild';
@@ -1369,6 +1372,8 @@ def test_stage3_acyclic_module_dag_and_facade_budgets():
     # 4. Gate 3 regression test: optimisticRoomPatch works at runtime with zero unbound `...currentRoom` spreads
     dist_html = (repo_root / "ui" / "dist" / "concile.html").read_text(encoding="utf-8")
     assert "...currentRoom" not in dist_html
+    if not (_NODE and _ESBUILD.exists()):
+        return
     node_script = r"""
 import esbuild from 'esbuild';
 import assert from 'node:assert/strict';
