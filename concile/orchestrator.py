@@ -28,7 +28,7 @@ from concile.execution_ledger import StaleLeaseOwnerError  # noqa: F401 (re-expo
 from concile.workspace_evidence import apply_rewind_patch  # noqa: F401 (re-exported)
 from concile.orchestrator_cancel import OrchestratorCancelMixin
 from concile.orchestrator_catalog import OrchestratorCatalogMixin
-from concile.orchestrator_common import (
+from concile.orchestrator_common import (  # noqa: F401 (re-exported)
     CATALOG_TTL_SECONDS,
     _ACCESS_MODES,
     _ACP_PROVIDERS,

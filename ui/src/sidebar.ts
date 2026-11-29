@@ -18,7 +18,7 @@ export function closeRoomMenu(): void {
 }
 
 
-export function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
+function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
   if (S.openMenuRoomId === room.room_id && D.elContextMenu) {
     closeRoomMenu();
     return;

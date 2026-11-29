@@ -1,7 +1,7 @@
 import { getLocale, LOCALE_OPTIONS, normalizeLocale, setLocale, t, type Locale } from './i18n';
 import { D, H, S } from './state';
 
-export async function switchLocale(nextLoc: Locale): Promise<void> {
+async function switchLocale(nextLoc: Locale): Promise<void> {
   if (getLocale() === nextLoc) return;
   setLocale(nextLoc, true);
   S.localeSyncedFromDb = true;

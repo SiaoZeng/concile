@@ -12,7 +12,7 @@ export function getSlashCatalog(): SlashCommandSpec[] {
   return S.catalog?.slashCommands || [];
 }
 
-export function getSlashUnavailableHint(entry: SlashCommandSpec): string {
+function getSlashUnavailableHint(entry: SlashCommandSpec): string {
   if (entry.execution_kind === 'native_ui_only') {
     return entry.native_ui_hint || t('slash.exec.native_ui_only');
   }
@@ -125,7 +125,7 @@ export function updateSlashSelection(prevIdx: number): void {
   }
 }
 
-export function renderSlashPopup(): void {
+function renderSlashPopup(): void {
   if (!S.slashPopupOpen || S.slashMatches.length === 0) {
     D.elSlashPopup.style.display = 'none';
     D.elSlashPopup.innerHTML = '';
