@@ -1105,3 +1105,221 @@ def test_gate1_worktree_symlink_dir_rejected_and_git_anchor_ignored_subdir_marks
     (wt / "untracked_pkg" / "link_dir").symlink_to(outside)
     with pytest.raises(WorktreeSecurityError):
         wm.inspect_worktree("room_sym", "codex")
+
+
+def test_stage2_mcp_app_bridge_protocol_parity():
+    ui_dir = Path(__file__).resolve().parents[1] / "ui"
+    node_script = r"""
+import esbuild from 'esbuild';
+import assert from 'node:assert/strict';
+
+const built = await esbuild.build({
+  entryPoints: ['src/mcp_app_bridge.ts'],
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  write: false,
+});
+const modUrl = 'data:text/javascript;base64,' + Buffer.from(built.outputFiles[0].text).toString('base64');
+const { App, PostMessageTransport, LATEST_PROTOCOL_VERSION, applyDocumentTheme, applyHostStyleVariables } = await import(modUrl);
+
+assert.equal(LATEST_PROTOCOL_VERSION, '2026-01-26');
+
+// Mock in-memory bidirectional SEP-1865 host transport
+const sent = [];
+let appOnMsg = null;
+const hostTransport = {
+  set onmessage(fn) { appOnMsg = fn; },
+  get onmessage() { return appOnMsg; },
+  async start() {},
+  async close() { appOnMsg = null; },
+  async send(msg) {
+    sent.push(msg);
+    if (msg.method === 'ui/initialize') {
+      queueMicrotask(() => appOnMsg?.({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          protocolVersion: '2026-01-26',
+          hostInfo: { name: 'Antigravity', version: '2.0' },
+          hostCapabilities: { openLinks: {}, serverTools: {} },
+          hostContext: { theme: 'dark', locale: 'de' },
+        },
+      }));
+    } else if (msg.method === 'tools/call') {
+      if (msg.params?.name === 'slow_with_progress') {
+        const token = msg.params?._meta?.progressToken;
+        setTimeout(() => appOnMsg?.({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: token, progress: 1 } }), 35);
+        setTimeout(() => appOnMsg?.({ jsonrpc: '2.0', id: msg.id, result: { structuredContent: { ok: true, token } } }), 70);
+      } else if (msg.params?.name === 'fail_rpc') {
+        queueMicrotask(() => appOnMsg?.({ jsonrpc: '2.0', id: msg.id, error: { code: -32050, message: 'boom', data: { detail: 1 } } }));
+      } else if (msg.params?.name === 'never_replies') {
+        // intentionally silent to verify timeout + notifications/cancelled
+      } else {
+        queueMicrotask(() => appOnMsg?.({ jsonrpc: '2.0', id: msg.id, result: { structuredContent: { echo: msg.params } } }));
+      }
+    } else if (msg.method === 'ui/open-link') {
+      queueMicrotask(() => appOnMsg?.({ jsonrpc: '2.0', id: msg.id, result: { isError: false } }));
+    }
+  },
+};
+
+const app = new App({ name: 'Concile', version: '0.4.1' }, {}, { autoResize: false });
+const events = [];
+app.ontoolinput = (p) => events.push(['input', p]);
+app.ontoolresult = (p) => events.push(['result', p]);
+app.onhostcontextchanged = (p) => events.push(['ctx', p, app.getHostContext()]);
+
+await app.connect(hostTransport);
+assert.equal(sent[0].method, 'ui/initialize');
+assert.equal(sent[0].id, 0);
+assert.equal(sent[0].params.protocolVersion, '2026-01-26');
+assert.deepEqual(sent[1], { jsonrpc: '2.0', method: 'ui/notifications/initialized' });
+assert.deepEqual(app.getHostVersion(), { name: 'Antigravity', version: '2.0' });
+assert.deepEqual(app.getHostContext(), { theme: 'dark', locale: 'de' });
+
+// Host ping & unknown request handling
+hostTransport.onmessage({ jsonrpc: '2.0', id: 42, method: 'ping', params: {} });
+hostTransport.onmessage({ jsonrpc: '2.0', id: 43, method: 'unknown/method', params: {} });
+await new Promise((r) => setTimeout(r, 10));
+assert.deepEqual(sent.find((m) => m.id === 42), { jsonrpc: '2.0', id: 42, result: {} });
+assert.equal(sent.find((m) => m.id === 43).error.code, -32601);
+
+// Host notifications & shallow hostContext merge BEFORE callback
+hostTransport.onmessage({ jsonrpc: '2.0', method: 'ui/notifications/tool-input', params: { arguments: { a: 1 } } });
+hostTransport.onmessage({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: { room: {} } } });
+hostTransport.onmessage({ jsonrpc: '2.0', method: 'ui/notifications/host-context-changed', params: { theme: 'light' } });
+assert.equal(events[0][0], 'input');
+assert.equal(events[1][0], 'result');
+assert.deepEqual(events[2][2], { theme: 'light', locale: 'de' });
+
+// callServerTool with progress timeout reset (timeout=55ms, progress at 35ms, reply at 70ms -> must succeed!)
+const progRes = await app.callServerTool({ name: 'slow_with_progress', arguments: {} }, { timeout: 55 });
+assert.equal(progRes.structuredContent.ok, true);
+
+// openLink
+const linkRes = await app.openLink({ url: 'https://example.com' });
+assert.equal(linkRes.isError, false);
+
+// JSON-RPC error propagation
+await assert.rejects(
+  () => app.callServerTool({ name: 'fail_rpc', arguments: {} }),
+  (err) => err.code === -32050 && err.data?.detail === 1,
+);
+
+// Request timeout sends notifications/cancelled
+await assert.rejects(
+  () => app.callServerTool({ name: 'never_replies', arguments: {} }, { timeout: 30 }),
+  (err) => err.code === -32001,
+);
+assert.ok(sent.some((m) => m.method === 'notifications/cancelled'));
+
+// PostMessageTransport source and jsonrpc filtering
+const listeners = new Map();
+const fakeParent = { posted: [], postMessage(m, origin) { this.posted.push([m, origin]); } };
+globalThis.window = {
+  parent: fakeParent,
+  addEventListener(type, fn) { listeners.set(type, fn); },
+  removeEventListener(type, fn) { if (listeners.get(type) === fn) listeners.delete(type); },
+};
+const pm = new PostMessageTransport(fakeParent, fakeParent);
+const received = [];
+pm.onmessage = (m) => received.push(m);
+await pm.start();
+listeners.get('message')({ source: {}, data: { jsonrpc: '2.0', method: 'ping' } });
+listeners.get('message')({ source: fakeParent, data: { method: 'not-jsonrpc' } });
+listeners.get('message')({ source: fakeParent, data: { jsonrpc: '2.0', method: 'ui/notifications/tool-input', params: {} } });
+assert.equal(received.length, 1);
+await pm.close();
+assert.equal(listeners.size, 0);
+
+// Theme & style helpers
+const attrs = {};
+const props = {};
+globalThis.document = {
+  documentElement: {
+    setAttribute(k, v) { attrs[k] = v; },
+    style: { colorScheme: '', setProperty(k, v) { props[k] = v; } },
+  },
+};
+applyDocumentTheme('dark');
+assert.equal(attrs['data-theme'], 'dark');
+assert.equal(globalThis.document.documentElement.style.colorScheme, 'dark');
+applyHostStyleVariables({ '--color-text-primary': '#fff', '--unused': undefined });
+assert.deepEqual(props, { '--color-text-primary': '#fff' });
+
+await app.close();
+console.log('OK');
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_script],
+        cwd=str(ui_dir),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"mcp_app_bridge test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "OK" in proc.stdout
+
+
+def test_stage2_katex_mathml_only_parity_and_bundle_budget():
+    ui_dir = Path(__file__).resolve().parents[1] / "ui"
+    dist_html = ui_dir / "dist" / "concile.html"
+    assert dist_html.is_file(), "ui/dist/concile.html must be built"
+    html_bytes = dist_html.read_bytes()
+    assert len(html_bytes) < 400 * 1024, f"Expected slimmed concile.html < 400 KiB, got {len(html_bytes) / 1024:.1f} KiB"
+    html_text = html_bytes.decode("utf-8")
+    assert "@modelcontextprotocol/ext-apps" not in html_text
+    assert "/Users/jan/" not in html_text
+
+    node_script = r"""
+import esbuild from 'esbuild';
+import assert from 'node:assert/strict';
+import katexFull from 'katex';
+import { createKatexMathmlOnlyPlugin } from './build.mjs';
+
+const res = await esbuild.build({
+  stdin: { contents: 'export { default } from "katex";', resolveDir: process.cwd(), loader: 'ts' },
+  bundle: true,
+  format: 'esm',
+  plugins: [createKatexMathmlOnlyPlugin()],
+  write: false,
+});
+const modUrl = 'data:text/javascript;base64,' + Buffer.from(res.outputFiles[0].text).toString('base64');
+const katexSlim = (await import(modUrl)).default;
+
+const formulas = [
+  'x^2 + y^2 = z^2',
+  '\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}',
+  '\\sum_{i=1}^{n} i^2 = \\frac{n(n+1)(2n+1)}{6}',
+  '\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}',
+  '\\binom{n}{k} = \\frac{n!}{k!(n-k)!}',
+  '\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}',
+  'f(x) = \\begin{cases} x^2 & x \\ge 0 \\\\ -x & x < 0 \\end{cases}',
+  '\\begin{aligned} a &= b + c \\\\ d &= e + f \\end{aligned}',
+  '\\mathbb{R}, \\mathfrak{g}, \\mathscr{L}, \\mathcal{O}(n \\log n)',
+  '\\text{Привет} + \\text{日本語} + \\textbf{bold} + \\texttt{code}',
+  '\\LaTeX \\quad \\TeX',
+  '\\widehat{xyz} + \\overbrace{a+b}^{n} + A \\xrightarrow[g]{f} B',
+  '\\cancel{x} + \\boxed{E = mc^2} + \\left( \\frac{a}{b} \\right)',
+  '\\invalidcommand{123}',
+];
+for (const displayMode of [false, true]) {
+  for (const f of formulas) {
+    const opts = { output: 'mathml', displayMode, throwOnError: false, strict: false };
+    assert.equal(katexSlim.renderToString(f, opts), katexFull.renderToString(f, opts), `Mismatch for ${f} (display=${displayMode})`);
+  }
+}
+console.log('OK');
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_script],
+        cwd=str(ui_dir),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"KaTeX MathML parity test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "OK" in proc.stdout

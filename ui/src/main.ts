@@ -18,7 +18,7 @@ import {
   App,
   applyDocumentTheme,
   applyHostStyleVariables,
-} from '@modelcontextprotocol/ext-apps';
+} from './mcp_app_bridge';
 import {
   getLocale,
   LOCALE_OPTIONS,
@@ -4581,10 +4581,7 @@ async function boot(): Promise<void> {
     document.documentElement.style.height = '100%';
   } else {
     try {
-      await Promise.race([
-        app.connect(),
-        new Promise((_, reject) => window.setTimeout(() => reject(new Error('mcp_connect_timeout')), 1500)),
-      ]);
+      await app.connect(undefined, { timeout: 1500 });
       transportMode = 'mcp';
       const ctx = app.getHostContext();
       if (ctx?.theme) applyDocumentTheme(ctx.theme);
