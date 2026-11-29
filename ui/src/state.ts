@@ -132,20 +132,16 @@ export interface UiHooks {
   rerenderAllForLocale: () => void;
   applyHostDimensions: (ctx: any) => void;
   maybeAdoptHostLocale: (ctx: any) => void;
-  switchLocale: (nextLoc: Locale) => Promise<void>;
   closeRoomMenu: () => void;
-  openRoomContextMenu: (room: Room, anchorBtn: HTMLElement) => void;
   updateSidebar: () => void;
   updateHeader: () => void;
   updateProviderPanel: () => void;
   updateBanners: () => void;
   getSlashCatalog: () => SlashCommandSpec[];
-  getSlashUnavailableHint: (entry: SlashCommandSpec) => string;
-  getSlashBlockedMessage: (entry: SlashCommandSpec, mode?: 'insert' | 'submit') => string;
+  getSlashBlockedMessage: (entry: SlashCommandSpec, mode?: 'insert' | 'submit') => string | null;
   closeSlashPopup: () => void;
   applySlashChoice: (entry: SlashCommandSpec) => void;
   updateSlashSelection: (prevIdx: number) => void;
-  renderSlashPopup: () => void;
   updateSlashPopup: (forceOpen?: boolean) => void;
   handleAttachmentFileSelected: (file: File) => Promise<void>;
   updateAttachmentBar: () => void;
@@ -158,15 +154,18 @@ export interface UiHooks {
   removePendingUserBubble: (el: HTMLElement) => void;
   relayoutHistory: (room: Room) => void;
   reconcileLiveZone: (room: Room) => void;
-  createConversationInProject: (workspacePath?: string, seatConfigs?: SeatConfig[]) => Promise<void>;
-  copyRoomItem: (roomId: string, copyMode: 'markdown' | 'last_round' | 'room_id' | 'workspace_path') => Promise<void>;
+  createConversationInProject: (workspacePath: string, layout?: 'stream' | 'split') => Promise<void>;
+  copyRoomItem: (
+    roomId: string,
+    copyMode: 'markdown' | 'last_round' | 'room_id' | 'workspace',
+    label: string,
+  ) => Promise<void>;
   optimisticRoomPatch: (roomId: string, patch: Partial<Room>) => void;
   handleActionError: (err: any) => void;
   setRoomFlags: (roomId: string, flags: { pinned?: boolean; unread?: boolean; archived?: boolean }) => Promise<any>;
   setRoomLayout: (roomId: string, layout: 'stream' | 'split') => Promise<any>;
   requestStop: (roomId: string) => Promise<any>;
   switchRoom: (roomId: string) => void;
-  applySnapshot: (next: any, source?: 'poll' | 'other') => void;
   fetchCatalog: (forceRefresh?: boolean, roomIdOverride?: string) => Promise<void>;
   fetchState: (roomId?: string, fullReload?: boolean) => Promise<void>;
   schedulePoll: (delayOverride?: number) => void;

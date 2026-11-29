@@ -367,5 +367,3 @@ export function relayoutHistory(room: Room): void {
   appendCommittedEvents(S.allEvents, room);
   H.reconcileLiveZone(room);
 }
-
-/** Patch a room locally (sidebar/header/provider panel) before the server confirms. */

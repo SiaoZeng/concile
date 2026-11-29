@@ -27,8 +27,9 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, Optional, Union
 
+from concile.http_transport import SERVER_VERSION, make_http_server
 from concile.redaction import redact_text
 
 WORKER_PROTOCOL_VERSION = 2
@@ -349,8 +350,6 @@ class WorkerServer:
         self._started_at = 0.0
 
     def _status_payload(self) -> Dict[str, Any]:
-        import concile_server as _cs
-
         sched = getattr(getattr(self.server, "orch", None), "scheduler", None)
         sched_running = bool(sched.is_running()) if (sched is not None and callable(getattr(sched, "is_running", None))) else False
         return {
@@ -358,7 +357,7 @@ class WorkerServer:
             "pid": os.getpid(),
             "worker_id": self.worker_id,
             "protocol_version": self.protocol_version,
-            "server_version": getattr(_cs, "SERVER_VERSION", "0.4.1"),
+            "server_version": SERVER_VERSION,
             "data_dir": str(self.data_dir),
             "socket_path": str(self._socket_path) if self._socket_path else "",
             "boot_id": self.server.session_manager.boot_id,
@@ -384,12 +383,10 @@ class WorkerServer:
 
     def ensure_http(self, *, host: str = "127.0.0.1", port: int = 8787) -> Dict[str, Any]:
         """Start the loopback HTTP bridge inside this worker if not already running."""
-        import concile_server as _cs
-
         with self._http_lock:
             if self._httpd is not None:
                 return {"ok": True, "http_url": self._http_url, "already_running": True}
-            httpd = _cs.make_http_server(self.server, host=host, port=int(port))
+            httpd = make_http_server(self.server, host=host, port=int(port))
             bound_port = int(httpd.server_address[1])
             self._httpd = httpd
             url_host = f"[{host}]" if ":" in host and not host.startswith("[") else host

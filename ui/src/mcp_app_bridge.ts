@@ -307,13 +307,16 @@ export class App {
         entry.cleanupAbort?.();
         entry.cleanupAbort = null;
         if (this._transport) {
-          void Promise.resolve(
-            this._transport.send({
-              jsonrpc: '2.0',
-              method: 'notifications/cancelled',
-              params: { requestId: id, reason: String(reason) },
-            }),
-          ).catch(() => {});
+          const activeTransport = this._transport;
+          void Promise.resolve()
+            .then(() =>
+              activeTransport.send({
+                jsonrpc: '2.0',
+                method: 'notifications/cancelled',
+                params: { requestId: id, reason: String(reason) },
+              }),
+            )
+            .catch(() => {});
         }
         const err =
           reason instanceof Error
@@ -413,14 +416,17 @@ export class App {
         error: { code: ERROR_CODE_METHOD_NOT_FOUND, message: `Method not found: ${method}` },
       });
     } catch (err: any) {
-      if (!this._transport) return;
-      await Promise.resolve(
-        this._transport.send({
-          jsonrpc: '2.0',
-          id,
-          error: { code: ERROR_CODE_INTERNAL, message: String(err?.message || err) },
-        }),
-      ).catch(() => {});
+      const activeTransport = this._transport;
+      if (!activeTransport) return;
+      await Promise.resolve()
+        .then(() =>
+          activeTransport.send({
+            jsonrpc: '2.0',
+            id,
+            error: { code: ERROR_CODE_INTERNAL, message: String(err?.message || err) },
+          }),
+        )
+        .catch(() => {});
     }
   }
 

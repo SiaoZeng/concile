@@ -1373,3 +1373,62 @@ def test_stage3_acyclic_module_dag_and_facade_budgets():
     assert len((repo_root / "concile" / "event_log.py").read_text(encoding="utf-8").splitlines()) < 450
     assert len((repo_root / "concile" / "execution_ledger.py").read_text(encoding="utf-8").splitlines()) < 100
     assert len((repo_root / "concile_server.py").read_text(encoding="utf-8").splitlines()) < 950
+
+    # 4. Gate 3 regression test: optimisticRoomPatch works at runtime with zero unbound `...currentRoom` spreads
+    dist_html = (repo_root / "ui" / "dist" / "concile.html").read_text(encoding="utf-8")
+    assert "...currentRoom" not in dist_html
+    node_script = r"""
+import esbuild from 'esbuild';
+import assert from 'node:assert/strict';
+
+const built = await esbuild.build({
+  stdin: {
+    contents: 'export { optimisticRoomPatch } from "./src/actions.ts"; export { S, registerUiHooks } from "./src/state.ts";',
+    resolveDir: process.cwd(),
+    loader: 'ts',
+  },
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  write: false,
+});
+const modUrl = 'data:text/javascript;base64,' + Buffer.from(built.outputFiles[0].text).toString('base64');
+const { optimisticRoomPatch, S, registerUiHooks } = await import(modUrl);
+
+const calls = [];
+registerUiHooks({
+  relayoutHistory: () => calls.push('relayout'),
+  updateSidebar: () => calls.push('sidebar'),
+  updateHeader: () => calls.push('header'),
+  updateProviderPanel: () => calls.push('provider'),
+  updateMentionBar: () => calls.push('mention'),
+});
+const room = {
+  room_id: 'r1',
+  title: 'Test',
+  workspace_path: '/tmp',
+  active_seats: ['codex'],
+  seat_configs: [],
+  layout: 'stream',
+  default_access_mode: 'ask',
+  updated_at: 1,
+};
+S.allRooms = [room];
+S.currentRoom = room;
+optimisticRoomPatch('r1', { layout: 'split', pinned: true });
+assert.equal(S.currentRoom.layout, 'split');
+assert.equal(S.currentRoom.pinned, true);
+assert.equal(S.allRooms[0].layout, 'split');
+assert.deepEqual(calls, ['relayout', 'sidebar', 'header', 'provider', 'mention']);
+console.log('OPTIMISTIC_OK');
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_script],
+        cwd=str(repo_root / "ui"),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"optimisticRoomPatch test failed:\n{proc.stdout}\n{proc.stderr}"
+    assert "OPTIMISTIC_OK" in proc.stdout

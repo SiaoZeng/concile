@@ -12,8 +12,8 @@ import { applyDocumentTheme, applyHostStyleVariables } from './mcp_app_bridge';
 import { t } from './i18n';
 import { app, H, registerUiHooks, S } from './state';
 import { exchangeHttpCapability, extractAndStripUrlCapability } from './transport';
-import { closeRoomMenu, openRoomContextMenu, updateSidebar } from './sidebar';
-import { switchLocale, updateHeader } from './header';
+import { closeRoomMenu, updateSidebar } from './sidebar';
+import { updateHeader } from './header';
 import { updateProviderPanel } from './provider_panel';
 import { updateBanners } from './banners';
 import {
@@ -21,8 +21,6 @@ import {
   closeSlashPopup,
   getSlashBlockedMessage,
   getSlashCatalog,
-  getSlashUnavailableHint,
-  renderSlashPopup,
   updateSlashPopup,
   updateSlashSelection,
 } from './slash_popup';
@@ -73,20 +71,16 @@ registerUiHooks({
   rerenderAllForLocale,
   applyHostDimensions,
   maybeAdoptHostLocale,
-  switchLocale,
   closeRoomMenu,
-  openRoomContextMenu,
   updateSidebar,
   updateHeader,
   updateProviderPanel,
   updateBanners,
   getSlashCatalog,
-  getSlashUnavailableHint,
   getSlashBlockedMessage,
   closeSlashPopup,
   applySlashChoice,
   updateSlashSelection,
-  renderSlashPopup,
   updateSlashPopup,
   handleAttachmentFileSelected,
   updateAttachmentBar,
@@ -107,7 +101,6 @@ registerUiHooks({
   setRoomLayout,
   requestStop,
   switchRoom,
-  applySnapshot,
   fetchCatalog,
   fetchState,
   schedulePoll,

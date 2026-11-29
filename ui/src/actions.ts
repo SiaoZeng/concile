@@ -63,11 +63,12 @@ export async function copyRoomItem(roomId: string, copyMode: 'markdown' | 'last_
 }
 
 
+/** Patch a room locally (sidebar/header/provider panel) before the server confirms. */
 export function optimisticRoomPatch(roomId: string, patch: Partial<Room>): void {
   S.allRooms = S.allRooms.map((r) => (r.room_id === roomId ? { ...r, ...patch } : r));
   if (S.currentRoom && S.currentRoom.room_id === roomId) {
     const layoutBefore = S.currentRoom.layout;
-    S.currentRoom = { ...currentRoom, ...patch };
+    S.currentRoom = { ...S.currentRoom, ...patch };
     if (patch.layout && patch.layout !== layoutBefore) H.relayoutHistory(S.currentRoom);
   }
   S.roomsHash = '';
