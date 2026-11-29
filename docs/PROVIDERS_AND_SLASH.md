@@ -1,0 +1,55 @@
+# Providers, Access Modes & Slash Commands — Concile v1.0.0
+
+> 🌐 Languages: [English README](../README.md) · [Deutsch](../README.de.md) · [繁體中文（台灣）](../README.zh-TW.md)
+
+---
+
+## 1. Supported AI Providers & Verified Access-Mode Matrix
+
+Concile enforces **fail-closed access policies**: restricted modes (`read-only`, `workspace-edit`) are ONLY permitted when the underlying provider CLI/transport enforces an actual tool/path boundary.
+
+| Provider | Transport | `read-only` | `workspace-edit` | `full-access` / `turbo` | Highlights |
+|---|---|---|---|---|---|
+| **Antigravity** (`antigravity`) | `agy` CLI (`--print` / `stream-json`) | Blocked *(no verified boundary)* | Blocked *(no verified boundary)* | `turbo` (explicit) | Gemini 4 / Claude models, `--effort`, native `/goal` start, warm process pool |
+| **ChatGPT / Codex** (`codex`) | `codex app-server` (stdio or external Unix daemon) | Blocked *(external MCP tools)* | Blocked *(external MCP tools)* | `full-access` (explicit) | GPT-6.x / reasoning effort, native `/goal` lifecycle, `/compact`, `/review`, `/fork`, `/grill-me`, live `/steer`, attachments, daemon reattach |
+| **Claude Code** (`claude`) | `claude` CLI (`stream-json` + host permission bridge) | **Verified** (`--restricted --strict-mcp-config`) | **Verified** (bidirectional approval bridge) | `full-access` | Opus / Sonnet / Haiku, `--effort`, native `/goal`, `--max-budget-usd`, `--add-dir`, `--fork-session` |
+| **Pi Coding Agent** (`pi`) | `pi --mode rpc` | **Verified** (`--tools read,grep,find,ls --no-mcp --no-extensions`) | Blocked *(no path jail)* | `full-access` | Persistent RPC stream, native live `/steer`, warm LRU+TTL pool |
+| **OpenCode** (`opencode`) | `opencode acp` (ACP v1) | Blocked *(unbounded tools)* | Blocked *(unbounded tools)* | `full-access` | Dynamic `available_commands_update`, `session/request_permission` approval bridge, live `/steer` |
+| **Antigravity ACP** (`acp`) | `agy acp` (ACP v1) | Blocked | Blocked | `full-access` | Capability-gated ACP v1 session + permission prompts |
+| **Hermes ACP** (`hermes_acp`) | `hermes acp` (ACP v1) | Blocked | Blocked | `full-access` | Capability-gated ACP v1 session + permission prompts |
+| **Hermes Agent** (`hermes`) | `hermes` CLI (optional) | Blocked *(honestly `unavailable`)* | Blocked *(honestly `unavailable`)* | `full-access` | Profiles, `--reasoning` |
+
+> **Default Fresh Room Behavior:** A newly created room starts with `antigravity`, `codex`, and `hermes` configured in `read-only` mode (blocking writes until you explicitly pick elevated access or enable a verified read-only seat such as **Claude Code** or **Pi**).
+
+---
+
+## 2. Multi-Seat Routing & Consensus
+
+- **Broadcast (no `@mention`):** Sent to all enabled seats in the room; every seat contributes to the shared room history.
+- **Targeted (`@codex`, `@antigravity`, `@claude`, `@pi`, etc.):** Only addressed seats reply, while the Q&A remains visible to all peers on their next turn.
+- **Consensus Rounds (`/discuss` or Discuss button):** Runs a structured peer-discussion round over prior answers with automatic dissent detection.
+- **Serialized Shared-Workspace Writes:** When multiple write-capable seats share the same workspace without worktrees enabled, Concile serializes their turns safely; with `/worktree enable`, parallel writers get isolated detached Git worktrees.
+
+---
+
+## 3. Complete Slash Command Families
+
+Concile uses a unified declarative command registry (`concile/slash_commands.py`) with 4 execution kinds (`native`, `concile`, `prompt_template`, `native_ui_only`) plus collision-safe workspace skill discovery (`.agents/skills`, `.claude/skills`, `.codex/skills`, `~/.hermes/skills`).
+
+| Category | Commands | Notes |
+|---|---|---|
+| **Long-Horizon Goals** | `/goal <objective>`, `/goal status`, `/goal pause`, `/goal resume`, `/goal budget ...`, `/goal clear` | Durable goal ledger with lease fencing, budget enforcement, and restart reconciliation. Codex supports full native lifecycle; Claude receives isolated authorized objective; AGY supports start & status. |
+| **Session & History** | `/fork [title]`, `/rewind [seq] [chat\|files]`, `/clear [@seat]`, `/compact [focus]`, `/btw <question>` | `/rewind` shows a confirmation banner with Git baseline verification; `/fork` forks Codex/Claude sessions natively. |
+| **Control & Automation** | `/steer <hint>`, `/schedule list\|once\|cron\|pause\|resume\|delete`, `/review [uncommitted\|branch\|commit\|ultrareview]`, `/discuss`, `/stop [@seat]` | `/steer` routes natively to Codex, Pi, and OpenCode; `/schedule` uses journaled admission + conflict checks. |
+| **Planning & Inspection** | `/plan [on\|off\|task]`, `/grill-me`, `/boost`, `/diff`, `/context`, `/usage`, `/tasks`, `/add-dir <path>` | `/grill-me` uses Codex structured interview mode with interactive question cards; `/plan on` toggles read-only planning on verifiable seats. |
+| **Git Worktrees** | `/worktree status\|create\|diff\|apply\|prune\|enable\|disable` | Detached per-seat worktrees on identical `base_commit`, SHA-256 patch preview/apply with drift protection, clean-only prune. |
+| **Configuration & Discovery** | `/model`, `/effort`, `/mode`, `/skills`, `/agents`, `/mcp`, `/hooks` | Live inspection and per-seat updates directly from the chat composer. |
+| **Structured Workflows** | `/teamwork`, `/swarm`, `/research`, `/brainstorm`, `/learn`, `/alien-science` | Multi-step resumable workflows with independent Verifier gate (immutable criteria) and confirmed provider handovers (`handover_confirm`). |
+
+---
+
+## 4. Interactive Approvals, Attachments & Scheduler
+
+- **Bidirectional Interactions (`pending_interactions`):** Supports `approval`, `user_input`, `reconcile_confirm`, `rewind_confirm`, and `handover_confirm` — all bound to exact room, seat, and policy/anchor hashes with fail-closed expiration.
+- **Attachments (max 10 MiB/file):** Composer-scoped attachments for the next regular message. Supported images and UTF-8 text files are forwarded to authorized Codex seats; unsupported MIME types or recipients are rejected before provider invocation.
+- **Durable Scheduler:** Every due one-shot (`once`) or `cron` schedule gets a persisted execution ID before dispatch, checks budget/policy/provider conflicts at admission, and transitions cleanly to terminal status.

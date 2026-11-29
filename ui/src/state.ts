@@ -18,7 +18,7 @@ import type {
   WorktreeRecord,
 } from './types';
 
-export const app = new App({ name: 'Concile', version: '0.4.1' }, {});
+export const app = new App({ name: 'Concile', version: '1.0.0' }, {});
 
 export const S = {
   urlForcedLocale: readUrlLocale() as Locale | null,
