@@ -3,6 +3,23 @@
 All notable changes to **Concile** are documented in this file.  
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] — 2026-11-29
+
+Speedup & Concile Lean release across all 4 desktop hosts (`Antigravity`, `Codex`, `Claude Desktop`, `Hermes`) and all 6 first-class provider harnesses (`AGY`, `Codex`, `Claude`, `ACP`, `Pi`, `Hermes`).
+
+### Added
+- **Parallel Multi-Seat Default & Room Runtime Controls:** `chat` and `/discuss` now run enabled seats in parallel by default (`rooms.serial_writers = 0`, toggleable to `Serial` per room; multi-seat durable `/goal` runs remain safely serialized). Default effort for fresh seats lowered to `medium`.
+- **AGY Turn-1 Warm Streaming (`concile/agy_adapter.py`):** Persistent `stream-json` warm sessions now start from Turn 1 with live thinking/status streaming and clean respawn on `/clear` or rewind.
+- **Single-Layer Anti-Recursion & Lean/Full MCP Diet:** All 6 provider adapters inject `CONCILE_CHILD_SEAT=1` so child seats never spawn recursive Concile servers (intercepted with a zero-tool passive MCP stub). Rooms default to `mcp_profile = 'lean'` (disabling unnecessary external harness MCPs, customizable via `CONCILE_CODEX_MCP_ALLOWLIST` or per-room `Full MCPs` toggle).
+- **Composer Effort & Context UX:** Added 1-click room-wide Effort selector, per-seat Context Usage badges with 1-click `/compact`, and shortened active UI poll interval (`400 ms → 200 ms`) across EN / DE / zh-TW.
+- **Regression Suites (`tests/test_concile_phase_a.py`, `tests/test_concile_phase_b.py`):** Full coverage of parallel dispatch, anti-recursion stub, Codex/AGY MCP overrides, `PRAGMA data_version` cache coherence, nested `git init` / linked worktree cache invalidation, heartbeat shutdown safety, and lost `writer_fence` abort checks (`343` passing tests, 0 warnings).
+
+### Changed
+- **Hot-Path Lean Refactoring:** Replaced per-turn heartbeat threads with a single shared worker lease heartbeat, batched `release_leases()`, eliminated per-chunk streaming fence checks, folded `last_usage` updates into `acknowledge_delivered_events()`, and added `PRAGMA data_version`-coherent `_meta_cache` and `_dedup_cache` (2-seat parallel mock steady-state overhead reduced to `1.73 ms` / `17` write transactions).
+
+### Removed
+- **Unused Experimental Codex Daemon Socket Layer:** Removed `concile/codex_daemon.py` and its unused RFC-6455 socket reattach scaffolding (`-738 LOC` net in production/obsolete tests) while keeping durable `/goal` (`start`, `status`, `pause`, `resume`, `clear`, crash reconciliation) and all 6 first-class providers 100% intact.
+
 ## [1.0.0] — 2026-11-29
 
 First stable v1.0.0 release across **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and **Hermes Desktop / CLI**.  

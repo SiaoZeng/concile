@@ -1,15 +1,15 @@
 <div align="center">
 
-# Concile v1.0.0
+# Concile v1.0.1
 
 **Standalone Multi-Provider AI Group Chat & Consensus Workspace**  
 for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and **Hermes Desktop / CLI**
 
-[![Version](https://img.shields.io/badge/version-1.0.0-1A73E8)](#)
+[![Version](https://img.shields.io/badge/version-1.0.1-1A73E8)](#)
 [![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-3776AB)](#)
 [![Protocol](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
-[![UI Bundle](https://img.shields.io/badge/UI%20bundle-386.7%20KiB%20CSP--safe-orange)](docs/RELEASE_v1.0.0.md)
-[![Tests](https://img.shields.io/badge/tests-351%20passing-brightgreen)](#tests--development)
+[![UI Bundle](https://img.shields.io/badge/UI%20bundle-393.5%20KiB%20CSP--safe-orange)](docs/RELEASE_v1.0.0.md)
+[![Tests](https://img.shields.io/badge/tests-343%20passing-brightgreen)](#tests--development)
 
 <p>
   <strong>🌐 English</strong> ·
@@ -25,9 +25,10 @@ for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and
 
 **Concile** lets you run **Antigravity**, **ChatGPT / Codex**, **Claude Code**, **Pi Coding Agent**, **OpenCode (ACP)**, **Antigravity/Hermes ACP**, and **Hermes Agent** side by side inside a single synchronized group-chat room on your local workspace.
 
-- **True Multi-Seat Consensus:** Send a prompt or slash command once — every enabled seat sees the shared history and contributes its perspective; use `@seat` to target specific agents or `/discuss` to trigger a structured peer-review round with automatic dissent detection.
+- **True Parallel Multi-Seat Consensus:** Send a prompt or slash command once — enabled seats run **in parallel by default** (optional per-room `Serial` toggle for strict single-writer ordering), share room history, support `@seat` targeting, and run structured `/discuss` peer-review rounds with dissent detection.
+- **Single-Layer Anti-Recursion & Lean MCP Diet:** `concile` MCP lives strictly on the host layer (`CONCILE_CHILD_SEAT=1` prevents child seats from spawning recursive Concile servers), and rooms default to `Lean MCPs` (toggleable to `Full MCPs` per room) with quick room-wide Effort & `/compact` controls.
 - **Shared Cross-Host State:** All desktop hosts share one local SQLite WAL database (`~/.concile/concile.db`, created empty on first launch) through a user-private single-owner worker (`~/.concile/run/worker.sock`, `0700`/`0600`).
-- **Zero External Python Runtime Dependencies:** Runs cleanly on pure **Python 3.9+ stdlib** and ships a pre-built, single-file, zero-network UI (`ui/dist/concile.html`, `386.7 KiB`, strict CSP `default-src 'none'`).
+- **Zero External Python Runtime Dependencies:** Runs cleanly on pure **Python 3.9+ stdlib** and ships a pre-built, single-file, zero-network UI (`ui/dist/concile.html`, `393.5 KiB`, strict CSP `default-src 'none'`).
 - **Built-in Live Multilingual UI (`EN` / `DE` / `zh-TW`):** Instant language switching in the header (`🌐 EN` / `🌐 DE` / `🌐 繁中`), via `?lang=en|de|zh-TW`, Hermes `/concile lang <locale>`, or `CONCILE_LANG`.
 
 ---
@@ -59,7 +60,7 @@ Install only specific hosts:
 > **Note:** Remove `--no-build` only if you modified `ui/src/` and have run `npm --prefix ui install`.  
 > For manual MCP JSON setup, custom `CONCILE_DATA_DIR`, upgrade/rollback steps, and troubleshooting, see **[docs/INSTALLATION.md](docs/INSTALLATION.md)**.
 
-### 2. Optional: Worker, Local Web UI & Persistent Codex Daemon
+### 2. Optional: Worker & Local Authenticated Web UI
 
 ```bash
 # Run canonical worker + authenticated loopback HTTP bridge (127.0.0.1 only)
@@ -70,7 +71,7 @@ Install only specific hosts:
 /usr/bin/python3 concile_server.py --drain --data-dir ~/.concile
 ```
 
-For Codex `/goal` turns that survive worker restarts, start an external `codex app-server` Unix daemon and pass `CONCILE_CODEX_DAEMON_SOCKET` — full steps in [docs/INSTALLATION.md](docs/INSTALLATION.md#5-optional-persistent-codex-app-server-daemon-for-long-horizon-goal).
+See [docs/INSTALLATION.md](docs/INSTALLATION.md#5-runtime-tuning-lean-mcp-diet--parallel-mode) for `CONCILE_CODEX_MCP_ALLOWLIST`, `Lean / Full MCPs`, and per-room `Parallel / Serial` runtime tuning.
 
 ---
 
@@ -78,8 +79,8 @@ For Codex `/goal` turns that survive worker restarts, start an external `codex a
 
 Concile enforces **fail-closed access policies**: fresh rooms start in `read-only` mode, and providers without an enforceable sandbox boundary are blocked until elevated explicitly.
 
-- **Antigravity (`agy` CLI):** Gemini 4 / Claude models, `--effort`, native `/goal` start, warm LRU+TTL pool (`turbo` explicit).
-- **ChatGPT / Codex (`codex app-server`):** GPT-6.x, reasoning effort, native `/goal` lifecycle, `/compact`, `/review`, `/fork`, `/grill-me`, live `/steer`, attachments, daemon reattach (`full-access` explicit).
+- **Antigravity (`agy` CLI):** Gemini 4 / Claude models, `--effort`, native `/goal` start, Turn-1 warm `stream-json` pool (`turbo` explicit).
+- **ChatGPT / Codex (`codex app-server`):** GPT-5.x / 6.x, reasoning effort, native `/goal` lifecycle, `/compact`, `/review`, `/fork`, `/grill-me`, live `/steer`, attachments, Lean/Full MCP override routing (`full-access` explicit).
 - **Claude Code (`claude` CLI):** Opus / Sonnet / Haiku, **verified `read-only`** (`--restricted --strict-mcp-config`), **verified bidirectional `workspace-edit`** approval bridge, `full-access`, native `/goal`, `--max-budget-usd`, `--fork-session`.
 - **Pi Coding Agent (`pi --mode rpc`):** **Verified `read-only`** (`--tools read,grep,find,ls --no-mcp --no-extensions`), persistent RPC stream, native live `/steer`, warm LRU+TTL pool.
 - **OpenCode / Antigravity / Hermes ACP (`* acp`):** ACP v1 capability-gated sessions, dynamic command discovery, single-use `session/request_permission` approvals.
@@ -103,19 +104,20 @@ Full provider capability matrix and every slash command family: **[docs/PROVIDER
 
 ---
 
-## v1.0.0 Performance & Modularization Highlights
+## v1.0.1 Performance & Modularization Highlights
 
-| Metric | Before | Concile v1.0.0 | Improvement |
+| Metric | Before | Concile v1.0.1 | Improvement |
 |---|---:|---:|---:|
-| Single-file UI bundle (`ui/dist/concile.html`) | `759.1 KiB` | **`386.7 KiB`** | **-49.1%** |
+| Single-file UI bundle (`ui/dist/concile.html`) | `759.1 KiB` | **`393.5 KiB`** | **-48.2%** |
 | UI npm dependencies | `103` packages | **`6` packages** (`0` vulns) | **-97 packages** |
+| 2-seat parallel turn overhead (mock steady-state) | `65.4 ms` / `63` txns | **`1.73 ms`** / **`17` write txns** | **-97.4% overhead** |
 | Incremental `concile_app_state` poll | `25.4 KiB` | **`3.7 KiB`** (`1.25 ms`) | **-85.4%** |
 | Unchanged `concile_app_state` poll | Full snapshot | **`302 B`** (`0.93 ms`) | **-99.9%** |
 | Compact `concile_app_catalog` (warm) | `230.2 KiB` | **`149.4 KiB`** (`11.34 ms`) | **-35.1%** |
 | SQLite hot-query `TEMP B-TREE`s | 4 tables | **`0`** (5 composite indexes) | **100% indexed** |
-| Module architecture | Monoliths (`4.6k–5.3k LOC`) | **19 UI + 42 Python acyclic modules** | **0 circular imports** |
+| Module architecture | Monoliths (`4.6k–5.3k LOC`) | **19 UI + 41 Python acyclic modules** | **0 circular imports** |
 
-Full benchmark methodology and all 3 independent Gemini 4 Neon counter-audit gate results: **[docs/RELEASE_v1.0.0.md](docs/RELEASE_v1.0.0.md)**.
+Full benchmark methodology and independent counter-audit gate results: **[docs/RELEASE_v1.0.0.md](docs/RELEASE_v1.0.0.md)**.
 
 ---
 
@@ -125,7 +127,7 @@ Full benchmark methodology and all 3 independent Gemini 4 Neon counter-audit gat
 # Python 3.9+ syntax & bytecode verification
 /usr/bin/python3 -m compileall -q concile concile_server.py
 
-# Run complete test suite (351 tests)
+# Run complete test suite (343 tests)
 uv run --with pytest pytest tests/ -q
 
 # Rebuild single-file UI bundle after editing ui/src/*
@@ -139,9 +141,9 @@ npm --prefix ui run build
 
 | Document | Contents |
 |---|---|
-| **[docs/INSTALLATION.md](docs/INSTALLATION.md)** | Prerequisites, installer flags, manual MCP config, Codex daemon, loopback HTTP auth, upgrades & troubleshooting |
+| **[docs/INSTALLATION.md](docs/INSTALLATION.md)** | Prerequisites, installer flags, manual MCP config, Lean MCP tuning, loopback HTTP auth, upgrades & troubleshooting |
 | **[docs/PROVIDERS_AND_SLASH.md](docs/PROVIDERS_AND_SLASH.md)** | All 8 provider harnesses, verified access-mode matrix, complete slash commands, worktrees & workflows |
-| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | System topology, UDS v2 worker, SQLite WAL storage, 19-module UI DAG & 42-module Python DAG |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | System topology, UDS v2 worker, SQLite WAL storage, 19-module UI DAG & 41-module Python DAG |
 | **[docs/RELEASE_v1.0.0.md](docs/RELEASE_v1.0.0.md)** | v1.0.0 release report, Stage 1–3 summary, 3 Gemini 4 Neon counter-audits & live benchmarks |
 | **[CHANGELOG.md](CHANGELOG.md)** | Version history and release highlights |
 | **[CONTRIBUTING.md](CONTRIBUTING.md)** | Engineering invariants, DAG rules, build & PR checklist |

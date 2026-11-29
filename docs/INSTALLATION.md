@@ -1,8 +1,8 @@
-# Installation & Operations Guide — Concile v1.0.0
+# Installation & Operations Guide — Concile v1.0.1
 
 > 🌐 Languages: [English README](../README.md) · [Deutsch](../README.de.md) · [繁體中文（台灣）](../README.zh-TW.md)
 
-Concile runs on pure **Python 3.9+ standard library** (zero external Python runtime dependencies) and ships with a pre-built, single-file, CSP-safe UI bundle (`ui/dist/concile.html`, `386.7 KiB`).  
+Concile runs on pure **Python 3.9+ standard library** (zero external Python runtime dependencies) and ships with a pre-built, single-file, CSP-safe UI bundle (`ui/dist/concile.html`, `393.5 KiB`).  
 **Node.js is only required if you modify TypeScript/CSS sources under `ui/src/`** and want to rebuild the UI bundle.
 
 ---
@@ -108,23 +108,17 @@ Normally, the first MCP host invocation automatically starts and connects to the
 
 ---
 
-## 5. Optional: Persistent Codex App-Server Daemon for Long-Horizon `/goal`
+## 5. Runtime Tuning: Lean MCP Diet & Parallel Mode
 
-To allow accepted Codex `/goal` turns to survive a Concile worker restart, run an external `codex app-server` in a dedicated terminal on a user-private Unix socket:
-
-```bash
-mkdir -p -m 700 "$HOME/.concile/codex-daemon"
-codex app-server --listen "unix://$HOME/.concile/codex-daemon/agent.sock"
-```
-
-Start the Concile worker pointing to that socket:
+- **Single-Layer Anti-Recursion:** Every child seat spawned by Concile automatically receives `CONCILE_CHILD_SEAT=1`. If an underlying harness tries to start `concile_server.py` recursively, Concile responds with a passive zero-tool stub without opening SQLite or spawning another worker.
+- **Lean vs. Full MCPs (`mcp_profile`):** Rooms default to `lean` (suppressing external harness MCP servers in child seats for faster startup and leaner prompts). Switch any room to `Full MCPs` directly in the Provider Panel, or keep specific Codex MCP servers enabled even in `lean` mode via `CONCILE_CODEX_MCP_ALLOWLIST`:
 
 ```bash
-CONCILE_CODEX_DAEMON_SOCKET="$HOME/.concile/codex-daemon/agent.sock" \
+CONCILE_CODEX_MCP_ALLOWLIST="github,postgres" \
   /usr/bin/python3 concile_server.py --worker --data-dir "$HOME/.concile"
 ```
 
-Without `CONCILE_CODEX_DAEMON_SOCKET`, Concile uses stdio `codex app-server` automatically.
+- **Parallel vs. Serial Multi-Seat Execution (`serial_writers`):** Rooms execute enabled seats in parallel by default (`serial_writers = 0`). Toggle `Serial` per room in the Provider Panel whenever you want strict sequential writes on a shared workspace without worktrees.
 
 ---
 
@@ -138,7 +132,7 @@ Without `CONCILE_CODEX_DAEMON_SOCKET`, Concile uses stdio `codex app-server` aut
 npm --prefix ui install
 npm --prefix ui run build
 
-# 3. Run the complete 351-test suite
+# 3. Run the complete 343-test suite
 uv run --with pytest pytest tests/ -q
 ```
 

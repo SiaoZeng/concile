@@ -1,4 +1,4 @@
-# Providers, Access Modes & Slash Commands — Concile v1.0.0
+# Providers, Access Modes & Slash Commands — Concile v1.0.1
 
 > 🌐 Languages: [English README](../README.md) · [Deutsch](../README.de.md) · [繁體中文（台灣）](../README.zh-TW.md)
 
@@ -10,8 +10,8 @@ Concile enforces **fail-closed access policies**: restricted modes (`read-only`,
 
 | Provider | Transport | `read-only` | `workspace-edit` | `full-access` / `turbo` | Highlights |
 |---|---|---|---|---|---|
-| **Antigravity** (`antigravity`) | `agy` CLI (`--print` / `stream-json`) | Blocked *(no verified boundary)* | Blocked *(no verified boundary)* | `turbo` (explicit) | Gemini 4 / Claude models, `--effort`, native `/goal` start, warm process pool |
-| **ChatGPT / Codex** (`codex`) | `codex app-server` (stdio or external Unix daemon) | Blocked *(external MCP tools)* | Blocked *(external MCP tools)* | `full-access` (explicit) | GPT-6.x / reasoning effort, native `/goal` lifecycle, `/compact`, `/review`, `/fork`, `/grill-me`, live `/steer`, attachments, daemon reattach |
+| **Antigravity** (`antigravity`) | `agy` CLI (`stream-json` Turn-1 warm pool) | Blocked *(no verified boundary)* | Blocked *(no verified boundary)* | `turbo` (explicit) | Gemini 4 / Claude models, `--effort`, native `/goal` start, Turn-1 warm streaming pool, Lean/Full MCP settings |
+| **ChatGPT / Codex** (`codex`) | `codex app-server` (persistent stdio) | Blocked *(external MCP tools)* | Blocked *(external MCP tools)* | `full-access` (explicit) | GPT-5.x / 6.x, reasoning effort, native `/goal` lifecycle, `/compact`, `/review`, `/fork`, `/grill-me`, live `/steer`, attachments, Lean/Full MCP routing |
 | **Claude Code** (`claude`) | `claude` CLI (`stream-json` + host permission bridge) | **Verified** (`--restricted --strict-mcp-config`) | **Verified** (bidirectional approval bridge) | `full-access` | Opus / Sonnet / Haiku, `--effort`, native `/goal`, `--max-budget-usd`, `--add-dir`, `--fork-session` |
 | **Pi Coding Agent** (`pi`) | `pi --mode rpc` | **Verified** (`--tools read,grep,find,ls --no-mcp --no-extensions`) | Blocked *(no path jail)* | `full-access` | Persistent RPC stream, native live `/steer`, warm LRU+TTL pool |
 | **OpenCode** (`opencode`) | `opencode acp` (ACP v1) | Blocked *(unbounded tools)* | Blocked *(unbounded tools)* | `full-access` | Dynamic `available_commands_update`, `session/request_permission` approval bridge, live `/steer` |
@@ -28,7 +28,7 @@ Concile enforces **fail-closed access policies**: restricted modes (`read-only`,
 - **Broadcast (no `@mention`):** Sent to all enabled seats in the room; every seat contributes to the shared room history.
 - **Targeted (`@codex`, `@antigravity`, `@claude`, `@pi`, etc.):** Only addressed seats reply, while the Q&A remains visible to all peers on their next turn.
 - **Consensus Rounds (`/discuss` or Discuss button):** Runs a structured peer-discussion round over prior answers with automatic dissent detection.
-- **Serialized Shared-Workspace Writes:** When multiple write-capable seats share the same workspace without worktrees enabled, Concile serializes their turns safely; with `/worktree enable`, parallel writers get isolated detached Git worktrees.
+- **Parallel Multi-Seat Execution & Opt-In Serial Mode:** Enabled seats run in parallel by default in both `chat` and `/discuss` (respecting active exclusive workspace leases from other runs); toggle `Serial` per room for strict sequential writes on a shared workspace, or enable `/worktree enable` to give each writer an isolated detached Git worktree.
 
 ---
 

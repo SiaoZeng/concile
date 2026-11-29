@@ -27,7 +27,7 @@ npm --prefix ui run build
 # 3. Verify Python 3.9 syntax & bytecode compatibility
 /usr/bin/python3 -m compileall -q concile concile_server.py
 
-# 4. Run the full regression test suite (351 tests)
+# 4. Run the full regression test suite (343 tests)
 uv run --with pytest pytest tests/ -q
 ```
 
