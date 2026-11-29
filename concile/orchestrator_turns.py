@@ -549,14 +549,27 @@ class OrchestratorTurnMixin:
         writers = [handle for handle, policy in target_policies.items()
                    if handle != verifier_handle and not policy.get("blocked") and not policy.get("blocks_file_writes")]
         shared_writers = not room.get("worktree_enabled") and len(writers) > 1
+        strict_serial = bool(room.get("serial_writers", False))
+        is_goal_slash = bool(parsed_slash and parsed_slash.name == "goal")
+        # Multi-seat `discuss` is ALWAYS parallel; `chat` is parallel by default and only
+        # serializes when the room opted into `serial_writers=True` or on multi-seat durable `/goal`.
         serial_chat = (
             shared_writers
+            and (strict_serial or is_goal_slash)
+            and not workflow_id
+            and not (parsed_slash and parsed_slash.name in WORKFLOW_KINDS)
+            and mode == "chat"
+        )
+        parallel_shared_writers = (
+            shared_writers
+            and not serial_chat
+            and not is_goal_slash
             and not workflow_id
             and not (parsed_slash and parsed_slash.name in WORKFLOW_KINDS)
             and mode in ("chat", "discuss")
         )
         workflow_serial = bool(parsed_slash and parsed_slash.name in WORKFLOW_KINDS and not workflow_id)
-        if shared_writers and not serial_chat and not workflow_serial:
+        if shared_writers and not serial_chat and not parallel_shared_writers and not workflow_serial:
             _reject_pre_dispatch(ValueError(t("worktree.parallel_writers", run_locale, seats=", ".join("@" + h for h in writers))))
         if all(target_policies[c["handle"]].get("blocked") for c in targets):
             first = targets[0]
@@ -964,12 +977,26 @@ class OrchestratorTurnMixin:
                         cwd = seat_ws or os.getcwd()
                         root = str(detect_git_root(cwd) or Path(cwd).resolve())
                         writer_key = "workspace:" + hashlib.sha256(os.fsencode(root)).hexdigest()
-                        writer_lease = self.ledger.acquire_workspace_lease(
-                            writer_key, room_id=room_id, seat_handle=handle, owner_id=self._owner_id,
-                            owner_pid=os.getpid(), run_id=run_id, attempt_id=seat_attempt_id,
-                            reclaim_expired=self._can_safely_reclaim_expired_lease(writer_key),
-                        )
-                        writer_fence = (writer_key, self._owner_id, writer_lease["generation"])
+                        if parallel_shared_writers:
+                            # Peers in the same parallel chat/discuss run share the workspace,
+                            # but still respect an active exclusive workspace fence held by another run.
+                            active_ws_lease = self.ledger.get_lease(writer_key)
+                            if (
+                                active_ws_lease is not None
+                                and float(active_ws_lease.get("expires_at") or 0) > time.time()
+                                and str(active_ws_lease.get("run_id") or "") != run_id
+                            ):
+                                _finish_unstarted(False)
+                                raise LeaseConflictError(
+                                    f"Workspace {root!r} is currently locked by another active run."
+                                )
+                        else:
+                            writer_lease = self.ledger.acquire_workspace_lease(
+                                writer_key, room_id=room_id, seat_handle=handle, owner_id=self._owner_id,
+                                owner_pid=os.getpid(), run_id=run_id, attempt_id=seat_attempt_id,
+                                reclaim_expired=self._can_safely_reclaim_expired_lease(writer_key),
+                            )
+                            writer_fence = (writer_key, self._owner_id, writer_lease["generation"])
                     session_fence_box: List[Optional[tuple]] = [None]
 
                     def _assert_active_fences(conn=None) -> None:
@@ -1270,15 +1297,22 @@ class OrchestratorTurnMixin:
                             adapted_prompt += f"\n{prompt_text}"
                         if provider == "claude" and parsed_slash and parsed_slash.name == "goal" and parsed_slash.action == "resume" and seat_goal is not None:
                             adapted_prompt = "/goal " + seat_goal["objective"]
+                        room_mcp_profile = str(room.get("mcp_profile") or "lean")
                         if provider == "antigravity":
-                            if (tid and not parsed_slash and not seat_goal_id and workflow_prompt is None and
+                            agy_extra: Dict[str, Any] = {}
+                            if getattr(self.agy, "supports_mcp_profile", False):
+                                agy_extra["mcp_profile"] = room_mcp_profile
+                            if (not parsed_slash and not seat_goal_id and workflow_prompt is None and
                                     access_mode in ("turbo", "full-access", "danger-full-access") and
                                     getattr(self.agy, "supports_warm_followup", False)):
                                 return self.agy.run_warm_turn(
                                     adapted_prompt, session_key=run_key, run_key=run_key, conversation_id=tid,
+                                    fresh_session=(not tid),
                                     workspace_path=seat_ws, model=model, effort=effort, access_mode=access_mode,
                                     timeout=seat_timeout_clamped, idle_timeout=seat_idle_clamped, on_delta=_on_delta,
+                                    on_thinking=_on_thinking, on_status=_on_status,
                                     on_session_bound=_on_session_bound, on_context_delivered=_on_context_delivered,
+                                    **agy_extra,
                                 )
                             return self.agy.run_turn(
                                 adapted_prompt,
@@ -1297,8 +1331,12 @@ class OrchestratorTurnMixin:
                                 on_context_delivered=_on_context_delivered,
                                 allow_slash_commands=agy_native_slash_active,
                                 **({"agent": command_entry["agent"]} if command_entry and command_entry.get("agent") else {}),
+                                **agy_extra,
                             )
                         if provider == "codex":
+                            codex_extra: Dict[str, Any] = {}
+                            if getattr(self.codex, "supports_mcp_profile", False):
+                                codex_extra["mcp_profile"] = room_mcp_profile
                             eff_slash = dict(slash_payload) if isinstance(slash_payload, dict) else None
                             if command_entry and command_entry["origin"] == "codex_skill" and command_entry.get("path"):
                                 eff_slash.update(skill_name=command_entry["wire_name"], skill_path=command_entry["path"])
@@ -1318,6 +1356,7 @@ class OrchestratorTurnMixin:
                             return self.codex.run_turn(
                                 adapted_prompt,
                                 **({"attachment_inputs": attachment_inputs} if attachment_inputs else {}),
+                                **codex_extra,
                                 room_id=room_id,
                                 seat_handle=handle,
                                 run_id=run_id,

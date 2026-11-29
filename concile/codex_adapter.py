@@ -13,6 +13,7 @@ from __future__ import annotations
 import collections
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -23,7 +24,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from concile.codex_daemon import CodexDaemonSocket, socket_identity
 from concile.i18n import current_locale, t
-from concile.proc_utils import popen_group_kwargs, terminate_tree
+from concile.proc_utils import child_seat_env, popen_group_kwargs, terminate_tree
 from concile.redaction import (
     SessionResumeError,
     TurnCancelledError,
@@ -40,6 +41,93 @@ StatusCallback = Callable[[str], None]
 _VALID_SANDBOXES = frozenset({"read-only", "workspace-write", "danger-full-access"})
 _VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
 _REAL_SUBPROCESS_RUN = subprocess.run
+_MCP_SECTION_RE = re.compile(
+    r'^\s*\[mcp_servers\.(?:"([^"\r\n]+)"|\'([^\'\r\n]+)\'|([A-Za-z0-9_-]+))\]\s*(?:#.*)?$',
+    re.MULTILINE,
+)
+_BARE_TOML_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _codex_config_path(config_path: Optional[Path] = None) -> Path:
+    if config_path is not None:
+        return config_path
+    codex_home = (os.environ.get("CODEX_HOME") or "").strip()
+    base = Path(codex_home).expanduser() if codex_home else (Path.home() / ".codex")
+    return base / "config.toml"
+
+
+def _discover_codex_mcp_names(config_path: Optional[Path] = None) -> List[str]:
+    """Return ONLY `[mcp_servers.<name>]` keys actually declared in Codex's config.toml.
+
+    Never synthesize names absent from `config.toml`: passing `-c mcp_servers.<missing>.enabled=false`
+    creates a transport-less table that causes `codex app-server` / `codex exec` to abort with
+    `Error: invalid transport`.
+    """
+    cfg = _codex_config_path(config_path)
+    try:
+        if not cfg.is_file():
+            return []
+        raw = cfg.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    try:
+        import tomllib  # Python 3.11+
+
+        parsed = tomllib.loads(raw)
+        mcps = parsed.get("mcp_servers")
+        if isinstance(mcps, dict):
+            return [str(k) for k, v in mcps.items() if isinstance(v, dict) and str(k).strip()]
+    except Exception:
+        pass
+    names: List[str] = []
+    seen = set()
+    for match in _MCP_SECTION_RE.finditer(raw):
+        name = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names
+
+
+def _format_codex_mcp_disable(name: str) -> str:
+    if _BARE_TOML_KEY_RE.fullmatch(name):
+        return f"mcp_servers.{name}.enabled=false"
+    escaped = name.replace("\\", "\\\\").replace('"', '\\"')
+    return f'mcp_servers."{escaped}".enabled=false'
+
+
+def build_codex_mcp_override_args(
+    mcp_profile: str = "lean",
+    *,
+    config_path: Optional[Path] = None,
+) -> List[str]:
+    """Return `-c mcp_servers.<name>.enabled=false` flags for declared Codex MCP servers.
+
+    - Only emits overrides for servers actually present under `[mcp_servers.*]` in `config.toml`
+      (so Codex never aborts with `invalid transport` on undeclared keys).
+    - `concile` (when declared) is ALWAYS disabled inside Concile child seats (anti-recursion;
+      paired with `CONCILE_CHILD_SEAT=1` stub defense-in-depth).
+    - `lean` (default): disables every declared `[mcp_servers.*]` entry except those listed in
+      `CONCILE_CODEX_MCP_ALLOWLIST`.
+    - `full`: disables ONLY `concile` (when declared), keeping all other user harness MCPs active.
+    """
+    configured = _discover_codex_mcp_names(config_path=config_path)
+    if not configured:
+        return []
+    norm = "full" if str(mcp_profile or "lean").strip().lower() == "full" else "lean"
+    args: List[str] = []
+    if "concile" in configured:
+        args.extend(["-c", _format_codex_mcp_disable("concile")])
+    if norm == "full":
+        return args
+    raw_allow = (os.environ.get("CONCILE_CODEX_MCP_ALLOWLIST") or "").strip()
+    allowlist = {tok.strip() for tok in raw_allow.split(",") if tok.strip()}
+    allowlist.discard("concile")
+    for name in configured:
+        if name == "concile" or name in allowlist:
+            continue
+        args.extend(["-c", _format_codex_mcp_disable(name)])
+    return args
 
 _FALLBACK_MODELS: List[Dict[str, Any]] = [
     {
@@ -312,9 +400,10 @@ class CodexAppServerClient:
     """Persistent, thread-safe JSON-RPC 2.0 client over stdio JSONL."""
 
     def __init__(self, codex_bin: Optional[str] = None, *, approval_bridge_enabled: bool = True,
-                 daemon_socket: Optional[Path] = None) -> None:
+                 daemon_socket: Optional[Path] = None, mcp_profile: str = "lean") -> None:
         self._codex_bin = codex_bin or find_codex_bin()
         self._approval_bridge_enabled = bool(approval_bridge_enabled)
+        self._mcp_profile = "full" if str(mcp_profile or "lean").strip().lower() == "full" else "lean"
         self.daemon_socket = daemon_socket
         self._daemon: Optional[CodexDaemonSocket] = None
         self._connect_lock = threading.Lock()
@@ -384,6 +473,7 @@ class CodexAppServerClient:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            env=child_seat_env(),
             **popen_group_kwargs(),
         )
         with self._state_lock:
@@ -437,7 +527,8 @@ class CodexAppServerClient:
                 self._initialize()
                 return "codex_app_server_daemon"
             errors: List[str] = []
-            for args, name in ((["app-server", "--stdio"], "codex_app_server_stdio"),):
+            mcp_args = build_codex_mcp_override_args(self._mcp_profile)
+            for args, name in ((["app-server", "--stdio", *mcp_args], "codex_app_server_stdio"),):
                 try:
                     self._spawn(args, name)
                     return name
@@ -1700,6 +1791,7 @@ def run_codex_exec_fallback(
     cancellation_requested: Optional[Callable[[], bool]] = None,
     on_proc_started: Optional[Callable[[subprocess.Popen], None]] = None,
     on_proc_finished: Optional[Callable[[subprocess.Popen], None]] = None,
+    mcp_profile: str = "lean",
 ) -> Dict[str, Any]:
     binary = codex_bin or find_codex_bin()
     if not binary:
@@ -1729,6 +1821,7 @@ def run_codex_exec_fallback(
                 cmd.extend(["-m", model])
             if effort and effort.lower() in _VALID_EFFORTS:
                 cmd.extend(["-c", f'model_reasoning_effort="{effort.lower()}"'])
+            cmd.extend(build_codex_mcp_override_args(mcp_profile))
             cmd.extend([thread_id, "-"])
             transport = "codex_exec_resume"
         else:
@@ -1739,6 +1832,7 @@ def run_codex_exec_fallback(
                 cmd.extend(["-m", model])
             if effort and effort.lower() in _VALID_EFFORTS:
                 cmd.extend(["-c", f'model_reasoning_effort="{effort.lower()}"'])
+            cmd.extend(build_codex_mcp_override_args(mcp_profile))
             cmd.append("-")
             transport = "codex_exec"
 
@@ -1774,6 +1868,7 @@ def run_codex_exec_fallback(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=child_seat_env(),
                 **popen_group_kwargs(),
             )
             if on_proc_started is not None:
@@ -1872,6 +1967,7 @@ class CodexAdapter:
     supports_warm_followup: bool = True
     supports_mid_turn_steering: bool = True
     supports_progress_timeout: bool = True
+    supports_mcp_profile: bool = True
 
     def __init__(
         self,
@@ -1885,8 +1981,15 @@ class CodexAdapter:
         self._codex_bin = codex_bin
         self._prefer_app_server = prefer_app_server
         self._approval_bridge_enabled = bool(approval_bridge_enabled)
-        self._client = CodexAppServerClient(codex_bin=codex_bin, approval_bridge_enabled=self._approval_bridge_enabled,
-                                            daemon_socket=Path(configured_socket) if configured_socket else None)
+        self._client = CodexAppServerClient(
+            codex_bin=codex_bin,
+            approval_bridge_enabled=self._approval_bridge_enabled,
+            daemon_socket=Path(configured_socket) if configured_socket else None,
+            mcp_profile="lean",
+        )
+        self._full_client: Optional[CodexAppServerClient] = None
+        self._profile_client_lock = threading.Lock()
+        self._thread_profiles: Dict[str, str] = {}
         # Keyed by `(room_id, seat_handle, run_id)` so multiple Codex seats in one room never collide.
         self._active_entries: Dict[Tuple[str, str, str], Dict[str, str]] = {}
         self._active_exec_procs: Dict[str, subprocess.Popen] = {}
@@ -2000,6 +2103,19 @@ class CodexAdapter:
                 tracker.done.set()
                 self._client._turns_by_thread.pop(thread_id)
 
+    def _client_for_profile(self, mcp_profile: str = "lean") -> CodexAppServerClient:
+        norm = "full" if str(mcp_profile or "lean").strip().lower() == "full" else "lean"
+        if norm != "full" or self._client.daemon_socket is not None:
+            return self._client
+        with self._profile_client_lock:
+            if self._full_client is None:
+                self._full_client = CodexAppServerClient(
+                    codex_bin=self._codex_bin,
+                    approval_bridge_enabled=self._approval_bridge_enabled,
+                    mcp_profile="full",
+                )
+            return self._full_client
+
     def register_active_turn(
         self,
         *,
@@ -2008,6 +2124,7 @@ class CodexAdapter:
         run_id: str,
         thread_id: str,
         turn_id: str,
+        mcp_profile: str = "lean",
     ) -> None:
         key = (str(room_id or ""), str(seat_handle or ""), str(run_id or ""))
         with self._active_lock:
@@ -2017,6 +2134,7 @@ class CodexAdapter:
                 "run_id": key[2],
                 "thread_id": str(thread_id or ""),
                 "turn_id": str(turn_id or ""),
+                "mcp_profile": "full" if str(mcp_profile or "lean").strip().lower() == "full" else "lean",
             }
 
     def unregister_active_turn(self, *, room_id: str, seat_handle: str, run_id: str) -> None:
@@ -2030,9 +2148,18 @@ class CodexAdapter:
     def supports_structured_interview(self) -> bool:
         return bool(self._prefer_app_server and self._client.supports_structured_interview())
 
+    def _client_for_thread(self, thread_id: str) -> CodexAppServerClient:
+        with self._profile_client_lock:
+            prof = self._thread_profiles.get(str(thread_id or ""), "lean")
+        return self._client_for_profile(prof)
+
     def set_approval_bridge_enabled(self, enabled: bool) -> None:
         self._approval_bridge_enabled = bool(enabled)
         self._client._approval_bridge_enabled = bool(enabled)
+        with self._profile_client_lock:
+            full = self._full_client
+        if full is not None:
+            full._approval_bridge_enabled = bool(enabled)
 
     def resolve_access_policy(self, access_mode: str) -> Dict[str, Any]:
         return resolve_codex_access_policy(access_mode, approval_bridge_enabled=self._approval_bridge_enabled)
@@ -2076,7 +2203,7 @@ class CodexAdapter:
             return result
 
     def get_goal(self, thread_id: str) -> Dict[str, Any]:
-        return self._client.get_goal(thread_id)
+        return self._client_for_thread(thread_id).get_goal(thread_id)
 
     def set_goal(
         self,
@@ -2087,7 +2214,7 @@ class CodexAdapter:
         token_budget: Optional[int] = None,
         origin: str = "user",
     ) -> Dict[str, Any]:
-        return self._client.set_goal(
+        return self._client_for_thread(thread_id).set_goal(
             thread_id,
             objective=objective,
             status=status,
@@ -2096,16 +2223,16 @@ class CodexAdapter:
         )
 
     def clear_goal(self, thread_id: str, *, origin: str = "user") -> Dict[str, Any]:
-        return self._client.clear_goal(thread_id, origin=origin)
+        return self._client_for_thread(thread_id).clear_goal(thread_id, origin=origin)
 
     def read_thread(self, thread_id: str, *, include_turns: bool = True) -> Dict[str, Any]:
-        return self._client.read_thread(thread_id, include_turns=include_turns)
+        return self._client_for_thread(thread_id).read_thread(thread_id, include_turns=include_turns)
 
     def list_turns(self, thread_id: str, *, cursor: Optional[str] = None) -> Dict[str, Any]:
-        return self._client.list_turns(thread_id, cursor=cursor)
+        return self._client_for_thread(thread_id).list_turns(thread_id, cursor=cursor)
 
     def fork_thread(self, thread_id: str) -> Dict[str, Any]:
-        return self._client.fork_thread(thread_id)
+        return self._client_for_thread(thread_id).fork_thread(thread_id)
 
     def list_skills(self, workspace_path: str = "") -> List[Dict[str, Any]]:
         try:
@@ -2145,7 +2272,10 @@ class CodexAdapter:
         on_goal_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         on_context_delivered: Optional[Callable[[], None]] = None,
         on_server_request: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+        mcp_profile: str = "lean",
     ) -> Dict[str, Any]:
+        norm_mcp = "full" if str(mcp_profile or "lean").strip().lower() == "full" else "lean"
+        active_client = self._client_for_profile(norm_mcp)
         mode_norm = (
             access_mode.strip().lower()
             if access_mode
@@ -2178,6 +2308,9 @@ class CodexAdapter:
                     authority_failed = True
                     raise
             bound_thread_id = tid
+            if tid:
+                with self._profile_client_lock:
+                    self._thread_profiles[tid] = norm_mcp
 
         def _on_mutating(method_name: str) -> None:
             nonlocal authority_failed
@@ -2200,10 +2333,11 @@ class CodexAdapter:
                     run_id=eff_run,
                     thread_id=tid,
                     turn_id=turn_id,
+                    mcp_profile=norm_mcp,
                 )
             if tid and turn_id and cancellation_requested is not None and cancellation_requested():
                 # The stop may predate registration. Keep the reader free to handle the interrupt ACK.
-                threading.Thread(target=self._client.interrupt_turn, args=(tid, turn_id),
+                threading.Thread(target=active_client.interrupt_turn, args=(tid, turn_id),
                                  daemon=True, name="concile-codex-late-stop").start()
             if on_turn_started is not None:
                 on_turn_started(tid, turn_id)
@@ -2241,6 +2375,7 @@ class CodexAdapter:
                     cancellation_requested=_exec_cancelled,
                     on_proc_started=_reg_exec,
                     on_proc_finished=_unreg_exec,
+                    mcp_profile=norm_mcp,
                 )
                 if on_context_delivered is not None:
                     on_context_delivered()
@@ -2258,7 +2393,7 @@ class CodexAdapter:
 
         if self._prefer_app_server:
             try:
-                return self._client.run_turn(
+                return active_client.run_turn(
                     prompt,
                     workspace_path=workspace_path,
                     thread_id=thread_id,
@@ -2357,7 +2492,7 @@ class CodexAdapter:
             raise ValueError(
                 f"Stale expectedTurnId: expected {clean_expected!r}, active turn is {active_turn_id!r}."
             )
-        res = self._client.steer_turn(entry["thread_id"], active_turn_id, text)
+        res = self._client_for_profile(entry.get("mcp_profile", "lean")).steer_turn(entry["thread_id"], active_turn_id, text)
         return {**res, "seat_handle": entry["seat_handle"], "run_id": entry["run_id"]}
 
     def steer_room(self, room_id: str, text: str) -> Dict[str, Any]:
@@ -2381,7 +2516,7 @@ class CodexAdapter:
                     exec_procs.append(p)
         ok = False
         for entry in targets:
-            if self._client.interrupt_turn(entry["thread_id"], entry["turn_id"]):
+            if self._client_for_profile(entry.get("mcp_profile", "lean")).interrupt_turn(entry["thread_id"], entry["turn_id"]):
                 ok = True
         for proc in exec_procs:
             if terminate_tree(proc, grace=1.5):
@@ -2396,3 +2531,8 @@ class CodexAdapter:
             if proc.poll() is None:
                 terminate_tree(proc, grace=1.5)
         self._client.close()
+        with self._profile_client_lock:
+            full = self._full_client
+            self._full_client = None
+        if full is not None:
+            full.close()

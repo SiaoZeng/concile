@@ -204,6 +204,16 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
 
   S.currentRoom = room;
   S.allRooms = snap.rooms || S.allRooms;
+  if (Array.isArray(snap.seat_sessions)) {
+    S.seatSessions = snap.seat_sessions;
+  } else if (snap.seat_sessions && typeof snap.seat_sessions === 'object') {
+    S.seatSessions = Object.entries(snap.seat_sessions).map(([handle, rec]) => ({
+      ...rec,
+      seat_handle: rec?.seat_handle || handle,
+    }));
+  } else if (roomChanged) {
+    S.seatSessions = [];
+  }
   S.effectiveSeatPolicies = snap.effective_seat_policies || {};
   S.pendingInteractions = Array.isArray(snap.pending_interactions) ? snap.pending_interactions : [];
   if (Array.isArray(snap.attachments)) S.roomAttachments = snap.attachments;
@@ -434,7 +444,7 @@ export function schedulePoll(delayOverride?: number): void {
   } else if (useLongPoll() && S.stateVersion) {
     delay = running ? 150 : 250; // server holds the request until something changes; cap cross-room churn
   } else {
-    delay = running ? 400 : 2500;
+    delay = running ? 200 : 2500;
   }
   S.pollTimer = window.setTimeout(() => {
     S.pollTimer = null;

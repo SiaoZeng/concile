@@ -35,6 +35,8 @@ export interface Room {
   default_access_mode: string;
   worktree_enabled?: boolean;
   primary_writer?: string;
+  serial_writers?: boolean;
+  mcp_profile?: 'lean' | 'full';
   pinned?: boolean;
   unread?: boolean;
   archived?: boolean;
@@ -202,11 +204,20 @@ export interface WorktreePatchPreview {
   changed_files?: string[];
 }
 
+export interface SeatSessionRecord {
+  seat_handle: string;
+  external_thread_id?: string;
+  transport?: string;
+  last_projected_seq?: number;
+  last_usage?: Record<string, any>;
+}
+
 export interface Snapshot {
   incremental?: boolean;
   after_seq?: number;
   room: Room;
   rooms: Room[];
+  seat_sessions?: SeatSessionRecord[] | Record<string, SeatSessionRecord>;
   events: ConcileEvent[];
   runs: ConcileRun[];
   active_run: ConcileRun | null;

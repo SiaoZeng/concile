@@ -498,6 +498,18 @@ time.sleep(30)
             )
             return super().run_turn(prompt, **kw)
 
+        def run_warm_turn(self, prompt: str, **kw: Any) -> Dict[str, Any]:
+            recorded_kwargs.append(
+                {
+                    "prompt": prompt,
+                    "timeout": kw.get("timeout"),
+                    "idle_timeout": kw.get("idle_timeout"),
+                    "allow_slash_commands": bool(kw.get("allow_slash_commands", False)),
+                    "conversation_id": kw.get("conversation_id"),
+                }
+            )
+            return super().run_warm_turn(prompt, **kw)
+
     agy = _SpyAgyAdapter(agy_bin=fake_bin, brain_root=brain_root)
     log = EventLog(db_path=tmp_path / "concile.db")
     orch = ConcileOrchestrator(
@@ -1720,7 +1732,7 @@ def test_execution_scope_survives_session_clear_and_anchors_actual_worktree(tmp_
         rid = log.create_room(title="one writer", workspace_path=str(plain), seat_configs=seats)["room_id"]
         chat = orch.send_message(room_id=rid, prompt="update", wait_seconds=10)
         assert chat["run"]["status"] == "completed"
-        assert [c["seat_handle"] for c in codex.turn_calls[-2:]] == ["first", "second"]
+        assert {c["seat_handle"] for c in codex.turn_calls[-2:]} == {"first", "second"}
         workflow = orch.workflows.start_workflow(
             rid, "teamwork", "Update both candidates", builder_seat="first", worker_seats=["first", "second"])
         with pytest.raises(ValueError, match="@first.*@second"):

@@ -14,6 +14,7 @@ from concile.db_schema import (
     MAX_EVENT_CHARS,
     VALID_ACCESS_MODES,
     VALID_LAYOUTS,
+    VALID_MCP_PROFILES,
     default_seat_configs,
     sanitize_seat_configs,
 )
@@ -75,6 +76,12 @@ class EventLogRoomsMixin:
             "parent_event_seq": int(row["parent_event_seq"] or 0) if "parent_event_seq" in keys else 0,
             "worktree_enabled": bool(row["worktree_enabled"]) if "worktree_enabled" in keys else False,
             "primary_writer": str(row["primary_writer"] or "") if "primary_writer" in keys else "",
+            "serial_writers": bool(row["serial_writers"]) if "serial_writers" in keys else False,
+            "mcp_profile": (
+                str(row["mcp_profile"] or "lean")
+                if "mcp_profile" in keys and str(row["mcp_profile"] or "") in VALID_MCP_PROFILES
+                else "lean"
+            ),
             "extra_dirs": extra_dirs,
             "has_running": bool(has_running),
             "created_at": row["created_at"],
@@ -218,6 +225,8 @@ class EventLogRoomsMixin:
             seat_configs=src["seat_configs"],
             layout=clean_layout,
             default_access_mode=src["default_access_mode"],
+            serial_writers=bool(src.get("serial_writers", False)),
+            mcp_profile=str(src.get("mcp_profile") or "lean"),
         )
         events = self.list_events(src["room_id"], limit=500)
         parent_seq = int(events[-1]["seq"]) if events else 0
@@ -389,12 +398,17 @@ class EventLogRoomsMixin:
         seat_configs: Optional[Sequence[Dict[str, Any]]] = None,
         layout: Optional[str] = None,
         default_access_mode: Optional[str] = None,
+        serial_writers: Optional[bool] = None,
+        mcp_profile: Optional[str] = None,
     ) -> Dict[str, Any]:
         rid = validate_id(room_id, "room_id")
         ws = normalize_workspace_path(workspace_path) if workspace_path is not None else None
         clean_title = redact_text(str(title or "").strip())[:160]
         clean_layout = layout if layout in VALID_LAYOUTS else None
         clean_access = default_access_mode if default_access_mode in VALID_ACCESS_MODES else None
+        clean_mcp = str(mcp_profile).strip().lower() if mcp_profile is not None else None
+        if clean_mcp not in VALID_MCP_PROFILES:
+            clean_mcp = None
         clean_cfgs = sanitize_seat_configs(seat_configs) if seat_configs is not None else None
 
         with self._write() as conn:
@@ -421,11 +435,13 @@ class EventLogRoomsMixin:
                 new_active = [c["handle"] for c in new_cfgs if c.get("enabled")]
                 new_layout = clean_layout or room["layout"]
                 new_access = clean_access or room["default_access_mode"]
+                new_serial = bool(serial_writers) if serial_writers is not None else bool(room.get("serial_writers", False))
+                new_mcp = clean_mcp or str(room.get("mcp_profile") or "lean")
                 conn.execute(
                     """
                     UPDATE rooms
                     SET title = ?, workspace_path = ?, active_seats_json = ?, seat_configs_json = ?,
-                        layout = ?, default_access_mode = ?, updated_at = ?
+                        layout = ?, default_access_mode = ?, serial_writers = ?, mcp_profile = ?, updated_at = ?
                     WHERE room_id = ?
                     """,
                     (
@@ -435,6 +451,8 @@ class EventLogRoomsMixin:
                         json.dumps(new_cfgs, ensure_ascii=False),
                         new_layout,
                         new_access,
+                        1 if new_serial else 0,
+                        new_mcp,
                         now,
                         room["room_id"],
                     ),
@@ -452,9 +470,10 @@ class EventLogRoomsMixin:
                 """
                 INSERT INTO rooms (
                     room_id, title, workspace_path, conversation_id, active_seats_json,
-                    seat_configs_json, layout, default_access_mode, created_at, updated_at
+                    seat_configs_json, layout, default_access_mode, serial_writers, mcp_profile,
+                    created_at, updated_at
                 )
-                VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     new_rid,
@@ -464,6 +483,8 @@ class EventLogRoomsMixin:
                     json.dumps(final_cfgs, ensure_ascii=False),
                     clean_layout or "stream",
                     clean_access or "read-only",
+                    1 if bool(serial_writers) else 0,
+                    clean_mcp or "lean",
                     now,
                     now,
                 ),
@@ -479,6 +500,8 @@ class EventLogRoomsMixin:
         seat_configs: Optional[Sequence[Dict[str, Any]]] = None,
         layout: str = "stream",
         default_access_mode: str = "read-only",
+        serial_writers: bool = False,
+        mcp_profile: str = "lean",
     ) -> Dict[str, Any]:
         new_rid = f"room_{uuid.uuid4().hex[:8]}"
         return self.ensure_room(
@@ -488,6 +511,8 @@ class EventLogRoomsMixin:
             seat_configs=seat_configs or default_seat_configs(),
             layout=layout,
             default_access_mode=default_access_mode,
+            serial_writers=serial_writers,
+            mcp_profile=mcp_profile,
         )
 
     @staticmethod

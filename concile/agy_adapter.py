@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 from concile.i18n import current_locale, t
-from concile.proc_utils import popen_group_kwargs, reap_after_stream, terminate_tree
+from concile.proc_utils import child_seat_env, popen_group_kwargs, reap_after_stream, terminate_tree
 from concile.redaction import (
     SessionResumeError,
     TurnCancelledError,
@@ -64,6 +64,24 @@ def build_agy_read_only_settings() -> Dict[str, Any]:
             "allow": [],
             "ask": [],
             "deny": list(AGY_READ_ONLY_DENY_RULES),
+        },
+    }
+
+
+def build_agy_mcp_settings(mcp_profile: str = "lean") -> Dict[str, Any]:
+    """Session-only `--settings` policy for child AGY seats.
+
+    - `lean` (default): blocks all MCP tool calls (`mcp(*)`) so child seats stay focused on native
+      file/shell tools without recursive Concile or heavyweight Cloud/Browser MCP distraction.
+    - `full`: permits external harness MCPs while strictly denying recursive `concile_*` tools.
+    """
+    norm = str(mcp_profile or "lean").strip().lower()
+    deny = ["mcp(concile_*)"] if norm == "full" else ["mcp(*)"]
+    return {
+        "permissions": {
+            "allow": [],
+            "ask": [],
+            "deny": deny,
         },
     }
 
@@ -489,6 +507,7 @@ class AgyAdapter:
     # after `result` are distinct from true mid-turn steering (which `agy --print` does not offer).
     supports_warm_followup: bool = True
     supports_mid_turn_steering: bool = False
+    supports_mcp_profile: bool = True
 
     def __init__(
         self,
@@ -627,6 +646,7 @@ class AgyAdapter:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=child_seat_env(),
             timeout=max(5, int(timeout)),
         )
         out_text = ""
@@ -646,6 +666,25 @@ class AgyAdapter:
             raise TurnExecutionError(f"agy /{cmd_norm} exited {proc.returncode}: {redact_text(proc.stderr or out_text)[:400]}")
         return {"command": cmd_norm, "transport": "agy_cli_internal_print", "response": redact_text(out_text)}
 
+    def reset_warm_session(self, session_key: str) -> None:
+        """Terminate and remove a cached warm `agy` subprocess (e.g. on `/clear` or session reset)."""
+        if not session_key:
+            return
+        with self._warm_lock:
+            slot = self._warm_procs.pop(session_key, None)
+        if slot is not None:
+            with slot["lock"]:
+                proc = slot.get("proc")
+                slot["proc"] = None
+                if proc is not None:
+                    terminate_tree(proc, grace=0.5, wait=True)
+                    for stream in (proc.stdin, proc.stdout, proc.stderr):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except Exception:
+                                pass
+
     def run_warm_turn(
         self,
         prompt: str,
@@ -659,10 +698,14 @@ class AgyAdapter:
         timeout: int = 300,
         idle_timeout: Optional[int] = None,
         conversation_id: Optional[str] = None,
+        fresh_session: bool = False,
         run_key: str = "",
+        mcp_profile: str = "lean",
         on_session_bound: Optional[Callable[[str, str], None]] = None,
         on_context_delivered: Optional[Callable[[], None]] = None,
         on_delta: Optional[DeltaCallback] = None,
+        on_thinking: Optional[DeltaCallback] = None,
+        on_status: Optional[StatusCallback] = None,
     ) -> Dict[str, Any]:
         """Serialize frames on a process bound to one session, workspace, model and policy."""
         binary = self._agy_bin or find_agy_bin()
@@ -676,7 +719,8 @@ class AgyAdapter:
             raise ValueError("Unsupported AGY warm transport policy.")
         cwd = str(Path(workspace_path).resolve()) if workspace_path and Path(workspace_path).is_dir() else None
         model_id = self.resolve_model_id(model, effort)
-        identity = (cwd, model_id, effort, access_mode)
+        norm_mcp = "full" if str(mcp_profile or "lean").strip().lower() == "full" else "lean"
+        identity = (cwd, model_id, effort, access_mode, norm_mcp)
         with self._warm_lock:
             slot = self._warm_procs.get(session_key)
             if slot is None:
@@ -696,11 +740,15 @@ class AgyAdapter:
                 model_id=model_id,
                 effort=effort,
                 conversation_id=conversation_id,
+                fresh_session=fresh_session,
                 identity=identity,
                 run_key=run_key,
+                mcp_profile=norm_mcp,
                 timeout=timeout,
                 idle_timeout=idle_timeout,
                 on_delta=on_delta,
+                on_thinking=on_thinking,
+                on_status=on_status,
                 on_session_bound=on_session_bound,
                 on_context_delivered=on_context_delivered,
             )
@@ -719,24 +767,63 @@ class AgyAdapter:
         model_id: str,
         effort: Optional[str],
         conversation_id: Optional[str],
+        fresh_session: bool,
         identity: Tuple[Any, ...],
         run_key: str,
+        mcp_profile: str,
         timeout: int,
         idle_timeout: Optional[int],
         on_delta: Optional[DeltaCallback],
+        on_thinking: Optional[DeltaCallback],
+        on_status: Optional[StatusCallback],
         on_session_bound: Optional[Callable[[str, str], None]],
         on_context_delivered: Optional[Callable[[], None]],
     ) -> Dict[str, Any]:
         with slot["lock"]:
+            def _close_pipes(p: Optional[subprocess.Popen[str]]) -> None:
+                if p is None:
+                    return
+                for stream in (p.stdin, p.stdout, p.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+
             proc = slot["proc"]
-            if proc is not None and (proc.poll() is not None or slot["identity"] != identity or
-                                     (conversation_id and slot.get("cid") != conversation_id)):
+            expected_cid = str(conversation_id or "")
+            if proc is not None and (
+                proc.poll() is not None
+                or slot.get("identity") != identity
+                or (fresh_session and bool(slot.get("cid")))
+                or (expected_cid and slot.get("cid", "") != expected_cid)
+            ):
                 terminate_tree(proc, grace=0.5, wait=True)
+                _close_pipes(proc)
                 proc = None
                 slot["proc"] = None
+            if proc is not None:
+                # Drain any late frames from a prior turn; if EOF (`None`) was already queued, respawn!
+                eof_seen = False
+                while True:
+                    try:
+                        drained = slot["lines"].get_nowait()
+                        if drained is None:
+                            eof_seen = True
+                            break
+                    except queue.Empty:
+                        break
+                if eof_seen or proc.poll() is not None:
+                    terminate_tree(proc, grace=0.5, wait=True)
+                    _close_pipes(proc)
+                    proc = None
+                    slot["proc"] = None
             if proc is None:
-                cmd = [binary, "--input-format", "stream-json", "--output-format", "stream-json",
-                       "--disable-slash-commands", "--mode", "auto", "--dangerously-skip-permissions"]
+                cmd = [
+                    binary, "--input-format", "stream-json", "--output-format", "stream-json",
+                    "--disable-slash-commands", "--mode", "auto", "--dangerously-skip-permissions",
+                    "--settings", json.dumps(build_agy_mcp_settings(mcp_profile), separators=(",", ":")),
+                ]
                 if model_id:
                     cmd.extend(["--model", model_id])
                 if effort in _EFFORT_ORDER:
@@ -745,7 +832,7 @@ class AgyAdapter:
                     cmd.extend(["--resume", conversation_id])
                 proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
-                                        bufsize=1, **popen_group_kwargs())
+                                        bufsize=1, env=child_seat_env(), **popen_group_kwargs())
                 lines = queue.Queue()
                 stderr_tail: Deque[str] = collections.deque(maxlen=40)
                 def read_lines(stream, dest):
@@ -753,6 +840,10 @@ class AgyAdapter:
                         for line in stream:
                             dest.put(line)
                     finally:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
                         dest.put(None)
                 def drain_err(stream, dest):
                     try:
@@ -760,23 +851,29 @@ class AgyAdapter:
                             dest.append(line)
                     except Exception:
                         pass
-                threading.Thread(target=read_lines, args=(proc.stdout, lines), daemon=True).start()
+                    finally:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+                reader_t = threading.Thread(target=read_lines, args=(proc.stdout, lines), daemon=True)
+                reader_t.start()
                 threading.Thread(target=drain_err, args=(proc.stderr, stderr_tail), daemon=True).start()
-                slot.update(proc=proc, cid=conversation_id or "", identity=identity, lines=lines, stderr_tail=stderr_tail)
-            else:
-                # Drain any late frames from a prior turn so they never corrupt the next request.
-                while True:
-                    try:
-                        slot["lines"].get_nowait()
-                    except queue.Empty:
-                        break
+                slot.update(proc=proc, cid=expected_cid, identity=identity, lines=lines, stderr_tail=stderr_tail, max_step_idx=-1, reader=reader_t)
             if run_key:
                 with self._procs_lock:
                     self._active_procs[run_key] = proc
                     self._cancelled_keys.discard(run_key)
-            chunks = []
+            chunks: List[str] = []
+            thought_parts: List[str] = []
             pending_deltas: List[str] = []
+            pending_thinking: List[str] = []
             last_delta_cb = 0.0
+            last_think_cb = 0.0
+            last_text_step: Optional[int] = None
+            delivered_emitted = False
+            prior_max_step_idx = int(slot.get("max_step_idx", -1))
+            expected_prompt_stripped = redact_text(prompt).strip()
 
             def _flush_pending_deltas() -> None:
                 nonlocal last_delta_cb
@@ -785,6 +882,17 @@ class AgyAdapter:
                     pending_deltas.clear()
                     last_delta_cb = time.monotonic()
                     on_delta("".join(chunks), joined_delta)
+
+            def _flush_pending_thinking() -> None:
+                nonlocal last_think_cb
+                if on_thinking and pending_thinking:
+                    joined_th = "".join(pending_thinking)
+                    pending_thinking.clear()
+                    last_think_cb = time.monotonic()
+                    try:
+                        on_thinking("".join(thought_parts), joined_th)
+                    except Exception:
+                        pass
 
             deadline = time.monotonic() + max(1, timeout)
             bound = False
@@ -799,60 +907,138 @@ class AgyAdapter:
                         cancelled_now = bool(run_key and run_key in self._cancelled_keys)
                     if cancelled_now:
                         partial_clean = truncate_text(redact_text("".join(chunks)), 120_000) if chunks else ""
-                        raise TurnCancelledError("AGY warm turn stopped", partial_text=partial_clean, thread_id=slot["cid"])
+                        partial_th = truncate_text(redact_text("".join(thought_parts)), 16_000) if thought_parts else ""
+                        raise TurnCancelledError("AGY warm turn stopped", partial_text=partial_clean,
+                                                 partial_thinking=partial_th, thread_id=slot["cid"])
                     now_ts = time.monotonic()
                     remaining = min(deadline - now_ts, idle_lim - (now_ts - last_activity_ts))
                     if remaining <= 0:
                         partial_clean = truncate_text(redact_text("".join(chunks)), 120_000) if chunks else ""
+                        partial_th = truncate_text(redact_text("".join(thought_parts)), 16_000) if thought_parts else ""
                         raise TurnTimeoutError("AGY warm turn exceeded its deadline", partial_text=partial_clean,
-                                               thread_id=slot["cid"], outcome_unknown=True)
+                                               partial_thinking=partial_th, thread_id=slot["cid"], outcome_unknown=True)
                     try:
-                        raw = slot["lines"].get(timeout=min(remaining, 0.2 if pending_deltas else 0.5))
+                        raw = slot["lines"].get(timeout=min(remaining, 0.2 if (pending_deltas or pending_thinking) else 0.5))
                     except queue.Empty:
                         # Trailing-delta flush: if stream pauses (e.g. during tool execution), deliver buffered tokens.
-                        if pending_deltas and (time.monotonic() - last_delta_cb) >= 0.15:
+                        now_q = time.monotonic()
+                        if pending_deltas and (now_q - last_delta_cb) >= 0.15:
                             _flush_pending_deltas()
-                        continue
+                        if pending_thinking and (now_q - last_think_cb) >= 0.2:
+                            _flush_pending_thinking()
+                        reader_t = slot.get("reader")
+                        if proc.poll() is not None and (reader_t is None or not reader_t.is_alive()) and slot["lines"].empty():
+                            raw = None
+                        else:
+                            continue
                     last_activity_ts = time.monotonic()
                     if raw is None:
                         _flush_pending_deltas()
+                        _flush_pending_thinking()
                         with self._procs_lock:
                             cancelled = run_key and run_key in self._cancelled_keys
                         partial_clean = truncate_text(redact_text("".join(chunks)), 120_000) if chunks else ""
+                        partial_th = truncate_text(redact_text("".join(thought_parts)), 16_000) if thought_parts else ""
                         if cancelled:
-                            raise TurnCancelledError("AGY warm turn stopped", partial_text=partial_clean, thread_id=slot["cid"])
+                            raise TurnCancelledError("AGY warm turn stopped", partial_text=partial_clean,
+                                                     partial_thinking=partial_th, thread_id=slot["cid"])
                         err_diag = redact_text("".join(slot.get("stderr_tail") or ()))[-600:]
                         if conversation_id and not bound and is_session_not_found_error(err_diag, expected_session_id=conversation_id):
                             raise SessionResumeError(f"Antigravity-Session {conversation_id} nicht mehr auffindbar: {err_diag}")
                         raise TurnExecutionError("AGY warm stream ended before result", partial_text=partial_clean,
-                                                 thread_id=slot["cid"], outcome_unknown=True)
+                                                 partial_thinking=partial_th, thread_id=slot["cid"], outcome_unknown=True)
                     try:
                         event = json.loads(raw)
                     except ValueError:
                         continue
                     if not isinstance(event, dict):
                         continue
-                    result = event.get("result") or {}
-                    cid = str(event.get("conversation_id") or result.get("conversation_id") or "")
-                    if cid and slot["cid"] and cid != slot["cid"]:
-                        raise TurnExecutionError("AGY warm session changed identity", outcome_unknown=True)
-                    if cid and not bound:
-                        slot["cid"] = cid
-                        if on_session_bound:
-                            on_session_bound(cid, "agy_warm_stream_json")
-                        bound = True
-                    if event.get("event") == "step_update":
-                        delta = (event.get("step_update") or {}).get("text_delta")
+                    ev_type = str(event.get("event") or "")
+                    result = event.get("result") if isinstance(event.get("result"), dict) else {}
+                    if ev_type != "step_update":
+                        cid = str(event.get("conversation_id") or result.get("conversation_id") or "").strip()
+                        if cid and slot["cid"] and cid != slot["cid"]:
+                            raise TurnExecutionError("AGY warm session changed identity", outcome_unknown=True)
+                        if cid and not bound:
+                            slot["cid"] = cid
+                            if on_session_bound:
+                                on_session_bound(cid, "agy_warm_stream_json")
+                            bound = True
+                    if ev_type == "step_update":
+                        su = event.get("step_update") if isinstance(event.get("step_update"), dict) else {}
+                        su_cid = str(su.get("conversation_id") or event.get("conversation_id") or "").strip()
+                        if su_cid and not slot["cid"]:
+                            slot["cid"] = su_cid
+                            if on_session_bound:
+                                on_session_bound(su_cid, "agy_warm_stream_json")
+                            bound = True
+                        elif su_cid and slot["cid"] and su_cid == slot["cid"] and not bound:
+                            if on_session_bound:
+                                on_session_bound(su_cid, "agy_warm_stream_json")
+                            bound = True
+                        # Subagents emit step_updates with their own conversation_id: ignore cleanly.
+                        same_conv = (not su_cid) or (not slot["cid"]) or (su_cid == slot["cid"])
+                        if not same_conv:
+                            continue
+                        step_idx = su.get("step_index")
+                        is_stale_step = isinstance(step_idx, int) and prior_max_step_idx >= 0 and step_idx <= prior_max_step_idx
+                        if isinstance(step_idx, int) and step_idx > int(slot.get("max_step_idx", -1)):
+                            slot["max_step_idx"] = step_idx
+                        step_type = str(su.get("step_type") or "").strip()
+                        step_type_low = step_type.lower()
+                        step_state_up = str(su.get("state") or "").strip().upper()
+                        if (
+                            not delivered_emitted
+                            and not is_stale_step
+                            and step_type_low == "user_input"
+                            and step_state_up not in ("ERROR", "FAILED", "CANCELLED")
+                        ):
+                            ev_text = str(su.get("text") or su.get("content") or "").strip()
+                            if not ev_text or not expected_prompt_stripped or ev_text == expected_prompt_stripped:
+                                delivered_emitted = True
+                                if on_context_delivered:
+                                    on_context_delivered()
+                        delta = su.get("text_delta")
                         if isinstance(delta, str) and delta:
+                            if isinstance(step_idx, int) and last_text_step is not None and step_idx != last_text_step and chunks:
+                                tail = "".join(chunks[-3:])
+                                if not tail.endswith("\n\n"):
+                                    sep = "\n" if tail.endswith("\n") else "\n\n"
+                                    chunks.append(sep)
+                                    if on_delta:
+                                        pending_deltas.append(sep)
+                            if isinstance(step_idx, int):
+                                last_text_step = step_idx
                             chunks.append(delta)
                             if on_delta:
                                 pending_deltas.append(delta)
-                    if pending_deltas and (time.monotonic() - last_delta_cb) >= 0.15:
+                        for tk in ("thought_delta", "thinking_delta", "reasoning_delta"):
+                            th = su.get(tk)
+                            if isinstance(th, str) and th:
+                                thought_parts.append(th)
+                                if on_thinking:
+                                    pending_thinking.append(th)
+                        if on_status and step_type and step_type_low not in ("user_input", "system_message", "agent_response"):
+                            tname = str(su.get("tool_name") or "").strip()
+                            label = f"{step_type}: {tname}" if tname else step_type
+                            st_val = str(su.get("state") or "").strip()
+                            status_msg = f"{label} ({st_val})" if st_val else label
+                            try:
+                                on_status(status_msg)
+                            except Exception:
+                                pass
+                    now_ev = time.monotonic()
+                    if pending_deltas and (now_ev - last_delta_cb) >= 0.15:
                         _flush_pending_deltas()
-                    if event.get("event") != "result":
+                    if pending_thinking and (now_ev - last_think_cb) >= 0.2:
+                        _flush_pending_thinking()
+                    if ev_type != "result":
                         continue
                     _flush_pending_deltas()
+                    _flush_pending_thinking()
                     response = str(result.get("response") or "".join(chunks))
+                    combined_thinking = "".join(thought_parts).strip()
+                    redacted_thinking = truncate_text(redact_text(combined_thinking), 16_000) if combined_thinking else ""
                     if (result.get("error") or result.get("is_error") or
                         str(result.get("status") or "").upper() in ("ERROR", "FAILED", "CANCELLED", "INTERRUPTED")):
                         err_msg = redact_text(str(result.get("error") or "AGY warm turn failed"))
@@ -860,16 +1046,19 @@ class AgyAdapter:
                             raise SessionResumeError(f"Antigravity-Session {conversation_id} nicht mehr auffindbar: {err_msg}")
                         raise TurnExecutionError(err_msg,
                                                  partial_text=truncate_text(redact_text(response), 120_000) if response else "",
+                                                 partial_thinking=redacted_thinking,
                                                  thread_id=slot["cid"])
-                    if on_context_delivered:
+                    if not delivered_emitted and on_context_delivered:
+                        delivered_emitted = True
                         on_context_delivered()
                     slot["last_used"] = time.monotonic()
                     return {"transport": "agy_warm_stream_json", "thread_id": slot["cid"], "model": model_id,
-                            "effort": effort or "", "thinking": "",
+                            "effort": effort or "", "thinking": redacted_thinking,
                             "response": truncate_text(redact_text(response), 120_000), "usage": result.get("usage") or {}}
             except BaseException:
                 # A late result from an interrupted request must never acknowledge the next frame.
                 terminate_tree(proc, grace=0.5, wait=True)
+                _close_pipes(proc)
                 slot["proc"] = None
                 raise
             finally:
@@ -1021,6 +1210,7 @@ class AgyAdapter:
         on_context_delivered: Optional[Callable[[], None]] = None,
         allow_slash_commands: bool = False,
         agent: str = "",
+        mcp_profile: str = "lean",
     ) -> Dict[str, Any]:
         turn_locale = current_locale()
         binary = self._agy_bin or find_agy_bin()
@@ -1073,7 +1263,10 @@ class AgyAdapter:
                     json.dumps(build_agy_read_only_settings(), separators=(",", ":")),
                 ])
             elif mode_norm in ("turbo", "full-access", "danger-full-access"):
-                cmd.extend(["--mode", "auto", "--dangerously-skip-permissions"])
+                cmd.extend([
+                    "--mode", "auto", "--dangerously-skip-permissions",
+                    "--settings", json.dumps(build_agy_mcp_settings(mcp_profile), separators=(",", ":")),
+                ])
             else:
                 # P0-A3 / D3: Never pass --dangerously-skip-permissions in workspace-edit!
                 ws_edit_settings = {
@@ -1114,6 +1307,7 @@ class AgyAdapter:
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
+                env=child_seat_env(),
                 **popen_group_kwargs(),
             )
             if run_key:

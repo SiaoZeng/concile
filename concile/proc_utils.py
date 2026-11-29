@@ -27,6 +27,15 @@ def popen_group_kwargs() -> Dict[str, Any]:
     return {"creationflags": flag} if flag else {}
 
 
+def child_seat_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Build a child process environment marked as a Concile seat (prevents recursive MCP loops)."""
+    env = dict(os.environ)
+    if extra:
+        env.update(extra)
+    env["CONCILE_CHILD_SEAT"] = "1"
+    return env
+
+
 def _signal_tree(proc: "subprocess.Popen[Any]", sig: int) -> bool:
     if proc.poll() is not None:
         return False

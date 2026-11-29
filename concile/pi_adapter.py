@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from concile.i18n import current_locale, t
-from concile.proc_utils import popen_group_kwargs, terminate_tree
+from concile.proc_utils import child_seat_env, popen_group_kwargs, terminate_tree
 from concile.redaction import (
     SessionResumeError,
     TurnCancelledError,
@@ -436,10 +436,7 @@ class PiRpcClient:
                 return
         cmd = self.build_command()
         cwd = self._workspace_path if self._workspace_path and Path(self._workspace_path).is_dir() else None
-        proc_env = None
-        if self._env is not None:
-            proc_env = dict(os.environ)
-            proc_env.update(self._env)
+        proc_env = child_seat_env(self._env)
         proc = subprocess.Popen(
             cmd,
             cwd=cwd,

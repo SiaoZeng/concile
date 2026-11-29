@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional
 
 from concile.i18n import current_locale, t
-from concile.proc_utils import popen_group_kwargs, reap_after_stream, terminate_tree
+from concile.proc_utils import child_seat_env, popen_group_kwargs, reap_after_stream, terminate_tree
 from concile.redaction import (
     SessionResumeError,
     TurnCancelledError,
@@ -330,6 +330,7 @@ class ClaudeCodeAdapter:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            env=child_seat_env(),
             **popen_group_kwargs(),
         )
         if run_key:

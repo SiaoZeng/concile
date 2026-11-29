@@ -700,7 +700,7 @@ def test_shared_workspace_chat_routes_replies_and_keeps_mentions_in_room_history
     orch = ConcileOrchestrator(event_log=log, agy=Agy(), codex=Codex())
     srv = concile_server.ConcileServer(orch)
     try:
-        rid = log.create_room(workspace_path=str(tmp_path), seat_configs=[
+        rid = log.create_room(workspace_path=str(tmp_path), serial_writers=True, seat_configs=[
             {"handle": "gemini", "provider": "antigravity", "access_mode": "turbo", "enabled": True},
             {"handle": "code", "provider": "codex", "access_mode": "full-access", "enabled": True},
         ])["room_id"]
@@ -729,7 +729,7 @@ def test_shared_workspace_chat_routes_replies_and_keeps_mentions_in_room_history
             result = dispatch(action, "discuss-" + action, prompt=text)
             _, run = _wait_run(srv, rid, result["run_id"])
             assert run["status"] == "completed" and run["mode"] == "discuss"
-            assert [handle for handle, _ in calls][-2:] == ["gemini", "code"]
+            assert {handle for handle, _ in calls[-2:]} == {"gemini", "code"}
             assert all("Respond directly to the other participants" in prompt for _, prompt in calls[-2:])
 
         count = len(calls)
@@ -811,7 +811,7 @@ def test_stop_run_dispatch_without_run_id_and_serial_chat_queue_cancel(tmp_path)
     srv = concile_server.ConcileServer(orch)
     try:
         log.set_locale("de")
-        rid = log.create_room(workspace_path=str(tmp_path), seat_configs=[
+        rid = log.create_room(workspace_path=str(tmp_path), serial_writers=True, seat_configs=[
             {"handle": "gemini", "provider": "antigravity", "access_mode": "turbo", "enabled": True},
             {"handle": "code", "provider": "codex", "access_mode": "full-access", "enabled": True},
         ])["room_id"]

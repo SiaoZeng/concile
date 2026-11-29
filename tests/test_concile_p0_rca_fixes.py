@@ -320,8 +320,9 @@ if "--input-format" in sys.argv:
     for raw in sys.stdin:
         frame = json.loads(raw)
         assert frame["event"] == "user" and frame["message"]["content"]
+        payload = list(sys.argv[1:]) + [f"--stdin-prompt={{frame['message']['content']}}"]
         print(json.dumps({{"event": "result", "result": {{"conversation_id": "agy_i8", "status": "SUCCESS",
-              "response": json.dumps(sys.argv[1:])}}}}), flush=True)
+              "response": json.dumps(payload)}}}}), flush=True)
     sys.exit(0)
 print(json.dumps({{"event": "init", "conversation_id": "agy_i8", "init": {{"model": "gemini-4-neon-high"}}}}), flush=True)
 print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "agy_i8", "step_type": "agent_response", "text_delta": json.dumps(sys.argv[1:])}}}}), flush=True)
@@ -345,9 +346,9 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "agy_i8", "
         ev_chat = [e for e in log.list_events(rid) if e["author_seat"] == "antigravity"][-1]
         argv_chat = json.loads(ev_chat["content"])
         assert "--disable-slash-commands" in argv_chat
-        print_arg = next(a for a in argv_chat if a.startswith("--print="))
-        assert "/tmp/example/plan.md" in print_arg
-        assert "Quoted /goal evil injection" in print_arg
+        prompt_arg = next(a for a in argv_chat if a.startswith(("--print=", "--stdin-prompt=")))
+        assert "/tmp/example/plan.md" in prompt_arg
+        assert "Quoted /goal evil injection" in prompt_arg
 
         # 2. Discuss mode -> MUST pass `--disable-slash-commands`!
         r_disc = orch.send_message(room_id=rid, prompt="/discuss check", wait_seconds=5)

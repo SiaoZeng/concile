@@ -16,8 +16,11 @@ export function updateProviderPanel(): void {
   const room = S.currentRoom;
   const key = JSON.stringify({
     loc: getLocale(),
+    roomId: room.room_id,
     show: S.showConfigPanel,
     seats: room.seat_configs,
+    serialWriters: Boolean(room.serial_writers),
+    mcpProfile: room.mcp_profile || 'lean',
     policies: S.effectiveSeatPolicies,
     catLoaded: Boolean(S.catalog),
   });
@@ -25,6 +28,55 @@ export function updateProviderPanel(): void {
   S.lastProviderKey = key;
 
   D.elProviderSlot.innerHTML = '';
+
+  const runtimeBar = document.createElement('div');
+  runtimeBar.className = 'room-runtime-bar';
+
+  const modeSeg = document.createElement('div');
+  modeSeg.className = 'seg';
+  modeSeg.title = t('provider.roomModeTitle');
+  const isSerial = Boolean(room.serial_writers);
+  for (const [serialVal, lbl] of [
+    [false, t('provider.roomModeParallel')],
+    [true, t('provider.roomModeSerial')],
+  ] as const) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = isSerial === serialVal ? 'active' : '';
+    b.textContent = lbl;
+    b.onclick = () => {
+      const curRoom = S.currentRoom;
+      if (!curRoom || Boolean(curRoom.serial_writers) === serialVal) return;
+      H.optimisticRoomPatch(curRoom.room_id, { serial_writers: serialVal });
+      void H.dispatch({ action: 'update_room', room_id: curRoom.room_id, serial_writers: serialVal }).catch(H.handleActionError);
+    };
+    modeSeg.appendChild(b);
+  }
+
+  const mcpSeg = document.createElement('div');
+  mcpSeg.className = 'seg';
+  mcpSeg.title = t('provider.mcpTitle');
+  const curMcp = room.mcp_profile === 'full' ? 'full' : 'lean';
+  for (const [mcpVal, lbl] of [
+    ['lean', t('provider.mcpLean')],
+    ['full', t('provider.mcpFull')],
+  ] as const) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = curMcp === mcpVal ? 'active' : '';
+    b.textContent = lbl;
+    b.onclick = () => {
+      const curRoom = S.currentRoom;
+      const activeMcp = curRoom?.mcp_profile === 'full' ? 'full' : 'lean';
+      if (!curRoom || activeMcp === mcpVal) return;
+      H.optimisticRoomPatch(curRoom.room_id, { mcp_profile: mcpVal });
+      void H.dispatch({ action: 'update_room', room_id: curRoom.room_id, mcp_profile: mcpVal }).catch(H.handleActionError);
+    };
+    mcpSeg.appendChild(b);
+  }
+
+  runtimeBar.append(modeSeg, mcpSeg);
+  D.elProviderSlot.appendChild(runtimeBar);
 
   const pbar = document.createElement('div');
   pbar.className = 'provider-bar';
@@ -254,7 +306,7 @@ export function updateProviderPanel(): void {
         label: handle === 'claude' ? 'Claude Code' : handle,
         provider: handle === 'claude' && S.catalog?.providers?.claude?.available ? 'claude' : 'antigravity',
         model: handle === 'claude' && S.catalog?.providers?.claude?.available ? 'opus' : claudeModel,
-        effort: 'high',
+        effort: 'medium',
         access_mode:
           room.default_access_mode === 'full-access' || room.default_access_mode === 'turbo'
             ? handle === 'claude' && S.catalog?.providers?.claude?.available

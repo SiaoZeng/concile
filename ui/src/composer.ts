@@ -180,12 +180,40 @@ export function updateRoutePreview(): void {
   }
 }
 
+function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
+  return String(Math.round(n));
+}
+
+function summarizeSeatContext(usage: Record<string, any> | undefined): { label: string; level: 'ok' | 'warn' | 'danger' } | null {
+  if (!usage || typeof usage !== 'object') return null;
+  const lastObj = usage.last && typeof usage.last === 'object' ? usage.last : null;
+  const ctxWin = Number(usage.modelContextWindow ?? usage.context_window ?? 0);
+  const lastTok = Number(lastObj?.totalTokens ?? lastObj?.inputTokens ?? 0);
+  if (ctxWin > 0 && lastTok > 0) {
+    const pct = Math.min(999, Math.round((lastTok / ctxWin) * 100));
+    const level = pct >= 80 ? 'danger' : pct >= 65 ? 'warn' : 'ok';
+    return { label: `${formatCompactTokens(lastTok)}/${formatCompactTokens(ctxWin)} · ${pct}%`, level };
+  }
+  const totalTok = Number(usage.total_tokens ?? usage.totalTokens ?? 0);
+  const cacheTok = Number(usage.cache_read_tokens ?? 0);
+  if (totalTok > 0) {
+    const level = totalTok >= 4_000_000 || cacheTok >= 50_000_000 ? 'danger' : totalTok >= 1_500_000 ? 'warn' : 'ok';
+    return { label: `${formatCompactTokens(totalTok)} tok`, level };
+  }
+  return null;
+}
+
 export function updateMentionBar(): void {
   if (!S.currentRoom) return;
   const room = S.currentRoom;
+  const sessSummary = S.seatSessions.map((ss) => [ss.seat_handle, ss.external_thread_id || '', ss.last_usage || null]);
   const key = JSON.stringify({
     loc: getLocale(),
-    seats: room.seat_configs.map((c) => [c.handle, c.model, c.profile, c.enabled]),
+    roomId: room.room_id,
+    seats: room.seat_configs.map((c) => [c.handle, c.provider, c.model, c.effort, c.access_mode, Boolean(c.plan_mode), c.label, c.profile, c.enabled]),
+    sessSummary,
   });
   if (key === S.lastMentionKey) {
     updateRoutePreview();
@@ -261,6 +289,68 @@ export function updateMentionBar(): void {
     chip.textContent = `@${cfg.handle} (${shortModelTag(cfg)})`;
     chip.onclick = () => insertMention(`@${cfg.handle}`);
     D.elMentionBar.appendChild(chip);
+  }
+
+  // Quick room-wide thinking effort switcher
+  const enabledSeats = room.seat_configs.filter((c) => c.enabled);
+  if (enabledSeats.length > 0) {
+    const efforts = new Set(enabledSeats.map((c) => (c.effort || 'medium').toLowerCase()));
+    const commonEffort = efforts.size === 1 ? Array.from(efforts)[0] : '';
+    const effortLevels = ['low', 'medium', 'high', 'xhigh', 'max'];
+    if (commonEffort && !effortLevels.includes(commonEffort)) {
+      effortLevels.push(commonEffort);
+    }
+    const effSel = document.createElement('select');
+    const isHeavy = commonEffort === 'xhigh' || commonEffort === 'max' || commonEffort === 'ultra';
+    effSel.className = `effort-quick-sel${isHeavy ? ' effort-heavy' : ''}`;
+    effSel.title = t('composer.effortTitle');
+    effSel.setAttribute('aria-label', t('composer.effortTitle'));
+    if (!commonEffort) {
+      const mixedOpt = document.createElement('option');
+      mixedOpt.value = '';
+      mixedOpt.textContent = '⚡ mixed';
+      mixedOpt.selected = true;
+      effSel.appendChild(mixedOpt);
+    }
+    for (const lvl of effortLevels) {
+      const opt = document.createElement('option');
+      opt.value = lvl;
+      opt.textContent = `⚡ ${lvl}`;
+      if (lvl === commonEffort) opt.selected = true;
+      effSel.appendChild(opt);
+    }
+    effSel.onchange = () => {
+      const curRoom = S.currentRoom;
+      if (!curRoom || !effSel.value) return;
+      const nextEffort = effSel.value;
+      const next = curRoom.seat_configs.map((s) => (s.enabled ? { ...s, effort: nextEffort } : s));
+      void H.saveSeats(next);
+    };
+    D.elMentionBar.appendChild(effSel);
+  }
+
+  // Compact context-usage chips with 1-click `/compact`
+  const enabledSet = new Set(enabledSeats.map((c) => c.handle));
+  for (const ss of S.seatSessions) {
+    if (!enabledSet.has(ss.seat_handle) || !ss.external_thread_id) continue;
+    const summary = summarizeSeatContext(ss.last_usage);
+    if (!summary) continue;
+    const seatHandle = ss.seat_handle;
+    const ctxBtn = document.createElement('button');
+    ctxBtn.type = 'button';
+    ctxBtn.className = `ctx-chip${summary.level !== 'ok' ? ` ${summary.level}` : ''}`;
+    ctxBtn.textContent = `${seatHandle}: ${summary.label}`;
+    ctxBtn.title = t('composer.compactTooltip', { seat: seatHandle });
+    ctxBtn.onclick = () => {
+      const curRoom = S.currentRoom;
+      if (!curRoom) return;
+      void H.dispatch({
+        action: 'send',
+        room_id: curRoom.room_id,
+        prompt: `@${seatHandle} /compact`,
+      }).catch(H.handleActionError);
+    };
+    D.elMentionBar.appendChild(ctxBtn);
   }
 
   D.elMentionBar.appendChild(D.elRoutePreview);

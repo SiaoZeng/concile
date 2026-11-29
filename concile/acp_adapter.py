@@ -28,7 +28,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
-from concile.proc_utils import popen_group_kwargs, terminate_tree
+from concile.proc_utils import child_seat_env, popen_group_kwargs, terminate_tree
 from concile.redaction import (
     SessionResumeError,
     TurnCancelledError,
@@ -651,10 +651,7 @@ class AcpClient:
         return True
 
     def _spawn(self, cmd: List[str], *, wants_sandbox: bool, cwd: Optional[str] = None) -> None:
-        proc_env = None
-        if self._env is not None:
-            proc_env = dict(os.environ)
-            proc_env.update(self._env)
+        proc_env = child_seat_env(self._env)
         use_cwd = cwd if cwd and Path(cwd).is_dir() else None
         proc = subprocess.Popen(
             cmd,

@@ -60,6 +60,7 @@ VALID_PROVIDERS = frozenset({"antigravity", "codex", "claude", "hermes", "openco
 VALID_ACCESS_MODES = frozenset({"read-only", "workspace-edit", "full-access", "turbo"})
 VALID_LAYOUTS = frozenset({"stream", "split"})
 VALID_CHAT_MODES = frozenset({"chat", "discuss", "blind", "critique", "direct"})
+VALID_MCP_PROFILES = frozenset({"lean", "full"})
 
 
 def default_seat_configs() -> List[Dict[str, Any]]:
@@ -72,7 +73,7 @@ def default_seat_configs() -> List[Dict[str, Any]]:
             "label": "Antigravity",
             "provider": "antigravity",
             "model": "gemini-4-neon",
-            "effort": "high",
+            "effort": "medium",
             "access_mode": "read-only",
             "profile": "",
             "enabled": True,
@@ -82,7 +83,7 @@ def default_seat_configs() -> List[Dict[str, Any]]:
             "label": "ChatGPT / Codex",
             "provider": "codex",
             "model": "gpt-6.2-sol",
-            "effort": "high",
+            "effort": "medium",
             "access_mode": "read-only",
             "profile": "",
             "enabled": True,
@@ -92,7 +93,7 @@ def default_seat_configs() -> List[Dict[str, Any]]:
             "label": "Claude Code",
             "provider": "claude",
             "model": "opus",
-            "effort": "high",
+            "effort": "medium",
             "access_mode": "read-only",
             "profile": "",
             "enabled": False,
@@ -139,7 +140,7 @@ def sanitize_seat_configs(raw_seats: Sequence[Dict[str, Any]]) -> List[Dict[str,
                 "label": redact_text(str(item.get("label") or handle).strip())[:60],
                 "provider": provider,
                 "model": str(item.get("model") or "").strip()[:120],
-                "effort": str(item.get("effort") or "high").strip().lower()[:24],
+                "effort": str(item.get("effort") or "medium").strip().lower()[:24],
                 "access_mode": access,
                 "plan_mode": bool(item.get("plan_mode", False)),
                 "profile": str(item.get("profile") or ("default" if provider == "hermes" else "")).strip()[:64],
@@ -370,6 +371,8 @@ _ROOM_COLUMN_MIGRATIONS = (
     ("worktree_enabled", "INTEGER NOT NULL DEFAULT 0"),
     ("primary_writer", "TEXT NOT NULL DEFAULT ''"),
     ("extra_dirs_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("serial_writers", "INTEGER NOT NULL DEFAULT 0"),
+    ("mcp_profile", "TEXT NOT NULL DEFAULT 'lean'"),
 )
 _SEAT_SESSION_COLUMN_MIGRATIONS = (
     ("parent_thread_id", "TEXT NOT NULL DEFAULT ''"),

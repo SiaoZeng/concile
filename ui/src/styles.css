@@ -1877,3 +1877,63 @@ html, body {
 .lang-select:hover {
   border-color: var(--color-ring-primary, #1a73e8);
 }
+
+/* ---- Phase A: Room runtime toggles, quick effort switcher & context chips ---- */
+.room-runtime-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px 0;
+}
+
+.effort-quick-sel {
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-primary, #d0d7de);
+  background: var(--color-background-secondary, #f6f8fa);
+  color: var(--color-text-primary, #1b1f24);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.effort-quick-sel.effort-heavy {
+  border-color: #d97706;
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.ctx-chip {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-primary, #d0d7de);
+  background: transparent;
+  color: var(--color-text-secondary, #57606a);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ctx-chip:hover {
+  border-color: var(--color-ring-primary, #1a73e8);
+  color: var(--color-text-primary, #1b1f24);
+}
+
+.ctx-chip.warn {
+  border-color: #d97706;
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.ctx-chip.danger {
+  border-color: #cf222e;
+  color: #cf222e;
+  background: rgba(207, 34, 46, 0.1);
+  font-weight: 600;
+}
+

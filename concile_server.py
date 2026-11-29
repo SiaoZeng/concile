@@ -145,6 +145,8 @@ TOOLS: List[Dict[str, Any]] = [
                 "workspace": {"type": "string"},
                 "layout": {"type": "string", "enum": ["stream", "split"]},
                 "access_mode": {"type": "string", "enum": ["read-only", "workspace-edit", "full-access", "turbo"]},
+                "serial_writers": {"type": "boolean"},
+                "mcp_profile": {"type": "string", "enum": ["lean", "full"]},
                 "locale": {"type": "string"},
                 "pinned": {"type": "boolean"},
                 "unread": {"type": "boolean"},
@@ -743,6 +745,52 @@ def main(argv: Optional[List[str]] = None) -> int:
         except WorkerError as exc:
             sys.stderr.write(f"Concile worker drain failed: {exc}\n")
             return 1
+
+    # Anti-recursion guard: when Concile spawns a child seat CLI (`agy`, `codex`, `claude`, ...),
+    # that child inherits `CONCILE_CHILD_SEAT=1`. If the child CLI still starts this MCP server
+    # (default proxy OR `--standalone` stdio), serve an empty passive MCP stub with zero worker/DB connection.
+    if (
+        not parsed.worker
+        and not parsed.http
+        and not parsed.status
+        and not parsed.drain
+        and (os.environ.get("CONCILE_CHILD_SEAT") or "").strip().lower() in ("1", "true", "yes")
+    ):
+        def _child_noop_rpc(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            if "id" not in msg:
+                return None
+            req_id = msg.get("id")
+            method = str(msg.get("method") or "")
+            if method == "initialize":
+                raw_params = msg.get("params")
+                params = raw_params if isinstance(raw_params, dict) else {}
+                req_proto = str(params.get("protocolVersion") or _SUPPORTED_PROTOCOLS[0])
+                proto = req_proto if req_proto in _SUPPORTED_PROTOCOLS else _SUPPORTED_PROTOCOLS[0]
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": proto,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+                    },
+                }
+            if method == "ping":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+            if method == "tools/list":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": []}}
+            if method == "resources/list":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": []}}
+            if method == "resources/templates/list":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"resourceTemplates": []}}
+            if method == "prompts/list":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": []}}
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": "Concile MCP disabled inside Concile child seat."},
+            }
+        return _run_stdio_loop(_child_noop_rpc)
 
     if parsed.worker or parsed.standalone or parsed.http:
         try:

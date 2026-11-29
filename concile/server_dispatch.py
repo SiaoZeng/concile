@@ -220,6 +220,8 @@ class ServerDispatchMixin:
                 seat_configs=configs,
                 layout=str(args.get("layout") or "stream"),
                 default_access_mode=str(args.get("access_mode") or "read-only"),
+                serial_writers=bool(args.get("serial_writers", False)),
+                mcp_profile=str(args.get("mcp_profile") or "lean"),
             )
             snap = self.orch.get_snapshot(room["room_id"])
             return {"text": t("dispatch.app.room_created", room=room["room_id"]), "structured": {"action": action, **snap}}
@@ -252,6 +254,8 @@ class ServerDispatchMixin:
                 workspace_path=args.get("workspace"),
                 layout=args.get("layout"),
                 default_access_mode=args.get("access_mode"),
+                serial_writers=args.get("serial_writers") if "serial_writers" in args else None,
+                mcp_profile=args.get("mcp_profile") if "mcp_profile" in args else None,
             )
             snap = self.orch.get_snapshot(rid)
             return {"text": t("dispatch.app.room_updated", room=rid), "structured": {"action": action, **snap}}
