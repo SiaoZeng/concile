@@ -1,0 +1,1988 @@
+"""Multi-seat turn dispatch, streaming execution, dissent checks, and workflow step handoffs."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Set
+
+from concile.execution_ledger import (
+    LeaseConflictError,
+    LeaseError,
+    LeaseExpiredNeedsRecoveryError,
+    StaleInteractionError,
+    StaleLeaseOwnerError,
+    TERMINAL_GOAL_STATUSES,
+    goal_objective_matches,
+    seat_lease_key,
+    session_lease_key,
+)
+from concile.i18n import t, use_locale
+from concile.orchestrator_common import (
+    _ACP_PROVIDERS,
+    _DURABLE_GOAL_PROVIDERS,
+    _MENTION_RE,
+    detect_dissent,
+    parse_mentions,
+)
+from concile.redaction import (
+    SessionResumeError,
+    TurnCancelledError,
+    TurnExecutionError,
+    normalize_seat_handle,
+    redact_nested,
+    redact_text,
+)
+from concile.slash_commands import (
+    AGY_NATIVE_SLASH,
+    COMMAND_SPECS_BY_NAME,
+    LONG_HORIZON_SLASH,
+    find_embedded_agy_slash,
+    format_prompt_for_provider,
+    parse_slash_command,
+    read_workspace_skill,
+    validate_slash_dispatch,
+)
+from concile.workflows import WORKFLOW_KINDS, WorkflowError
+from concile.workspace_evidence import capture_workspace_anchor, compare_anchors, detect_git_root
+
+class OrchestratorTurnMixin:
+    """Multi-seat turn dispatch, streaming execution, dissent checks, and workflow step handoffs."""
+
+    def send_message(
+        self,
+        *,
+        room_id: str,
+        prompt: str,
+        mode: str = "chat",
+        explicit_targets: Optional[Sequence[str]] = None,
+        attachment_ids: Optional[Sequence[str]] = None,
+        timeout: Optional[int] = None,
+        wait_seconds: int = 0,
+        client_request_id: Optional[str] = None,
+        scheduled_limits: Optional[Dict[str, float]] = None,
+        confirmed_resume_revision: Optional[int] = None,
+        reserved_request: Optional[tuple[str, str]] = None,
+        workflow_id: str = "",
+        workflow_verifier: str = "",
+        workflow_verify_only: bool = False,
+    ) -> Dict[str, Any]:
+        room = self.log.get_room(room_id)
+        if room is None:
+            raise ValueError(f"Unknown room_id: {room_id}")
+
+        if attachment_ids is not None and (
+            not isinstance(attachment_ids, (list, tuple)) or any(not isinstance(aid, str) for aid in attachment_ids)
+        ):
+            raise ValueError(t("attachment.invalid_ids", self._effective_locale()))
+        dedup_req_id = str(client_request_id or "").strip()
+        if dedup_req_id:
+            res_dedup = self.ledger.reserve_request(
+                dedup_req_id,
+                scope_room_id=room_id,
+                action="send",
+                payload={
+                    "prompt": str(prompt or ""),
+                    "mode": str(mode or "chat"),
+                    "explicit_targets": list(explicit_targets or []),
+                    **({"attachment_ids": list(attachment_ids)} if attachment_ids else {}),
+                    **({"confirmed_resume_revision": confirmed_resume_revision} if confirmed_resume_revision is not None else {}),
+                },
+            )
+            if not res_dedup["created"]:
+                rec = res_dedup["record"]
+                cached_res = dict(rec.get("result") or {})
+                if rec.get("run_id") and "run" not in cached_res:
+                    cached_res["run"] = self.log.get_run(rec["run_id"])
+                return {
+                    "deduplicated": True,
+                    "request_status": rec["status"],
+                    "run_id": rec.get("run_id", ""),
+                    "room_id": room_id,
+                    **cached_res,
+                }
+
+        seat_configs: List[Dict[str, Any]] = room["seat_configs"]
+        clean_prompt = redact_text(str(prompt or "").strip())
+        parsed_slash = parse_slash_command(clean_prompt) if clean_prompt else None
+
+        if scheduled_limits is not None:
+            if parsed_slash or len(explicit_targets or []) != 1:
+                raise ValueError(t("scheduler.commands", self._effective_locale()))
+            cfg = next((c for c in seat_configs if c["handle"] == explicit_targets[0]), {})
+            if not cfg.get("enabled") or ("usd" in scheduled_limits and cfg.get("provider") != "claude"):
+                raise ValueError(t("scheduler.policy", self._effective_locale()))
+
+        if attachment_ids and (parsed_slash is not None or mode != "chat"):
+            raise ValueError(t("attachment.chat_only", self._effective_locale()))
+
+        # Concile-native meta slash commands (`/stop [@seat]`, `/discuss`).
+        if parsed_slash and parsed_slash.name == "stop":
+            stop_seat_handles: Optional[List[str]] = None
+            if _MENTION_RE.search(clean_prompt):
+                stop_seat_handles = [c["handle"] for c in parse_mentions(
+                    clean_prompt, seat_configs, locale=self._effective_locale(), include_disabled=True,
+                )]
+            elif explicit_targets:
+                stop_seat_handles = [c["handle"] for c in parse_mentions(
+                    " ".join("@" + normalize_seat_handle(h) for h in explicit_targets),
+                    seat_configs, locale=self._effective_locale(), include_disabled=True,
+                )]
+            stopped = self.stop_room_run(room_id, seat_handles=stop_seat_handles)
+            stop_req, stop_scope = reserved_request or (dedup_req_id, room_id)
+            if stop_req:
+                self.ledger.update_request(
+                    stop_req, scope_room_id=stop_scope, status="completed",
+                    result={"room_id": room_id, "stopped": stopped.get("stopped", [])},
+                )
+            return {
+                "run_id": "",
+                "round_id": "",
+                "room_id": room_id,
+                "targets": list(stop_seat_handles or []),
+                "question_event_id": "",
+                "stopped": stopped.get("stopped", []),
+                "run": None,
+            }
+        if parsed_slash and parsed_slash.name == "discuss":
+            mode = "discuss"
+            clean_prompt = parsed_slash.arg
+            parsed_slash = None
+
+        if mode == "discuss":
+            targets = [c for c in seat_configs if c.get("enabled")]
+        elif explicit_targets:
+            addresses = " ".join("@" + normalize_seat_handle(h) for h in explicit_targets)
+            targets = parse_mentions(addresses, seat_configs, locale=self._effective_locale())
+        elif parsed_slash and parsed_slash.name == "goal":
+            # I1: For `/goal`, only leading `@mentions` select target seats; `@mentions` inside the
+            # objective text remain plain data and never steer seat selection.
+            if parsed_slash.leading_mentions:
+                targets = parse_mentions(" ".join(f"@{m}" for m in parsed_slash.leading_mentions), seat_configs, locale=self._effective_locale())
+            else:
+                targets = [c for c in seat_configs if c.get("enabled")]
+        else:
+            targets = parse_mentions(clean_prompt, seat_configs, locale=self._effective_locale())
+
+        run_locale = self._effective_locale()
+
+        def _reject_pre_dispatch(exc: Exception) -> None:
+            req_id, req_scope = reserved_request or (dedup_req_id, room_id)
+            if req_id:
+                try:
+                    self.ledger.update_request(
+                        req_id,
+                        scope_room_id=req_scope,
+                        status="failed",
+                        result={"error": redact_text(str(exc))[:400]},
+                    )
+                except Exception:
+                    pass
+            raise exc
+
+        if not targets:
+            _reject_pre_dispatch(ValueError(t("error.no_active_seats", run_locale)))
+
+        attachment_inputs = []
+        if attachment_ids:
+            if any(cfg["provider"] != "codex" or not cfg.get("enabled") for cfg in targets):
+                _reject_pre_dispatch(ValueError(t("attachment.target", run_locale)))
+            try:
+                with use_locale(run_locale):
+                    attachment_inputs = self.attachments.codex_inputs(room_id, attachment_ids, [cfg["handle"] for cfg in targets])
+            except (ValueError, PermissionError) as att_exc:
+                _reject_pre_dispatch(att_exc)
+
+        # P1-C2 / P1-C3: Pre-dispatch capability validation & Concile control/inspection slash commands
+        # BEFORE appending any chat event or mutating any provider!
+        command_entry = None
+        skill_text = ""
+        if parsed_slash is not None and parsed_slash.name != "goal":
+            catalog = self._slash_catalog(room, room.get("workspace_path") or "", run_locale,
+                                          discover=parsed_slash.name not in COMMAND_SPECS_BY_NAME,
+                                          probe_interview=parsed_slash.name == "grill-me")
+            try:
+                command_entry = validate_slash_dispatch(parsed_slash, targets, catalog=catalog,
+                                                        worktrees_enabled=self.worktrees.is_enabled())
+            except (ValueError, PermissionError) as slash_exc:
+                _reject_pre_dispatch(slash_exc)
+            if command_entry and command_entry.get("path") and command_entry["execution_kind"] == "prompt_template":
+                skill_text = redact_text(read_workspace_skill(command_entry, room.get("workspace_path") or ""))
+            concile_slash_out = self._handle_concile_slash(
+                room=room,
+                targets=targets,
+                parsed_slash=parsed_slash,
+                run_locale=run_locale,
+                explicit_targets=explicit_targets,
+            )
+            if concile_slash_out is not None:
+                if dedup_req_id:
+                    self.ledger.update_request(
+                        dedup_req_id,
+                        scope_room_id=room_id,
+                        status="completed",
+                        result=concile_slash_out,
+                    )
+                return concile_slash_out
+
+        # P0-A1, P0-B3 & Multi-Seat Consensus: Validate `/goal` syntax, control actions,
+        # and durable goal lifecycle BEFORE appending any event or invoking any provider.
+        seat_goals: Dict[str, Dict[str, Any]] = {}
+        active_goal: Optional[Dict[str, Any]] = None
+        is_durable_goal_run = False
+        if parsed_slash and parsed_slash.name == "goal":
+            if parsed_slash.action == "invalid":
+                _reject_pre_dispatch(ValueError(t("goal.invalid_syntax", run_locale, detail=parsed_slash.error)))
+            goal_entries = self._slash_catalog(room, room.get("workspace_path") or "", run_locale, discover=False)
+            if parsed_slash.action in ("status", "pause", "resume", "clear", "budget"):
+                if not getattr(self, "_goal_lifecycle_enabled", False):
+                    _reject_pre_dispatch(ValueError(
+                        t(
+                            "goal.control_unavailable",
+                            run_locale,
+                            subcommand=parsed_slash.subcommand,
+                            seat=", ".join(f"@{c['handle']}" for c in targets),
+                        )
+                    ))
+                if len(targets) == 1:
+                    try:
+                        validate_slash_dispatch(parsed_slash, targets, catalog=goal_entries)
+                    except (ValueError, PermissionError) as goal_val_exc:
+                        _reject_pre_dispatch(goal_val_exc)
+                if parsed_slash.action in ("status", "pause", "clear", "budget"):
+                    ctrl_req, ctrl_scope = reserved_request or (dedup_req_id, room_id)
+                    if len(targets) == 1:
+                        try:
+                            ctrl_out = self._handle_goal_control(
+                                room_id=room_id,
+                                target_seat=targets[0],
+                                parsed_slash=parsed_slash,
+                                run_locale=run_locale,
+                                client_request_id=ctrl_req,
+                            )
+                        except Exception as ctrl_exc:
+                            if ctrl_req:
+                                from concile.codex_adapter import CodexRpcRejectedError
+
+                                is_known_reject = isinstance(ctrl_exc, (ValueError, PermissionError, CodexRpcRejectedError))
+                                self.ledger.update_request(
+                                    ctrl_req,
+                                    scope_room_id=ctrl_scope,
+                                    status=("failed" if is_known_reject else "outcome_unknown"),
+                                    result={"error": redact_text(str(ctrl_exc))[:400]},
+                                )
+                            raise
+                        if dedup_req_id:
+                            self.ledger.update_request(
+                                dedup_req_id,
+                                scope_room_id=room_id,
+                                status="completed",
+                                result=ctrl_out,
+                            )
+                        return ctrl_out
+                    # Multi-seat `/goal status|pause|clear|budget`: operate across all targeted seats with goals.
+                    if parsed_slash.action == "status":
+                        status_lines: List[str] = []
+                        goals_by_seat: Dict[str, Dict[str, Any]] = {}
+                        for cfg in targets:
+                            h = cfg["handle"]
+                            og = self.ledger.get_active_seat_goal(room_id, h)
+                            if og is None:
+                                all_g = self.ledger.list_goals(room_id, seat_handle=h, open_only=False, limit=1)
+                                og = all_g[0] if all_g else None
+                            if og is None:
+                                continue
+                            if str(cfg.get("provider") or "") == "codex":
+                                og = self._observe_codex_goal_status(og)
+                            observed = og.get("native_observation") or og
+                            goals_by_seat[h] = og
+                            status_lines.append(
+                                t(
+                                    "goal.status_note",
+                                    run_locale,
+                                    seat=f"@{h}",
+                                    goal_id=og["goal_id"],
+                                    status=observed["status"],
+                                    objective=og["objective"],
+                                    tokens=observed["used_tokens"],
+                                    seconds=observed["used_seconds"],
+                                )
+                            )
+                        if not goals_by_seat:
+                            _reject_pre_dispatch(ValueError(
+                                t("goal.none_found", run_locale, seat=", ".join(f"@{c['handle']}" for c in targets))
+                            ))
+                        first_g = next(iter(goals_by_seat.values()))
+                        ev = self.log.append_event(
+                            room_id,
+                            author_seat="user",
+                            kind="system_note",
+                            content="\n".join(status_lines),
+                            target_seats=list(goals_by_seat.keys()),
+                            metadata={"goal_control": "status", "goal_ids": {h: g["goal_id"] for h, g in goals_by_seat.items()}},
+                        )
+                        multi_out = {
+                            "run_id": "",
+                            "round_id": "",
+                            "room_id": room_id,
+                            "targets": list(goals_by_seat.keys()),
+                            "goal_id": first_g["goal_id"],
+                            "goal": first_g,
+                            "goals": goals_by_seat,
+                            "question_event_id": ev["event_id"],
+                            "run": None,
+                        }
+                        if dedup_req_id:
+                            self.ledger.update_request(dedup_req_id, scope_room_id=room_id, status="completed", result=multi_out)
+                        return multi_out
+                    # Multi-seat pause / clear / budget
+                    seats_with_goals = [
+                        cfg for cfg in targets
+                        if self.ledger.get_active_seat_goal(room_id, cfg["handle"]) is not None
+                    ]
+                    if not seats_with_goals:
+                        _reject_pre_dispatch(ValueError(
+                            t("goal.none_found", run_locale, seat=", ".join(f"@{c['handle']}" for c in targets))
+                        ))
+                    controlled_goals: Dict[str, Dict[str, Any]] = {}
+                    ctrl_errors: Dict[str, str] = {}
+                    first_err: Optional[Exception] = None
+                    last_ev_id = ""
+                    for cfg in seats_with_goals:
+                        h = cfg["handle"]
+                        try:
+                            validate_slash_dispatch(parsed_slash, [cfg], catalog=goal_entries)
+                            c_out = self._handle_goal_control(
+                                room_id=room_id,
+                                target_seat=cfg,
+                                parsed_slash=parsed_slash,
+                                run_locale=run_locale,
+                                client_request_id=ctrl_req,
+                            )
+                            controlled_goals[h] = c_out["goal"]
+                            last_ev_id = str(c_out.get("question_event_id") or last_ev_id)
+                        except Exception as ctrl_exc:
+                            if first_err is None:
+                                first_err = ctrl_exc
+                            ctrl_errors[h] = redact_text(str(ctrl_exc))[:300]
+                    if not controlled_goals:
+                        assert first_err is not None
+                        if ctrl_req:
+                            from concile.codex_adapter import CodexRpcRejectedError
+
+                            is_known_reject = isinstance(first_err, (ValueError, PermissionError, CodexRpcRejectedError))
+                            self.ledger.update_request(
+                                ctrl_req,
+                                scope_room_id=ctrl_scope,
+                                status=("failed" if is_known_reject else "outcome_unknown"),
+                                result={"error": redact_text(str(first_err))[:400]},
+                            )
+                        raise first_err
+                    first_g = next(iter(controlled_goals.values()))
+                    multi_out = {
+                        "run_id": "",
+                        "round_id": "",
+                        "room_id": room_id,
+                        "targets": list(controlled_goals.keys()),
+                        "goal_id": first_g["goal_id"],
+                        "goal": first_g,
+                        "goals": controlled_goals,
+                        **({"skipped": ctrl_errors} if ctrl_errors else {}),
+                        "question_event_id": last_ev_id,
+                        "run": None,
+                    }
+                    if dedup_req_id:
+                        self.ledger.update_request(dedup_req_id, scope_room_id=room_id, status="completed", result=multi_out)
+                    return multi_out
+                # `/goal resume [goal_id]`
+                req_gid = parsed_slash.arg.strip()
+                if req_gid:
+                    cand = self.ledger.get_goal(req_gid)
+                    owner_cfg = next((c for c in targets if cand and c["handle"] == cand["seat_handle"]), None)
+                    if cand is None or cand["room_id"] != room_id or owner_cfg is None:
+                        _reject_pre_dispatch(ValueError(t("goal.none_found", run_locale, seat=", ".join(f"@{c['handle']}" for c in targets))))
+                    try:
+                        validate_slash_dispatch(parsed_slash, [owner_cfg], catalog=goal_entries)
+                    except (ValueError, PermissionError) as goal_val_exc:
+                        _reject_pre_dispatch(goal_val_exc)
+                    targets = [owner_cfg]
+                    resume_pairs = [(owner_cfg, cand)]
+                else:
+                    resume_pairs = []
+                    first_skip_err: Optional[Exception] = None
+                    for cfg in targets:
+                        cand = self.ledger.get_active_seat_goal(room_id, cfg["handle"])
+                        if cand is None:
+                            continue
+                        try:
+                            validate_slash_dispatch(parsed_slash, [cfg], catalog=goal_entries)
+                        except (ValueError, PermissionError) as goal_val_exc:
+                            if len(targets) == 1:
+                                _reject_pre_dispatch(goal_val_exc)
+                            if first_skip_err is None:
+                                first_skip_err = goal_val_exc
+                            continue
+                        resume_pairs.append((cfg, cand))
+                    if not resume_pairs:
+                        if first_skip_err is not None:
+                            _reject_pre_dispatch(first_skip_err)
+                        _reject_pre_dispatch(ValueError(t("goal.none_found", run_locale, seat=", ".join(f"@{c['handle']}" for c in targets))))
+                    targets = [cfg for cfg, _ in resume_pairs]
+                for cfg, cand in resume_pairs:
+                    t_handle = cfg["handle"]
+                    t_provider = str(cfg.get("provider") or "")
+                    if cand["status"] in TERMINAL_GOAL_STATUSES:
+                        _reject_pre_dispatch(ValueError(
+                            t("goal.terminal_cannot_resume", run_locale, goal_id=cand["goal_id"], status=cand["status"])
+                        ))
+                    if confirmed_resume_revision is not None:
+                        if (cand["status"] != "created" or cand["revision"] != confirmed_resume_revision
+                                or cand["checkpoint"].get("resume_request_id") != dedup_req_id):
+                            _reject_pre_dispatch(StaleInteractionError(t("goal.resume_stale", run_locale)))
+                    elif cand["status"] in ("created", "active", "waiting_approval", "waiting_input"):
+                        _reject_pre_dispatch(ValueError(
+                            t("goal.already_running", run_locale, goal_id=cand["goal_id"], seat=f"@{t_handle}")
+                        ))
+                    if cand["status"] == "needs_reconcile":
+                        _reject_pre_dispatch(ValueError(t("goal.needs_reconcile", run_locale, goal_id=cand["goal_id"])))
+                    if cand["status"] in ("clear_requested", "pause_requested"):
+                        _reject_pre_dispatch(ValueError(
+                            f"Goal `{cand['goal_id']}` has an unconfirmed control request (`{cand['status']}`); "
+                            f"reconcile or finish `/goal clear` / `/goal pause` before resuming."
+                        ))
+                    exhausted, detail = self._check_goal_budget_exhausted(cand)
+                    if exhausted:
+                        if cand["status"] != "budget_limited":
+                            self.ledger.transition_goal(cand["goal_id"], status="budget_limited")
+                        _reject_pre_dispatch(ValueError(t("goal.budget_exhausted", run_locale, goal_id=cand["goal_id"], detail=detail)))
+                    if cand.get("external_thread_id"):
+                        key = session_lease_key(t_provider, self._session_instance(cfg), cand["external_thread_id"])
+                        if self.ledger.get_lease(key):
+                            _reject_pre_dispatch(LeaseConflictError("Cannot resume while the provider session is leased."))
+                    seat_goals[t_handle] = cand
+                active_goal = seat_goals.get(targets[0]["handle"])
+                is_durable_goal_run = bool(seat_goals)
+            else:
+                try:
+                    validate_slash_dispatch(parsed_slash, targets, catalog=goal_entries)
+                except (ValueError, PermissionError) as goal_val_exc:
+                    _reject_pre_dispatch(goal_val_exc)
+                durable_targets: List[Dict[str, Any]] = []
+                for cfg in targets:
+                    t_handle = cfg["handle"]
+                    t_provider = str(cfg.get("provider") or "")
+                    if self._adapter_for(t_provider) is None:
+                        _reject_pre_dispatch(ValueError(
+                            t(
+                                "goal.unsupported_provider",
+                                run_locale,
+                                seat=f"@{t_handle}",
+                                provider=t_provider or "unknown",
+                                subcommand="start",
+                            )
+                        ))
+                    if t_provider == "antigravity" and parsed_slash.escaped:
+                        _reject_pre_dispatch(ValueError(
+                            t(
+                                "goal.unsupported_provider",
+                                run_locale,
+                                seat=f"@{t_handle}",
+                                provider=t_provider,
+                                subcommand="--",
+                            )
+                        ))
+                    if t_provider in _DURABLE_GOAL_PROVIDERS and getattr(self, "_goal_lifecycle_enabled", False):
+                        existing_open = self.ledger.get_active_seat_goal(room_id, t_handle)
+                        if existing_open is not None:
+                            _reject_pre_dispatch(ValueError(
+                                t(
+                                    "goal.already_active",
+                                    run_locale,
+                                    seat=f"@{t_handle}",
+                                    goal_id=existing_open["goal_id"],
+                                    status=existing_open["status"],
+                                )
+                            ))
+                        durable_targets.append(cfg)
+                is_durable_goal_run = bool(durable_targets)
+
+        # I8 / D4: Reject embedded AGY slash command tokens inside native AGY slash arguments pre-event!
+        if parsed_slash and parsed_slash.name in AGY_NATIVE_SLASH and parsed_slash.action in ("run", "start"):
+            agy_targets = [c for c in targets if c.get("provider") == "antigravity"]
+            if agy_targets:
+                embedded_tok = find_embedded_agy_slash(parsed_slash.arg)
+                if embedded_tok:
+                    _reject_pre_dispatch(ValueError(
+                        f"Embedded slash token `{embedded_tok}` inside native Antigravity `/{parsed_slash.name}` "
+                        f"cannot be safely sent on `agy --print` (unanchored body scanner; no separate literal field)."
+                    ))
+
+        # P0-A3 & D3: Fail-closed dispatch guard when EVERY targeted seat has an unavailable/blocked access policy.
+        seat_scopes = {cfg["handle"]: self._seat_execution_scope(room, cfg) for cfg in targets}
+        dispatch_policy_hashes = {cfg["handle"]: self._compute_seat_policy_hash(room_id, cfg["handle"], room=room) for cfg in targets}
+        target_policies: Dict[str, Dict[str, Any]] = {}
+        for cfg in targets:
+            cfg_mode = seat_scopes[cfg["handle"]][1]
+            target_policies[cfg["handle"]] = self.resolve_seat_access_policy(
+                cfg.get("provider", ""),
+                cfg_mode,
+                locale=run_locale,
+            )
+        verifier_handle = workflow_verifier if workflow_id else ""
+        if parsed_slash and parsed_slash.name in WORKFLOW_KINDS and len(targets) > 1:
+            ro_candidates = [
+                c["handle"]
+                for c in targets
+                if not self.resolve_seat_access_policy(c.get("provider", ""), "read-only", locale=run_locale).get("blocked")
+            ]
+            # Use an independent strict read-only verifier when available (e.g. @claude / @pi);
+            # otherwise run all targeted seats collaboratively step-by-step for multi-seat consensus.
+            if ro_candidates:
+                verifier_handle = ro_candidates[-1]
+        writers = [handle for handle, policy in target_policies.items()
+                   if handle != verifier_handle and not policy.get("blocked") and not policy.get("blocks_file_writes")]
+        shared_writers = not room.get("worktree_enabled") and len(writers) > 1
+        serial_chat = (
+            shared_writers
+            and not workflow_id
+            and not (parsed_slash and parsed_slash.name in WORKFLOW_KINDS)
+            and mode in ("chat", "discuss")
+        )
+        workflow_serial = bool(parsed_slash and parsed_slash.name in WORKFLOW_KINDS and not workflow_id)
+        if shared_writers and not serial_chat and not workflow_serial:
+            _reject_pre_dispatch(ValueError(t("worktree.parallel_writers", run_locale, seats=", ".join("@" + h for h in writers))))
+        if all(target_policies[c["handle"]].get("blocked") for c in targets):
+            first = targets[0]
+            pol = target_policies[first["handle"]]
+            _reject_pre_dispatch(ValueError(
+                t(
+                    "policy.mode_blocked",
+                    run_locale,
+                    seat=f"@{first['handle']}",
+                    mode=pol["configured_access_mode"],
+                    reason=pol.get("reason") or pol["effective_access_mode"],
+                )
+            ))
+
+        if is_durable_goal_run and not seat_goals and parsed_slash is not None:
+            # D4: Objective is strictly the user's explicit `/goal` argument (never peer history).
+            for cfg in targets:
+                if str(cfg.get("provider") or "") in _DURABLE_GOAL_PROVIDERS and getattr(self, "_goal_lifecycle_enabled", False):
+                    seat_goals[cfg["handle"]] = self.ledger.create_goal(
+                        room_id=room_id,
+                        seat_handle=cfg["handle"],
+                        provider=str(cfg.get("provider") or "codex"),
+                        objective=parsed_slash.arg,
+                        status="created",
+                        require_free_owner=True,
+                        expected_workspace=room["workspace_path"],
+                    )
+            active_goal = seat_goals.get(targets[0]["handle"]) or (next(iter(seat_goals.values())) if seat_goals else None)
+        elif is_durable_goal_run and seat_goals:
+            # Competing resumes must not enqueue two attempts from a single revision.
+            for h, g_rec in list(seat_goals.items()):
+                seat_goals[h] = self.ledger.transition_goal(
+                    g_rec["goal_id"], status="active", expected_revision=g_rec["revision"],
+                )
+            active_goal = seat_goals.get(targets[0]["handle"]) or next(iter(seat_goals.values()))
+        active_goal_id = active_goal["goal_id"] if active_goal else ""
+        multi_seat_goal = bool(parsed_slash and parsed_slash.name == "goal" and len(targets) > 1)
+
+        active_workflow_id = workflow_id
+        if parsed_slash and parsed_slash.name in WORKFLOW_KINDS:
+            native_review = parsed_slash.name == "review"
+            native_agy_wf = (
+                len(targets) == 1
+                and targets[0].get("provider") == "antigravity"
+                and parsed_slash.name in ("teamwork", "swarm", "learn")
+            )
+            default_obj = "uncommitted" if native_review else ("Capture key lessons from this conversation" if parsed_slash.name == "learn" else "")
+            workers = [c["handle"] for c in targets if c["handle"] != verifier_handle] or [targets[0]["handle"]]
+            single_native_steps = (
+                [{"name": parsed_slash.name, "title": clean_prompt, "seat": workers[0]}]
+                if (native_review and len(workers) == 1) or native_agy_wf
+                else None
+            )
+            wf = self.workflows.start_workflow(
+                room_id, parsed_slash.name, parsed_slash.arg or default_obj,
+                builder_seat=workers[0], worker_seats=workers,
+                verifier_seat=verifier_handle,
+                verifier_budget={"max_seconds": min(int(timeout) if timeout is not None else 3600, 300)},
+                steps=single_native_steps,
+            )
+            active_workflow_id = wf["workflow_id"]
+
+        round_id = f"rnd_{uuid.uuid4().hex[:8]}"
+        question_ev: Optional[Dict[str, Any]] = None
+        if clean_prompt:
+            q_meta: Dict[str, Any] = {"mode": mode}
+            if attachment_ids:
+                q_meta["attachment_ids"] = list(dict.fromkeys(attachment_ids))
+            if parsed_slash:
+                q_meta["slash"] = parsed_slash.to_dict()
+            if active_goal_id:
+                q_meta["goal_id"] = active_goal_id
+            if active_workflow_id:
+                q_meta["workflow_id"] = active_workflow_id
+            question_ev = self.log.append_event(
+                room_id,
+                author_seat="user",
+                kind="question",
+                content=clean_prompt,
+                round_id=round_id,
+                target_seats=[c["handle"] for c in targets],
+                metadata=q_meta,
+            )
+        elif mode == "discuss":
+            question_ev = self.log.append_event(
+                room_id,
+                author_seat="user",
+                kind="system_note",
+                content=t("dispatch.discuss", run_locale),
+                round_id=round_id,
+                target_seats=[c["handle"] for c in targets],
+                metadata={"mode": "discuss"},
+            )
+
+        run = self.log.create_run(
+            room_id=room_id,
+            run_id=dedup_req_id if scheduled_limits is not None else None,
+            round_id=round_id,
+            mode=mode,
+            prompt_preview=clean_prompt or t("dispatch.discuss_preview", run_locale),
+            seat_configs=targets,
+            goal_id=active_goal_id,
+            expected_workspace=room["workspace_path"],
+        )
+        run_id = run["run_id"]
+        if active_workflow_id:
+            try:
+                self.workflows.claim_driver(active_workflow_id, run_id)
+            except WorkflowError:
+                self.log.finish_run(run_id, status="cancelled")
+                raise
+        workspace = room.get("workspace_path") or ""
+        seat_before_anchors: Dict[str, Dict[str, Any]] = {}
+        seat_attempts: Dict[str, Dict[str, Any]] = {}
+        ws_anchor_cache: Dict[str, Dict[str, Any]] = {}
+        for cfg in targets:
+            h = cfg["handle"]
+            g_rec = seat_goals.get(h)
+            if g_rec is None:
+                continue
+            if confirmed_resume_revision is not None and g_rec.get("checkpoint", {}).get("attempt_id"):
+                previous = self.ledger.get_attempt(g_rec["checkpoint"]["attempt_id"]) or {}
+                b_anchor = previous.get("workspace_anchor_after") or {}
+            else:
+                scope_ws = seat_scopes[h][0]
+                if scope_ws not in ws_anchor_cache:
+                    ws_anchor_cache[scope_ws] = capture_workspace_anchor(scope_ws)
+                b_anchor = ws_anchor_cache[scope_ws]
+            seat_before_anchors[h] = b_anchor
+            seat_mode_init = str(
+                cfg.get("access_mode") or room.get("default_access_mode") or "read-only"
+            )
+            seat_pol_init = target_policies.get(h) or self.resolve_seat_access_policy(
+                cfg.get("provider", ""),
+                seat_mode_init,
+                locale=run_locale,
+            )
+            seat_attempts[h] = self.ledger.create_attempt(
+                goal_id=g_rec["goal_id"],
+                run_id=run_id,
+                seat_handle=h,
+                external_thread_id=str(g_rec.get("external_thread_id") or ""),
+                status="reserved",
+                workspace_anchor_before=b_anchor,
+                external_effects={
+                    "access_mode": str(seat_pol_init.get("effective_access_mode") or seat_mode_init),
+                    "configured_access_mode": seat_mode_init,
+                    "effective_access_mode": str(seat_pol_init.get("effective_access_mode") or seat_mode_init),
+                    "policy_enforceable": bool(seat_pol_init.get("enforceable")),
+                    "blocks_file_writes": bool(seat_pol_init.get("blocks_file_writes")),
+                    "blocks_shell": bool(seat_pol_init.get("blocks_shell")),
+                    "blocks_mcp_mutations": bool(seat_pol_init.get("blocks_mcp_mutations")),
+                    "enforcement": str(seat_pol_init.get("enforcement") or ""),
+                    "mutating_sent": False,
+                },
+            )
+        active_attempt: Optional[Dict[str, Any]] = (
+            seat_attempts.get(targets[0]["handle"]) or (next(iter(seat_attempts.values())) if seat_attempts else None)
+        )
+        if active_attempt is not None:
+            with self.log._write() as conn:
+                conn.execute("UPDATE runs SET attempt_id = ? WHERE run_id = ?", (active_attempt["attempt_id"], run_id))
+        run_request, request_scope = reserved_request or (dedup_req_id, room_id)
+        if run_request:
+            self.ledger.update_request(
+                run_request, scope_room_id=request_scope,
+                status="in_flight", result={"room_id": room_id, "goal_id": active_goal_id},
+                run_id=run_id,
+                attempt_id=(active_attempt["attempt_id"] if active_attempt else ""),
+            )
+        done_ev = threading.Event()
+        cancel_ev = threading.Event()
+        seat_cancel_evs: Dict[str, threading.Event] = {c["handle"]: threading.Event() for c in targets}
+        serial_lock = threading.Lock()
+        pending_serial_seats: Set[str] = {c["handle"] for c in targets} if serial_chat else set()
+        serial_cancelled_seats: Set[str] = set()
+        with self._run_lock:
+            self._run_events[run_id] = done_ev
+            self._room_cancel_events.setdefault(room_id, []).append(cancel_ev)
+            self._inflight_runs[run_id] = {
+                "room_id": room_id,
+                "cancel_ev": cancel_ev,
+                "seat_cancel_evs": seat_cancel_evs,
+                "cancelled_seats": set(),
+                "serial_lock": serial_lock,
+                "pending_serial_seats": pending_serial_seats,
+                "serial_cancelled_seats": serial_cancelled_seats,
+                "locale": run_locale,
+            }
+        if serial_chat and len(targets) > 1:
+            wait_msg = t("status.queued_serial_peer", run_locale, seat="@" + targets[0]["handle"])
+            with serial_lock:
+                for waiting_cfg in targets[1:]:
+                    if waiting_cfg["handle"] in pending_serial_seats:
+                        self.log.update_run_seat(run_id, waiting_cfg["handle"], {"activity": wait_msg})
+        self._ensure_cancel_watcher()
+
+        effective_parallel = 1 if serial_chat else max(1, len(writers))
+        is_long_horizon = bool(parsed_slash and parsed_slash.name in LONG_HORIZON_SLASH and parsed_slash.subcommand != "clear")
+        try:
+            goal_max_timeout = max(3600, int(os.environ.get("CONCILE_GOAL_TIMEOUT") or 28800))
+        except ValueError:
+            goal_max_timeout = 28800
+        try:
+            turn_default_timeout = max(60, int(os.environ.get("CONCILE_TURN_TIMEOUT") or 3600))
+        except ValueError:
+            turn_default_timeout = 3600
+        try:
+            turn_max_timeout = max(turn_default_timeout, int(os.environ.get("CONCILE_TURN_MAX_TIMEOUT") or 14400))
+        except ValueError:
+            turn_max_timeout = max(turn_default_timeout, 14400)
+        try:
+            turn_default_idle = max(30, int(os.environ.get("CONCILE_IDLE_TIMEOUT") or 900))
+        except ValueError:
+            turn_default_idle = 900
+        explicit_timeout_passed = timeout is not None
+        eff_req_timeout = int(timeout) if explicit_timeout_passed else turn_default_timeout
+        if is_long_horizon:
+            timeout_clamped = max(15, min(max(eff_req_timeout, goal_max_timeout), goal_max_timeout))
+            idle_clamped = min(1800, timeout_clamped)
+            turn_auto_max_timeout = timeout_clamped
+        else:
+            ceiling = max(3600, turn_max_timeout) if explicit_timeout_passed else max(3600, turn_default_timeout)
+            timeout_clamped = max(15, min(eff_req_timeout, ceiling))
+            idle_clamped = min(turn_default_idle, timeout_clamped)
+            allow_auto_extend = (not explicit_timeout_passed) and (not scheduled_limits) and (not active_workflow_id)
+            turn_auto_max_timeout = max(timeout_clamped, turn_max_timeout) if allow_auto_extend else timeout_clamped
+        # RCA Addendum #4: Bound long-running goal timeout strictly by remaining durable `budget_seconds`!
+        if active_goal is not None and active_goal.get("budget_seconds") is not None:
+            rem_secs = max(1, int(active_goal["budget_seconds"]) - int(active_goal.get("used_seconds") or 0))
+            timeout_clamped = min(timeout_clamped, rem_secs)
+            idle_clamped = min(idle_clamped, timeout_clamped)
+            turn_auto_max_timeout = min(turn_auto_max_timeout, timeout_clamped)
+        deadline_timer = None
+        if scheduled_limits and "seconds" in scheduled_limits:
+            seconds = scheduled_limits["seconds"]
+            timeout_clamped = min(timeout_clamped, max(1, int(seconds)))
+            idle_clamped = min(idle_clamped, timeout_clamped)
+            turn_auto_max_timeout = timeout_clamped
+            deadline_timer = threading.Timer(seconds, self.stop_room_run, args=(room_id,), kwargs={"run_id": run_id})
+            deadline_timer.daemon = True
+            deadline_timer.start()
+        slash_payload = parsed_slash.to_dict() if parsed_slash else None
+
+        def _execute() -> None:
+            results: List[Dict[str, Any]] = []
+            res_lock = threading.Lock()
+
+            def _run_seat(cfg: Dict[str, Any], *, workflow_prompt=None, workflow_schema=None,
+                          parsed_slash=parsed_slash, slash_payload=slash_payload, timeout_clamped=timeout_clamped,
+                          verifier=False, workflow_usd=None) -> None:
+                handle = cfg["handle"]
+                provider = cfg["provider"]
+                model = cfg.get("model") or None
+                effort = cfg.get("effort") or None
+                seat_ws, access_mode = seat_scopes[handle]
+                seat_policy = target_policies.get(handle) or self.resolve_seat_access_policy(
+                    provider, access_mode, locale=run_locale
+                )
+                effective_access_mode = str(seat_policy.get("effective_access_mode") or access_mode)
+                if verifier:
+                    access_mode = "read-only"
+                    seat_policy = self.resolve_seat_access_policy(provider, access_mode, locale=run_locale)
+                    effective_access_mode = seat_policy["effective_access_mode"]
+                profile = cfg.get("profile") or None
+                run_key = f"{room_id}:{handle}"
+                seat_goal = seat_goals.get(handle)
+                seat_goal_id = seat_goal["goal_id"] if seat_goal else ""
+                seat_attempt = seat_attempts.get(handle)
+                seat_attempt_id = seat_attempt["attempt_id"] if seat_attempt else ""
+                seat_before_anchor = seat_before_anchors.get(handle)
+                seat_timeout_clamped = timeout_clamped
+                seat_idle_clamped = idle_clamped
+                seat_max_timeout = (
+                    seat_timeout_clamped
+                    if (workflow_prompt is not None or verifier or scheduled_limits)
+                    else turn_auto_max_timeout
+                )
+                if seat_goal is not None and seat_goal.get("budget_seconds") is not None:
+                    rem_secs_seat = max(1, int(seat_goal["budget_seconds"]) - int(seat_goal.get("used_seconds") or 0))
+                    seat_timeout_clamped = min(seat_timeout_clamped, rem_secs_seat)
+                    seat_idle_clamped = min(seat_idle_clamped, seat_timeout_clamped)
+                    seat_max_timeout = seat_timeout_clamped
+
+                def _finish_unstarted(cancelled):
+                    if seat_attempt_id:
+                        self.ledger.finish_unstarted_attempt(
+                            seat_attempt_id, run_id=run_id, cancelled=cancelled,
+                            resume=bool(parsed_slash and parsed_slash.action == "resume"),
+                        )
+
+                if seat_policy.get("blocked"):
+                    _finish_unstarted(False)
+                    block_msg = t(
+                        "policy.mode_blocked",
+                        run_locale,
+                        seat=f"@{handle}",
+                        mode=seat_policy.get("configured_access_mode") or access_mode,
+                        reason=seat_policy.get("reason") or effective_access_mode,
+                    )
+                    self.log.update_run_seat(
+                        run_id,
+                        handle,
+                        {
+                            "status": "error",
+                            "error": block_msg,
+                            "activity": "",
+                            "configured_access_mode": access_mode,
+                            "effective_access_mode": effective_access_mode,
+                            "duration_ms": 0,
+                        },
+                    )
+                    with res_lock:
+                        results.append({"handle": handle, "ok": False, "status": "error", "error": block_msg, "text": ""})
+                    return
+                seat_lock = self._get_seat_lock(room_id, handle)
+                seat_cancel_ev = seat_cancel_evs.get(handle) or cancel_ev
+
+                def _is_seat_cancelled() -> bool:
+                    return cancel_ev.is_set() or seat_cancel_ev.is_set()
+
+                def _stop_requested() -> bool:
+                    return any(
+                        directive["room_id"] == room_id
+                        and (directive["cancel_all"] or handle in directive["cancel_seats"])
+                        for directive in self.log.cancel_requested_runs([run_id])
+                    )
+
+                # Serialize concurrent turns per seat so a running session is NEVER corrupted
+                # or raced by a second `--resume` process.
+                acquired = seat_lock.acquire(blocking=False)
+                if not acquired:
+                    self.log.update_run_seat(
+                        run_id,
+                        handle,
+                        {
+                            "status": "queued",
+                            "activity": t("status.queued_waiting", run_locale),
+                        },
+                    )
+                    while not seat_lock.acquire(timeout=0.2):
+                        if _is_seat_cancelled():
+                            stopped = _stop_requested()
+                            status = "cancelled" if stopped else "interrupted"
+                            _finish_unstarted(stopped)
+                            err_text = t("error.cancelled_queued", run_locale)
+                            self.log.update_run_seat(
+                                run_id,
+                                handle,
+                                {"status": status, "error": err_text, "activity": "", "duration_ms": 0},
+                            )
+                            with res_lock:
+                                results.append({"handle": handle, "ok": False, "status": status, "error": err_text, "text": ""})
+                            return
+
+                started = time.monotonic()
+                writer_fence = None
+                seat_lease: Optional[Dict[str, Any]] = None
+                session_lease: Optional[Dict[str, Any]] = None
+                heartbeat_stop = threading.Event()
+                seat_finished = threading.Event()
+                mutating_sent_flag = [False]
+                hold_for_recovery = False
+                control_lock = threading.Lock()
+                with self._run_lock:
+                    self._active_seats[run_key] = {"provider": provider, "run_id": run_id, "room_id": room_id, "seat_handle": handle, "control_lock": control_lock}
+                tot_toks = 0
+                turn_cost_usd = 0.0
+                try:
+                    if _is_seat_cancelled():
+                        stopped = _stop_requested()
+                        status = "cancelled" if stopped else "interrupted"
+                        _finish_unstarted(stopped)
+                        err_text = t("error.cancelled_stop", run_locale)
+                        self.log.update_run_seat(
+                            run_id,
+                            handle,
+                            {"status": status, "error": err_text, "activity": "", "duration_ms": 0},
+                        )
+                        with res_lock:
+                            results.append({"handle": handle, "ok": False, "status": status, "error": err_text, "text": ""})
+                        return
+
+                    # Acquire stage-1 cross-process fencing lease (`seat:<room>:<seat>`).
+                    # I6: Never blindly reclaim an expired lease; require verified dead PID + no open attempt!
+                    s_key = seat_lease_key(room_id, handle)
+                    can_reclaim_seat = (not bool(seat_goal_id)) and self._can_safely_reclaim_expired_lease(s_key)
+                    try:
+                        seat_lease = self.ledger.acquire_seat_lease(
+                            room_id=room_id,
+                            seat_handle=handle,
+                            owner_id=self._owner_id,
+                            owner_pid=os.getpid(),
+                            ttl_seconds=45.0,
+                            run_id=run_id,
+                            attempt_id=seat_attempt_id,
+                            reclaim_expired=can_reclaim_seat,
+                        )
+                    except (LeaseConflictError, LeaseExpiredNeedsRecoveryError):
+                        _finish_unstarted(False)
+                        raise
+
+                    seat_fence = (seat_lease["lease_key"], self._owner_id, seat_lease["generation"])
+                    if not seat_policy.get("blocks_file_writes"):
+                        cwd = seat_ws or os.getcwd()
+                        root = str(detect_git_root(cwd) or Path(cwd).resolve())
+                        writer_key = "workspace:" + hashlib.sha256(os.fsencode(root)).hexdigest()
+                        writer_lease = self.ledger.acquire_workspace_lease(
+                            writer_key, room_id=room_id, seat_handle=handle, owner_id=self._owner_id,
+                            owner_pid=os.getpid(), run_id=run_id, attempt_id=seat_attempt_id,
+                            reclaim_expired=self._can_safely_reclaim_expired_lease(writer_key),
+                        )
+                        writer_fence = (writer_key, self._owner_id, writer_lease["generation"])
+                    session_fence_box: List[Optional[tuple]] = [None]
+
+                    def _assert_active_fences(conn=None) -> None:
+                        fences = (seat_fence, writer_fence, session_fence_box[0])
+                        if conn is None:
+                            self.ledger.assert_fences(fences)
+                        else:
+                            for fence in fences:
+                                self.ledger._assert_fence_locked(conn, fence)
+
+                    def _heartbeat_loop() -> None:
+                        while not heartbeat_stop.wait(10.0):
+                            try:
+                                hb_fences: List[Any] = []
+                                if seat_lease is not None:
+                                    hb_fences.append((seat_lease["lease_key"], self._owner_id, seat_lease["generation"]))
+                                if writer_fence:
+                                    hb_fences.append(writer_fence)
+                                cur_sess = session_lease
+                                if cur_sess is not None:
+                                    hb_fences.append((cur_sess["lease_key"], self._owner_id, cur_sess["generation"]))
+                                if hb_fences:
+                                    self.ledger.heartbeat_leases(hb_fences, ttl_seconds=45.0)
+                            except StaleLeaseOwnerError:
+                                return
+                            except Exception:
+                                continue
+
+                    threading.Thread(target=_heartbeat_loop, daemon=True, name="concile-lease-hb").start()
+
+                    # Build projection AFTER acquiring the seat lock so we always see the
+                    # latest external_thread_id, last_projected_seq, and peer replies.
+                    proj = self.log.build_projection(
+                        room_id,
+                        target_seat=handle,
+                        mode=mode,
+                        current_round_id=round_id,
+                        parallel_writers=effective_parallel,
+                    )
+                    agy_native_slash_active = bool(
+                        provider == "antigravity"
+                        and parsed_slash is not None
+                        and parsed_slash.name in AGY_NATIVE_SLASH
+                        and parsed_slash.action in ("run", "start")
+                        and not parsed_slash.escaped
+                    )
+                    # I7 & I8: Track ONLY the exact event seqs actually sent in this turn's prompt!
+                    isolated_command = (agy_native_slash_active or
+                                        (provider == "claude" and parsed_slash and parsed_slash.name == "goal") or
+                                        (command_entry and command_entry["origin"] == "acp_dynamic"))
+                    if isolated_command:
+                        turn_projected_seqs: List[int] = [int(question_ev["seq"])] if question_ev else []
+                    else:
+                        turn_projected_seqs = list(proj.get("projected_seqs") or [])
+                    if workflow_prompt is not None:
+                        turn_projected_seqs = []
+                    context_delivered_flag = [False]
+
+                    sess = self.log.get_seat_session(room_id, handle) or {}
+                    ext_tid = str((seat_goal or {}).get("external_thread_id") or sess.get("external_thread_id") or "")
+                    if (seat_goal and seat_goal["checkpoint"].get("handover_interaction_id")
+                            and not seat_goal.get("external_thread_id")):
+                        ext_tid = ""
+                    if _is_seat_cancelled():
+                        raise TurnCancelledError(t("error.cancelled_stop", run_locale))
+
+                    if seat_goal_id and seat_attempt_id:
+                        if serial_chat and confirmed_resume_revision is None:
+                            seat_before_anchor = capture_workspace_anchor(seat_ws)
+                            self.ledger.update_attempt(
+                                seat_attempt_id,
+                                workspace_anchor_before=seat_before_anchor,
+                                fence=seat_fence,
+                            )
+                        self.ledger.transition_goal(seat_goal_id, status="active", fence=seat_fence)
+                        self.ledger.update_attempt(seat_attempt_id, status="running", external_thread_id=ext_tid, fence=seat_fence)
+
+                    self.log.update_run_seat(
+                        run_id,
+                        handle,
+                        {"status": "running", "partial_text": "", "partial_thinking": "", "activity": "", "event_id": ""},
+                    )
+
+                    last_stream_fence_ts = [0.0]
+                    last_status_ts = [0.0]
+                    last_status_text = [""]
+
+                    def _assert_streaming_fences() -> None:
+                        now_f = time.monotonic()
+                        if (now_f - last_stream_fence_ts[0]) >= 1.0:
+                            _assert_active_fences()
+                            last_stream_fence_ts[0] = now_f
+
+                    def _on_delta(full_text: str, _chunk: str) -> None:
+                        if seat_finished.is_set():
+                            return
+                        _assert_streaming_fences()
+                        if seat_finished.is_set():
+                            return
+                        self.log.update_run_seat(run_id, handle, {"status": "streaming", "partial_text": full_text})
+
+                    def _on_thinking(full_think: str, _chunk: str) -> None:
+                        if seat_finished.is_set():
+                            return
+                        _assert_streaming_fences()
+                        if seat_finished.is_set():
+                            return
+                        self.log.update_run_seat(run_id, handle, {"status": "streaming", "partial_thinking": full_think})
+
+                    def _on_status(activity: str) -> None:
+                        if seat_finished.is_set():
+                            return
+                        now_s = time.monotonic()
+                        if activity == last_status_text[0] and (now_s - last_status_ts[0]) < 1.0:
+                            return
+                        if (now_s - last_status_ts[0]) < 0.25 and activity and last_status_text[0]:
+                            return
+                        _assert_streaming_fences()
+                        if seat_finished.is_set():
+                            return
+                        last_status_text[0] = activity
+                        last_status_ts[0] = now_s
+                        self.log.update_run_seat(run_id, handle, {"activity": activity})
+
+                    def _bind_run_session(clean_tid: str) -> None:
+                        nonlocal session_lease
+                        self.ledger.assert_fence(seat_fence)
+                        if session_lease is not None and session_lease["external_thread_id"] != clean_tid:
+                            raise LeaseConflictError("Adapter returned a different session from the fenced run.")
+                        sess_key = session_lease_key(provider, self._session_instance(cfg), clean_tid)
+                        can_reclaim_sess = (not bool(seat_goal_id)) and self._can_safely_reclaim_expired_lease(sess_key)
+                        session_lease = self.ledger.bind_session_lease(
+                            room_id=room_id,
+                            seat_handle=handle,
+                            provider=provider,
+                            profile_or_instance=self._session_instance(cfg),
+                            external_thread_id=clean_tid,
+                            owner_id=self._owner_id,
+                            owner_pid=os.getpid(),
+                            ttl_seconds=45.0,
+                            run_id=run_id,
+                            attempt_id=seat_attempt_id,
+                            reclaim_expired=can_reclaim_sess,
+                        )
+                        session_fence_box[0] = (session_lease["lease_key"], self._owner_id, session_lease["generation"])
+
+                    def _on_session_bound(bound_tid: str, bound_transport: str) -> None:
+                        clean_tid = str(bound_tid or "").strip()
+                        if not clean_tid:
+                            raise ValueError("Provider returned an empty session identity.")
+                        if sess.get("transport") == "claude_fork_pending" and clean_tid == sess.get("parent_thread_id"):
+                            raise ValueError("Claude fork returned the original session identity.")
+                        _bind_run_session(clean_tid)
+                        # P0-B1: Persist external_thread_id immediately WITHOUT advancing last_projected_seq!
+                        self.log.upsert_seat_session(
+                            room_id,
+                            handle,
+                            external_thread_id=clean_tid,
+                            transport=bound_transport, guard=_assert_active_fences,
+                        )
+                        self.log.update_run_seat(run_id, handle, {"thread_id": clean_tid, "transport": bound_transport})
+                        if seat_goal_id:
+                            self.ledger.transition_goal(seat_goal_id, external_thread_id=clean_tid, fence=seat_fence)
+                        if seat_attempt_id:
+                            self.ledger.update_attempt(seat_attempt_id, external_thread_id=clean_tid, fence=seat_fence)
+
+                    def _on_context_delivered() -> None:
+                        # I7: Acknowledge ONLY the exact events projected into this turn AFTER provider confirms input receipt!
+                        if context_delivered_flag[0]:
+                            return
+                        _assert_active_fences()
+                        context_delivered_flag[0] = True
+                        if turn_projected_seqs:
+                            self.log.acknowledge_delivered_events(room_id, handle, turn_projected_seqs, guard=_assert_active_fences)
+
+                    daemon_attempt = False
+                    saved_daemon_evidence: Dict[str, Any] = {}
+                    saved_mutating_method = ""
+
+                    def _on_mutating_send(_method: str) -> None:
+                        nonlocal daemon_attempt, saved_daemon_evidence, saved_mutating_method
+                        if _is_seat_cancelled() and _method != "thread/settings/update:restore":
+                            raise TurnCancelledError(t("error.cancelled_queued", run_locale))
+                        # I6: Pre-send fenced journal & lease check MUST NOT swallow errors!
+                        # Any lost lease or SQLite error aborts BEFORE the external provider RPC is sent.
+                        _assert_active_fences()
+                        saved_mutating_method = str(_method or "")
+                        if _method == "codex/exec":
+                            if session_lease is None:
+                                raise LeaseError("Codex CLI resume requires an established session lease")
+                            self.log.record_provider_send(
+                                run_id, handle, _method, session_lease["external_thread_id"], _assert_active_fences)
+                        if seat_attempt_id:
+                            identity = getattr(self.codex, "daemon_identity", None) if provider == "codex" else None
+                            daemon_id = identity() if callable(identity) else ""
+                            fences = (seat_fence, writer_fence, session_fence_box[0])
+                            daemon_evidence = {}
+                            if daemon_id and _method == "turn/start":
+                                if not session_lease:
+                                    raise LeaseError("The Codex daemon turn has no bound session.")
+                                bound_tid = session_lease["external_thread_id"]
+                                native = self.codex.get_goal(bound_tid).get("goal") or {}
+                                created = native.get("createdAt")
+                                if (native.get("threadId") != bound_tid or not goal_objective_matches(seat_goal, native.get("objective"))
+                                        or type(created) is not int or created <= 0):
+                                    raise TurnExecutionError("The Codex daemon goal binding could not be verified.",
+                                                             outcome_unknown=True)
+                                daemon_attempt = True
+                                daemon_evidence = {"codex_daemon": daemon_id, "daemon_goal_created_at": created,
+                                                   "daemon_policy_hash": dispatch_policy_hashes[handle],
+                                                   "daemon_lease_keys": [f[0] for f in fences if f]}
+                                saved_daemon_evidence = dict(daemon_evidence)
+                            self.ledger.update_attempt(
+                                seat_attempt_id,
+                                external_effects={
+                                    **daemon_evidence,
+                                    "access_mode": effective_access_mode,
+                                    "configured_access_mode": access_mode,
+                                    "effective_access_mode": effective_access_mode,
+                                    "policy_enforceable": bool(seat_policy.get("enforceable")),
+                                    "blocks_file_writes": bool(seat_policy.get("blocks_file_writes")),
+                                    "blocks_shell": bool(seat_policy.get("blocks_shell")),
+                                    "blocks_mcp_mutations": bool(seat_policy.get("blocks_mcp_mutations")),
+                                    "enforcement": str(seat_policy.get("enforcement") or ""),
+                                    "mutating_sent": True,
+                                    "mutating_method": str(_method or ""),
+                                },
+                                fence=seat_fence,
+                            )
+                        mutating_sent_flag[0] = True
+
+                    def _on_turn_started(t_id: str, trn_id: str) -> None:
+                        _assert_active_fences()
+                        self.log.update_run_seat(run_id, handle, {"thread_id": t_id, "turn_id": trn_id})
+                        if seat_attempt_id and trn_id:
+                            if daemon_attempt:
+                                # Keep the first acknowledgement as the root of the recoverable chain.
+                                with self.log._write(_assert_active_fences) as conn:
+                                    conn.execute("UPDATE goal_attempts SET external_turn_id=? WHERE attempt_id=? "
+                                                 "AND external_turn_id=''", (trn_id, seat_attempt_id))
+                            else:
+                                self.ledger.update_attempt(seat_attempt_id, external_turn_id=trn_id, fence=seat_fence)
+
+                    def _on_provider_interaction(req_info: Dict[str, Any]) -> Dict[str, Any]:
+                        return self._request_provider_interaction(
+                            room_id=room_id,
+                            run_id=run_id,
+                            goal_id=seat_goal_id,
+                            seat_handle=handle,
+                            req_info=req_info,
+                            dispatch_policy_hash=dispatch_policy_hashes[handle],
+                            cancel_ev=cancel_ev,
+                            seat_cancel_ev=seat_cancel_ev,
+                        )
+
+                    def _on_codex_event(name: str, details: Dict[str, Any]) -> None:
+                        if name == "commandExecution/completed" and room.get("worktree_enabled") and not room.get("primary_writer"):
+                            self.worktrees.observe_test_command(room_id, handle, seat_ws, details)
+                        if name == "thread/goal/set" and seat_goal_id:
+                            goal = self.ledger.get_goal(seat_goal_id)
+                            if (not goal or details.get("threadId") != goal["external_thread_id"]
+                                    or not goal_objective_matches(goal, details.get("objective"))):
+                                raise TurnExecutionError("Codex acknowledged a different goal.", outcome_unknown=True)
+                            native_id = details.get("id") or details.get("goalId")
+                            created_at = details.get("createdAt")
+                            if ((goal["provider_goal_id"] and native_id != goal["provider_goal_id"])
+                                    or (goal["provider_goal_created_at"] is not None
+                                        and goal["provider_goal_created_at"] != created_at)):
+                                raise TurnExecutionError("Codex changed the bound goal identity.", outcome_unknown=True)
+                            generation = created_at if type(created_at) is int and created_at > 0 else None
+                            if generation != goal["provider_goal_created_at"] or (native_id and not goal["provider_goal_id"]):
+                                self.ledger.transition_goal(
+                                    seat_goal_id, provider_goal_created_at=generation, provider_goal_id=native_id,
+                                    expected_revision=goal["revision"], fence=seat_fence,
+                                )
+
+                    def _invoke_provider(prompt_text: str, tid: Optional[str]) -> Dict[str, Any]:
+                        if scheduled_limits is not None:
+                            expected_policy = dispatch_policy_hashes[handle]
+                            if not expected_policy or self._compute_seat_policy_hash(room_id, handle) != expected_policy:
+                                raise ValueError(t("scheduler.policy", run_locale))
+                        current_hash = self._compute_seat_policy_hash(room_id, handle)
+                        if not current_hash or current_hash != dispatch_policy_hashes[handle]:
+                            raise ValueError(t("policy.dispatch_changed", run_locale, seat=handle))
+                        adapted_prompt = format_prompt_for_provider(
+                            workflow_prompt if workflow_prompt is not None else prompt_text,
+                            provider=provider,
+                            slash=parsed_slash,
+                        )
+                        if command_entry and command_entry["origin"] == "acp_dynamic":
+                            if (command_entry["seat_sessions"].get(handle) != tid):
+                                raise ValueError("ACP session changed after command selection.")
+                            adapted_prompt = f"/{command_entry['wire_name']} {parsed_slash.arg}".rstrip()
+                        elif command_entry and command_entry["family"] == "skill" and command_entry["execution_kind"] == "prompt_template":
+                            adapted_prompt = f"Use the {command_entry['wire_name']} skill"
+                            if skill_text:
+                                adapted_prompt += f".\n\n{skill_text}\n\n"
+                            adapted_prompt += f"\n{prompt_text}"
+                        if provider == "claude" and parsed_slash and parsed_slash.name == "goal" and parsed_slash.action == "resume" and seat_goal is not None:
+                            adapted_prompt = "/goal " + seat_goal["objective"]
+                        if provider == "antigravity":
+                            if (tid and not parsed_slash and not seat_goal_id and workflow_prompt is None and
+                                    access_mode in ("turbo", "full-access", "danger-full-access") and
+                                    getattr(self.agy, "supports_warm_followup", False)):
+                                return self.agy.run_warm_turn(
+                                    adapted_prompt, session_key=run_key, run_key=run_key, conversation_id=tid,
+                                    workspace_path=seat_ws, model=model, effort=effort, access_mode=access_mode,
+                                    timeout=seat_timeout_clamped, idle_timeout=seat_idle_clamped, on_delta=_on_delta,
+                                    on_session_bound=_on_session_bound, on_context_delivered=_on_context_delivered,
+                                )
+                            return self.agy.run_turn(
+                                adapted_prompt,
+                                run_key=run_key,
+                                workspace_path=seat_ws,
+                                conversation_id=tid,
+                                model=model,
+                                effort=effort,
+                                access_mode=access_mode,
+                                timeout=seat_timeout_clamped,
+                                idle_timeout=seat_idle_clamped,
+                                on_delta=_on_delta,
+                                on_thinking=_on_thinking,
+                                on_status=_on_status,
+                                on_session_bound=_on_session_bound,
+                                on_context_delivered=_on_context_delivered,
+                                allow_slash_commands=agy_native_slash_active,
+                                **({"agent": command_entry["agent"]} if command_entry and command_entry.get("agent") else {}),
+                            )
+                        if provider == "codex":
+                            eff_slash = dict(slash_payload) if isinstance(slash_payload, dict) else None
+                            if command_entry and command_entry["origin"] == "codex_skill" and command_entry.get("path"):
+                                eff_slash.update(skill_name=command_entry["wire_name"], skill_path=command_entry["path"])
+                            if seat_goal_id and parsed_slash and parsed_slash.action == "resume" and seat_goal is not None:
+                                eff_slash = {
+                                    "name": "goal",
+                                    "action": "resume",
+                                    "subcommand": "resume",
+                                    "arg": seat_goal["objective"],
+                                }
+                            rem_budget_tokens: Optional[int] = None
+                            if seat_goal is not None and seat_goal.get("budget_tokens") is not None:
+                                rem_budget_tokens = max(
+                                    1,
+                                    int(seat_goal["budget_tokens"]) - int(seat_goal.get("used_tokens") or 0),
+                                )
+                            return self.codex.run_turn(
+                                adapted_prompt,
+                                **({"attachment_inputs": attachment_inputs} if attachment_inputs else {}),
+                                room_id=room_id,
+                                seat_handle=handle,
+                                run_id=run_id,
+                                run_key=run_key,
+                                workspace_path=seat_ws,
+                                thread_id=tid,
+                                model=model,
+                                effort=effort,
+                                access_mode=access_mode,
+                                timeout=seat_timeout_clamped,
+                                idle_timeout=seat_idle_clamped,
+                                **({"max_timeout": seat_max_timeout} if seat_max_timeout > seat_timeout_clamped and getattr(self.codex, "supports_progress_timeout", False) else {}),
+                                slash_command=eff_slash,
+                                **({"output_schema": workflow_schema} if workflow_schema else {}),
+                                goal_mode=bool(seat_goal_id),
+                                budget_tokens=rem_budget_tokens,
+                                on_delta=_on_delta,
+                                on_thinking=_on_thinking,
+                                on_status=_on_status,
+                                on_turn_started=_on_turn_started,
+                                cancellation_requested=_is_seat_cancelled,
+                                on_session_bound=_on_session_bound,
+                                on_mutating_send=_on_mutating_send,
+                                on_context_delivered=_on_context_delivered,
+                                on_server_request=_on_provider_interaction if self._interactive_approvals_enabled else None,
+                                **({"on_goal_event": _on_codex_event} if seat_goal_id or
+                                   (room.get("worktree_enabled") and not room.get("primary_writer")) else {}),
+                            )
+                        if provider == "claude":
+                            rem_budget_usd: Optional[float] = None
+                            if seat_goal is not None and seat_goal.get("budget_usd") is not None:
+                                rem_budget_usd = max(
+                                    0.01,
+                                    float(seat_goal["budget_usd"]) - float(seat_goal.get("used_usd") or 0.0),
+                                )
+                            if scheduled_limits and "usd" in scheduled_limits:
+                                # The CLI accepts four decimals. Round down to honor the requested cap.
+                                sched_usd = int(scheduled_limits["usd"] * 10000) / 10000
+                                rem_budget_usd = min(rem_budget_usd or sched_usd, sched_usd)
+                            return self.claude.run_turn(
+                                adapted_prompt,
+                                run_key=run_key,
+                                workspace_path=seat_ws,
+                                session_id=tid or (sess.get("parent_thread_id") if sess.get("transport") == "claude_fork_pending" else None),
+                                **({"fork_session": True} if not tid and sess.get("transport") == "claude_fork_pending" else {}),
+                                model=model,
+                                effort=effort,
+                                access_mode=access_mode,
+                                timeout=seat_timeout_clamped,
+                                idle_timeout=seat_idle_clamped,
+                                on_delta=_on_delta,
+                                on_thinking=_on_thinking,
+                                on_status=_on_status,
+                                on_session_bound=_on_session_bound,
+                                on_context_delivered=_on_context_delivered,
+                                on_permission_request=_on_provider_interaction if self._interactive_approvals_enabled else None,
+                                max_budget_usd=min(rem_budget_usd or workflow_usd, workflow_usd) if workflow_usd else rem_budget_usd,
+                                **({"json_schema": workflow_schema} if workflow_schema else {}),
+                                add_dirs=None if room.get("worktree_enabled") else list(room.get("extra_dirs") or []) or None,
+                            )
+                        if provider == "hermes":
+                            return self.hermes.run_turn(
+                                adapted_prompt,
+                                run_key=run_key,
+                                workspace_path=seat_ws,
+                                profile=profile,
+                                model=model,
+                                effort=effort,
+                                access_mode=access_mode,
+                                session_id=tid,
+                                timeout=timeout_clamped,
+                                idle_timeout=idle_clamped,
+                                on_delta=_on_delta,
+                                on_thinking=_on_thinking,
+                                on_status=_on_status,
+                                on_session_bound=_on_session_bound,
+                                on_context_delivered=_on_context_delivered,
+                            )
+                        if provider in _ACP_PROVIDERS:
+                            acp_adapter = self._adapter_for(provider)
+                            return acp_adapter.run_turn(
+                                adapted_prompt,
+                                run_key=run_key,
+                                workspace_path=seat_ws,
+                                session_id=tid,
+                                model=model,
+                                access_mode=access_mode,
+                                timeout=timeout_clamped,
+                                idle_timeout=idle_clamped,
+                                on_delta=_on_delta,
+                                on_thinking=_on_thinking,
+                                on_status=_on_status,
+                                on_session_bound=_on_session_bound,
+                                on_context_delivered=_on_context_delivered,
+                                on_permission_request=_on_provider_interaction if self._interactive_approvals_enabled else None,
+                                **({"required_command": command_entry["wire_name"], "strict_resume": True}
+                                   if command_entry and command_entry["origin"] == "acp_dynamic" else {}),
+                            )
+                        if provider == "pi":
+                            return self.pi.run_turn(
+                                adapted_prompt,
+                                run_key=run_key,
+                                workspace_path=seat_ws,
+                                session_id=tid,
+                                model=model,
+                                effort=effort,
+                                access_mode=access_mode,
+                                timeout=timeout_clamped,
+                                idle_timeout=idle_clamped,
+                                on_delta=_on_delta,
+                                on_thinking=_on_thinking,
+                                on_status=_on_status,
+                                on_session_bound=_on_session_bound,
+                                on_context_delivered=_on_context_delivered,
+                            )
+                        raise RuntimeError(f"Unsupported provider: {provider}")
+
+                    if ext_tid:
+                        _bind_run_session(ext_tid)
+                    if confirmed_resume_revision is not None and seat_goal is not None:
+                        fresh = capture_workspace_anchor(seat_ws, prior_anchor=seat_before_anchor)
+                        if fresh["anchor_hash"] != seat_goal["checkpoint"]["workspace_anchor_hash"]:
+                            raise StaleInteractionError(t("goal.resume_workspace_drift", run_locale))
+                    with use_locale(run_locale):
+                        try:
+                            out = _invoke_provider(proj["text"], ext_tid or None)
+                        except SessionResumeError:
+                            if mutating_sent_flag[0] or seat_goal_id or isolated_command or sess.get("transport") == "claude_fork_pending":
+                                raise
+                            if session_lease is not None:
+                                old_sess_fence = session_fence_box[0]
+                                session_lease = None
+                                session_fence_box[0] = None
+                                if old_sess_fence is not None:
+                                    self.ledger.release_lease(*old_sess_fence)
+                            # Only when the provider explicitly confirms the old thread is gone pre-execution:
+                            # clear that seat's dead session and rebuild FULL chat history before retrying.
+                            self.log.clear_seat_session(room_id, handle, guard=_assert_active_fences)
+                            self.log.update_run_seat(
+                                run_id,
+                                handle,
+                                {"activity": t("status.session_reloading", run_locale)},
+                            )
+                            full_proj = self.log.build_projection(
+                                room_id,
+                                target_seat=handle,
+                                mode=mode,
+                                current_round_id=round_id,
+                                parallel_writers=effective_parallel,
+                                force_full_history=True,
+                            )
+                            if not agy_native_slash_active and workflow_prompt is None:
+                                turn_projected_seqs = list(full_proj.get("projected_seqs") or [])
+                            ext_tid = ""
+                            out = _invoke_provider(full_proj["text"], None)
+
+                    _assert_active_fences()
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    new_tid = str(out.get("thread_id") or ext_tid)
+                    if new_tid and (session_lease is None or session_lease["external_thread_id"] != new_tid):
+                        _bind_run_session(new_tid)
+                    transport = str(out.get("transport") or provider)
+                    resp_model = str(out.get("model") or model or provider)
+                    resp_text = str(out.get("response") or "")
+                    thinking_text = str(out.get("thinking") or "")
+                    usage_raw = out.get("usage") if isinstance(out.get("usage"), dict) else {}
+                    cost_raw = out.get("cost_usd")
+                    if cost_raw is None and isinstance(out.get("cost"), dict):
+                        cost_raw = out["cost"].get("total")
+                    try:
+                        turn_cost_usd = float(cost_raw) if cost_raw is not None else 0.0
+                    except (TypeError, ValueError, OverflowError):
+                        cost_raw, turn_cost_usd = None, 0.0
+                    if not math.isfinite(turn_cost_usd) or turn_cost_usd < 0:
+                        cost_raw, turn_cost_usd = None, 0.0
+                    in_toks = int(usage_raw.get("input_tokens") or usage_raw.get("inputTokens") or 0)
+                    out_toks = int(usage_raw.get("output_tokens") or usage_raw.get("outputTokens") or 0)
+                    tot_toks = int(usage_raw.get("total_tokens") or usage_raw.get("totalTokens") or (in_toks + out_toks))
+                    telemetry_usage = redact_nested(
+                        {
+                            **usage_raw,
+                            "input_tokens": in_toks,
+                            "output_tokens": out_toks,
+                            "total_tokens": tot_toks,
+                            **({"cost_usd": round(turn_cost_usd, 6)} if cost_raw is not None else {}),
+                        }
+                    )
+                    plan_payload = out.get("plan") if out.get("plan") else None
+                    diff_payload = out.get("diff") if out.get("diff") else None
+                    rate_limits_payload = out.get("rate_limits") if isinstance(out.get("rate_limits"), dict) else None
+
+                    ev_kind = "critique" if mode == "discuss" else "proposal"
+                    ev = self.log.append_event(
+                        room_id,
+                        author_seat=handle, guard=_assert_active_fences,
+                        kind=ev_kind,
+                        content=resp_text or t("msg.empty_reply", run_locale),
+                        round_id=round_id,
+                        metadata={
+                            "run_id": run_id,
+                            "provider": provider,
+                            "label": cfg.get("label", handle),
+                            "model": resp_model,
+                            "effort": effort or out.get("effort") or "",
+                            "access_mode": effective_access_mode,
+                            "configured_access_mode": access_mode,
+                            "effective_access_mode": effective_access_mode,
+                            "transport": transport,
+                            "duration_ms": elapsed_ms,
+                            **({"goal_id": seat_goal_id} if seat_goal_id else {}),
+                            **({"workflow_id": active_workflow_id} if active_workflow_id else {}),
+                            **({"answered_question_batches": out["answered_question_batches"]}
+                               if provider == "codex" and "answered_question_batches" in out else {}),
+                            **({"usage": telemetry_usage} if (tot_toks or cost_raw is not None or usage_raw) else {}),
+                            "cost_reported": cost_raw is not None,
+                            **({"cost_usd": round(turn_cost_usd, 6)} if cost_raw is not None else {}),
+                            **({"plan": plan_payload} if plan_payload else {}),
+                            **({"diff": diff_payload} if diff_payload else {}),
+                            **({"rate_limits": rate_limits_payload} if rate_limits_payload else {}),
+                            **({"thinking": thinking_text} if thinking_text else {}),
+                            **({"fallback_reason": out["fallback_reason"]} if out.get("fallback_reason") else {}),
+                        },
+                    )
+                    # I7: Acknowledge ONLY the exact events actually transmitted into this turn PLUS this seat's own reply seq!
+                    # Never jump `last_projected_seq` past parallel peer events or unprojected history
+                    # (e.g. Codex `review/start`, standalone `/compact`/`/goal clear`, or native AGY slash without history).
+                    if out.get("prompt_delivered", True):
+                        ack_seqs = [*turn_projected_seqs, int(ev["seq"])]
+                    else:
+                        ack_seqs = ([int(question_ev["seq"])] if question_ev else []) + [int(ev["seq"])]
+                    self.log.acknowledge_delivered_events(
+                        room_id,
+                        handle,
+                        ack_seqs, guard=_assert_active_fences,
+                        external_thread_id=new_tid,
+                        transport=transport,
+                    )
+                    if tot_toks or cost_raw is not None or usage_raw:
+                        try:
+                            self.log.update_seat_session_meta(room_id, handle, last_usage=telemetry_usage, guard=_assert_active_fences)
+                        except Exception:
+                            pass
+                    if seat_goal_id and seat_attempt_id:
+                        tok_delta = tot_toks
+                        state = out.get("goal_state") if isinstance(out.get("goal_state"), dict) else {}
+                        final_g_status = "cancelled" if out.get("goal_cleared") else self._map_codex_goal_status(str(state.get("status") or ""))
+                        if not final_g_status or final_g_status == "active":
+                            if multi_seat_goal and resp_text.strip():
+                                final_g_status = "completed"
+                            else:
+                                raise TurnExecutionError(t("goal.end_unobserved", run_locale), partial_text=resp_text,
+                                                         thread_id=new_tid, outcome_unknown=True)
+                        sec_delta = max(0, int(round(elapsed_ms / 1000.0)))
+                        after_anchor = capture_workspace_anchor(seat_ws, prior_anchor=seat_before_anchor)
+                        self.ledger.update_attempt(
+                            seat_attempt_id,
+                            status="completed",
+                            external_thread_id=new_tid,
+                            external_turn_id=str(out.get("turn_id") or ""),
+                            workspace_anchor_after=after_anchor,
+                            tokens_delta=tok_delta,
+                            cost_usd_delta=turn_cost_usd,
+                            duration_ms=elapsed_ms,
+                            ended=True,
+                            fence=seat_fence,
+                        )
+                        updated_g = self.ledger.transition_goal(
+                            seat_goal_id,
+                            status=final_g_status,
+                            external_thread_id=new_tid,
+                            used_tokens_delta=tok_delta,
+                            used_usd_delta=turn_cost_usd,
+                            used_seconds_delta=sec_delta,
+                            fence=seat_fence,
+                        )
+                        exhausted, _ = self._check_goal_budget_exhausted(updated_g)
+                        if exhausted and updated_g["status"] not in TERMINAL_GOAL_STATUSES:
+                            self.ledger.transition_goal(seat_goal_id, status="budget_limited", fence=seat_fence)
+
+                    seat_finished.set()
+                    self.log.update_run_seat(
+                        run_id,
+                        handle,
+                        {
+                            "status": "completed",
+                            "partial_text": resp_text,
+                            "partial_thinking": thinking_text,
+                            "activity": "",
+                            "transport": transport,
+                            "model": resp_model,
+                            "thread_id": new_tid,
+                            "event_id": ev["event_id"],
+                            "duration_ms": elapsed_ms,
+                            **({"usage": telemetry_usage} if (tot_toks or cost_raw is not None or usage_raw) else {}),
+                            "cost_reported": cost_raw is not None,
+                            **({"cost_usd": round(turn_cost_usd, 6)} if cost_raw is not None else {}),
+                        },
+                    )
+                    with res_lock:
+                        results.append({"handle": handle, "ok": True, "status": "completed", "text": resp_text, "event": ev})
+                except (TimeoutError, TurnCancelledError, Exception) as exc:
+                    seat_finished.set()
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    err_text = redact_text(str(exc))
+                    raw_term = str(getattr(exc, "terminal_status", "") or "").strip().lower()
+                    is_unknown_outcome = bool(getattr(exc, "outcome_unknown", False) or (
+                        confirmed_resume_revision is not None and isinstance(exc, StaleInteractionError)
+                    ))
+                    if isinstance(exc, TurnCancelledError) or raw_term in ("cancelled", "interrupted"):
+                        confirmed = not isinstance(exc, TimeoutError) and not is_unknown_outcome
+                        seat_status = "cancelled" if confirmed and _stop_requested() else "interrupted"
+                    else:
+                        seat_status = "error"
+                    exc_partial = str(getattr(exc, "partial_text", "") or "").strip()
+                    exc_thinking = str(getattr(exc, "partial_thinking", "") or "").strip()
+                    exc_tid = str(getattr(exc, "thread_id", "") or "").strip()
+                    exc_usage = getattr(exc, "usage", None)
+                    if isinstance(exc_usage, dict) and exc_usage:
+                        try:
+                            tot_toks = max(tot_toks, int(exc_usage.get("total_tokens") or 0))
+                        except (TypeError, ValueError):
+                            pass
+                    # An error can carry an untrusted or stale thread ID. Only a
+                    # successful fenced binding may replace the canonical session.
+                    seat_patch: Dict[str, Any] = {
+                        "status": seat_status,
+                        "error": err_text,
+                        "activity": "",
+                        "duration_ms": elapsed_ms,
+                    }
+                    if exc_partial:
+                        seat_patch["partial_text"] = exc_partial
+                    if exc_thinking:
+                        seat_patch["partial_thinking"] = exc_thinking
+                    if exc_tid:
+                        seat_patch["thread_id"] = exc_tid
+                    if isinstance(exc_usage, dict) and exc_usage:
+                        seat_patch["usage"] = redact_nested(exc_usage)
+                    self.log.update_run_seat(run_id, handle, seat_patch)
+                    if seat_goal_id and seat_attempt_id and seat_lease is not None:
+                        hold_for_recovery = bool(is_unknown_outcome or mutating_sent_flag[0])
+                        try:
+                            cur_g = self.ledger.get_goal(seat_goal_id)
+                            after_anchor = capture_workspace_anchor(seat_ws, prior_anchor=seat_before_anchor)
+                            effects_rec = {
+                                **saved_daemon_evidence,
+                                "access_mode": effective_access_mode,
+                                "configured_access_mode": access_mode,
+                                "effective_access_mode": effective_access_mode,
+                                "policy_enforceable": bool(seat_policy.get("enforceable")),
+                                "blocks_file_writes": bool(seat_policy.get("blocks_file_writes")),
+                                "blocks_shell": bool(seat_policy.get("blocks_shell")),
+                                "blocks_mcp_mutations": bool(seat_policy.get("blocks_mcp_mutations")),
+                                "enforcement": str(seat_policy.get("enforcement") or ""),
+                                "mutating_sent": bool(mutating_sent_flag[0]),
+                                **({"mutating_method": saved_mutating_method} if saved_mutating_method else {}),
+                            }
+                            diff_info = compare_anchors(seat_before_anchor, after_anchor, external_effects=effects_rec)
+                            att_stat = (
+                                "outcome_unknown"
+                                if (
+                                    is_unknown_outcome
+                                    or mutating_sent_flag[0]
+                                    or (diff_info["changed"] and seat_status != "completed")
+                                )
+                                else ("cancelled" if seat_status == "cancelled" else ("interrupted" if seat_status == "interrupted" else "failed"))
+                            )
+                            hold_for_recovery = att_stat == "outcome_unknown"
+                            is_unknown_outcome = is_unknown_outcome or hold_for_recovery
+                            updated_att = self.ledger.update_attempt(
+                                seat_attempt_id,
+                                status=att_stat,
+                                external_thread_id=exc_tid or None,
+                                interrupt_reason=err_text,
+                                workspace_anchor_after=after_anchor,
+                                external_effects=effects_rec,
+                                tokens_delta=tot_toks, cost_usd_delta=turn_cost_usd,
+                                duration_ms=elapsed_ms,
+                                ended=True,
+                                fence=(seat_lease["lease_key"], self._owner_id, seat_lease["generation"]),
+                            )
+                            if (cur_g and cur_g["status"] not in TERMINAL_GOAL_STATUSES
+                                    and (hold_for_recovery or cur_g["status"] not in ("pause_requested", "clear_requested", "paused"))):
+                                next_g_stat = (
+                                    "needs_reconcile"
+                                    if att_stat == "outcome_unknown"
+                                    else ("interrupted" if seat_status in ("cancelled", "interrupted") else "failed")
+                                )
+                                updated_g = self.ledger.transition_goal(
+                                    seat_goal_id,
+                                    status=next_g_stat,
+                                    used_tokens_delta=tot_toks, used_usd_delta=turn_cost_usd,
+                                    used_seconds_delta=max(0, int(round(elapsed_ms / 1000.0))),
+                                    last_reconcile={
+                                        "stage": 4 if next_g_stat == "needs_reconcile" else 3,
+                                        "reason": err_text,
+                                        "workspace_diff": diff_info,
+                                        "reconciled_at": time.time(),
+                                    },
+                                    fence=(seat_lease["lease_key"], self._owner_id, seat_lease["generation"]),
+                                )
+                                if next_g_stat == "needs_reconcile":
+                                    self._ensure_reconcile_interaction(
+                                        room_id=room_id,
+                                        goal=updated_g,
+                                        attempt=updated_att,
+                                        diff=diff_info,
+                                        reason=err_text,
+                                    )
+                        except Exception as recovery_error:
+                            hold_for_recovery = True
+                            is_unknown_outcome = True
+                            err_text += " (Recovery journal: " + redact_text(str(recovery_error)) + ")"
+                            self.log.update_run_seat(run_id, handle, {"error": err_text})
+                    if is_unknown_outcome:
+                        self.log.update_run_seat(run_id, handle, {"outcome_unknown": True})
+                    with res_lock:
+                        results.append({"handle": handle, "ok": False, "status": seat_status, "error": err_text, "text": "", "outcome_unknown": is_unknown_outcome})
+                finally:
+                    try:
+                        with control_lock:
+                            heartbeat_stop.set()
+                            if writer_fence and not hold_for_recovery:
+                                try:
+                                    self.ledger.release_lease(*writer_fence)
+                                except Exception:
+                                    pass
+                            if session_lease is not None and not hold_for_recovery:
+                                try:
+                                    self.ledger.release_lease(session_lease["lease_key"], self._owner_id, session_lease["generation"])
+                                except Exception:
+                                    pass
+                            if seat_lease is not None and not hold_for_recovery:
+                                try:
+                                    self.ledger.release_lease(seat_lease["lease_key"], self._owner_id, seat_lease["generation"])
+                                except Exception:
+                                    pass
+                            with self._run_lock:
+                                if self._active_seats.get(run_key, {}).get("run_id") == run_id:
+                                    self._active_seats.pop(run_key, None)
+                    finally:
+                        with self._run_lock:
+                            if self._active_seats.get(run_key, {}).get("run_id") == run_id:
+                                self._active_seats.pop(run_key, None)
+                        seat_lock.release()
+
+            def execute_workflow_turn(wf, seat, packet, verifier, step):
+                live_room = self.log.get_room(room_id)
+                cfg = next((c for c in live_room["seat_configs"] if c["handle"] == seat and c["enabled"]), None)
+                if not cfg or seat not in seat_scopes:
+                    raise WorkflowError("Workflow seat is missing or disabled.")
+                if cancel_ev.is_set() or seat_cancel_evs[seat].is_set():
+                    raise InterruptedError("Workflow run stopped.")
+                if self._compute_seat_policy_hash(room_id, seat) != dispatch_policy_hashes.get(seat):
+                    raise WorkflowError("Workflow seat policy changed; resume with the current policy.")
+                props = {"summary": {"type": "string"}}
+                if verifier:
+                    props.update({"verdict": {"type": "string", "enum": ["approved", "rejected"]},
+                                  "counter_findings": {"type": "array", "items": {
+                                      "type": "object", "properties": {
+                                          "code": {"type": "string"}, "message": {"type": "string"},
+                                          "severity": {"type": "string", "enum": ["blocking", "advisory"]},
+                                          "evidence_refs": {"type": "array", "items": {"type": "string"}}},
+                                      "required": ["code", "message", "severity", "evidence_refs"],
+                                      "additionalProperties": False}}})
+                else:
+                    props.update({"evidence": {"type": "array", "items": {"type": "string"}},
+                                  "claims": {"type": "array", "items": {"type": "string"}}})
+                schema = {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
+                budget = wf["verifier_budget"] if verifier else wf["artifacts"]["budget"]
+                # Native token caps for non-goal turns are unavailable. Do not dispatch
+                # an unbounded turn when the caller explicitly requires one.
+                if budget.get("max_tokens") is not None or (budget.get("max_usd") is not None and cfg["provider"] != "claude"):
+                    raise WorkflowError("This transport cannot enforce the requested workflow budget.")
+                usd = None if budget.get("max_usd") is None else budget["max_usd"] - budget["used_usd"]
+                seconds = timeout_clamped if budget.get("max_seconds") is None else min(timeout_clamped, int(budget["max_seconds"] - budget["used_seconds"]))
+                if usd is not None:
+                    usd = int(usd * 10000) / 10000
+                if seconds < 1 or (usd is not None and usd < 0.0001):
+                    raise WorkflowError("Workflow budget exhausted.")
+                if not verifier and seat == wf["builder_seat"] and wf["artifacts"].get("confirmed_handover_id"):
+                    policy = self.resolve_seat_access_policy(cfg["provider"], self._seat_execution_scope(live_room, cfg)[1])
+                    policy["policy_hash"] = self._compute_seat_policy_hash(room_id, seat)
+                    bundle = self.workflows.get_authorized_handover_bundle(
+                        wf["artifacts"]["confirmed_handover_id"], live_target_policy=policy)
+                    packet["confirmed_handover"] = bundle["workspace_payload"]
+                instruction = ("Independently check the user's objective and criteria. Return your verdict." if verifier else
+                               "Perform the current step for the user's objective. Cite workspace evidence as file:relative/path.")
+                prompt = instruction + "\nReturn JSON matching " + json.dumps(schema) + "\n" + json.dumps(packet, ensure_ascii=False)
+                native = None
+                if wf["kind"] == "review" and step.get("name") == "review" and cfg["provider"] == "codex":
+                    proposed = parse_slash_command(step["title"])
+                    if proposed and proposed.name == "review" and proposed.action != "invalid":
+                        native = proposed
+                elif (not verifier and cfg["provider"] == "antigravity"
+                      and wf["kind"] in ("teamwork", "swarm", "learn") and step.get("name") == wf["kind"]):
+                    proposed = parse_slash_command(step["title"])
+                    if proposed and proposed.name == wf["kind"] and proposed.action != "invalid":
+                        native = proposed
+                before = len(results)
+                deadline = threading.Timer(seconds, self.stop_room_run, args=(room_id,), kwargs={"run_id": run_id})
+                deadline.daemon = True
+                deadline.start()
+                try:
+                    _run_seat(cfg, workflow_prompt=None if (native and cfg["provider"] == "antigravity") else prompt,
+                              workflow_schema=None if native else schema,
+                              parsed_slash=native, slash_payload=native.to_dict() if native else None,
+                              verifier=verifier, timeout_clamped=seconds, workflow_usd=usd)
+                finally:
+                    deadline.cancel()
+                latest = results[-1] if len(results) > before else {}
+                if not latest.get("ok"):
+                    if latest.get("status") in ("cancelled", "interrupted"):
+                        raise InterruptedError(latest.get("error") or "Workflow turn interrupted.")
+                    raise WorkflowError(latest.get("error") or "Workflow turn failed.")
+                raw_reply = str(latest.get("text") or "").strip()
+                obj = None
+                try:
+                    obj = json.loads(raw_reply)
+                except ValueError:
+                    fence_m = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", raw_reply, re.IGNORECASE)
+                    if fence_m:
+                        try:
+                            obj = json.loads(fence_m.group(1))
+                        except ValueError:
+                            obj = None
+                if obj is None:
+                    non_schema_single = (
+                        not verifier
+                        and not wf.get("verifier_seat")
+                        and cfg["provider"] not in ("codex", "claude")
+                        and bool(raw_reply)
+                    )
+                    if not native and not non_schema_single:
+                        raise WorkflowError("Provider did not return a structured workflow result.")
+                    obj = {"summary": raw_reply, "claims": [], "evidence": []}
+                if (not isinstance(obj, dict) or not isinstance(obj.get("summary"), str) or not obj["summary"].strip()
+                        or (verifier and not isinstance(obj.get("counter_findings"), list))
+                        or (verifier and obj.get("verdict") not in ("approved", "rejected"))
+                        or (not verifier and any(not isinstance(obj.get(k), list) for k in ("claims", "evidence")))):
+                    raise WorkflowError("Provider returned an incomplete workflow result.")
+                metadata = latest["event"]["metadata"]
+                telemetry = metadata.get("usage") or {}
+                obj["usage"] = {"tokens": telemetry.get("total_tokens", 0), "usd": telemetry.get("cost_usd", 0),
+                                "seconds": metadata.get("duration_ms", 0) / 1000}
+                return obj
+
+            try:
+                workflow_status = ""
+                workflow_error = None
+                if active_workflow_id:
+                    try:
+                        wf = self.workflows.drive(active_workflow_id, run_id, execute_workflow_turn, verifier_seat=workflow_verifier, verify_only=workflow_verify_only)
+                        workflow_status = wf["status"]
+                    except Exception as exc:
+                        persisted = self.workflows.get_workflow(active_workflow_id)
+                        workflow_status = persisted["status"] if persisted else "failed"
+                        workflow_error = redact_text(str(exc))[:600]
+                        if workflow_error and workflow_status != "cancelled":
+                            try:
+                                self.log.append_event(
+                                    room_id,
+                                    author_seat="user",
+                                    kind="system_note",
+                                    content=f"[Workflow `{(persisted or {}).get('kind', 'workflow')}` · {workflow_status}] {workflow_error}",
+                                    round_id=round_id,
+                                    metadata={"workflow_id": active_workflow_id, "workflow_status": workflow_status, "error": workflow_error},
+                                )
+                            except Exception:
+                                pass
+                elif serial_chat:
+                    uncertain_writer = ""
+                    for idx, cfg in enumerate(targets):
+                        handle = cfg["handle"]
+                        with serial_lock:
+                            pre_cancelled = handle in serial_cancelled_seats
+                            pending_serial_seats.discard(handle)
+                        if pre_cancelled:
+                            err_text = t("error.cancelled_queued", run_locale)
+                            self.log.update_run_seat(
+                                run_id, handle, {"status": "cancelled", "error": err_text, "activity": "", "duration_ms": 0}
+                            )
+                            results.append({"handle": handle, "ok": False, "status": "cancelled", "error": err_text, "text": ""})
+                            continue
+                        if uncertain_writer and handle in writers:
+                            message = t("worktree.writer_unconfirmed", run_locale, seat="@" + uncertain_writer)
+                            self.log.update_run_seat(run_id, handle, {"status": "error", "error": message, "activity": ""})
+                            results.append({"handle": handle, "ok": False, "status": "error", "error": message, "text": ""})
+                            continue
+                        if idx + 1 < len(targets):
+                            wait_msg = t("status.queued_serial_peer", run_locale, seat="@" + handle)
+                            with serial_lock:
+                                for waiting_cfg in targets[idx + 1:]:
+                                    w_handle = waiting_cfg["handle"]
+                                    if w_handle in pending_serial_seats:
+                                        self.log.update_run_seat(run_id, w_handle, {"activity": wait_msg})
+                        try:
+                            _run_seat(cfg)
+                        except Exception as exc:
+                            # A seat may fail outside its provider handler during lease cleanup.
+                            # Close this round without starting a second writer on an uncertain outcome.
+                            message = redact_text(str(exc))
+                            self.log.update_run_seat(run_id, handle, {
+                                "status": "error", "error": message, "activity": "", "outcome_unknown": True})
+                            results[:] = [result for result in results if result["handle"] != handle]
+                            results.append({"handle": handle, "ok": False, "status": "error", "error": message,
+                                            "text": "", "outcome_unknown": True})
+                        if handle in writers and results[-1].get("outcome_unknown"):
+                            uncertain_writer = handle
+                else:
+                    futs = [self._pool.submit(_run_seat, c) for c in targets]
+                    for f in futs:
+                        try:
+                            f.result()
+                        except Exception:
+                            pass
+
+                dissent = detect_dissent(results, locale=run_locale)
+                run_status = self.log._summarize_seat_states_status(results)
+                if workflow_status == "cancelled":
+                    run_status = "cancelled"
+                elif workflow_error is not None or workflow_status in ("rejected", "failed", "paused") or (workflow_status and any(not r.get("ok") for r in results)):
+                    run_status = "error"
+                self.log.finish_run(run_id, status=run_status, dissent=dissent)
+                if run_request:
+                    any_unknown = any(r.get("outcome_unknown") for r in results)
+                    req_stat = "outcome_unknown" if any_unknown else ("completed" if run_status == "completed" else "failed")
+                    try:
+                        self.ledger.update_request(
+                            run_request, scope_room_id=request_scope,
+                            status=req_stat,
+                            run_id=run_id,
+                            result={"room_id": room_id, "run_id": run_id, "round_id": round_id, "goal_id": active_goal_id,
+                                    "status": run_status, **({"error": workflow_error} if workflow_error else {})},
+                        )
+                    except Exception:
+                        pass
+            finally:
+                if deadline_timer is not None:
+                    deadline_timer.cancel()
+                with self._run_lock:
+                    evs = self._room_cancel_events.get(room_id)
+                    if evs and cancel_ev in evs:
+                        evs.remove(cancel_ev)
+                    if evs is not None and not evs:
+                        self._room_cancel_events.pop(room_id, None)
+                    self._inflight_runs.pop(run_id, None)
+                    self._run_events.pop(run_id, None)
+                    self._cancelled_runs.discard(run_id)
+                done_ev.set()
+
+        self._coord_pool.submit(_execute)
+
+        wait = max(0, min(int(wait_seconds), timeout_clamped + 10))
+        if wait > 0:
+            done_ev.wait(timeout=float(wait))
+
+        return {
+            "run_id": run_id,
+            "round_id": round_id,
+            "room_id": room_id,
+            "goal_id": active_goal_id,
+            **({"goal_ids": {h: g["goal_id"] for h, g in seat_goals.items()}} if len(seat_goals) > 1 else {}),
+            **({"workflow_id": active_workflow_id} if active_workflow_id else {}),
+            "targets": [c["handle"] for c in targets],
+            "question_event_id": question_ev["event_id"] if question_ev else "",
+            "run": self.log.get_run(run_id),
+        }

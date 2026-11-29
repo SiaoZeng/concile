@@ -22,18 +22,17 @@ Implements Spec v2 P2-E1 (Plan Slice E.1) using pure Python 3.9+ stdlib:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
 import shlex
-import subprocess
 import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
+from concile.git_utils import run_git, sha256_bytes
 from concile.redaction import (
     MAX_RESULT_CHARS,
     normalize_seat_handle,
@@ -51,7 +50,7 @@ from concile.workspace_evidence import (
     detect_git_root,
 )
 
-_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+_EMPTY_SHA256 = sha256_bytes(b"")
 _INSPECT_CACHE_TTL_S = 2.0
 
 _GIT_TIMEOUT_S = 30.0
@@ -80,7 +79,7 @@ class WorktreeSecurityError(ValueError):
 
 
 def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+    return sha256_bytes(data)
 
 
 def _chmod_quiet(path: Path, mode: int) -> None:
@@ -97,18 +96,7 @@ def _run_git(
     input_bytes: Optional[bytes] = None,
     timeout: float = _GIT_TIMEOUT_S,
 ) -> Tuple[int, bytes, bytes]:
-    try:
-        proc = subprocess.run(
-            ["git", *args],
-            cwd=str(cwd),
-            input=input_bytes,
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-        )
-        return proc.returncode, proc.stdout, proc.stderr
-    except Exception as exc:
-        return -1, b"", str(exc).encode("utf-8", errors="replace")
+    return run_git(cwd, args, input_bytes=input_bytes, timeout=timeout)
 
 
 def _parse_porcelain_z(raw: bytes) -> List[Tuple[str, str]]:

@@ -12,7 +12,6 @@ Implements Spec v2 P0-B5 & R4 using pure Python 3.9+ stdlib:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -22,6 +21,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from concile.git_utils import run_git_stdout, sha256_bytes
 from concile.redaction import normalize_workspace_path, redact_text
 
 DEFAULT_MAX_FILES = 500
@@ -44,7 +44,7 @@ _IGNORED_DIRS: Set[str] = {
 
 
 def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+    return sha256_bytes(data)
 
 
 def _sha256_file(path: Path, *, max_bytes: int = DEFAULT_MAX_FILE_BYTES) -> Tuple[str, bool]:
@@ -72,17 +72,7 @@ def _canonical_hash(payload: Dict[str, Any]) -> str:
 
 
 def _run_git(cwd: Path, args: List[str], *, timeout: float = 10.0) -> Tuple[int, bytes]:
-    try:
-        proc = subprocess.run(
-            ["git", *args],
-            cwd=str(cwd),
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-        )
-        return proc.returncode, proc.stdout
-    except Exception:
-        return -1, b""
+    return run_git_stdout(cwd, args, timeout=timeout)
 
 
 def detect_git_root(workspace_path: str) -> Optional[Path]:
