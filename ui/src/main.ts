@@ -453,6 +453,7 @@ let pollTimer: number | null = null;
 let stateVersion = '';
 let serverSupportsVersion = false;
 let roomsHash = '';
+let runsHash = '';
 let desiredRoomId = '';
 let stateReqSeq = 0;
 let activePollSeq: number | null = null;
@@ -1143,6 +1144,7 @@ function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
       onClick: () => {
         closeRoomMenu();
         allRooms = allRooms.filter((x) => x.room_id !== room.room_id);
+        draftAttachments.delete(room.room_id);
         lastSidebarKey = '';
         updateSidebar();
         void dispatch({ action: 'delete_room', room_id: room.room_id })
@@ -1291,9 +1293,37 @@ function buildConversationRow(r: Room): HTMLDivElement {
   return item;
 }
 
+function deferPanelRefreshOnBlur(container: HTMLElement | null, refreshFn: () => void): boolean {
+  const activeEl = document.activeElement as HTMLElement | null;
+  if (
+    activeEl &&
+    container &&
+    container.contains(activeEl) &&
+    (activeEl.tagName === 'INPUT' || activeEl.tagName === 'SELECT' || activeEl.tagName === 'TEXTAREA')
+  ) {
+    if (!activeEl.dataset.concileBlurDeferred) {
+      activeEl.dataset.concileBlurDeferred = '1';
+      activeEl.addEventListener(
+        'blur',
+        () => {
+          delete activeEl.dataset.concileBlurDeferred;
+          window.setTimeout(refreshFn, 0);
+        },
+        { once: true },
+      );
+    }
+    return true;
+  }
+  return false;
+}
+
 // ---- Structural Panel Updates (only run when their fingerprint changes) ----
 function updateSidebar(): void {
-  elSidebar.className = `sidebar ${sidebarOpen ? '' : 'collapsed'}`;
+  const sideCls = sidebarOpen ? 'sidebar' : 'sidebar collapsed';
+  if (elSidebar.className !== sideCls) elSidebar.className = sideCls;
+  if (renamingRoomId && deferPanelRefreshOnBlur(elRoomList, () => { lastSidebarKey = ''; updateSidebar(); })) {
+    return;
+  }
   const isCurRunning = activeRuns.some((r) => r.status === 'running');
   const key = JSON.stringify({
     loc: getLocale(),
@@ -1610,6 +1640,13 @@ function updateHeader(): void {
 
 function updateProviderPanel(): void {
   if (!currentRoom) return;
+  if (!showConfigPanel) {
+    if (lastProviderKey !== 'hidden') {
+      lastProviderKey = 'hidden';
+      elProviderSlot.innerHTML = '';
+    }
+    return;
+  }
   const room = currentRoom;
   const key = JSON.stringify({
     loc: getLocale(),
@@ -1622,7 +1659,6 @@ function updateProviderPanel(): void {
   lastProviderKey = key;
 
   elProviderSlot.innerHTML = '';
-  if (!showConfigPanel) return;
 
   const pbar = document.createElement('div');
   pbar.className = 'provider-bar';
@@ -1914,6 +1950,9 @@ function formatTargetPolicy(policy: any): string {
 }
 
 function updateBanners(): void {
+  if (deferPanelRefreshOnBlur(elBannerSlot, () => { lastBannerKey = ''; updateBanners(); })) {
+    return;
+  }
   const latestDissent = latestRuns[0]?.dissent;
   const recoveryItems = pendingInteractions.filter((it) => it.kind === 'reconcile_confirm' && it.status === 'pending');
   const interactiveItems = pendingInteractions.filter(
@@ -2984,7 +3023,7 @@ function updateAttachmentBar(): void {
     loc: getLocale(),
     roomId,
     selected: Array.from(draftAttachments.get(roomId) || []),
-    items: roomAttachments.map((a) => [a.attachment_id, a.filename, a.size_bytes, a.preview || '']),
+    items: roomAttachments.map((a) => [a.attachment_id, a.filename, a.size_bytes, (a.preview || '').length]),
   });
   if (key === lastAttachmentKey) return;
   lastAttachmentKey = key;
@@ -3044,7 +3083,10 @@ function updateAttachmentBar(): void {
         room_id: roomId,
         attachment_id: att.attachment_id,
       })
-        .then(() => showToast(t('attachment.deletedToast')))
+        .then(() => {
+          draftAttachments.get(roomId)?.delete(att.attachment_id);
+          showToast(t('attachment.deletedToast'));
+        })
         .catch((err) => {
           delBtn.disabled = false;
           handleActionError(err);
@@ -3431,7 +3473,14 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
     sum.textContent = t('msg.showThinking');
     const tc = document.createElement('div');
     tc.className = 'thinking-content';
-    tc.textContent = String(ev.metadata.thinking);
+    const thinkText = String(ev.metadata.thinking);
+    let loaded = false;
+    det.addEventListener('toggle', () => {
+      if (det.open && !loaded) {
+        tc.textContent = thinkText;
+        loaded = true;
+      }
+    });
     det.append(sum, tc);
     card.appendChild(det);
   }
@@ -3474,7 +3523,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
     : Array.isArray(metaObj.files_changed)
       ? metaObj.files_changed
       : null;
-  if (metaObj.diff || metaObj.diff_summary || (diffFiles && diffFiles.length > 0)) {
+  if (metaObj.has_diff || metaObj.diff || metaObj.diff_summary || (diffFiles && diffFiles.length > 0)) {
     const dp = document.createElement('span');
     dp.className = 'telemetry-pill';
     dp.textContent =
@@ -3842,7 +3891,8 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
 }
 
 function reconcileLiveZone(room: Room): void {
-  elLiveZone.className = room.layout === 'split' ? 'live-zone split' : 'live-zone';
+  const liveCls = room.layout === 'split' ? 'live-zone split' : 'live-zone';
+  if (elLiveZone.className !== liveCls) elLiveZone.className = liveCls;
 
   const pendingEntries: Array<{ key: string; runId: string; handle: string; st: SeatRunState }> = [];
   for (const run of activeRuns) {
@@ -3878,9 +3928,10 @@ function reconcileLiveZone(room: Room): void {
     }
     refs.lastTurnId = st.turn_id || refs.lastTurnId;
     const isStopping = stoppingSeats.has(key) || stoppingRooms.has(room.room_id);
+    const effectiveStatusKey = isStopping ? `${st.status}:stopping` : st.status;
 
-    if (st.status !== refs.lastStatus || isStopping) {
-      refs.lastStatus = st.status;
+    if (effectiveStatusKey !== refs.lastStatus) {
+      refs.lastStatus = effectiveStatusKey;
       if (isStopping && (st.status === 'queued' || st.status === 'running' || st.status === 'streaming')) {
         refs.statusPill.textContent = t('msg.statusStopping');
         refs.card.classList.add('stopping');
@@ -3953,7 +4004,8 @@ function reconcileLiveZone(room: Room): void {
     const phDisplay = !txt && !err && !(phMode === 'queued' && act) ? 'block' : 'none';
     if (refs.placeholderEl.style.display !== phDisplay) refs.placeholderEl.style.display = phDisplay;
     if (refs.steerRow) {
-      refs.steerRow.style.display = st.status === 'running' || st.status === 'streaming' ? 'flex' : 'none';
+      const steerDisp = st.status === 'running' || st.status === 'streaming' ? 'flex' : 'none';
+      if (refs.steerRow.style.display !== steerDisp) refs.steerRow.style.display = steerDisp;
     }
   }
 }
@@ -3998,15 +4050,17 @@ function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): void {
   const roomChanged = room.room_id !== lastRenderedRoomId;
   const layoutChanged = !roomChanged && room.layout !== lastRenderedLayout;
   desiredRoomId = room.room_id;
-  elCanvas.classList.remove('loading');
+  if (elCanvas.classList.contains('loading')) elCanvas.classList.remove('loading');
   if (source === 'poll') {
     stateVersion = typeof next.state_version === 'string' ? next.state_version : '';
     if (stateVersion) serverSupportsVersion = true;
     if (Array.isArray(next.rooms) && typeof next.rooms_hash === 'string') roomsHash = next.rooms_hash;
+    if (Array.isArray(next.runs) && typeof (next as any).runs_hash === 'string') runsHash = (next as any).runs_hash;
   } else {
-    // Dispatch/tool-result snapshots carry no cursor token: next poll re-syncs version + rooms.
+    // Dispatch/tool-result snapshots carry no cursor token: next poll re-syncs version + rooms + runs.
     stateVersion = '';
     roomsHash = '';
+    runsHash = '';
   }
 
   currentRoom = room;
@@ -4020,7 +4074,8 @@ function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): void {
   if (Array.isArray(snap.worktrees)) roomWorktrees = snap.worktrees;
   else if (roomChanged) roomWorktrees = [];
   if (roomChanged) worktreePatchPreview = null;
-  latestRuns = snap.runs || [];
+  if (Array.isArray(snap.runs)) latestRuns = snap.runs;
+  else if (roomChanged) latestRuns = [];
   activeRun = snap.active_run || null;
   activeRuns = Array.isArray(snap.active_runs)
     ? snap.active_runs
@@ -4036,6 +4091,8 @@ function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): void {
     resetHistoryDOM();
     for (const refs of liveCards.values()) refs.card.remove();
     liveCards.clear();
+    stoppingSeats.clear();
+    runsHash = Array.isArray(snap.runs) && typeof (next as any).runs_hash === 'string' ? (next as any).runs_hash : '';
     scrollCtrl?.setFollowing(true);
     appendCommittedEvents(allEvents, room);
   } else if (layoutChanged) {
@@ -4122,7 +4179,7 @@ async function fetchCatalog(forceRefresh = false, roomIdOverride?: string): Prom
   try {
     const sequence = ++catalogRequest;
     const targetRoomId = roomIdOverride ?? currentRoom?.room_id ?? (desiredRoomId || undefined);
-    const args: Record<string, any> = { force_refresh: forceRefresh, locale: getLocale() };
+    const args: Record<string, any> = { force_refresh: forceRefresh, locale: getLocale(), compact: true };
     if (targetRoomId) args.room_id = targetRoomId;
     const res = await callServerTool('concile_app_catalog', args);
     if (sequence !== catalogRequest || (targetRoomId && currentRoom && targetRoomId !== currentRoom.room_id)) return;
@@ -4135,21 +4192,13 @@ async function fetchCatalog(forceRefresh = false, roomIdOverride?: string): Prom
           void fetchCatalog(false);
         }, 8000);
       }
-      const activeEl = document.activeElement;
-      const isEditingControl = (container: HTMLElement | null): boolean =>
-        Boolean(
-          activeEl &&
-            container &&
-            container.contains(activeEl) &&
-            (activeEl.tagName === 'INPUT' || activeEl.tagName === 'SELECT' || activeEl.tagName === 'TEXTAREA'),
-        );
       lastSidebarKey = '';
       updateSidebar();
-      if (!isEditingControl(elHeader)) {
+      if (!deferPanelRefreshOnBlur(elHeader, () => { lastHeaderKey = ''; updateHeader(); })) {
         lastHeaderKey = '';
         updateHeader();
       }
-      if (!isEditingControl(elProviderSlot)) {
+      if (!deferPanelRefreshOnBlur(elProviderSlot, () => { lastProviderKey = ''; updateProviderPanel(); })) {
         lastProviderKey = '';
         updateProviderPanel();
       }
@@ -4196,6 +4245,7 @@ async function fetchState(roomId?: string, fullReload = false): Promise<void> {
   if (serverSupportsVersion) {
     args.compact = true;
     if (!fullReload && sameRoom && roomsHash) args.known_rooms_hash = roomsHash;
+    if (!fullReload && sameRoom && runsHash) args.known_runs_hash = runsHash;
     if (!fullReload && sameRoom && stateVersion) {
       args.known_version = stateVersion;
       if (useLongPoll()) {
@@ -4303,6 +4353,10 @@ async function dispatch(args: Record<string, any>): Promise<any> {
   try { requestId ??= sessionStorage.getItem(key) || undefined; } catch { /* Embedded storage may be disabled. */ }
   requestId ??= safeRandomUuid();
   pendingDispatchIds.set(key, requestId);
+  if (pendingDispatchIds.size > 64) {
+    const oldest = pendingDispatchIds.keys().next().value;
+    if (oldest !== undefined) pendingDispatchIds.delete(oldest);
+  }
   try { sessionStorage.setItem(key, requestId); } catch { /* The in-memory identity remains valid. */ }
   args = { ...args, client_request_id: requestId };
   const isIdempotentControl =

@@ -191,12 +191,43 @@ _MAYBE_SECRET_RE = re.compile(
 )
 
 
+# Per-pattern cheap literal/char pre-guards paired with `_SECRET_PATTERNS` so long markdown
+# messages containing common words (`https://`, `token`, `key`) only execute the specific
+# regex(es) that could possibly match while maintaining 100% identical egress redaction.
+_RE_AUTH_BEARER, _REPL_AUTH_BEARER = _SECRET_PATTERNS[0]
+_RE_BEARER, _REPL_BEARER = _SECRET_PATTERNS[1]
+_RE_TOKEN_PREFIXES, _REPL_TOKEN_PREFIXES = _SECRET_PATTERNS[2]
+_RE_URL_AUTH, _REPL_URL_AUTH = _SECRET_PATTERNS[3]
+_RE_CAP_FRAG, _REPL_CAP_FRAG = _SECRET_PATTERNS[4]
+_RE_SESSION_COOKIE, _REPL_SESSION_COOKIE = _SECRET_PATTERNS[5]
+_RE_SECRET_ASSIGN, _REPL_SECRET_ASSIGN = _SECRET_PATTERNS[6]
+_RE_PEM_KEY, _REPL_PEM_KEY = _SECRET_PATTERNS[7]
+
+_PREFIX_HINT_RE = re.compile(r"sk-|gh[pousr]_|AIza|AKIA|ASIA|xox[baprs]-|eyJ|\d{8,10}:")
+_ASSIGN_HINT_RE = re.compile(r"(?i)(?:key|token|secret|password|session[_-]?proof|capability)\b\s*[:=]")
+
+
 def _redact_uncached(text: str) -> str:
     if len(text) < 10 or _MAYBE_SECRET_RE.search(text) is None:
         return text
     cleaned = text
-    for pattern, repl in _SECRET_PATTERNS:
-        cleaned = pattern.sub(repl, cleaned)
+    low = cleaned.lower()
+    if "bearer" in low:
+        if "authorization" in low:
+            cleaned = _RE_AUTH_BEARER.sub(_REPL_AUTH_BEARER, cleaned)
+        cleaned = _RE_BEARER.sub(_REPL_BEARER, cleaned)
+    if _PREFIX_HINT_RE.search(cleaned) is not None:
+        cleaned = _RE_TOKEN_PREFIXES.sub(_REPL_TOKEN_PREFIXES, cleaned)
+    if "://" in cleaned and "@" in cleaned:
+        cleaned = _RE_URL_AUTH.sub(_REPL_URL_AUTH, cleaned)
+    if "#cap=" in low:
+        cleaned = _RE_CAP_FRAG.sub(_REPL_CAP_FRAG, cleaned)
+    if "concile_session" in low:
+        cleaned = _RE_SESSION_COOKIE.sub(_REPL_SESSION_COOKIE, cleaned)
+    if (":" in cleaned or "=" in cleaned) and _ASSIGN_HINT_RE.search(cleaned) is not None:
+        cleaned = _RE_SECRET_ASSIGN.sub(_REPL_SECRET_ASSIGN, cleaned)
+    if "PRIVATE KEY" in cleaned:
+        cleaned = _RE_PEM_KEY.sub(_REPL_PEM_KEY, cleaned)
     return cleaned
 
 

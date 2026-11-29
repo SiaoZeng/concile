@@ -414,17 +414,20 @@ _RUN_COLUMN_MIGRATIONS = (
 _POST_MIGRATION_INDEXES = (
     # Tiny partial index for the hot `status = 'running'` lookups in every snapshot/sidebar poll.
     "CREATE INDEX IF NOT EXISTS idx_runs_running ON runs(room_id) WHERE status = 'running'",
+    # Composite tie-breaker indexes eliminating `USE TEMP B-TREE` on every `get_snapshot()` query.
+    "CREATE INDEX IF NOT EXISTS idx_runs_room_created_id ON runs(room_id, created_at DESC, run_id)",
     # Scheduler hot-path indexes (polled every 1s + per-room snapshot listing).
     "CREATE INDEX IF NOT EXISTS idx_schedules_status_next ON schedules(status, next_run_at)",
-    "CREATE INDEX IF NOT EXISTS idx_schedules_room_created ON schedules(room_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_schedules_room_created_id ON schedules(room_id, created_at ASC, schedule_id)",
     # Sidebar room listing order without full-table filesort.
     "CREATE INDEX IF NOT EXISTS idx_rooms_list ON rooms(archived ASC, pinned DESC, updated_at DESC)",
     # Pending interaction expiry check (`expire_pending_interactions` runs on every snapshot).
     "CREATE INDEX IF NOT EXISTS idx_pending_interactions_pending_exp ON pending_interactions(expires_at) WHERE status = 'pending'",
-    # Per-room goal timeline & lease/dedup cleanup lookups.
-    "CREATE INDEX IF NOT EXISTS idx_goals_room_updated ON goals(room_id, updated_at DESC)",
+    # Per-room goal timeline & lease/dedup cleanup lookups (non-partial `run_id` so SQLite planner always selects it).
+    "CREATE INDEX IF NOT EXISTS idx_goals_room_updated_id ON goals(room_id, updated_at DESC, goal_id)",
     "CREATE INDEX IF NOT EXISTS idx_seat_leases_room ON seat_leases(room_id)",
-    "CREATE INDEX IF NOT EXISTS idx_request_dedup_run ON request_dedup(run_id) WHERE run_id != ''",
+    "DROP INDEX IF EXISTS idx_request_dedup_run",
+    "CREATE INDEX IF NOT EXISTS idx_request_dedup_run_all ON request_dedup(run_id)",
 )
 
 
@@ -466,8 +469,11 @@ class EventLog:
         self._closed = False
         self._change_cond = threading.Condition()
         self._local_version = 0
+        self._last_stream_notify = 0.0
         self._watch_lock = threading.Lock()
         self._watch_conn: Optional[sqlite3.Connection] = None
+        self._watch_dv = -1
+        self._watch_ts = 0.0
         self._live_lock = threading.Lock()
         self._flush_cond = threading.Condition(self._live_lock)
         self._live_runs: Dict[str, Dict[str, Any]] = {}
@@ -550,6 +556,22 @@ class EventLog:
 
     @contextlib.contextmanager
     def _write(self, guard: Optional[Callable[[sqlite3.Connection], None]] = None) -> Iterator[sqlite3.Connection]:
+        with self._write_impl(guard=guard, notify=True) as conn:
+            yield conn
+
+    @contextlib.contextmanager
+    def _write_quiet(self, guard: Optional[Callable[[sqlite3.Connection], None]] = None) -> Iterator[sqlite3.Connection]:
+        """Write transaction that skips in-process `_notify_change()` (for background lease heartbeats)."""
+        with self._write_impl(guard=guard, notify=False) as conn:
+            yield conn
+
+    @contextlib.contextmanager
+    def _write_impl(
+        self,
+        *,
+        guard: Optional[Callable[[sqlite3.Connection], None]] = None,
+        notify: bool = True,
+    ) -> Iterator[sqlite3.Connection]:
         did_mutate = False
         with self._lock:
             conn = self._acquire()
@@ -574,24 +596,39 @@ class EventLog:
             finally:
                 self._release(conn, broken=broken)
         if did_mutate:
-            self._notify_change()
+            # Invalidate cached PRAGMA data_version so the very next change_token() reflects this commit.
+            with self._watch_lock:
+                self._watch_ts = 0.0
+            if notify:
+                self._notify_change()
 
     # ------------------------------------------------------------------ change tracking
 
-    def _notify_change(self) -> None:
+    def _notify_change(self, *, min_interval: float = 0.0) -> None:
         with self._change_cond:
+            if min_interval > 0.0:
+                now = time.monotonic()
+                if (now - self._last_stream_notify) < min_interval:
+                    return
+                self._last_stream_notify = now
             self._local_version += 1
             self._change_cond.notify_all()
 
-    def _data_version(self) -> int:
+    def _data_version(self, *, max_age: float = 0.0) -> int:
         with self._watch_lock:
+            now = time.monotonic()
+            if max_age > 0.0 and self._watch_dv >= 0 and (now - self._watch_ts) < max_age:
+                return self._watch_dv
             try:
                 if self._watch_conn is None:
                     if self._closed:
                         return -1
                     self._watch_conn = self._new_conn()
                 row = self._watch_conn.execute("PRAGMA data_version").fetchone()
-                return int(row[0])
+                dv = int(row[0])
+                self._watch_dv = dv
+                self._watch_ts = now
+                return dv
             except sqlite3.Error:
                 try:
                     if self._watch_conn is not None:
@@ -599,11 +636,12 @@ class EventLog:
                 except sqlite3.Error:
                     pass
                 self._watch_conn = None
+                self._watch_dv = -1
                 return -1
 
-    def change_token(self) -> str:
+    def change_token(self, *, max_dv_age: float = 0.0) -> str:
         """Cheap opaque token that changes whenever ANY process commits or local live state moves."""
-        dv = self._data_version()
+        dv = self._data_version(max_age=max_dv_age)
         with self._change_cond:
             lv = self._local_version
         if dv < 0:
@@ -617,8 +655,10 @@ class EventLog:
             token_lv = int(str(token).rsplit(".", 1)[-1])
         except ValueError:
             token_lv = -1
+        # Share PRAGMA data_version across concurrent idle long-poll threads so N tabs do not multiply SQLite calls.
+        dv_age = max(0.05, min(float(poll_interval) * 0.8, 0.25))
         while True:
-            current = self.change_token()
+            current = self.change_token(max_dv_age=dv_age)
             if current != token:
                 return current
             remaining = deadline - time.monotonic()
@@ -626,7 +666,7 @@ class EventLog:
                 return current
             with self._change_cond:
                 if self._local_version == token_lv:
-                    # Local writes wake us instantly; peer-process commits are caught by the poll.
+                    # Local writes wake us instantly; peer-process commits are caught by the shared poll.
                     self._change_cond.wait(min(poll_interval, remaining))
 
     def close(self) -> None:
@@ -1981,12 +2021,14 @@ class EventLog:
             entry["version"] += 1
             entry["dirty"] = True
             entry["last_touch"] = time.monotonic()
-            if not coalesce or (time.monotonic() - entry["last_flush"]) >= STREAM_FLUSH_INTERVAL:
+            if not coalesce:
                 flush_now = True
             else:
+                # Never block adapter stdout-reader threads with synchronous DB flushes;
+                # hand periodic streaming persistence strictly to `concile-db-flusher`.
                 self._ensure_flusher_locked()
                 self._flush_cond.notify_all()
-        self._notify_change()
+        self._notify_change(min_interval=0.05 if coalesce else 0.0)
         if flush_now:
             self._flush_run(run_id)
 
@@ -2274,40 +2316,22 @@ class EventLog:
             raise ValueError(f"Unknown room_id: {room_id}")
         seat = normalize_seat_handle(target_seat)
         clean_mode = str(mode or "chat").strip().lower()
-        events = self.list_events(room_id, limit=250)
         session = None if force_full_history else self.get_seat_session(room_id, seat)
         has_warm_thread = bool(not force_full_history and session and session.get("external_thread_id"))
         last_seq = session["last_projected_seq"] if session else 0
         delivered_above = set(session.get("delivered_seqs") or []) if session else set()
-        max_seq = events[-1]["seq"] if events else 0
 
-        decisions = [e for e in events if e["kind"] == "decision"][-6:]
-
-        # Select recent peer/user events not yet seen by this seat (or recent window on first turn).
-        if clean_mode in ("discuss", "critique"):
-            relevant = [
-                e for e in events
-                if e["kind"] in ("question", "proposal", "critique")
-                or (
-                    e["kind"] == "system_note"
-                    and isinstance(e.get("metadata"), dict)
-                    and (e["metadata"].get("partial_checkpoint") is True or e["metadata"].get("terminal_notice") is True)
-                )
-            ][-12:]
-        else:
-            # Exclude peer answers from the SAME concurrent round so responses stay independent.
-            eligible = [
-                e for e in events
-                if e["kind"] != "decision"
-                and not (
-                    current_round_id
-                    and e["round_id"] == current_round_id
-                    and e["kind"] in ("proposal", "critique")
-                    and e["author_seat"] != seat
-                )
-            ]
-            if has_warm_thread:
-                # Catch up in delivery order, reserving space for the user's current turn.
+        if has_warm_thread and clean_mode not in ("discuss", "critique"):
+            # Warm-thread fast path: avoid loading 250 full historical events when only catch-up
+            # rows + last 6 decisions + current round question are needed.
+            with self._read() as conn:
+                max_row = conn.execute("SELECT MAX(seq) AS mx FROM events WHERE room_id = ?", (room_id,)).fetchone()
+                max_seq = int(max_row["mx"] or 0) if max_row else 0
+                dec_rows = conn.execute(
+                    "SELECT * FROM events WHERE room_id = ? AND kind = 'decision' ORDER BY seq DESC LIMIT 6",
+                    (room_id,),
+                ).fetchall()
+                decisions = [self._row_to_event(r) for r in reversed(dec_rows)]
                 filters = ["room_id=?", "seq>?", "kind!='decision'"]
                 args: List[Any] = [room_id, last_seq]
                 if delivered_above:
@@ -2316,13 +2340,47 @@ class EventLog:
                 if current_round_id:
                     filters.append("round_id != ?")
                     args.append(current_round_id)
-                with self._read() as conn:
-                    rows = conn.execute("SELECT * FROM events WHERE " + " AND ".join(filters) +
-                                        " ORDER BY seq ASC LIMIT 12", args).fetchall()
-                current = [e for e in eligible if current_round_id and e["round_id"] == current_round_id
-                           and e["kind"] == "question"][-1:]
-                relevant = [self._row_to_event(row) for row in rows[:12 - len(current)]] + current
+                rows = conn.execute(
+                    "SELECT * FROM events WHERE " + " AND ".join(filters) + " ORDER BY seq ASC LIMIT 12",
+                    args,
+                ).fetchall()
+                current: List[Dict[str, Any]] = []
+                if current_round_id:
+                    cur_row = conn.execute(
+                        "SELECT * FROM events WHERE room_id = ? AND round_id = ? AND kind = 'question' ORDER BY seq DESC LIMIT 1",
+                        (room_id, current_round_id),
+                    ).fetchone()
+                    if cur_row is not None:
+                        current = [self._row_to_event(cur_row)]
+            relevant = [self._row_to_event(row) for row in rows[: 12 - len(current)]] + current
+        else:
+            events = self.list_events(room_id, limit=250)
+            max_seq = events[-1]["seq"] if events else 0
+            decisions = [e for e in events if e["kind"] == "decision"][-6:]
+
+            # Select recent peer/user events not yet seen by this seat (or recent window on first turn).
+            if clean_mode in ("discuss", "critique"):
+                relevant = [
+                    e for e in events
+                    if e["kind"] in ("question", "proposal", "critique")
+                    or (
+                        e["kind"] == "system_note"
+                        and isinstance(e.get("metadata"), dict)
+                        and (e["metadata"].get("partial_checkpoint") is True or e["metadata"].get("terminal_notice") is True)
+                    )
+                ][-12:]
             else:
+                # Exclude peer answers from the SAME concurrent round so responses stay independent.
+                eligible = [
+                    e for e in events
+                    if e["kind"] != "decision"
+                    and not (
+                        current_round_id
+                        and e["round_id"] == current_round_id
+                        and e["kind"] in ("proposal", "critique")
+                        and e["author_seat"] != seat
+                    )
+                ]
                 relevant = eligible[-12:]
 
         peers = [f"@{c['handle']} ({c['provider']}/{c['model'] or 'default'})" for c in room["seat_configs"] if c.get("enabled")]

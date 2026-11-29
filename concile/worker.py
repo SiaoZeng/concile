@@ -343,6 +343,7 @@ class WorkerServer:
         self._http_url: str = ""
         self._http_lock = threading.Lock()
         self._accept_thread: Optional[threading.Thread] = None
+        self._conn_sem = threading.BoundedSemaphore(64)
         self._stop_event = threading.Event()
         self._started = False
         self._started_at = 0.0
@@ -478,8 +479,22 @@ class WorkerServer:
                 continue
             except OSError:
                 break
-            t = threading.Thread(target=self._handle_conn, args=(conn,), daemon=True)
-            t.start()
+            if not self._conn_sem.acquire(timeout=5.0):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+            try:
+                t = threading.Thread(target=self._handle_conn, args=(conn,), daemon=True)
+                t.start()
+            except BaseException:
+                self._conn_sem.release()
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                raise
 
     def _handle_worker_rpc(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         method = str(msg.get("method") or "")
@@ -623,6 +638,7 @@ class WorkerServer:
                 conn.close()
             except OSError:
                 pass
+            self._conn_sem.release()
 
     def stop(self) -> None:
         self._stop_event.set()

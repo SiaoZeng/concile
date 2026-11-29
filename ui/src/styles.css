@@ -783,6 +783,12 @@ html, body {
   overflow-anchor: auto;
 }
 
+.history-zone > .msg-card,
+.history-zone > .user-msg {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+
 .live-zone {
   display: flex;
   flex-direction: column;

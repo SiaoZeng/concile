@@ -157,6 +157,10 @@ _WORKFLOW_SCHEMA_STATEMENTS: Tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS idx_workflows_room_status
         ON workflows(room_id, status, updated_at DESC)
     """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_workflows_room_updated
+        ON workflows(room_id, updated_at DESC, workflow_id)
+    """,
 )
 
 

@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
@@ -185,6 +186,7 @@ TOOLS: List[Dict[str, Any]] = [
                 "known_version": {"type": "string"},
                 "wait_ms": {"type": "integer"},
                 "known_rooms_hash": {"type": "string"},
+                "known_runs_hash": {"type": "string"},
                 "compact": {"type": "boolean"},
             },
             "additionalProperties": False,
@@ -201,6 +203,7 @@ TOOLS: List[Dict[str, Any]] = [
                 "force_refresh": {"type": "boolean"},
                 "locale": {"type": "string"},
                 "room_id": {"type": "string"},
+                "compact": {"type": "boolean"},
             },
             "additionalProperties": False,
         },
@@ -273,8 +276,9 @@ class ConcileServer:
         self.orch = orchestrator or ConcileOrchestrator()
         self.session_manager = WebSessionManager()
         self._admission = self.orch.scheduler.admission
-        self._state_cache: Dict[Any, Any] = {}
+        self._state_cache: "OrderedDict[Any, Any]" = OrderedDict()
         self._state_cache_lock = threading.Lock()
+        self._state_build_locks: Dict[Any, threading.Lock] = {}
         self._warmed = False
         self._handlers: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
             "concile_open": self._tool_open,
@@ -331,6 +335,7 @@ class ConcileServer:
         req_room = str(args.get("room_id") or "")
         known = str(args.get("known_version") or "")
         known_rooms_hash = str(args.get("known_rooms_hash") or "")
+        known_runs_hash = str(args.get("known_runs_hash") or "")
         compact = bool(args.get("compact"))
         try:
             wait_ms = max(0, min(int(args.get("wait_ms") or 0), self._MAX_WAIT_MS))
@@ -343,6 +348,8 @@ class ConcileServer:
         now_ts = time.time()
         with self._state_cache_lock:
             hit = self._state_cache.get(cache_key)
+            if hit is not None:
+                self._state_cache.move_to_end(cache_key)
         hit_fresh = hit is not None and hit[0] == token and (hit[2] is None or hit[2] > now_ts)
         has_expired_pending = hit is not None and hit[2] is not None and hit[2] <= now_ts
         # Only room-scoped polls can short-circuit (an empty room_id resolves server-side).
@@ -369,76 +376,125 @@ class ConcileServer:
             now_after = time.time()
             with self._state_cache_lock:
                 hit = self._state_cache.get(cache_key)
+                if hit is not None:
+                    self._state_cache.move_to_end(cache_key)
             hit_fresh = hit is not None and hit[0] == token and (hit[2] is None or hit[2] > now_after)
 
         if hit_fresh:
             structured = hit[1]
         else:
-            snap = self.orch.get_snapshot(req_room or None, event_limit=limit, after_seq=after_seq)
-            events = snap.get("events") or []
-            # Version encodes the cursor the client will send next; a possibly truncated
-            # incremental page keeps the request cursor so the client fetches the remainder.
-            truncated = after_seq > 0 and len(events) >= limit
-            next_cursor = after_seq if truncated or not events else max(after_seq, int(events[-1]["seq"]))
-            if compact:
-                # Strip duplicated partials from historical `runs`:
-                # - completed/persisted seats already live in `events`
-                # - running runs already stream their live partials via `active_runs`/`active_run`
-                # Shallow-copy run/seat_state dicts so `active_runs`/`active_run` are never mutated.
-                compact_runs = []
-                for run in snap.get("runs") or []:
-                    if not isinstance(run, dict):
-                        compact_runs.append(run)
-                        continue
-                    is_running = run.get("status") == "running"
-                    raw_states = run.get("seat_states") or {}
-                    new_states: Dict[str, Any] = {}
-                    changed_any = False
-                    for seat_id, st in raw_states.items():
-                        if isinstance(st, dict) and (
-                            is_running
-                            or st.get("status") == "completed"
-                            or st.get("event_id")
-                            or st.get("partial_event_id")
-                        ):
-                            if st.get("partial_text") or st.get("partial_thinking"):
-                                st_copy = dict(st)
-                                st_copy["partial_text"] = ""
-                                st_copy["partial_thinking"] = ""
-                                new_states[seat_id] = st_copy
-                                changed_any = True
-                            else:
-                                new_states[seat_id] = st
-                        else:
-                            new_states[seat_id] = st
-                    if changed_any:
-                        run_copy = dict(run)
-                        run_copy["seat_states"] = new_states
-                        compact_runs.append(run_copy)
-                    else:
-                        compact_runs.append(run)
-                snap["runs"] = compact_runs
-            structured = redact_nested(snap)
-            # Versions are always scoped to the RESOLVED room so the follow-up poll (which names
-            # that room explicitly) can be answered with `unchanged` right away.
-            resolved_room = str((snap.get("room") or {}).get("room_id") or req_room)
-            structured["state_version"] = f"{resolved_room}|{limit}|{next_cursor}|{'c' if compact else 'f'}|{token}"
-            structured["rooms_hash"] = hashlib.sha1(
-                json.dumps(structured.get("rooms") or [], sort_keys=True, ensure_ascii=False).encode("utf-8")
-            ).hexdigest()[:16]
-            expiries = [
-                float(it["expires_at"])
-                for it in (structured.get("pending_interactions") or [])
-                if isinstance(it, dict) and isinstance(it.get("expires_at"), (int, float))
-            ]
-            earliest_expiry = min(expiries) if expiries else None
+            # Single-flight lock per `cache_key` prevents K waking tabs from rebuilding the same snapshot in parallel.
             with self._state_cache_lock:
-                if len(self._state_cache) >= self._STATE_CACHE_MAX:
-                    self._state_cache.clear()
-                self._state_cache[cache_key] = (token, structured, earliest_expiry)
+                build_lock = self._state_build_locks.get(cache_key)
+                if build_lock is None:
+                    if len(self._state_build_locks) > self._STATE_CACHE_MAX * 2:
+                        for old_k, old_lk in list(self._state_build_locks.items()):
+                            if old_k not in self._state_cache and not old_lk.locked():
+                                self._state_build_locks.pop(old_k, None)
+                    build_lock = threading.Lock()
+                    self._state_build_locks[cache_key] = build_lock
+            with build_lock:
+                now_build = time.time()
+                with self._state_cache_lock:
+                    hit2 = self._state_cache.get(cache_key)
+                    if hit2 is not None and hit2[0] == token and (hit2[2] is None or hit2[2] > now_build):
+                        self._state_cache.move_to_end(cache_key)
+                        structured = hit2[1]
+                        hit_fresh = True
+                if not hit_fresh:
+                    snap = self.orch.get_snapshot(req_room or None, event_limit=limit, after_seq=after_seq)
+                    events = snap.get("events") or []
+                    # Version encodes the cursor the client will send next; a possibly truncated
+                    # incremental page keeps the request cursor so the client fetches the remainder.
+                    truncated = after_seq > 0 and len(events) >= limit
+                    next_cursor = after_seq if truncated or not events else max(after_seq, int(events[-1]["seq"]))
+                    if compact:
+                        # Strip duplicated partials from historical `runs`:
+                        # - completed/persisted seats already live in `events`
+                        # - running runs already stream their live partials via `active_runs`/`active_run`
+                        # Shallow-copy run/seat_state dicts so `active_runs`/`active_run` are never mutated.
+                        compact_runs = []
+                        for run in snap.get("runs") or []:
+                            if not isinstance(run, dict):
+                                compact_runs.append(run)
+                                continue
+                            is_running = run.get("status") == "running"
+                            raw_states = run.get("seat_states") or {}
+                            new_states: Dict[str, Any] = {}
+                            changed_any = False
+                            for seat_id, st in raw_states.items():
+                                if isinstance(st, dict) and (
+                                    is_running
+                                    or st.get("status") == "completed"
+                                    or st.get("event_id")
+                                    or st.get("partial_event_id")
+                                ):
+                                    if st.get("partial_text") or st.get("partial_thinking"):
+                                        st_copy = dict(st)
+                                        st_copy["partial_text"] = ""
+                                        st_copy["partial_thinking"] = ""
+                                        new_states[seat_id] = st_copy
+                                        changed_any = True
+                                    else:
+                                        new_states[seat_id] = st
+                                else:
+                                    new_states[seat_id] = st
+                            if changed_any:
+                                run_copy = dict(run)
+                                run_copy["seat_states"] = new_states
+                                compact_runs.append(run_copy)
+                            else:
+                                compact_runs.append(run)
+                        snap["runs"] = compact_runs
+                        # Slim event metadata in compact UI snapshots: replace raw `diff` blobs with
+                        # `has_diff: True` (preserving `diff_summary`) and drop UI-unused `file_refs`.
+                        slim_events = []
+                        for ev in events:
+                            if not isinstance(ev, dict):
+                                slim_events.append(ev)
+                                continue
+                            meta = ev.get("metadata")
+                            if isinstance(meta, dict) and ("diff" in meta or "file_refs" in meta):
+                                new_meta = {k: v for k, v in meta.items() if k not in ("diff", "file_refs")}
+                                if meta.get("diff"):
+                                    new_meta["has_diff"] = True
+                                ev_copy = dict(ev)
+                                ev_copy["metadata"] = new_meta
+                                slim_events.append(ev_copy)
+                            else:
+                                slim_events.append(ev)
+                        snap["events"] = slim_events
+                        snap.pop("schedules", None)
+                    structured = redact_nested(snap)
+                    # Versions are always scoped to the RESOLVED room so the follow-up poll (which names
+                    # that room explicitly) can be answered with `unchanged` right away.
+                    resolved_room = str((snap.get("room") or {}).get("room_id") or req_room)
+                    structured["state_version"] = f"{resolved_room}|{limit}|{next_cursor}|{'c' if compact else 'f'}|{token}"
+                    structured["rooms_hash"] = hashlib.sha1(
+                        json.dumps(structured.get("rooms") or [], sort_keys=True, ensure_ascii=False).encode("utf-8")
+                    ).hexdigest()[:16]
+                    structured["runs_hash"] = hashlib.sha1(
+                        json.dumps(structured.get("runs") or [], sort_keys=True, ensure_ascii=False).encode("utf-8")
+                    ).hexdigest()[:16]
+                    expiries = [
+                        float(it["expires_at"])
+                        for it in (structured.get("pending_interactions") or [])
+                        if isinstance(it, dict) and isinstance(it.get("expires_at"), (int, float))
+                    ]
+                    earliest_expiry = min(expiries) if expiries else None
+                    with self._state_cache_lock:
+                        self._state_cache[cache_key] = (token, structured, earliest_expiry)
+                        self._state_cache.move_to_end(cache_key)
+                        while len(self._state_cache) > self._STATE_CACHE_MAX:
+                            self._state_cache.popitem(last=False)
+        omit_keys = set()
         if known_rooms_hash and known_rooms_hash == structured.get("rooms_hash"):
-            # Client already renders this exact room list: omit it (UI keeps its copy).
-            structured = {k: v for k, v in structured.items() if k != "rooms"}
+            omit_keys.add("rooms")
+        if known_runs_hash and known_runs_hash == structured.get("runs_hash"):
+            omit_keys.add("runs")
+        if omit_keys:
+            # Client already holds these exact unchanged lists: omit them from wire payload.
+            structured = {k: v for k, v in structured.items() if k not in omit_keys}
         return {
             "text": json.dumps({"room_id": structured["room"]["room_id"], "events": len(structured["events"]), "after_seq": after_seq}),
             "structured": structured,
@@ -451,6 +507,44 @@ class ConcileServer:
             locale=args.get("locale") if isinstance(args.get("locale"), str) else None,
             room_id=args.get("room_id") if isinstance(args.get("room_id"), str) else None,
         )
+        if bool(args.get("compact")):
+            # Slim UI wire catalog: hoist repeated `min_versions` once to top-level, drop fields
+            # never read by the UI (`provider_modes`, per-seat `min_version`, `path`, `wire_name`,
+            # `family`, `is_control`, `required_access`, `seat_sessions`), and cap skill descriptions.
+            raw_cmds = cat.get("slashCommands") or []
+            hoisted_min_versions: Dict[str, Any] = {}
+            slim_cmds: List[Dict[str, Any]] = []
+            _DROP_CMD_KEYS = {
+                "provider_modes",
+                "min_versions",
+                "path",
+                "wire_name",
+                "family",
+                "is_control",
+                "required_access",
+                "seat_sessions",
+            }
+            for cmd in raw_cmds:
+                if not isinstance(cmd, dict):
+                    slim_cmds.append(cmd)
+                    continue
+                if not hoisted_min_versions and isinstance(cmd.get("min_versions"), dict):
+                    hoisted_min_versions = dict(cmd["min_versions"])
+                slim = {k: v for k, v in cmd.items() if k not in _DROP_CMD_KEYS}
+                desc = slim.get("description")
+                if isinstance(desc, str) and len(desc) > 200:
+                    slim["description"] = desc[:197].rstrip() + "…"
+                scaps = slim.get("seat_capabilities")
+                if isinstance(scaps, dict):
+                    slim["seat_capabilities"] = {
+                        h: ({ck: cv for ck, cv in cap.items() if ck != "min_version"} if isinstance(cap, dict) else cap)
+                        for h, cap in scaps.items()
+                    }
+                slim_cmds.append(slim)
+            cat = dict(cat)
+            cat["slashCommands"] = slim_cmds
+            if hoisted_min_versions:
+                cat["min_versions"] = hoisted_min_versions
         return {"text": t("dispatch.app.catalog", cat.get("locale")), "structured": cat}
 
     def _tool_app_dispatch(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -1492,6 +1586,23 @@ def make_http_server(srv: ConcileServer, *, host: str = "127.0.0.1", port: int =
         daemon_threads = True
         allow_reuse_address = True
         request_queue_size = 64
+        _conn_sem = threading.BoundedSemaphore(64)
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                self._conn_sem.release()
+
+        def process_request(self, request, client_address):
+            if not self._conn_sem.acquire(timeout=5.0):
+                self.shutdown_request(request)
+                return
+            try:
+                super().process_request(request, client_address)
+            except BaseException:
+                self._conn_sem.release()
+                raise
 
     if host == "::1":
         _Server.address_family = __import__("socket").AF_INET6

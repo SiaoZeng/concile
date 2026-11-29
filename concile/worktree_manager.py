@@ -44,7 +44,15 @@ from concile.redaction import (
     validate_cli_token,
     validate_id,
 )
-from concile.workspace_evidence import capture_workspace_anchor, detect_git_root
+from concile.workspace_evidence import (
+    _filter_ignored_paths,
+    _has_top_level_ignored,
+    capture_workspace_anchor,
+    detect_git_root,
+)
+
+_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+_INSPECT_CACHE_TTL_S = 2.0
 
 _GIT_TIMEOUT_S = 30.0
 _META_PREFIX = ".meta_"
@@ -161,6 +169,19 @@ class WorktreeManager:
         self.worktrees_root = self.data_dir / "worktrees"
         self._enabled = bool(enabled)
         self._lock = threading.RLock()
+        self._inspect_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+        self._dispatch_cache: Dict[Tuple[str, str, str, str], Tuple[float, str]] = {}
+
+    def _invalidate_caches(self, room_id: Optional[str] = None, seat_handle: Optional[str] = None) -> None:
+        with self._lock:
+            if room_id is None:
+                self._inspect_cache.clear()
+                self._dispatch_cache.clear()
+                return
+            for k in [k for k in self._inspect_cache if k[0] == room_id and (seat_handle is None or k[1] == seat_handle)]:
+                self._inspect_cache.pop(k, None)
+            for k in [k for k in self._dispatch_cache if k[0] == room_id and (seat_handle is None or k[1] == seat_handle)]:
+                self._dispatch_cache.pop(k, None)
 
     # ------------------------------------------------------------------ feature flag / rollback
 
@@ -175,6 +196,7 @@ class WorktreeManager:
         """Toggle worktree creation/application without touching existing worktrees or user files."""
         with self._lock:
             self._enabled = bool(enabled)
+            self._invalidate_caches()
             return {
                 "enabled": self._enabled,
                 "worktrees_root": str(self.worktrees_root),
@@ -309,6 +331,17 @@ class WorktreeManager:
 
     # ------------------------------------------------------------------ git inspection
 
+    def has_commits(self, workspace_path: Union[str, Path]) -> bool:
+        """Fast check (~7ms) whether `workspace_path` is a Git repo with at least one HEAD commit."""
+        norm = normalize_workspace_path(str(workspace_path))
+        if not norm:
+            return False
+        ws = Path(norm)
+        if not ws.is_dir():
+            return False
+        rc_head, out_head, _ = _run_git(ws, ["rev-parse", "--verify", "HEAD"])
+        return rc_head == 0 and bool(out_head.strip())
+
     def inspect_repo(self, workspace_path: Union[str, Path]) -> Dict[str, Any]:
         """Detect canonical Git root, HEAD commit, and dirty working tree state."""
         norm = normalize_workspace_path(str(workspace_path))
@@ -349,7 +382,7 @@ class WorktreeManager:
         rc_head, out_head, _ = _run_git(git_root, ["rev-parse", "--verify", "HEAD"])
         head = out_head.decode("utf-8", errors="replace").strip() if rc_head == 0 else ""
 
-        rc_st, out_st, _ = _run_git(git_root, ["status", "--porcelain=v1", "-z", "-unormal"])
+        rc_st, out_st, _ = _run_git(git_root, ["status", "--porcelain=v1", "-z", "-unormal", "--no-renames"])
         entries = _parse_porcelain_z(out_st) if rc_st == 0 else []
         dirty_files = sorted({p for _xy, p in entries})
         return {
@@ -628,6 +661,7 @@ class WorktreeManager:
                 "applied_patches": [],
             }
             self._write_meta(rid, seat, meta)
+            self._invalidate_caches(rid, seat)
             return self.inspect_worktree(rid, seat)
 
     # ------------------------------------------------------------------ inspection & patch generation
@@ -636,6 +670,14 @@ class WorktreeManager:
         """Resolve the seat's provisioned checkout and retain a room's subdirectory boundary."""
         rid = validate_id(room_id, "room_id")
         norm_seat = normalize_seat_handle(seat)
+        cache_key = (rid, norm_seat, str(workspace or ""), str(binding or ""))
+        now = time.monotonic()
+        with self._lock:
+            hit = self._dispatch_cache.get(cache_key)
+        if hit is not None and (now - hit[0]) < _INSPECT_CACHE_TTL_S:
+            wt_cached = Path(hit[1])
+            if self._enabled and wt_cached.is_dir() and not wt_cached.is_symlink():
+                return hit[1]
         wt = self._worktree_path(rid, norm_seat)
         meta = self._read_meta(rid, norm_seat)
         if (not self._enabled or not meta or binding != str(wt) or not wt.is_dir()
@@ -652,16 +694,41 @@ class WorktreeManager:
         self._assert_no_symlink_and_contained(target, root=wt)
         if not target.is_dir():
             raise WorktreeError(f"Worktree workspace missing for @{seat}.")
-        return str(target)
+        target_str = str(target)
+        with self._lock:
+            if len(self._dispatch_cache) > 128:
+                self._dispatch_cache.clear()
+            self._dispatch_cache[cache_key] = (time.monotonic(), target_str)
+        return target_str
 
     def _check_worktree_clean(self, wt_path: Path, base_commit: str) -> Tuple[bool, str, List[Tuple[str, str]]]:
         rc_head, out_head, _ = _run_git(wt_path, ["rev-parse", "--verify", "HEAD"])
         current_head = out_head.decode("utf-8", errors="replace").strip() if rc_head == 0 else ""
-        rc_st, out_st, _ = _run_git(wt_path, ["status", "--porcelain=v1", "--ignored=matching", "--ignore-submodules=none", "-z", "-uall"])
+        # Fast top-level ignored probe avoids stalling 10-60s on `--ignored=matching -uall`.
+        top_ignored = _has_top_level_ignored(wt_path)
+        has_ignored = top_ignored > 0
+        if has_ignored:
+            rc_st, out_st, _ = _run_git(
+                wt_path,
+                ["status", "--porcelain=v1", "--ignore-submodules=none", "-z", "-unormal", "--no-renames"],
+            )
+        else:
+            rc_st, out_st, _ = _run_git(
+                wt_path,
+                ["status", "--porcelain=v1", "--ignored=matching", "--ignore-submodules=none", "-z", "-unormal", "--no-renames"],
+                timeout=3.0,
+            )
+            if rc_st != 0:
+                # Fail-closed on timeout: treat worktree as non-clean so ignored user artifacts are never pruned.
+                has_ignored = True
+                rc_st, out_st, _ = _run_git(
+                    wt_path,
+                    ["status", "--porcelain=v1", "--ignore-submodules=none", "-z", "-unormal", "--no-renames"],
+                )
         if rc_st != 0 or rc_head != 0:
             return False, current_head, []
         entries = _parse_porcelain_z(out_st)
-        is_clean = (len(entries) == 0) and bool(base_commit) and (current_head == base_commit)
+        is_clean = (not has_ignored) and (len(entries) == 0) and bool(base_commit) and (current_head == base_commit)
         return is_clean, current_head, entries
 
     def _build_worktree_patch(
@@ -687,7 +754,35 @@ class WorktreeManager:
         if tracked_diff:
             patch_chunks.append(tracked_diff)
 
-        untracked_paths = sorted({rel for xy, rel in porcelain_entries if xy == "??"})
+        # Expand `-unormal` directory entries (`?? dir/`) while skipping `.git` and filtering
+        # ignored paths via a SINGLE batched `git check-ignore --stdin -z` call.
+        expanded_untracked: Set[str] = set()
+        walk_candidates: List[str] = []
+        for xy, rel in porcelain_entries:
+            if xy != "??":
+                continue
+            if rel.endswith("/"):
+                dir_full = wt_path / rel
+                if dir_full.is_symlink():
+                    raise WorktreeSecurityError(f"Refusing symlinked untracked directory in worktree: {rel}")
+                if dir_full.is_dir():
+                    for root_d, subdirs, fnames in os.walk(dir_full, followlinks=False):
+                        subdirs[:] = sorted(d for d in subdirs if d != ".git")
+                        fnames.sort()
+                        for fn in fnames:
+                            try:
+                                walk_candidates.append(str((Path(root_d) / fn).relative_to(wt_path)))
+                            except ValueError:
+                                continue
+            else:
+                expanded_untracked.add(rel)
+        if walk_candidates:
+            ignored_walk = _filter_ignored_paths(wt_path, walk_candidates)
+            for f_rel in walk_candidates:
+                if f_rel not in ignored_walk:
+                    expanded_untracked.add(f_rel)
+
+        untracked_paths = sorted(expanded_untracked)
         for rel in untracked_paths:
             full = wt_path / rel
             if full.is_symlink():
@@ -730,6 +825,7 @@ class WorktreeManager:
         seat_handle: str,
         *,
         max_diff_chars: int = MAX_RESULT_CHARS,
+        include_diff: bool = True,
     ) -> Dict[str, Any]:
         """Inspect a Concile-managed worktree: HEAD, diff stat, changed files, redacted diff, clean flag, tests."""
         rid, seat = self._validate_room_and_seat(room_id, seat_handle)
@@ -742,11 +838,22 @@ class WorktreeManager:
 
         base_commit = str(meta.get("base_commit") or "")
         is_clean, current_head, entries = self._check_worktree_clean(wt_path, base_commit)
-        patch_bytes, changed_files, diff_stat = self._build_worktree_patch(wt_path, base_commit, entries)
-        if changed_files:
-            is_clean = False
-
-        patch_text = patch_bytes.decode("utf-8", errors="replace")
+        if is_clean and not entries and current_head == base_commit:
+            # Fast path: clean worktree at base_commit has zero diff — skip all `git diff` subprocesses.
+            changed_files: List[str] = []
+            diff_stat = ""
+            diff_text = ""
+            patch_sha = _EMPTY_SHA256
+        else:
+            patch_bytes, changed_files, diff_stat = self._build_worktree_patch(wt_path, base_commit, entries)
+            if changed_files:
+                is_clean = False
+            patch_sha = _sha256_bytes(patch_bytes)
+            diff_text = (
+                truncate_text(redact_text(patch_bytes.decode("utf-8", errors="replace")), max_diff_chars)
+                if include_diff
+                else ""
+            )
         return {
             "room_id": rid,
             "seat_handle": seat,
@@ -757,8 +864,8 @@ class WorktreeManager:
             "branch": str(meta.get("branch") or ""),
             "diff_stat": redact_text(diff_stat),
             "changed_files": [redact_text(p) for p in changed_files],
-            "diff_text": truncate_text(redact_text(patch_text), max_diff_chars),
-            "patch_sha256": _sha256_bytes(patch_bytes),
+            "diff_text": diff_text,
+            "patch_sha256": patch_sha,
             "clean": bool(is_clean),
             "test_status": dict(meta.get("test_status") or {}),
             "created_at": meta.get("created_at"),
@@ -827,10 +934,15 @@ class WorktreeManager:
             meta["test_status"] = test_status
             meta["updated_at"] = now
             self._write_meta(rid, seat, meta)
+            self._invalidate_caches(rid, seat)
             return dict(test_status)
 
-    def list_worktrees(self, room_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        """List all Concile-managed worktrees (optionally scoped to `room_id`)."""
+    def list_worktrees(self, room_id: Optional[str] = None, *, lightweight: bool = False) -> List[Dict[str, Any]]:
+        """List all Concile-managed worktrees (optionally scoped to `room_id`).
+
+        When `lightweight=True` (used by hot `get_snapshot()` polls), uses a short 2s cache
+        and omits full `diff_text` payloads (the UI fetches diffs on demand via `preview_patch`).
+        """
         if not self.worktrees_root.exists():
             return []
         if self.worktrees_root.is_symlink():
@@ -853,6 +965,7 @@ class WorktreeManager:
                 room_dirs.append((rid, child))
 
         results: List[Dict[str, Any]] = []
+        now = time.monotonic()
         for rid, rdir in room_dirs:
             for item in sorted(rdir.iterdir()):
                 if item.is_symlink() or not item.is_file():
@@ -869,10 +982,27 @@ class WorktreeManager:
                     continue
                 wt_path = rdir / seat
                 if wt_path.is_dir() and not wt_path.is_symlink():
-                    try:
-                        results.append(self.inspect_worktree(rid, seat))
-                    except Exception:
-                        continue
+                    if lightweight:
+                        ck = (rid, seat)
+                        with self._lock:
+                            hit = self._inspect_cache.get(ck)
+                        if hit is not None and (now - hit[0]) < _INSPECT_CACHE_TTL_S:
+                            results.append(dict(hit[1]))
+                            continue
+                        try:
+                            info = self.inspect_worktree(rid, seat, include_diff=False)
+                        except Exception:
+                            continue
+                        with self._lock:
+                            if len(self._inspect_cache) > 128:
+                                self._inspect_cache.clear()
+                            self._inspect_cache[ck] = (time.monotonic(), dict(info))
+                        results.append(info)
+                    else:
+                        try:
+                            results.append(self.inspect_worktree(rid, seat))
+                        except Exception:
+                            continue
         return results
 
     # ------------------------------------------------------------------ verified patch preview & apply
@@ -901,7 +1031,7 @@ class WorktreeManager:
         return True
 
     def _canonical_dirty_touched_files(self, git_root: Path, changed_files: Sequence[str]) -> List[str]:
-        rc_st, out_st, _ = _run_git(git_root, ["status", "--porcelain=v1", "-z", "-unormal"])
+        rc_st, out_st, _ = _run_git(git_root, ["status", "--porcelain=v1", "-z", "-unormal", "--no-renames"])
         if rc_st != 0:
             return list(changed_files)
         dirty_set = {rel for _xy, rel in _parse_porcelain_z(out_st)}
@@ -1076,6 +1206,7 @@ class WorktreeManager:
             meta["applied_patches"] = applied_list[-20:]
             meta["updated_at"] = now
             self._write_meta(rid, seat, meta)
+            self._invalidate_caches(rid, seat)
 
             return {
                 "applied": True,
@@ -1205,6 +1336,7 @@ class WorktreeManager:
                             continue
 
                         entry.unlink(missing_ok=True)
+                        self._invalidate_caches(rid, seat)
                         pruned.append(
                             {
                                 "room_id": rid,

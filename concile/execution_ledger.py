@@ -553,7 +553,7 @@ class ExecutionLedger:
         ttl_seconds: float = 30.0,
     ) -> Dict[str, Any]:
         key = validate_lease_key(lease_key)
-        with self.log._write() as conn:
+        with self.log._write_quiet() as conn:
             self._assert_fence_locked(conn, (key, owner_id, int(generation)))
             now = time.time()
             expires = now + max(0.05, float(ttl_seconds))
@@ -563,6 +563,26 @@ class ExecutionLedger:
             )
             row = conn.execute("SELECT * FROM seat_leases WHERE lease_key = ?", (key,)).fetchone()
         return self._row_to_lease(row)
+
+    def heartbeat_leases(
+        self,
+        fences: Sequence[Optional[Fence]],
+        *,
+        ttl_seconds: float = 30.0,
+    ) -> None:
+        """Renew multiple active leases in a single write transaction without waking UI long-polls."""
+        active = [(validate_lease_key(f[0]), f[1], int(f[2])) for f in fences if f is not None]
+        if not active:
+            return
+        with self.log._write_quiet() as conn:
+            now = time.time()
+            expires = now + max(0.05, float(ttl_seconds))
+            for key, owner_id, gen in active:
+                self._assert_fence_locked(conn, (key, owner_id, gen))
+                conn.execute(
+                    "UPDATE seat_leases SET heartbeat_at = ?, expires_at = ? WHERE lease_key = ? AND owner_id = ? AND generation = ?",
+                    (now, expires, key, owner_id, gen),
+                )
 
     def assert_fence(self, fence: Optional[Fence]) -> None:
         """Verify that `fence` still holds the live `(lease_key, owner_id, generation)` in SQLite."""

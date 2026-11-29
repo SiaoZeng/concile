@@ -900,3 +900,176 @@ process.stdout.write(JSON.stringify({{ mathSplit, fencedHtml, advMs, same: h1 ==
     assert out["advMs"] < 500.0
     assert out["same"] is True
     assert out["cacheMs"] < 5.0
+
+
+# --------------------------------------------------------------------------- Stage 1 Round-2 Perf Regressions
+
+
+def test_stage1_sqlite_query_plans_have_zero_temp_btrees_and_use_dedup_index(tmp_path):
+    from concile.execution_ledger import ExecutionLedger
+    from concile.workflows import WorkflowEngine
+
+    log = EventLog(db_path=tmp_path / "concile.db")
+    WorkflowEngine(log, ExecutionLedger(log))
+    try:
+        room = log.ensure_room(title="PlanCheck")
+        rid = room["room_id"]
+        with log._read() as conn:
+            def _plan(sql: str, params: tuple = ()) -> str:
+                rows = conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()
+                return " | ".join(str(r[-1]) for r in rows)
+
+            p_wf = _plan("SELECT * FROM workflows WHERE room_id = ? ORDER BY updated_at DESC, workflow_id LIMIT 20", (rid,))
+            assert "TEMP B-TREE" not in p_wf, f"workflows query still uses temp B-tree: {p_wf}"
+
+            p_sched = _plan("SELECT * FROM schedules WHERE room_id = ? ORDER BY created_at ASC, schedule_id LIMIT 200", (rid,))
+            assert "TEMP B-TREE" not in p_sched, f"schedules query still uses temp B-tree: {p_sched}"
+
+            p_dedup = _plan("UPDATE request_dedup SET status = 'completed' WHERE run_id = ?", ("run_123",))
+            assert "idx_request_dedup_run_all" in p_dedup, f"request_dedup missed run_id index: {p_dedup}"
+
+            p_runs = _plan("SELECT run_id FROM runs WHERE room_id = ? ORDER BY created_at DESC, run_id LIMIT 10", (rid,))
+            assert "TEMP B-TREE" not in p_runs, f"runs query still uses temp B-tree: {p_runs}"
+
+            p_goals = _plan("SELECT goal_id FROM goals WHERE room_id = ? ORDER BY updated_at DESC, goal_id LIMIT 20", (rid,))
+            assert "TEMP B-TREE" not in p_goals, f"goals query still uses temp B-tree: {p_goals}"
+    finally:
+        log.close()
+
+
+def test_stage1_state_runs_hash_elision_compact_metadata_and_compact_catalog(tmp_path):
+    log = EventLog(db_path=tmp_path / "concile.db")
+    orch = ConcileOrchestrator(event_log=log, agy=_QuietAdapter(), codex=_QuietAdapter())
+    srv = concile_server.ConcileServer(orch)
+    try:
+        room = log.ensure_room(title="SlimWire", workspace_path=str(tmp_path))
+        rid = room["room_id"]
+        log.append_event(
+            rid,
+            author_seat="codex",
+            kind="proposal",
+            content="Applied patch cleanly.",
+            metadata={"diff": "diff --git a/x.py b/x.py\n+ok\n" * 50, "diff_summary": "1 file changed", "file_refs": ["x.py"]},
+        )
+        run = log.create_run(room_id=rid, round_id="r1", mode="chat", prompt_preview="p", seat_configs=room["seat_configs"][:1])
+        log.finish_run(run["run_id"], status="completed")
+
+        c1 = _call(srv, "concile_app_state", {"room_id": rid, "compact": True})
+        assert "runs_hash" in c1 and c1["runs_hash"]
+        assert "schedules" not in c1
+        ev_meta = c1["events"][-1]["metadata"]
+        assert ev_meta.get("has_diff") is True
+        assert ev_meta.get("diff_summary") == "1 file changed"
+        assert "diff" not in ev_meta
+        assert "file_refs" not in ev_meta
+
+        # Echoing known_runs_hash omits `runs` completely on incremental poll.
+        c2 = _call(
+            srv,
+            "concile_app_state",
+            {
+                "room_id": rid,
+                "after_seq": c1["events"][-1]["seq"],
+                "known_rooms_hash": c1["rooms_hash"],
+                "known_runs_hash": c1["runs_hash"],
+                "compact": True,
+            },
+        )
+        assert "rooms" not in c2
+        assert "runs" not in c2
+
+        # Compact catalog hoists min_versions once and drops UI-unused per-command fields.
+        full_cat = _call(srv, "concile_app_catalog", {"room_id": rid})
+        slim_cat = _call(srv, "concile_app_catalog", {"room_id": rid, "compact": True})
+        assert len(slim_cat["slashCommands"]) == len(full_cat["slashCommands"])
+        assert "min_versions" in slim_cat
+        for cmd in slim_cat["slashCommands"]:
+            assert "provider_modes" not in cmd
+            assert "min_versions" not in cmd
+        assert len(json.dumps(slim_cat)) < len(json.dumps(full_cat)) * 0.75
+        assert len(json.dumps(slim_cat["slashCommands"])) < len(json.dumps(full_cat["slashCommands"])) * 0.70
+    finally:
+        orch.close()
+        log.close()
+
+
+def test_stage1_catalog_discovery_single_flight_and_no_error_caching():
+    from concile.catalog_service import CatalogDiscoveryCache
+
+    cache = CatalogDiscoveryCache(ttl_seconds=60.0)
+    calls = {"n": 0}
+    barrier = threading.Barrier(3)
+
+    def _slow_loader():
+        calls["n"] += 1
+        time.sleep(0.08)
+        return ["a", "b"]
+
+    results = []
+    def _worker():
+        barrier.wait()
+        results.append(cache.get_or_load(("k",), _slow_loader))
+
+    threads = [threading.Thread(target=_worker) for _ in range(3)]
+    for t_th in threads:
+        t_th.start()
+    for t_th in threads:
+        t_th.join()
+    assert calls["n"] == 1
+    assert all(r == ["a", "b"] for r in results)
+    # Returned list is a shallow copy — mutating it must not corrupt cached entry.
+    results[0].append("mutated")
+    assert cache.get_or_load(("k",), _slow_loader) == ["a", "b"]
+
+    # Transient errors return fallback without caching the failure for 60s.
+    fail_once = {"failed": False}
+    def _flaky():
+        if not fail_once["failed"]:
+            fail_once["failed"] = True
+            raise RuntimeError("transient subprocess error")
+        return ["recovered"]
+
+    assert cache.get_or_load(("flaky",), _flaky, fallback=[], has_fallback=True) == []
+    assert cache.get_or_load(("flaky",), _flaky, fallback=[], has_fallback=True) == ["recovered"]
+
+
+def test_stage1_batched_heartbeat_no_notify_and_fast_worktree_lightweight(tmp_path):
+    from concile.execution_ledger import ExecutionLedger
+    from concile.worktree_manager import WorktreeManager
+
+    log = EventLog(db_path=tmp_path / "concile.db")
+    ledger = ExecutionLedger(log)
+    try:
+        room = log.ensure_room(title="HBTest")
+        rid = room["room_id"]
+        lease = ledger.acquire_seat_lease(room_id=rid, seat_handle="codex", owner_id="run_hb", owner_pid=os.getpid(), ttl_seconds=30)
+        lv_before = log._local_version
+        ledger.heartbeat_leases([(lease["lease_key"], "run_hb", int(lease["generation"]))], ttl_seconds=60.0)
+        assert log._local_version == lv_before
+    finally:
+        log.close()
+
+    repo = tmp_path / "wt_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+    (repo / "f.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "f.py"], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
+
+    wm = WorktreeManager(tmp_path / "data")
+    assert wm.has_commits(repo) is True
+    assert wm.has_commits(tmp_path / "nonexistent") is False
+    wm.provision_worktree("room_wt1", "codex", repo)
+    wts = wm.list_worktrees("room_wt1", lightweight=True)
+    assert len(wts) == 1 and wts[0]["clean"] is True and wts[0]["diff_text"] == ""
+
+
+def test_stage1_codex_daemon_vectorized_ws_mask_matches_reference():
+    payload = os.urandom(4099)
+    mask = os.urandom(4)
+    ref = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    mask_rep = (mask * ((len(payload) + 3) // 4))[: len(payload)]
+    fast = (int.from_bytes(payload, "big") ^ int.from_bytes(mask_rep, "big")).to_bytes(len(payload), "big")
+    assert fast == ref

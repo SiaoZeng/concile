@@ -380,6 +380,8 @@ class PiRpcClient:
         self._current_thinking: str = self._initial_thinking
         self._abort_grace_seconds: float = 5.0
         self._cancel_requested: bool = False
+        self._models_snapshot: Optional[Tuple[float, List[Dict[str, Any]]]] = None
+        self._last_used: float = time.monotonic()
 
     @property
     def session_id(self) -> str:
@@ -762,10 +764,18 @@ class PiRpcClient:
                 self._current_thinking = tl
         return data
 
-    def get_available_models(self, *, timeout: float = 15.0) -> List[Dict[str, Any]]:
+    def get_available_models(self, *, timeout: float = 15.0, force_refresh: bool = False) -> List[Dict[str, Any]]:
         self.start()
+        now = time.monotonic()
+        with self._state_lock:
+            snap = self._models_snapshot
+            if not force_refresh and snap is not None and (now - snap[0]) < 300.0:
+                return [dict(m) for m in snap[1]]
         data = self._command("get_available_models", timeout=timeout)
-        return _normalize_pi_models(data.get("models"))
+        models = _normalize_pi_models(data.get("models"))
+        with self._state_lock:
+            self._models_snapshot = (time.monotonic(), models)
+        return [dict(m) for m in models]
 
     def set_model(self, model: str, *, provider: str = "", timeout: float = 15.0) -> Dict[str, Any]:
         self.start()
@@ -1012,8 +1022,10 @@ class PiAdapter:
         self._env = dict(env) if env else None
 
         self._clients_lock = threading.Lock()
-        # Warm RPC clients keyed by `(session_id, access_mode, workspace_path, session_dir)`
-        self._warm_clients: Dict[Tuple[str, str, str, str], PiRpcClient] = {}
+        # Bounded LRU warm RPC clients keyed by `(session_id, access_mode, workspace_path, session_dir)`
+        self._warm_clients: "collections.OrderedDict[Tuple[str, str, str, str], PiRpcClient]" = collections.OrderedDict()
+        self._max_warm_clients = 16
+        self._warm_idle_ttl_s = 600.0
         # Currently executing clients keyed by `run_key`
         self._active_by_run_key: Dict[str, PiRpcClient] = {}
         self._active_by_session: Dict[str, PiRpcClient] = {}
@@ -1113,6 +1125,36 @@ class PiAdapter:
                 self._models_cache_ok = bool(models)
             return [dict(m) for m in result]
 
+    def _evict_warm_clients(self, *, exclude: Optional[PiRpcClient] = None) -> None:
+        """Close idle or excess warm `pi --mode rpc` subprocesses outside `_clients_lock`."""
+        now = time.monotonic()
+        to_close: List[PiRpcClient] = []
+        with self._clients_lock:
+            active_ids = {id(c) for c in self._active_by_run_key.values()}
+            if exclude is not None:
+                active_ids.add(id(exclude))
+            for wk, cand in list(self._warm_clients.items()):
+                if id(cand) in active_ids:
+                    continue
+                if not cand.is_alive() or (now - cand._last_used) >= self._warm_idle_ttl_s:
+                    self._warm_clients.pop(wk, None)
+                    to_close.append(cand)
+            while len(self._warm_clients) > self._max_warm_clients:
+                evicted = False
+                for wk, cand in list(self._warm_clients.items()):
+                    if id(cand) not in active_ids:
+                        self._warm_clients.pop(wk, None)
+                        to_close.append(cand)
+                        evicted = True
+                        break
+                if not evicted:
+                    break
+        for cand in to_close:
+            try:
+                cand.close()
+            except Exception:
+                pass
+
     def run_turn(
         self,
         prompt: str,
@@ -1146,12 +1188,15 @@ class PiAdapter:
         want_sid = str(session_id or "").strip()
         clean_key = str(run_key or "").strip()
 
+        self._evict_warm_clients()
         client: Optional[PiRpcClient] = None
         if want_sid and not fork_session:
             warm_key = (want_sid, mode_norm, norm_ws, eff_session_dir)
             with self._clients_lock:
                 cand = self._warm_clients.get(warm_key)
                 if cand is not None and cand.is_alive():
+                    cand._last_used = time.monotonic()
+                    self._warm_clients.move_to_end(warm_key)
                     client = cand
                 elif cand is not None:
                     self._warm_clients.pop(warm_key, None)
@@ -1178,7 +1223,11 @@ class PiAdapter:
                 with self._clients_lock:
                     self._active_by_session[sid] = client
                     if not no_session:
-                        self._warm_clients[(sid, mode_norm, norm_ws, eff_session_dir)] = client
+                        wk = (sid, mode_norm, norm_ws, eff_session_dir)
+                        client._last_used = time.monotonic()
+                        self._warm_clients[wk] = client
+                        self._warm_clients.move_to_end(wk)
+                self._evict_warm_clients(exclude=client)
             if on_session_bound is not None:
                 on_session_bound(sid, transport)
 

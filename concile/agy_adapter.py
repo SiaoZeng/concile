@@ -132,7 +132,7 @@ class _AgyBrainMonitor:
         return self._prior_max_step_index
 
     def read_user_input_content(self, cid: str, step_index: int) -> Optional[str]:
-        """Inspect transcript.jsonl for a USER_INPUT record at `step_index` (if present on disk)."""
+        """Inspect transcript.jsonl for a USER_INPUT record at `step_index` (tail-first fast path)."""
         cid_clean = (cid or "").strip()
         if not cid_clean:
             return None
@@ -140,22 +140,34 @@ class _AgyBrainMonitor:
         try:
             if not tp.is_file():
                 return None
-            with tp.open("rb") as fh:
-                for raw in fh:
-                    ln = raw.decode("utf-8", errors="replace").strip()
-                    if not ln or not ln.startswith("{"):
-                        continue
-                    try:
-                        obj = json.loads(ln)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
-                    if obj.get("step_index") == step_index and str(obj.get("type") or "").upper() in ("USER_INPUT", "USER"):
-                        return str(obj.get("content") or obj.get("text") or "")
+            file_size = tp.stat().st_size
+
+            def _scan_from(offset: int) -> Optional[str]:
+                with tp.open("rb") as fh:
+                    if offset > 0:
+                        fh.seek(offset)
+                        fh.readline()  # discard partial leading line
+                    for raw in fh:
+                        ln = raw.decode("utf-8", errors="replace").strip()
+                        if not ln or not ln.startswith("{"):
+                            continue
+                        try:
+                            obj = json.loads(ln)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        if obj.get("step_index") == step_index and str(obj.get("type") or "").upper() in ("USER_INPUT", "USER"):
+                            return str(obj.get("content") or obj.get("text") or "")
+                return None
+
+            if file_size > 65_536:
+                hit = _scan_from(file_size - 65_536)
+                if hit is not None:
+                    return hit
+            return _scan_from(0)
         except OSError:
             return None
-        return None
 
     def _sysgen_dir(self, cid: str) -> Path:
         return self._brain_root / cid / ".system_generated"
@@ -186,19 +198,32 @@ class _AgyBrainMonitor:
             tp = sysgen / "logs" / "transcript.jsonl"
             try:
                 if tp.is_file():
-                    with tp.open("rb") as fh:
-                        for raw in fh:
-                            ln = raw.decode("utf-8", errors="replace").strip()
-                            if not ln or not ln.startswith("{"):
-                                continue
-                            try:
-                                obj = json.loads(ln)
-                            except json.JSONDecodeError:
-                                continue
-                            if isinstance(obj, dict) and isinstance(obj.get("step_index"), int):
-                                if obj["step_index"] > self._prior_max_step_index:
-                                    self._prior_max_step_index = obj["step_index"]
-                    self._transcript_offset = tp.stat().st_size
+                    file_size = tp.stat().st_size
+
+                    def _max_step_from(offset: int) -> int:
+                        best = -1
+                        with tp.open("rb") as fh:
+                            if offset > 0:
+                                fh.seek(offset)
+                                fh.readline()  # discard partial leading line
+                            for raw in fh:
+                                ln = raw.decode("utf-8", errors="replace").strip()
+                                if not ln or not ln.startswith("{"):
+                                    continue
+                                try:
+                                    obj = json.loads(ln)
+                                except json.JSONDecodeError:
+                                    continue
+                                if isinstance(obj, dict) and isinstance(obj.get("step_index"), int):
+                                    if obj["step_index"] > best:
+                                        best = obj["step_index"]
+                        return best
+
+                    best_step = _max_step_from(file_size - 65_536) if file_size > 65_536 else -1
+                    if best_step < 0:
+                        best_step = _max_step_from(0)
+                    self._prior_max_step_index = best_step
+                    self._transcript_offset = file_size
             except OSError:
                 self._transcript_offset = 0
                 self._prior_max_step_index = -1
@@ -484,7 +509,44 @@ class AgyAdapter:
         self._active_procs: Dict[str, subprocess.Popen[str]] = {}
         self._cancelled_keys: set[str] = set()
         self._warm_lock = threading.Lock()
-        self._warm_procs: Dict[str, Dict[str, Any]] = {}
+        self._warm_procs: "collections.OrderedDict[str, Dict[str, Any]]" = collections.OrderedDict()
+        self._max_warm_procs = 16
+        self._warm_idle_ttl_s = 600.0
+
+    def _evict_warm_procs(self, *, exclude_key: str = "") -> None:
+        """Terminate idle or excess warm `agy` stream-json subprocesses outside `_warm_lock`."""
+        now = time.monotonic()
+        to_terminate: List[Any] = []
+        with self._warm_lock:
+            for key, slot in list(self._warm_procs.items()):
+                if key == exclude_key:
+                    continue
+                if slot["lock"].locked():
+                    continue
+                proc = slot.get("proc")
+                last_used = float(slot.get("last_used") or 0.0)
+                if proc is None or proc.poll() is not None or (now - last_used) >= self._warm_idle_ttl_s:
+                    self._warm_procs.pop(key, None)
+                    if proc is not None and proc.poll() is None:
+                        to_terminate.append(proc)
+            while len(self._warm_procs) > self._max_warm_procs:
+                evicted = False
+                for key, slot in list(self._warm_procs.items()):
+                    if key == exclude_key or slot["lock"].locked():
+                        continue
+                    self._warm_procs.pop(key, None)
+                    proc = slot.get("proc")
+                    if proc is not None and proc.poll() is None:
+                        to_terminate.append(proc)
+                    evicted = True
+                    break
+                if not evicted:
+                    break
+        for proc in to_terminate:
+            try:
+                terminate_tree(proc, grace=0.5, wait=True)
+            except Exception:
+                pass
 
     def set_approval_bridge_enabled(self, enabled: bool) -> None:
         self._approval_bridge_enabled = bool(enabled)
@@ -615,8 +677,15 @@ class AgyAdapter:
         cwd = str(Path(workspace_path).resolve()) if workspace_path and Path(workspace_path).is_dir() else None
         model_id = self.resolve_model_id(model, effort)
         identity = (cwd, model_id, effort, access_mode)
+        self._evict_warm_procs(exclude_key=session_key)
         with self._warm_lock:
-            slot = self._warm_procs.setdefault(session_key, {"lock": threading.Lock(), "proc": None})
+            slot = self._warm_procs.get(session_key)
+            if slot is None:
+                slot = {"lock": threading.Lock(), "proc": None, "last_used": time.monotonic()}
+                self._warm_procs[session_key] = slot
+            else:
+                slot["last_used"] = time.monotonic()
+                self._warm_procs.move_to_end(session_key)
         with slot["lock"]:
             proc = slot["proc"]
             if proc is not None and (proc.poll() is not None or slot["identity"] != identity or
@@ -665,7 +734,17 @@ class AgyAdapter:
                     self._active_procs[run_key] = proc
                     self._cancelled_keys.discard(run_key)
             chunks = []
+            pending_deltas: List[str] = []
             last_delta_cb = 0.0
+
+            def _flush_pending_deltas() -> None:
+                nonlocal last_delta_cb
+                if on_delta and pending_deltas:
+                    joined_delta = "".join(pending_deltas)
+                    pending_deltas.clear()
+                    last_delta_cb = time.monotonic()
+                    on_delta("".join(chunks), joined_delta)
+
             deadline = time.monotonic() + max(1, timeout)
             bound = False
             try:
@@ -687,11 +766,15 @@ class AgyAdapter:
                         raise TurnTimeoutError("AGY warm turn exceeded its deadline", partial_text=partial_clean,
                                                thread_id=slot["cid"], outcome_unknown=True)
                     try:
-                        raw = slot["lines"].get(timeout=min(remaining, 0.5))
+                        raw = slot["lines"].get(timeout=min(remaining, 0.2 if pending_deltas else 0.5))
                     except queue.Empty:
+                        # Trailing-delta flush: if stream pauses (e.g. during tool execution), deliver buffered tokens.
+                        if pending_deltas and (time.monotonic() - last_delta_cb) >= 0.15:
+                            _flush_pending_deltas()
                         continue
                     last_activity_ts = time.monotonic()
                     if raw is None:
+                        _flush_pending_deltas()
                         with self._procs_lock:
                             cancelled = run_key and run_key in self._cancelled_keys
                         partial_clean = truncate_text(redact_text("".join(chunks)), 120_000) if chunks else ""
@@ -722,12 +805,12 @@ class AgyAdapter:
                         if isinstance(delta, str) and delta:
                             chunks.append(delta)
                             if on_delta:
-                                now_d = time.monotonic()
-                                if now_d - last_delta_cb >= 0.15:
-                                    last_delta_cb = now_d
-                                    on_delta("".join(chunks), delta)
+                                pending_deltas.append(delta)
+                                if (time.monotonic() - last_delta_cb) >= 0.15:
+                                    _flush_pending_deltas()
                     if event.get("event") != "result":
                         continue
+                    _flush_pending_deltas()
                     response = str(result.get("response") or "".join(chunks))
                     if (result.get("error") or result.get("is_error") or
                         str(result.get("status") or "").upper() in ("ERROR", "FAILED", "CANCELLED", "INTERRUPTED")):
@@ -739,6 +822,7 @@ class AgyAdapter:
                                                  thread_id=slot["cid"])
                     if on_context_delivered:
                         on_context_delivered()
+                    slot["last_used"] = time.monotonic()
                     return {"transport": "agy_warm_stream_json", "thread_id": slot["cid"], "model": model_id,
                             "effort": effort or "", "thinking": "",
                             "response": truncate_text(redact_text(response), 120_000), "usage": result.get("usage") or {}}

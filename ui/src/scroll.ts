@@ -1,15 +1,19 @@
 /**
  * rAF-coalesced ScrollView Follow-End controller for Concile.
  * - Keeps viewport pinned to tail while `followingEnd` is true.
- * - Coalesces bursty ResizeObserver / append / streaming updates to <= 1 layout write per frame.
+ * - Uses separate rAF slots for scroll-to-end vs jump-button updates so a queued jump update
+ *   never silently drops an explicit `jumpToBottom()` / `scheduleScrollToEnd()` call.
  * - Uses a monotonically incremented token instead of a boolean flag so overlapping rAF callbacks
  *   never prematurely clear programmatic-scroll suppression.
- * - User wheel-up or manual scroll-up immediately disengages `followingEnd`.
+ * - Disengages `followingEnd` immediately on wheel-up, touchstart, scrollbar pointerdown, or
+ *   upward keyboard scrolling (`PageUp` / `ArrowUp` / `Home`).
  */
 export class ScrollController {
   private followingEnd = true;
   private programmaticToken = 0;
-  private pendingRaf: number | null = null;
+  private pendingScrollRaf: number | null = null;
+  private pendingJumpRaf: number | null = null;
+  private innerClearRaf: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private lastJumpVisible: boolean | null = null;
 
@@ -20,6 +24,9 @@ export class ScrollController {
   ) {
     this.canvas.addEventListener('wheel', this.onWheel, { passive: true });
     this.canvas.addEventListener('scroll', this.onScroll, { passive: true });
+    this.canvas.addEventListener('touchstart', this.onUserInteract, { passive: true });
+    this.canvas.addEventListener('pointerdown', this.onPointerDown, { passive: true });
+    this.canvas.addEventListener('keydown', this.onKeyDown, { passive: true });
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
         if (this.followingEnd) {
@@ -37,10 +44,41 @@ export class ScrollController {
     return this.canvas.scrollHeight - this.canvas.scrollTop - this.canvas.clientHeight;
   }
 
+  private disengageIfScrolledAway(): void {
+    this.programmaticToken = 0;
+    if (this.distanceFromBottom() > 36) {
+      this.followingEnd = false;
+      this.updateJumpButton();
+    }
+  }
+
   private onWheel = (e: WheelEvent): void => {
     if (e.deltaY < 0 && this.followingEnd) {
       this.followingEnd = false;
+      this.programmaticToken = 0;
       this.updateJumpButton();
+    }
+  };
+
+  private onUserInteract = (): void => {
+    this.programmaticToken = 0;
+  };
+
+  private onPointerDown = (e: PointerEvent): void => {
+    // Clicking the scrollbar track/thumb (outside clientWidth) disengages programmatic lock.
+    const rect = this.canvas.getBoundingClientRect();
+    if (e.clientX >= rect.left + this.canvas.clientWidth) {
+      this.programmaticToken = 0;
+    }
+  };
+
+  private onKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === 'PageUp' || e.key === 'ArrowUp' || e.key === 'Home') {
+      this.followingEnd = false;
+      this.programmaticToken = 0;
+      this.scheduleJumpUpdate();
+    } else if (e.key === 'End') {
+      this.disengageIfScrolledAway();
     }
   };
 
@@ -68,9 +106,9 @@ export class ScrollController {
   }
 
   private scheduleJumpUpdate(): void {
-    if (this.pendingRaf !== null) return;
-    this.pendingRaf = window.requestAnimationFrame(() => {
-      this.pendingRaf = null;
+    if (this.pendingJumpRaf !== null) return;
+    this.pendingJumpRaf = window.requestAnimationFrame(() => {
+      this.pendingJumpRaf = null;
       this.updateJumpButton();
     });
   }
@@ -80,9 +118,9 @@ export class ScrollController {
       this.scheduleJumpUpdate();
       return;
     }
-    if (this.pendingRaf !== null) return;
-    this.pendingRaf = window.requestAnimationFrame(() => {
-      this.pendingRaf = null;
+    if (this.pendingScrollRaf !== null) return;
+    this.pendingScrollRaf = window.requestAnimationFrame(() => {
+      this.pendingScrollRaf = null;
       if (!this.followingEnd) {
         this.updateJumpButton();
         return;
@@ -90,7 +128,11 @@ export class ScrollController {
       const token = ++this.programmaticToken;
       this.canvas.scrollTop = this.canvas.scrollHeight;
       this.updateJumpButton(0);
-      window.requestAnimationFrame(() => {
+      if (this.innerClearRaf !== null) {
+        window.cancelAnimationFrame(this.innerClearRaf);
+      }
+      this.innerClearRaf = window.requestAnimationFrame(() => {
+        this.innerClearRaf = null;
         if (this.programmaticToken === token) {
           this.programmaticToken = 0;
         }
@@ -106,11 +148,22 @@ export class ScrollController {
   dispose(): void {
     this.canvas.removeEventListener('wheel', this.onWheel);
     this.canvas.removeEventListener('scroll', this.onScroll);
+    this.canvas.removeEventListener('touchstart', this.onUserInteract);
+    this.canvas.removeEventListener('pointerdown', this.onPointerDown);
+    this.canvas.removeEventListener('keydown', this.onKeyDown);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
-    if (this.pendingRaf !== null) {
-      window.cancelAnimationFrame(this.pendingRaf);
-      this.pendingRaf = null;
+    if (this.pendingScrollRaf !== null) {
+      window.cancelAnimationFrame(this.pendingScrollRaf);
+      this.pendingScrollRaf = null;
+    }
+    if (this.pendingJumpRaf !== null) {
+      window.cancelAnimationFrame(this.pendingJumpRaf);
+      this.pendingJumpRaf = null;
+    }
+    if (this.innerClearRaf !== null) {
+      window.cancelAnimationFrame(this.innerClearRaf);
+      this.innerClearRaf = null;
     }
   }
 }

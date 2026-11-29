@@ -20,7 +20,7 @@ import stat
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from concile.redaction import normalize_workspace_path, redact_text
 
@@ -204,6 +204,26 @@ def _has_top_level_ignored(git_root: Path) -> int:
     return 0
 
 
+def _filter_ignored_paths(git_root: Path, rel_paths: Sequence[str]) -> Set[str]:
+    """Return the subset of `rel_paths` ignored by git (respecting nested `.gitignore`)."""
+    if not rel_paths:
+        return set()
+    payload = ("\0".join(rel_paths) + "\0").encode("utf-8", errors="surrogateescape")
+    try:
+        proc = subprocess.run(
+            ["git", "check-ignore", "--stdin", "-z"],
+            cwd=str(git_root),
+            input=payload,
+            capture_output=True,
+            timeout=2.5,
+        )
+    except Exception:
+        return set()
+    if proc.returncode == 0 and proc.stdout:
+        return {tok.decode("utf-8", errors="replace") for tok in proc.stdout.split(b"\x00") if tok}
+    return set()
+
+
 def _capture_git_anchor(
     ws: Path,
     git_root: Path,
@@ -228,25 +248,30 @@ def _capture_git_anchor(
     truncated = False
     unobserved_count = 0
 
-    # Fast top-level ignored probe first (~8ms). Avoids `--ignored=matching -uall` stalling 10-60s
-    # in large repos containing ML checkpoints, datasets, or virtualenvs.
+    # Fast top-level ignored probe first (~8ms). `--no-renames` avoids O(N^2) rename detection (~250ms faster).
     top_ignored = _has_top_level_ignored(git_root)
     if top_ignored > 0:
         truncated = True
         unobserved_count += top_ignored
-        rc_st, out_st = _run_git(git_root, ["status", "--porcelain=v1", "-z", "-unormal"])
+        rc_st, out_st = _run_git(git_root, ["status", "--porcelain=v1", "-z", "-unormal", "--no-renames"])
     else:
-        rc_st, out_st = _run_git(git_root, ["status", "--porcelain=v1", "--ignored=matching", "-z", "-unormal"], timeout=3.0)
+        rc_st, out_st = _run_git(
+            git_root,
+            ["status", "--porcelain=v1", "--ignored=matching", "-z", "-unormal", "--no-renames"],
+            timeout=3.0,
+        )
         if rc_st != 0:
             # Timeout or error on ignored scan -> fail-closed `truncated=True`, fall back to non-ignored status.
             truncated = True
             unobserved_count += 1
-            rc_st, out_st = _run_git(git_root, ["status", "--porcelain=v1", "-z", "-unormal"])
+            rc_st, out_st = _run_git(git_root, ["status", "--porcelain=v1", "-z", "-unormal", "--no-renames"])
 
     if rc_st == 0 and out_st:
         tokens = out_st.split(b"\x00")
         idx = 0
         seen_count = 0
+        deferred_walk_files: List[Tuple[str, Path]] = []
+        hit_walk_cap = False
         while idx < len(tokens):
             entry = tokens[idx]
             idx += 1
@@ -266,11 +291,17 @@ def _capture_git_anchor(
                 unobserved_count += 1
                 continue
             if xy == "??" and rel_path.endswith("/"):
-                # Bounded expansion of untracked directories so huge untracked folders stop at `max_files`.
+                # Collect bounded candidates across ALL untracked directories and filter ignored
+                # paths in ONE single batched `git check-ignore --stdin -z` call after the loop.
+                if hit_walk_cap:
+                    truncated = True
+                    unobserved_count += 1
+                    continue
                 dir_full = git_root / rel_path
                 if dir_full.is_dir() and not os.path.islink(dir_full):
+                    walk_limit = max_files + 64
                     for root_d, subdirs, fnames in os.walk(dir_full, followlinks=False):
-                        subdirs.sort()
+                        subdirs[:] = sorted(d for d in subdirs if d not in _IGNORED_DIRS)
                         fnames.sort()
                         for fn in fnames:
                             f_full = Path(root_d) / fn
@@ -278,24 +309,14 @@ def _capture_git_anchor(
                                 f_rel = str(f_full.relative_to(git_root))
                             except ValueError:
                                 continue
-                            seen_count += 1
-                            if seen_count > max_files:
-                                truncated = True
-                                unobserved_count += 1
+                            deferred_walk_files.append((f_rel, f_full))
+                            if len(deferred_walk_files) >= walk_limit:
+                                hit_walk_cap = True
                                 subdirs[:] = []
                                 break
-                            safe_sub = redact_text(f_rel)
-                            status_lines.append(f"?? {safe_sub}")
-                            if f_full.exists() or os.path.islink(f_full):
-                                dig, over = _sha256_file(f_full, max_bytes=max_file_bytes)
-                                if over:
-                                    truncated = True
-                                untracked_hashes[safe_sub] = dig
-                            else:
-                                untracked_hashes[safe_sub] = "<missing>"
-                        if seen_count > max_files:
+                        if hit_walk_cap:
                             break
-                    continue
+                continue
             safe_rel = redact_text(rel_path)
             seen_count += 1
             if seen_count > max_files:
@@ -320,6 +341,32 @@ def _capture_git_anchor(
                     tracked_modified_hashes[safe_rel] = dig
                 else:
                     tracked_modified_hashes[safe_rel] = "<deleted>"
+
+        if deferred_walk_files:
+            ignored_set = _filter_ignored_paths(git_root, [r for r, _ in deferred_walk_files])
+            if ignored_set:
+                truncated = True
+                unobserved_count += len(ignored_set)
+            for f_rel, f_full in deferred_walk_files:
+                if f_rel in ignored_set:
+                    continue
+                seen_count += 1
+                if seen_count > max_files:
+                    truncated = True
+                    unobserved_count += 1
+                    continue
+                safe_sub = redact_text(f_rel)
+                status_lines.append(f"?? {safe_sub}")
+                if f_full.exists() or os.path.islink(f_full):
+                    dig, over = _sha256_file(f_full, max_bytes=max_file_bytes)
+                    if over:
+                        truncated = True
+                    untracked_hashes[safe_sub] = dig
+                else:
+                    untracked_hashes[safe_sub] = "<missing>"
+            if hit_walk_cap:
+                truncated = True
+                unobserved_count += 1
     elif rc_st != 0:
         truncated = True
 

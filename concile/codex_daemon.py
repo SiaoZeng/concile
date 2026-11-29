@@ -96,7 +96,11 @@ class CodexDaemonSocket:
         else:
             length = b"\xff" + struct.pack("!Q", size)
         mask = os.urandom(4)
-        encoded = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        if size == 0:
+            encoded = b""
+        else:
+            mask_rep = (mask * ((size + 3) // 4))[:size]
+            encoded = (int.from_bytes(payload, "big") ^ int.from_bytes(mask_rep, "big")).to_bytes(size, "big")
         with self._send_lock:
             self._sock.sendall(bytes([0x80 | opcode]) + length + mask + encoded)
 

@@ -633,8 +633,39 @@ class ConcileOrchestrator:
             return providers
 
     def warm_catalog_async(self) -> threading.Thread:
-        """Pre-load the provider catalog in the background so the first UI load is instant."""
-        t = threading.Thread(target=lambda: self._safe_call(self._get_providers, None, False), daemon=True, name="concile-catalog-warmup")
+        """Pre-load providers + slow discovery caches (`agy agents`, `codex skills`, workspaces) in parallel."""
+        def _warm() -> None:
+            futs = [
+                self._coord_pool.submit(self._safe_call, self._get_providers, None, False),
+                self._coord_pool.submit(
+                    self._discovery_cache.get_or_load,
+                    ("agy_agents", id(self.agy)),
+                    lambda: getattr(self.agy, "list_agents")(),
+                    fallback=[],
+                    has_fallback=True,
+                ),
+                self._coord_pool.submit(
+                    self._discovery_cache.get_or_load,
+                    ("codex_interview", id(self.codex)),
+                    lambda: bool(getattr(self.codex, "supports_structured_interview")()),
+                    fallback=False,
+                    has_fallback=True,
+                ),
+                self._coord_pool.submit(
+                    self._discovery_cache.get_or_load,
+                    ("workspaces", ()),
+                    lambda: discover_workspaces([]),
+                    fallback=[],
+                    has_fallback=True,
+                ),
+            ]
+            for f in futs:
+                try:
+                    f.result(timeout=20.0)
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=_warm, daemon=True, name="concile-catalog-warmup")
         t.start()
         return t
 
@@ -768,24 +799,98 @@ class ConcileOrchestrator:
         sessions = self.log.list_seat_sessions(room["room_id"]) if discover and room else {}
         dynamic = self._acp_commands((room or {}).get("room_id", ""), seats, sessions)
         policies = {c["handle"]: self._room_seat_policy(room, c, locale) for c in seats}
-        codex_skills = (
-            self._discovery_cache.get_or_load(
-                ("codex_skills", id(self.codex), workspace),
-                lambda: self._safe_call(getattr(self.codex, "list_skills", None), [], workspace),
-                force_refresh=force_refresh,
+        # Parallelize cold discovery calls (`codex skills/list`, `agy agents`, `codex interview`)
+        # and never cache transient adapter failures for the full 60s TTL.
+        def _load_codex_skills() -> Any:
+            fn = getattr(self.codex, "list_skills", None)
+            return fn(workspace) if callable(fn) else []
+
+        def _load_agy_agents() -> Any:
+            fn = getattr(self.agy, "list_agents", None)
+            return fn() if callable(fn) else []
+
+        def _load_codex_interview() -> bool:
+            fn = getattr(self.codex, "supports_structured_interview", None)
+            return bool(fn()) if callable(fn) else False
+
+        want_codex_skills = bool(discover and "codex" in providers)
+        want_agy_agents = bool(discover and "antigravity" in providers)
+        want_interview = bool("codex" in providers and (discover or probe_interview) and self._interactive_approvals_enabled)
+
+        codex_skills: List[Any] = []
+        agy_agents: List[Any] = []
+        codex_interview_supported = False
+        if sum((want_codex_skills, want_agy_agents, want_interview)) > 1:
+            f_skills = (
+                self._coord_pool.submit(
+                    self._discovery_cache.get_or_load,
+                    ("codex_skills", id(self.codex), workspace),
+                    _load_codex_skills,
+                    force_refresh=force_refresh,
+                    fallback=[],
+                    has_fallback=True,
+                )
+                if want_codex_skills
+                else None
             )
-            if discover and "codex" in providers
-            else []
-        )
-        agy_agents = (
-            self._discovery_cache.get_or_load(
-                ("agy_agents", id(self.agy)),
-                lambda: self._safe_call(getattr(self.agy, "list_agents", None), []),
-                force_refresh=force_refresh,
+            f_agents = (
+                self._coord_pool.submit(
+                    self._discovery_cache.get_or_load,
+                    ("agy_agents", id(self.agy)),
+                    _load_agy_agents,
+                    force_refresh=force_refresh,
+                    fallback=[],
+                    has_fallback=True,
+                )
+                if want_agy_agents
+                else None
             )
-            if discover and "antigravity" in providers
-            else []
-        )
+            f_interview = (
+                self._coord_pool.submit(
+                    self._discovery_cache.get_or_load,
+                    ("codex_interview", id(self.codex)),
+                    _load_codex_interview,
+                    force_refresh=force_refresh or probe_interview,
+                    fallback=False,
+                    has_fallback=True,
+                )
+                if want_interview
+                else None
+            )
+            if f_skills is not None:
+                codex_skills = f_skills.result()
+            if f_agents is not None:
+                agy_agents = f_agents.result()
+            if f_interview is not None:
+                codex_interview_supported = bool(f_interview.result())
+        else:
+            if want_codex_skills:
+                codex_skills = self._discovery_cache.get_or_load(
+                    ("codex_skills", id(self.codex), workspace),
+                    _load_codex_skills,
+                    force_refresh=force_refresh,
+                    fallback=[],
+                    has_fallback=True,
+                )
+            if want_agy_agents:
+                agy_agents = self._discovery_cache.get_or_load(
+                    ("agy_agents", id(self.agy)),
+                    _load_agy_agents,
+                    force_refresh=force_refresh,
+                    fallback=[],
+                    has_fallback=True,
+                )
+            if want_interview:
+                codex_interview_supported = bool(
+                    self._discovery_cache.get_or_load(
+                        ("codex_interview", id(self.codex)),
+                        _load_codex_interview,
+                        force_refresh=force_refresh or probe_interview,
+                        fallback=False,
+                        has_fallback=True,
+                    )
+                )
+
         entries = build_capability_catalog(
             locale=locale, seat_configs=seats, effective_policies=policies,
             workspace_path=workspace if discover else "",
@@ -797,13 +902,7 @@ class ConcileOrchestrator:
         plan_on = next(entry for entry in entries if entry["name"] == "plan on")
         steer_entry = next((entry for entry in entries if entry["name"] == "steer"), None)
         if "codex" in providers and (discover or probe_interview):
-            supported = self._interactive_approvals_enabled and bool(
-                self._discovery_cache.get_or_load(
-                    ("codex_interview", id(self.codex)),
-                    lambda: self._safe_call(getattr(self.codex, "supports_structured_interview", None), False),
-                    force_refresh=force_refresh or probe_interview,
-                )
-            )
+            supported = self._interactive_approvals_enabled and codex_interview_supported
             if not supported:
                 grill = next(entry for entry in entries if entry["name"] == "grill-me")
                 for cfg in seats:
@@ -923,7 +1022,7 @@ class ConcileOrchestrator:
             "goals": self.ledger.list_goals(rid, include_all_open=True),
             "pending_interactions": self.ledger.list_pending_interactions(rid),
             "workflows": self.workflows.list_workflows(rid, limit=20),
-            "worktrees": self.worktrees.list_worktrees(rid),
+            "worktrees": self.worktrees.list_worktrees(rid, lightweight=True),
             "attachments": self.attachments.list_attachments(rid),
             "schedules": self.scheduler.list_schedules(room_id=rid),
             "events": events,
@@ -1307,7 +1406,7 @@ class ConcileOrchestrator:
             return workspace, mode
         primary = room.get("primary_writer")
         if primary:
-            if not Path(workspace).is_dir() or self.worktrees.inspect_repo(workspace)["has_commits"]:
+            if not Path(workspace).is_dir() or self.worktrees.has_commits(workspace):
                 raise ValueError(t("worktree.reconfigure", self._effective_locale()))
             return workspace, mode if seat["handle"] == primary else "read-only"
         binding = self.log.worktree_binding(room["room_id"], seat["handle"])
@@ -1745,7 +1844,7 @@ class ConcileOrchestrator:
                         t("dispatch.wt_diff", run_locale, seat=seat, base=prev["base_commit"][:12], digest=prev["patch_sha256"][:12], apply=t("value.yes" if prev["can_apply"] else "value.no", run_locale), diff=prev["diff_stat"] or "—"),
                         extra={"preview": prev},
                     )
-                existing_wts = {wt["seat_handle"] for wt in self.worktrees.list_worktrees(room_id)}
+                existing_wts = {wt["seat_handle"] for wt in self.worktrees.list_worktrees(room_id, lightweight=True)}
                 diff_seats = [h for h in target_handles if h in existing_wts]
                 if not diff_seats:
                     return _note_reply(t("dispatch.wt_status", run_locale, mode="none", count=0), extra={"previews": {}})
@@ -1763,7 +1862,7 @@ class ConcileOrchestrator:
                 if len(targets) == 1:
                     seat = targets[0]["handle"]
                 else:
-                    existing_wts = [wt["seat_handle"] for wt in self.worktrees.list_worktrees(room_id) if wt["seat_handle"] in target_handles]
+                    existing_wts = [wt["seat_handle"] for wt in self.worktrees.list_worktrees(room_id, lightweight=True) if wt["seat_handle"] in target_handles]
                     if len(existing_wts) == 1:
                         seat = existing_wts[0]
                     else:
@@ -2532,6 +2631,7 @@ class ConcileOrchestrator:
         workspace = room.get("workspace_path") or ""
         seat_before_anchors: Dict[str, Dict[str, Any]] = {}
         seat_attempts: Dict[str, Dict[str, Any]] = {}
+        ws_anchor_cache: Dict[str, Dict[str, Any]] = {}
         for cfg in targets:
             h = cfg["handle"]
             g_rec = seat_goals.get(h)
@@ -2541,7 +2641,10 @@ class ConcileOrchestrator:
                 previous = self.ledger.get_attempt(g_rec["checkpoint"]["attempt_id"]) or {}
                 b_anchor = previous.get("workspace_anchor_after") or {}
             else:
-                b_anchor = capture_workspace_anchor(seat_scopes[h][0])
+                scope_ws = seat_scopes[h][0]
+                if scope_ws not in ws_anchor_cache:
+                    ws_anchor_cache[scope_ws] = capture_workspace_anchor(scope_ws)
+                b_anchor = ws_anchor_cache[scope_ws]
             seat_before_anchors[h] = b_anchor
             seat_mode_init = str(
                 cfg.get("access_mode") or room.get("default_access_mode") or "read-only"
@@ -2840,13 +2943,16 @@ class ConcileOrchestrator:
                     def _heartbeat_loop() -> None:
                         while not heartbeat_stop.wait(10.0):
                             try:
+                                hb_fences: List[Any] = []
                                 if seat_lease is not None:
-                                    self.ledger.heartbeat_lease(seat_lease["lease_key"], self._owner_id, seat_lease["generation"], ttl_seconds=45.0)
+                                    hb_fences.append((seat_lease["lease_key"], self._owner_id, seat_lease["generation"]))
                                 if writer_fence:
-                                    self.ledger.heartbeat_lease(*writer_fence, ttl_seconds=45.0)
+                                    hb_fences.append(writer_fence)
                                 cur_sess = session_lease
                                 if cur_sess is not None:
-                                    self.ledger.heartbeat_lease(cur_sess["lease_key"], self._owner_id, cur_sess["generation"], ttl_seconds=45.0)
+                                    hb_fences.append((cur_sess["lease_key"], self._owner_id, cur_sess["generation"]))
+                                if hb_fences:
+                                    self.ledger.heartbeat_leases(hb_fences, ttl_seconds=45.0)
                             except StaleLeaseOwnerError:
                                 return
                             except Exception:
@@ -2907,10 +3013,20 @@ class ConcileOrchestrator:
                         {"status": "running", "partial_text": "", "partial_thinking": "", "activity": "", "event_id": ""},
                     )
 
+                    last_stream_fence_ts = [0.0]
+                    last_status_ts = [0.0]
+                    last_status_text = [""]
+
+                    def _assert_streaming_fences() -> None:
+                        now_f = time.monotonic()
+                        if (now_f - last_stream_fence_ts[0]) >= 1.0:
+                            _assert_active_fences()
+                            last_stream_fence_ts[0] = now_f
+
                     def _on_delta(full_text: str, _chunk: str) -> None:
                         if seat_finished.is_set():
                             return
-                        _assert_active_fences()
+                        _assert_streaming_fences()
                         if seat_finished.is_set():
                             return
                         self.log.update_run_seat(run_id, handle, {"status": "streaming", "partial_text": full_text})
@@ -2918,7 +3034,7 @@ class ConcileOrchestrator:
                     def _on_thinking(full_think: str, _chunk: str) -> None:
                         if seat_finished.is_set():
                             return
-                        _assert_active_fences()
+                        _assert_streaming_fences()
                         if seat_finished.is_set():
                             return
                         self.log.update_run_seat(run_id, handle, {"status": "streaming", "partial_thinking": full_think})
@@ -2926,9 +3042,16 @@ class ConcileOrchestrator:
                     def _on_status(activity: str) -> None:
                         if seat_finished.is_set():
                             return
-                        _assert_active_fences()
+                        now_s = time.monotonic()
+                        if activity == last_status_text[0] and (now_s - last_status_ts[0]) < 1.0:
+                            return
+                        if (now_s - last_status_ts[0]) < 0.25 and activity and last_status_text[0]:
+                            return
+                        _assert_streaming_fences()
                         if seat_finished.is_set():
                             return
+                        last_status_text[0] = activity
+                        last_status_ts[0] = now_s
                         self.log.update_run_seat(run_id, handle, {"activity": activity})
 
                     def _bind_run_session(clean_tid: str) -> None:

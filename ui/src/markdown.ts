@@ -348,20 +348,37 @@ function collapseActivityLogBlocks(src: string, nonce: string): { text: string; 
 }
 
 const MAX_RENDER_CACHE_ENTRIES = 256;
-const renderHtmlCache = new Map<string, string>();
+const MAX_RENDER_CACHE_BYTES = 4 * 1024 * 1024;
+const renderHtmlCache = new Map<string, { html: string; bytes: number }>();
+let renderHtmlCacheBytes = 0;
 
-export function renderMarkdownHtml(text: string, isStreaming = false): string {
+function fnv1aHash(str: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5 ^ str.length;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ ((c << 7) | (i & 0xff)), 0x01000193);
+  }
+  return `${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
+}
+
+export function renderMarkdownHtml(text: string, isStreaming = false, cacheable = true): string {
   const input = isStreaming ? trimPartialClosingFence(text) : text;
   if (!input.trim()) return '';
   let cacheKey = '';
-  if (!isStreaming) {
-    cacheKey = `${getLocale()}\0${input}`;
+  const useCache = !isStreaming && cacheable && input.length <= 250_000;
+  if (useCache) {
+    // Compact fingerprint key avoids retaining duplicate copies of huge raw markdown strings in Map keys.
+    cacheKey =
+      input.length <= 128
+        ? `${getLocale()}\0${input}`
+        : `${getLocale()}\0${input.length}\0${fnv1aHash(input)}\0${input.slice(0, 32)}\0${input.slice(-32)}`;
     const cached = renderHtmlCache.get(cacheKey);
     if (cached !== undefined) {
-      // Refresh LRU recency.
       renderHtmlCache.delete(cacheKey);
       renderHtmlCache.set(cacheKey, cached);
-      return cached;
+      return cached.html;
     }
   }
   try {
@@ -386,12 +403,21 @@ export function renderMarkdownHtml(text: string, isStreaming = false): string {
         return Number.isInteger(idx) && idx >= 0 && idx < logBlocks.length ? logBlocks[idx] : '';
       });
     }
-    if (!isStreaming && cacheKey) {
-      if (renderHtmlCache.size >= MAX_RENDER_CACHE_ENTRIES) {
-        const oldestKey = renderHtmlCache.keys().next().value;
-        if (oldestKey !== undefined) renderHtmlCache.delete(oldestKey);
+    if (useCache && cacheKey) {
+      const entryBytes = (cacheKey.length + html.length) * 2;
+      if (entryBytes <= MAX_RENDER_CACHE_BYTES / 4) {
+        renderHtmlCache.set(cacheKey, { html, bytes: entryBytes });
+        renderHtmlCacheBytes += entryBytes;
+        while (
+          renderHtmlCache.size > MAX_RENDER_CACHE_ENTRIES ||
+          renderHtmlCacheBytes > MAX_RENDER_CACHE_BYTES
+        ) {
+          const oldest = renderHtmlCache.entries().next().value;
+          if (!oldest) break;
+          renderHtmlCache.delete(oldest[0]);
+          renderHtmlCacheBytes -= oldest[1].bytes;
+        }
       }
-      renderHtmlCache.set(cacheKey, html);
     }
     return html;
   } catch {
@@ -421,32 +447,38 @@ export class StreamingMarkdownView {
       if (this.cachedFrozen !== fullText || this.cachedTail !== '') {
         this.cachedFrozen = fullText;
         this.cachedTail = '';
-        this.frozenEl.innerHTML = renderMarkdownHtml(fullText, false);
+        this.frozenEl.innerHTML = renderMarkdownHtml(fullText, false, true);
         this.tailEl.innerHTML = '';
       }
       return;
     }
-    const { frozen, tail } = splitStableMarkdownPrefix(fullText);
-    if (frozen !== this.cachedFrozen) {
-      const prev = this.cachedFrozen;
-      if (prev && frozen.startsWith(prev) && frozen.charAt(prev.length) === '\n') {
-        // Append-only: render just the newly frozen blocks (O(delta) instead of re-rendering
-        // the whole growing answer on every completed paragraph).
-        const delta = frozen.slice(prev.length + 1);
-        if (delta.trim()) {
-          const chunk = document.createElement('div');
-          chunk.className = 'md-chunk';
-          chunk.innerHTML = renderMarkdownHtml(delta, false);
-          this.frozenEl.appendChild(chunk);
-        }
-      } else {
-        this.frozenEl.innerHTML = frozen ? renderMarkdownHtml(frozen, false) : '';
+    // Incremental O(delta) split: when `fullText` strictly extends `cachedFrozen`, only scan
+    // the mutable suffix beyond `cachedFrozen` (which is guaranteed to be outside any fence/math block).
+    let frozen: string;
+    let tail: string;
+    const prev = this.cachedFrozen;
+    if (prev && fullText.startsWith(prev) && fullText.charAt(prev.length) === '\n') {
+      const suffix = fullText.slice(prev.length + 1);
+      const sub = splitStableMarkdownPrefix(suffix);
+      if (sub.frozen) {
+        const chunk = document.createElement('div');
+        chunk.className = 'md-chunk';
+        // Do not pollute static LRU cache with transient streaming chunks.
+        chunk.innerHTML = renderMarkdownHtml(sub.frozen, false, false);
+        this.frozenEl.appendChild(chunk);
+        this.cachedFrozen = `${prev}\n${sub.frozen}`;
       }
-      this.cachedFrozen = frozen;
+      tail = sub.tail;
+    } else {
+      ({ frozen, tail } = splitStableMarkdownPrefix(fullText));
+      if (frozen !== prev) {
+        this.frozenEl.innerHTML = frozen ? renderMarkdownHtml(frozen, false, false) : '';
+        this.cachedFrozen = frozen;
+      }
     }
     if (tail !== this.cachedTail) {
       this.cachedTail = tail;
-      this.tailEl.innerHTML = tail ? renderMarkdownHtml(tail, true) : '';
+      this.tailEl.innerHTML = tail ? renderMarkdownHtml(tail, true, false) : '';
     }
   }
 }
