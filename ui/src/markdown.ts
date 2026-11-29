@@ -7,7 +7,7 @@
  */
 import katex from 'katex';
 import { Marked, type Tokens } from 'marked';
-import { t } from './i18n';
+import { getLocale, t } from './i18n';
 
 export function escapeHtml(s: string): string {
   return s
@@ -69,6 +69,9 @@ function makeNonce(): string {
  * before `marked` runs so `_`, `*`, and `\` inside LaTeX are never corrupted.
  */
 function extractMathPlaceholders(src: string, nonce: string): { text: string; slots: MathSlot[] } {
+  if (!src.includes('$') && !src.includes('\\')) {
+    return { text: src, slots: [] };
+  }
   const slots: MathSlot[] = [];
   const stash = (expr: string, displayMode: boolean): string => {
     const idx = slots.length;
@@ -178,7 +181,7 @@ const mdDoc = buildMarked(false);
 const mdChat = buildMarked(true);
 
 function hasStructuredMarkdown(text: string): boolean {
-  return /(?:^|\n)(?:#{1,6}\s|---+\s*$|>\s|\|[^|\n]+\|\s*\n\s*\|[\s:-]+\||```)/m.test(text);
+  return /(?:^|\n)(?:#{1,6}\s|---+[ \t]*$|>\s|\|[^|\n]+\|[ \t]*\n[ \t]*\|[\s:-]+\||```)/m.test(text);
 }
 
 /**
@@ -186,18 +189,21 @@ function hasStructuredMarkdown(text: string): boolean {
  * of an open fenced block) so streaming code blocks never flicker.
  */
 export function trimPartialClosingFence(src: string): string {
+  if (!src.includes('```') && !src.includes('~~~')) return src;
   const lines = src.split('\n');
   let openMarker: string | null = null;
+  let closeRe: RegExp | null = null;
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i].trimStart();
     if (openMarker === null) {
       const m = /^(`{3,}|~{3,})/.exec(trimmed);
-      if (m) openMarker = m[1];
-    } else {
-      const closeRe = new RegExp(`^${openMarker[0]}{${openMarker.length},}\\s*$`);
-      if (closeRe.test(trimmed)) {
-        openMarker = null;
+      if (m) {
+        openMarker = m[1];
+        closeRe = new RegExp(`^${openMarker[0]}{${openMarker.length},}[ \\t]*$`);
       }
+    } else if (closeRe && closeRe.test(trimmed)) {
+      openMarker = null;
+      closeRe = null;
     }
   }
   if (openMarker !== null && lines.length > 0) {
@@ -216,30 +222,59 @@ export function trimPartialClosingFence(src: string): string {
 export function splitStableMarkdownPrefix(src: string): { frozen: string; tail: string } {
   const lines = src.split('\n');
   let openMarker: string | null = null;
+  let closeRe: RegExp | null = null;
+  let inDisplayMath: '$$' | '\\[' | null = null;
   let lastSafeBreakLine = -1;
 
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i].trimStart();
-    if (openMarker === null) {
-      const m = /^(`{3,}|~{3,})/.exec(trimmed);
-      if (m) {
-        openMarker = m[1];
-        continue;
-      }
-      if (trimmed === '' && i > 0 && i < lines.length - 1) {
-        const prev = lines[i - 1].trim();
-        const next = lines[i + 1].trim();
-        if (!prev.startsWith('|') && !next.startsWith('|')) {
-          lastSafeBreakLine = i;
-        }
-      }
-    } else {
-      const closeRe = new RegExp(`^${openMarker[0]}{${openMarker.length},}\\s*$`);
-      if (closeRe.test(trimmed)) {
+    if (openMarker !== null) {
+      if (closeRe && closeRe.test(trimmed)) {
         openMarker = null;
+        closeRe = null;
         if (i < lines.length - 1) {
           lastSafeBreakLine = i;
         }
+      }
+      continue;
+    }
+    if (inDisplayMath !== null) {
+      const endTrim = trimmed.trimEnd();
+      if (
+        (inDisplayMath === '$$' && endTrim.endsWith('$$')) ||
+        (inDisplayMath === '\\[' && endTrim.endsWith('\\]'))
+      ) {
+        inDisplayMath = null;
+        if (i < lines.length - 1) {
+          lastSafeBreakLine = i;
+        }
+      }
+      continue;
+    }
+    const m = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (m) {
+      openMarker = m[1];
+      closeRe = new RegExp(`^${openMarker[0]}{${openMarker.length},}[ \\t]*$`);
+      continue;
+    }
+    if (trimmed.startsWith('$$')) {
+      const rest = trimmed.slice(2);
+      if (!rest.includes('$$')) {
+        inDisplayMath = '$$';
+        continue;
+      }
+    } else if (trimmed.startsWith('\\[')) {
+      const rest = trimmed.slice(2);
+      if (!rest.includes('\\]')) {
+        inDisplayMath = '\\[';
+        continue;
+      }
+    }
+    if (trimmed === '' && i > 0 && i < lines.length - 1) {
+      const prev = lines[i - 1].trim();
+      const next = lines[i + 1].trim();
+      if (!prev.startsWith('|') && !next.startsWith('|')) {
+        lastSafeBreakLine = i;
       }
     }
   }
@@ -253,21 +288,46 @@ export function splitStableMarkdownPrefix(src: string): { frozen: string; tail: 
   };
 }
 
+const ACTIVITY_LOG_QUICK_RE = /(?:^|\n)"?(?:Analyzed|Ran|Edited|Created|Searched|Deleted|Viewed|Checked)\s/;
+const ACTIVITY_LOG_LINE_RE = /^"?(?:Analyzed|Ran|Edited|Created|Searched|Deleted|Viewed|Checked)\s+.+$/;
+
 /**
  * Collapse long pasted Antigravity tool-activity preambles (`Analyzed ...`, `Ran ...`,
  * `Edited ...`, `Created ...`, `Searched ...`) into a clean collapsible block so the
- * actual report content immediately starts cleanly.
+ * actual report content immediately starts cleanly. Never collapses inside fenced code blocks.
  */
 function collapseActivityLogBlocks(src: string, nonce: string): { text: string; logBlocks: string[] } {
+  if (src.length < 40 || !ACTIVITY_LOG_QUICK_RE.test(src)) {
+    return { text: src, logBlocks: [] };
+  }
   const lines = src.split('\n');
-  const logLineRe = /^"?(?:Analyzed|Ran|Edited|Created|Searched|Deleted|Viewed|Checked)\s+.+$/;
   const out: string[] = [];
   const logBlocks: string[] = [];
+  let openMarker: string | null = null;
+  let closeRe: RegExp | null = null;
   let i = 0;
   while (i < lines.length) {
-    if (logLineRe.test(lines[i].trim())) {
+    const trimmedStart = lines[i].trimStart();
+    if (openMarker !== null) {
+      if (closeRe && closeRe.test(trimmedStart)) {
+        openMarker = null;
+        closeRe = null;
+      }
+      out.push(lines[i]);
+      i++;
+      continue;
+    }
+    const fence = /^(`{3,}|~{3,})/.exec(trimmedStart);
+    if (fence) {
+      openMarker = fence[1];
+      closeRe = new RegExp(`^${openMarker[0]}{${openMarker.length},}[ \\t]*$`);
+      out.push(lines[i]);
+      i++;
+      continue;
+    }
+    if (ACTIVITY_LOG_LINE_RE.test(trimmedStart.trimEnd())) {
       let j = i;
-      while (j < lines.length && logLineRe.test(lines[j].trim())) {
+      while (j < lines.length && ACTIVITY_LOG_LINE_RE.test(lines[j].trim())) {
         j++;
       }
       if (j - i >= 5) {
@@ -287,24 +347,51 @@ function collapseActivityLogBlocks(src: string, nonce: string): { text: string; 
   return { text: out.join('\n'), logBlocks };
 }
 
+const MAX_RENDER_CACHE_ENTRIES = 256;
+const renderHtmlCache = new Map<string, string>();
+
 export function renderMarkdownHtml(text: string, isStreaming = false): string {
   const input = isStreaming ? trimPartialClosingFence(text) : text;
   if (!input.trim()) return '';
+  let cacheKey = '';
+  if (!isStreaming) {
+    cacheKey = `${getLocale()}\0${input}`;
+    const cached = renderHtmlCache.get(cacheKey);
+    if (cached !== undefined) {
+      // Refresh LRU recency.
+      renderHtmlCache.delete(cacheKey);
+      renderHtmlCache.set(cacheKey, cached);
+      return cached;
+    }
+  }
   try {
-    const nonce = makeNonce();
-    const { text: withoutLogs, logBlocks } = isStreaming
-      ? { text: input, logBlocks: [] as string[] }
-      : collapseActivityLogBlocks(input, nonce);
-    const { text: withMathSlots, slots } = extractMathPlaceholders(withoutLogs, nonce);
+    const hasMathHint = input.includes('$') || input.includes('\\');
+    const hasLogHint = !isStreaming && input.length >= 40 && ACTIVITY_LOG_QUICK_RE.test(input);
+    const nonce = hasMathHint || hasLogHint ? makeNonce() : '';
+    const { text: withoutLogs, logBlocks } = hasLogHint
+      ? collapseActivityLogBlocks(input, nonce)
+      : { text: input, logBlocks: [] as string[] };
+    const { text: withMathSlots, slots } = hasMathHint
+      ? extractMathPlaceholders(withoutLogs, nonce)
+      : { text: withoutLogs, slots: [] as MathSlot[] };
     const parser = hasStructuredMarkdown(withMathSlots) ? mdDoc : mdChat;
     let html = String(parser.parse(withMathSlots, { async: false }));
-    html = restoreMathPlaceholders(html, slots, nonce);
+    if (slots.length > 0) {
+      html = restoreMathPlaceholders(html, slots, nonce);
+    }
     if (logBlocks.length > 0) {
       const logRe = new RegExp(`(?:<p>)?CONCILELOG${nonce}X(\\d+)END(?:<\\/p>)?`, 'g');
       html = html.replace(logRe, (_, rawIdx) => {
         const idx = Number(rawIdx);
         return Number.isInteger(idx) && idx >= 0 && idx < logBlocks.length ? logBlocks[idx] : '';
       });
+    }
+    if (!isStreaming && cacheKey) {
+      if (renderHtmlCache.size >= MAX_RENDER_CACHE_ENTRIES) {
+        const oldestKey = renderHtmlCache.keys().next().value;
+        if (oldestKey !== undefined) renderHtmlCache.delete(oldestKey);
+      }
+      renderHtmlCache.set(cacheKey, html);
     }
     return html;
   } catch {

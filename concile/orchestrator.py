@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set
 from concile.acp_adapter import AcpAdapter, resolve_acp_access_policy
 from concile.agy_adapter import AgyAdapter, resolve_agy_access_policy
 from concile.attachments import AttachmentStore
+from concile.catalog_service import CatalogDiscoveryCache, discover_workspaces
 from concile.claude_adapter import ClaudeCodeAdapter, resolve_claude_access_policy
 from concile.codex_adapter import CodexAdapter, resolve_codex_access_policy
 from concile.codex_recovery import ACTIVE_TURN_STATES, active_goal_turn, goal_turn_lineage, read_codex_turn_pages, validate_turn_history
@@ -31,6 +32,7 @@ from concile.execution_ledger import (
     LeaseError,
     LeaseExpiredNeedsRecoveryError,
     StaleInteractionError,
+    StaleLeaseOwnerError,
     TERMINAL_GOAL_STATUSES,
     goal_objective_matches,
     seat_lease_key,
@@ -141,48 +143,6 @@ def detect_dissent(entries: Sequence[Dict[str, Any]], *, locale: Optional[str] =
             )
         )
     return {"detected": bool(notes), "notes": notes}
-
-
-def discover_workspaces(extra_paths: Optional[Sequence[str]] = None) -> List[str]:
-    """Return local project workspace directories (e.g. ~/gh/*) for the UI project picker."""
-    found: List[str] = []
-    seen = set()
-
-    def _add(p: Path) -> None:
-        try:
-            rp = p.resolve()
-        except OSError:
-            return
-        s = str(rp)
-        if rp.is_dir() and s not in seen:
-            seen.add(s)
-            found.append(s)
-
-    for raw in extra_paths or []:
-        if raw:
-            _add(Path(raw).expanduser())
-
-    gh_dir = Path.home() / "gh"
-    if gh_dir.is_dir():
-        stamped: List[Any] = []
-        try:
-            for entry in gh_dir.iterdir():
-                if entry.name.startswith("."):
-                    continue
-                try:
-                    # One broken symlink / permission error must not drop the whole project list.
-                    stamped.append((entry.stat().st_mtime, entry))
-                except OSError:
-                    continue
-        except OSError:
-            stamped = []
-        stamped.sort(key=lambda item: item[0], reverse=True)
-        for _mtime, entry in stamped:
-            if entry.is_dir():
-                _add(entry)
-                if len(found) >= 40:
-                    break
-    return found
 
 
 CATALOG_TTL_SECONDS = 300.0
@@ -301,6 +261,7 @@ class ConcileOrchestrator:
         )
         self._interaction_waiters_lock = threading.Lock()
         self._interaction_waiters: Dict[str, tuple[threading.Event, Dict[str, Any]]] = {}
+        self._coord_pool = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="concile-coord")
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=24, thread_name_prefix="concile-chat")
         self._run_events: Dict[str, threading.Event] = {}
         self._run_lock = threading.Lock()
@@ -322,6 +283,7 @@ class ConcileOrchestrator:
         self._catalog_providers: Optional[Dict[str, Any]] = None
         self._catalog_ts = 0.0
         self._catalog_refreshing = False
+        self._discovery_cache = CatalogDiscoveryCache(ttl_seconds=60.0)
 
     def _check_schedule_policy(self, sched: Dict[str, Any]) -> tuple[bool, str]:
         room = self.log.get_room(str(sched.get("room_id") or ""))
@@ -559,6 +521,12 @@ class ConcileOrchestrator:
                 self._seat_locks[key] = lk
             return lk
 
+    def evict_room_locks(self, room_id: str) -> None:
+        prefix = f"{room_id}:"
+        with self._seat_locks_guard:
+            for k in [k for k in self._seat_locks if k.startswith(prefix)]:
+                self._seat_locks.pop(k, None)
+
     # ------------------------------------------------------------------ provider catalog
 
     def _adapter_for(self, provider: str) -> Any:
@@ -794,27 +762,47 @@ class ConcileOrchestrator:
                 item["seat_sessions"][handle] = sid
         return [dynamic[key] for key in sorted(dynamic)]
 
-    def _slash_catalog(self, room, workspace, locale, *, discover=True, probe_interview=False):
+    def _slash_catalog(self, room, workspace, locale, *, discover=True, probe_interview=False, force_refresh=False):
         seats = (room or {}).get("seat_configs") or []
         providers = {c["provider"] for c in seats if c["enabled"]}
         sessions = self.log.list_seat_sessions(room["room_id"]) if discover and room else {}
         dynamic = self._acp_commands((room or {}).get("room_id", ""), seats, sessions)
         policies = {c["handle"]: self._room_seat_policy(room, c, locale) for c in seats}
+        codex_skills = (
+            self._discovery_cache.get_or_load(
+                ("codex_skills", id(self.codex), workspace),
+                lambda: self._safe_call(getattr(self.codex, "list_skills", None), [], workspace),
+                force_refresh=force_refresh,
+            )
+            if discover and "codex" in providers
+            else []
+        )
+        agy_agents = (
+            self._discovery_cache.get_or_load(
+                ("agy_agents", id(self.agy)),
+                lambda: self._safe_call(getattr(self.agy, "list_agents", None), []),
+                force_refresh=force_refresh,
+            )
+            if discover and "antigravity" in providers
+            else []
+        )
         entries = build_capability_catalog(
             locale=locale, seat_configs=seats, effective_policies=policies,
             workspace_path=workspace if discover else "",
             dynamic_commands=dynamic,
-            codex_skills=self._safe_call(getattr(self.codex, "list_skills", None), [], workspace)
-            if discover and "codex" in providers else [],
-            agy_agents=self._safe_call(getattr(self.agy, "list_agents", None), [])
-            if discover and "antigravity" in providers else [],
+            codex_skills=codex_skills,
+            agy_agents=agy_agents,
             worktrees_enabled=self.worktrees.is_enabled(),
         )
         plan_on = next(entry for entry in entries if entry["name"] == "plan on")
         steer_entry = next((entry for entry in entries if entry["name"] == "steer"), None)
         if "codex" in providers and (discover or probe_interview):
-            supported = self._interactive_approvals_enabled and self._safe_call(
-                getattr(self.codex, "supports_structured_interview", None), False,
+            supported = self._interactive_approvals_enabled and bool(
+                self._discovery_cache.get_or_load(
+                    ("codex_interview", id(self.codex)),
+                    lambda: self._safe_call(getattr(self.codex, "supports_structured_interview", None), False),
+                    force_refresh=force_refresh or probe_interview,
+                )
             )
             if not supported:
                 grill = next(entry for entry in entries if entry["name"] == "grill-me")
@@ -848,10 +836,16 @@ class ConcileOrchestrator:
         workspace_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         eff_loc = self._effective_locale(locale)
+        if force_refresh:
+            self._discovery_cache.invalidate()
         providers = self._get_providers(bool(force_refresh))
         rooms = self.log.list_rooms(limit=30)
         extra_ws = [r["workspace_path"] for r in rooms if r.get("workspace_path")]
-        active_room = self.log.get_room(room_id) if room_id else (rooms[0] if rooms else None)
+        active_room = (
+            next((r for r in rooms if r["room_id"] == room_id), None) or self.log.get_room(room_id)
+            if room_id
+            else (rooms[0] if rooms else None)
+        )
         ws_for_skills = str(workspace_path if workspace_path is not None else ((active_room or {}).get("workspace_path") or ""))
         with self._catalog_lock:
             refreshing = self._catalog_refreshing
@@ -862,11 +856,16 @@ class ConcileOrchestrator:
             entry["label"] = t(f"provider.{k}", eff_loc)
             entry["accessModes"] = self._localized_access_modes(k, eff_loc)
             localized_providers[k] = entry
-        slash_catalog = self._slash_catalog(active_room, ws_for_skills, eff_loc)
+        slash_catalog = self._slash_catalog(active_room, ws_for_skills, eff_loc, force_refresh=bool(force_refresh))
+        ws_list = self._discovery_cache.get_or_load(
+            ("workspaces", tuple(sorted(set(extra_ws)))),
+            lambda: discover_workspaces(extra_ws),
+            force_refresh=bool(force_refresh),
+        )
         return {
             "locale": eff_loc,
             "providers": localized_providers,
-            "workspaces": discover_workspaces(extra_ws),
+            "workspaces": ws_list,
             "slashCommands": slash_catalog,
             "catalogAgeSeconds": round(age, 1),
             "refreshing": refreshing,
@@ -890,7 +889,7 @@ class ConcileOrchestrator:
     ) -> Dict[str, Any]:
         rooms = self.log.list_rooms(limit=80)
         if room_id:
-            room = self.log.get_room(room_id)
+            room = next((r for r in rooms if r["room_id"] == room_id), None) or self.log.get_room(room_id)
             if room is None:
                 room = self.open_room(room_id)
                 rooms = self.log.list_rooms(limit=80)
@@ -2831,10 +2830,11 @@ class ConcileOrchestrator:
                     session_fence_box: List[Optional[tuple]] = [None]
 
                     def _assert_active_fences(conn=None) -> None:
-                        for fence in (seat_fence, writer_fence, session_fence_box[0]):
-                            if conn is None:
-                                self.ledger.assert_fence(fence)
-                            else:
+                        fences = (seat_fence, writer_fence, session_fence_box[0])
+                        if conn is None:
+                            self.ledger.assert_fences(fences)
+                        else:
+                            for fence in fences:
                                 self.ledger._assert_fence_locked(conn, fence)
 
                     def _heartbeat_loop() -> None:
@@ -3806,7 +3806,7 @@ class ConcileOrchestrator:
                     self._cancelled_runs.discard(run_id)
                 done_ev.set()
 
-        self._pool.submit(_execute)
+        self._coord_pool.submit(_execute)
 
         wait = max(0, min(int(wait_seconds), timeout_clamped + 10))
         if wait > 0:
@@ -4442,7 +4442,7 @@ class ConcileOrchestrator:
                     seat_lock.release()
                     done.set()
 
-        self._pool.submit(observe)
+        self._coord_pool.submit(observe)
         return True
 
     def recover_before_dispatch(self) -> None:
@@ -5180,4 +5180,5 @@ class ConcileOrchestrator:
             self.log.flush_live_states()
         except Exception:
             pass
+        self._coord_pool.shutdown(wait=False)
         self._pool.shutdown(wait=False)

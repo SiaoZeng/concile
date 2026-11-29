@@ -35,6 +35,7 @@ import {
   type Locale,
 } from './i18n';
 import { escapeHtml, renderMarkdownHtml, StreamingMarkdownView } from './markdown';
+import { ScrollController } from './scroll';
 
 type ProviderId = 'antigravity' | 'codex' | 'claude' | 'hermes' | 'opencode' | 'pi' | 'acp' | 'hermes_acp';
 
@@ -331,6 +332,7 @@ interface LiveCardRefs {
   lastError: string;
   lastStatus: string;
   lastActivity: string;
+  thinkingDirty: boolean;
 }
 
 const app = new App({ name: 'Concile', version: '0.4.1' }, {});
@@ -427,7 +429,6 @@ let effectiveSeatPolicies: Record<string, EffectiveSeatPolicy> = {};
 let pendingInteractions: PendingInteraction[] = [];
 let roomAttachments: AttachmentRecord[] = [];
 const draftAttachments = new Map<string, Set<string>>();
-let roomSchedules: ScheduleRecord[] = [];
 let roomWorkflows: WorkflowRecord[] = [];
 let roomWorktrees: WorktreeRecord[] = [];
 let worktreePatchPreview: WorktreePatchPreview | null = null;
@@ -478,9 +479,8 @@ let slashMatches: SlashCommandEntry[] = [];
 let slashSelectedIndex = 0;
 let slashPopupOpen = false;
 
-// ---- Pi ScrollView `follow: "end"` state machine ----
-let followingEnd = true;
-let isProgrammaticScroll = false;
+// ---- Pi ScrollView `follow: "end"` state machine (rAF-coalesced controller) ----
+let scrollCtrl: ScrollController | null = null;
 
 // ---- Permanently mounted DOM references ----
 let shellMounted = false;
@@ -665,33 +665,16 @@ function resolvePreviewTargets(text: string, seats: SeatConfig[]): { targets: Se
 }
 
 // ---- Pi ScrollView Follow-End Control ----
-function distanceFromBottom(): number {
-  if (!elCanvas) return 0;
-  return elCanvas.scrollHeight - elCanvas.scrollTop - elCanvas.clientHeight;
-}
-
 function updateJumpButton(): void {
-  if (!elJumpBtn || !elCanvas) return;
-  const show = !followingEnd && distanceFromBottom() > 48;
-  elJumpBtn.style.display = show ? 'inline-flex' : 'none';
+  scrollCtrl?.updateJumpButton();
 }
 
 function scrollToEndIfFollowing(): void {
-  if (!elCanvas || !followingEnd) {
-    updateJumpButton();
-    return;
-  }
-  isProgrammaticScroll = true;
-  elCanvas.scrollTop = elCanvas.scrollHeight;
-  updateJumpButton();
-  window.requestAnimationFrame(() => {
-    isProgrammaticScroll = false;
-  });
+  scrollCtrl?.scheduleScrollToEnd();
 }
 
 function jumpToBottom(): void {
-  followingEnd = true;
-  scrollToEndIfFollowing();
+  scrollCtrl?.jumpToBottom();
 }
 
 function updateShellLocale(): void {
@@ -835,42 +818,9 @@ function mountShell(): void {
   elJumpBtn.style.display = 'none';
   elJumpBtn.onclick = () => jumpToBottom();
 
-  // User wheel up immediately disengages follow-end so streaming never fights the user!
-  elCanvas.addEventListener(
-    'wheel',
-    (e) => {
-      if (e.deltaY < 0) {
-        followingEnd = false;
-        updateJumpButton();
-      }
-    },
-    { passive: true },
-  );
-
-  // User scroll handler: strictly mirrors Pi ScrollView / collab-web Transcript lockRef.
-  elCanvas.addEventListener(
-    'scroll',
-    () => {
-      if (isProgrammaticScroll) return;
-      const dist = distanceFromBottom();
-      followingEnd = dist <= 36;
-      updateJumpButton();
-    },
-    { passive: true },
-  );
-
-  // ResizeObserver keeps viewport pinned to tail ONLY when `followingEnd === true`.
-  if (typeof ResizeObserver !== 'undefined') {
-    const ro = new ResizeObserver(() => {
-      if (followingEnd) {
-        scrollToEndIfFollowing();
-      } else {
-        updateJumpButton();
-      }
-    });
-    ro.observe(elCanvasContent);
-    ro.observe(elCanvas);
-  }
+  // rAF-coalesced follow-end controller (wheel + scroll + ResizeObserver).
+  scrollCtrl?.dispose();
+  scrollCtrl = new ScrollController(elCanvas, elCanvasContent, elJumpBtn);
 
   // Delegated click handler inside the transcript for external links (`app.openLink`) & file chips.
   elCanvas.addEventListener('click', (e) => {
@@ -943,14 +893,16 @@ function mountShell(): void {
     if (slashPopupOpen && slashMatches.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
+        const prevIdx = slashSelectedIndex;
         slashSelectedIndex = (slashSelectedIndex + 1) % slashMatches.length;
-        renderSlashPopup();
+        updateSlashSelection(prevIdx);
         return;
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
+        const prevIdx = slashSelectedIndex;
         slashSelectedIndex = (slashSelectedIndex - 1 + slashMatches.length) % slashMatches.length;
-        renderSlashPopup();
+        updateSlashSelection(prevIdx);
         return;
       }
       if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
@@ -1028,6 +980,8 @@ function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
     return;
   }
   closeRoomMenu();
+  // Capture anchor geometry BEFORE updateSidebar() destroys and replaces the button node.
+  const rect = anchorBtn.getBoundingClientRect();
   openMenuRoomId = room.room_id;
   openMenuSub = null;
   lastSidebarKey = '';
@@ -1199,7 +1153,6 @@ function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
   );
 
   document.body.appendChild(menu);
-  const rect = anchorBtn.getBoundingClientRect();
   const menuW = 216;
   const menuH = menu.offsetHeight || 310;
   let left = rect.right + 6;
@@ -2852,6 +2805,18 @@ function slashProviderBadgeClass(badge: string): string {
   return '';
 }
 
+function updateSlashSelection(prevIdx: number): void {
+  const children = elSlashPopup.children;
+  if (prevIdx >= 0 && prevIdx < children.length) {
+    children[prevIdx].classList.remove('selected');
+  }
+  const nextEl = children[slashSelectedIndex] as HTMLElement | undefined;
+  if (nextEl) {
+    nextEl.classList.add('selected');
+    nextEl.scrollIntoView({ block: 'nearest' });
+  }
+}
+
 function renderSlashPopup(): void {
   if (!slashPopupOpen || slashMatches.length === 0) {
     elSlashPopup.style.display = 'none';
@@ -2860,6 +2825,7 @@ function renderSlashPopup(): void {
   }
   elSlashPopup.innerHTML = '';
   elSlashPopup.style.display = 'flex';
+  const frag = document.createDocumentFragment();
   let selectedEl: HTMLButtonElement | null = null;
 
   slashMatches.forEach((entry, idx) => {
@@ -2934,9 +2900,10 @@ function renderSlashPopup(): void {
     }
 
     if (idx === slashSelectedIndex) selectedEl = row;
-    elSlashPopup.appendChild(row);
+    frag.appendChild(row);
   });
 
+  elSlashPopup.appendChild(frag);
   if (selectedEl) {
     (selectedEl as HTMLButtonElement).scrollIntoView({ block: 'nearest' });
   }
@@ -3089,6 +3056,7 @@ function updateAttachmentBar(): void {
   }
 }
 
+let lastRoutePreviewText = '';
 function updateRoutePreview(): void {
   if (!currentRoom) return;
   const raw = elComposerTa.value;
@@ -3127,10 +3095,14 @@ function updateRoutePreview(): void {
     const seatHint = trailingMention ? `@${trailingMention[1]}` : '@seat';
     singleSeatHint = ` · ⚠ ${seatHint} /${activeSlash.cmd} …`;
   }
-  elRoutePreview.textContent =
+  const nextText =
     busyTargets.length > 0
       ? `${base}${singleSeatHint}${t('composer.routeBusySuffix', { busy: busyTargets.join(', ') })}`
       : `${base}${singleSeatHint}`;
+  if (nextText !== lastRoutePreviewText) {
+    lastRoutePreviewText = nextText;
+    elRoutePreview.textContent = nextText;
+  }
 }
 
 function updateMentionBar(): void {
@@ -3262,7 +3234,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
   if (ev.author_seat === 'user' && ev.kind === 'question') {
     const isLongDoc =
       ev.content.length > 1000 ||
-      /(?:^|\n)(?:#{1,4}\s|\|[^|\n]+\|\s*\n\s*\|[\s:-]+\|)/m.test(ev.content);
+      /(?:^|\n)(?:#{1,4}\s|\|[^|\n]+\|[ \t]*\n[ \t]*\|[\s:-]+\|)/m.test(ev.content);
     const u = document.createElement('div');
     u.className = isLongDoc ? 'user-msg long-doc' : 'user-msg';
     const meta = document.createElement('div');
@@ -3424,14 +3396,16 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
     decBtn.className = 'msg-decision-btn';
     decBtn.textContent = t('msg.recordDecisionBtn');
     decBtn.title = t('msg.recordDecisionTitle');
+    // Extract compact strings up front so the click closure does not pin the full ConcileEvent.
+    const decisionRoomId = ev.room_id;
+    const compact = ev.content.slice(0, 600).replace(/\s+/g, ' ').trim();
+    const summary = compact.length > 280 ? `${compact.slice(0, 280)}…` : compact;
+    const decisionPrompt = `@${ev.author_seat}: ${summary}`;
     decBtn.onclick = () => {
-      const compact = ev.content.replace(/\s+/g, ' ').trim();
-      const summary = compact.length > 280 ? `${compact.slice(0, 280)}…` : compact;
-      const decisionPrompt = `@${ev.author_seat}: ${summary}`;
       decBtn.disabled = true;
       void dispatch({
         action: 'record_decision',
-        room_id: ev.room_id,
+        room_id: decisionRoomId,
         prompt: decisionPrompt,
       })
         .then(() => showToast(t('msg.decisionRecordedToast')))
@@ -3537,6 +3511,8 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
 function appendCommittedEvents(newEvents: ConcileEvent[], room: Room): void {
   if (newEvents.length === 0) return;
   const seatByHandle = new Map(room.seat_configs.map((c) => [c.handle, c]));
+  const frag = document.createDocumentFragment();
+  let fragHasNodes = false;
   for (const ev of newEvents) {
     if (renderedEventSeqs.has(ev.seq)) continue;
     renderedEventSeqs.add(ev.seq);
@@ -3555,12 +3531,17 @@ function appendCommittedEvents(newEvents: ConcileEvent[], room: Room): void {
         grid = document.createElement('div');
         grid.className = 'split-grid';
         splitGridsByRound.set(ev.round_id, grid);
-        elHistoryZone.appendChild(grid);
+        frag.appendChild(grid);
+        fragHasNodes = true;
       }
       grid.appendChild(node);
     } else {
-      elHistoryZone.appendChild(node);
+      frag.appendChild(node);
+      fragHasNodes = true;
     }
+  }
+  if (fragHasNodes) {
+    elHistoryZone.appendChild(frag);
   }
 }
 
@@ -3682,7 +3663,7 @@ function requestStop(roomId: string): Promise<any> {
     })
     .finally(() => {
       stopRequestedAt = 0;
-      if (currentRoom?.room_id === roomId && !activeRuns.some((r) => r.status === 'running')) {
+      if (currentRoom?.room_id !== roomId || !activeRuns.some((r) => r.status === 'running')) {
         stoppingRooms.delete(roomId);
       }
       lastActionKey = '';
@@ -3810,7 +3791,15 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
     lastError: '',
     lastStatus: '',
     lastActivity: '',
+    thinkingDirty: false,
   };
+
+  thinkingDetails.addEventListener('toggle', () => {
+    if (thinkingDetails.open && refs.thinkingDirty) {
+      refs.thinkingBody.textContent = refs.lastThinking;
+      refs.thinkingDirty = false;
+    }
+  });
 
   if (['codex', 'pi', 'opencode', 'acp', 'hermes_acp'].includes(prov)) {
     const steerRow = document.createElement('div');
@@ -3922,11 +3911,17 @@ function reconcileLiveZone(room: Room): void {
       const wasEmpty = !refs.lastThinking;
       refs.lastThinking = think;
       if (think) {
-        refs.thinkingBody.textContent = think;
         refs.thinkingDetails.style.display = 'block';
         if (wasEmpty && !st.partial_text) refs.thinkingDetails.open = true;
+        if (refs.thinkingDetails.open) {
+          refs.thinkingBody.textContent = think;
+          refs.thinkingDirty = false;
+        } else {
+          refs.thinkingDirty = true;
+        }
       } else {
         refs.thinkingDetails.style.display = 'none';
+        refs.thinkingDirty = false;
       }
     }
 
@@ -4020,8 +4015,6 @@ function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): void {
   pendingInteractions = Array.isArray(snap.pending_interactions) ? snap.pending_interactions : [];
   if (Array.isArray(snap.attachments)) roomAttachments = snap.attachments;
   else if (roomChanged) roomAttachments = [];
-  if (Array.isArray(snap.schedules)) roomSchedules = snap.schedules;
-  else if (roomChanged) roomSchedules = [];
   if (Array.isArray(snap.workflows)) roomWorkflows = snap.workflows;
   else if (roomChanged) roomWorkflows = [];
   if (Array.isArray(snap.worktrees)) roomWorktrees = snap.worktrees;
@@ -4043,7 +4036,7 @@ function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): void {
     resetHistoryDOM();
     for (const refs of liveCards.values()) refs.card.remove();
     liveCards.clear();
-    followingEnd = true;
+    scrollCtrl?.setFollowing(true);
     appendCommittedEvents(allEvents, room);
   } else if (layoutChanged) {
     lastRenderedLayout = room.layout;
@@ -4115,7 +4108,7 @@ function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): void {
     void fetchCatalog(false, room.room_id);
   }
 
-  if (followingEnd) {
+  if (scrollCtrl?.isFollowing()) {
     scrollToEndIfFollowing();
   } else {
     updateJumpButton();
@@ -4142,12 +4135,24 @@ async function fetchCatalog(forceRefresh = false, roomIdOverride?: string): Prom
           void fetchCatalog(false);
         }, 8000);
       }
-      lastHeaderKey = '';
-      lastProviderKey = '';
+      const activeEl = document.activeElement;
+      const isEditingControl = (container: HTMLElement | null): boolean =>
+        Boolean(
+          activeEl &&
+            container &&
+            container.contains(activeEl) &&
+            (activeEl.tagName === 'INPUT' || activeEl.tagName === 'SELECT' || activeEl.tagName === 'TEXTAREA'),
+        );
       lastSidebarKey = '';
       updateSidebar();
-      updateHeader();
-      updateProviderPanel();
+      if (!isEditingControl(elHeader)) {
+        lastHeaderKey = '';
+        updateHeader();
+      }
+      if (!isEditingControl(elProviderSlot)) {
+        lastProviderKey = '';
+        updateProviderPanel();
+      }
       if (slashPopupOpen) updateSlashPopup(true);
     }
   } catch (err: any) {
@@ -4246,7 +4251,7 @@ function schedulePoll(delayOverride?: number): void {
   } else if (document.hidden) {
     delay = running ? 3000 : 20000; // background tab: keep sidebar fresh at minimal cost
   } else if (useLongPoll() && stateVersion) {
-    delay = running ? 150 : 40; // server holds the request until something changes
+    delay = running ? 150 : 250; // server holds the request until something changes; cap cross-room churn
   } else {
     delay = running ? 400 : 2500;
   }
@@ -4398,7 +4403,7 @@ async function handleSend(): Promise<void> {
     }
   }
   dispatching = true;
-  followingEnd = true;
+  scrollCtrl?.setFollowing(true);
   statusError = '';
   statusErrorSource = '';
   closeSlashPopup();
@@ -4445,7 +4450,7 @@ async function handleSend(): Promise<void> {
 async function handleDiscuss(): Promise<void> {
   if (!currentRoom || dispatching) return;
   dispatching = true;
-  followingEnd = true;
+  scrollCtrl?.setFollowing(true);
   statusError = '';
   statusErrorSource = '';
   updateComposerActions();
@@ -4565,7 +4570,12 @@ async function boot(): Promise<void> {
     if (!httpAuthRequired) void fetchState();
   });
 
-  await Promise.all([fetchState(undefined, true), fetchCatalog(false)]);
+  // Fetch initial state first so `applySnapshot` resolves `currentRoom` and fires a single
+  // room-scoped `fetchCatalog(false, room.room_id)` instead of racing two catalog requests on boot.
+  await fetchState(undefined, true);
+  if (!catalog && !lastCatalogScopeKey) {
+    void fetchCatalog(false);
+  }
 }
 
 void boot();

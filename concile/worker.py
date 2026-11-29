@@ -698,17 +698,30 @@ class WorkerClient:
     ) -> None:
         self.data_dir = canonical_data_dir(data_dir)
         self._explicit_socket_path = Path(socket_path) if socket_path else None
+        self._cached_socket: Optional[Path] = None
+        self._cached_meta_mtime: int = -1
 
     def _target_socket(self) -> Path:
         if self._explicit_socket_path is not None:
             _check_not_symlink(self._explicit_socket_path, "worker socket")
             return self._explicit_socket_path
+        meta_path = worker_meta_path(self.data_dir)
+        try:
+            mtime = os.lstat(meta_path).st_mtime_ns
+        except OSError:
+            mtime = -1
+        if self._cached_socket is not None and mtime != -1 and mtime == self._cached_meta_mtime and self._cached_socket.exists():
+            return self._cached_socket
         meta = read_worker_meta(self.data_dir)
         if meta and isinstance(meta.get("socket_path"), str) and meta["socket_path"].strip():
             cand = Path(meta["socket_path"].strip())
             _check_not_symlink(cand, "worker socket")
             if cand.exists():
+                self._cached_socket = cand
+                self._cached_meta_mtime = mtime
                 return cand
+        self._cached_socket = None
+        self._cached_meta_mtime = -1
         return resolve_socket_path(self.data_dir)
 
     def forward_rpc(self, msg: Dict[str, Any], *, timeout: float = 120.0) -> Optional[Dict[str, Any]]:

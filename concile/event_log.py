@@ -414,6 +414,17 @@ _RUN_COLUMN_MIGRATIONS = (
 _POST_MIGRATION_INDEXES = (
     # Tiny partial index for the hot `status = 'running'` lookups in every snapshot/sidebar poll.
     "CREATE INDEX IF NOT EXISTS idx_runs_running ON runs(room_id) WHERE status = 'running'",
+    # Scheduler hot-path indexes (polled every 1s + per-room snapshot listing).
+    "CREATE INDEX IF NOT EXISTS idx_schedules_status_next ON schedules(status, next_run_at)",
+    "CREATE INDEX IF NOT EXISTS idx_schedules_room_created ON schedules(room_id, created_at)",
+    # Sidebar room listing order without full-table filesort.
+    "CREATE INDEX IF NOT EXISTS idx_rooms_list ON rooms(archived ASC, pinned DESC, updated_at DESC)",
+    # Pending interaction expiry check (`expire_pending_interactions` runs on every snapshot).
+    "CREATE INDEX IF NOT EXISTS idx_pending_interactions_pending_exp ON pending_interactions(expires_at) WHERE status = 'pending'",
+    # Per-room goal timeline & lease/dedup cleanup lookups.
+    "CREATE INDEX IF NOT EXISTS idx_goals_room_updated ON goals(room_id, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_seat_leases_room ON seat_leases(room_id)",
+    "CREATE INDEX IF NOT EXISTS idx_request_dedup_run ON request_dedup(run_id) WHERE run_id != ''",
 )
 
 
@@ -539,14 +550,17 @@ class EventLog:
 
     @contextlib.contextmanager
     def _write(self, guard: Optional[Callable[[sqlite3.Connection], None]] = None) -> Iterator[sqlite3.Connection]:
+        did_mutate = False
         with self._lock:
             conn = self._acquire()
             broken = False
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                before_changes = conn.total_changes
                 if guard is not None:
                     guard(conn)
                 yield conn
+                did_mutate = conn.total_changes > before_changes
                 conn.execute("COMMIT")
             except BaseException as exc:
                 if isinstance(exc, sqlite3.Error):
@@ -559,7 +573,8 @@ class EventLog:
                 raise
             finally:
                 self._release(conn, broken=broken)
-        self._notify_change()
+        if did_mutate:
+            self._notify_change()
 
     # ------------------------------------------------------------------ change tracking
 
@@ -1520,7 +1535,9 @@ class EventLog:
                 meta["file_refs"] = refs
 
         workspace = str(room.get("workspace_path") or "")
-        base = capture_rewind_base(workspace)
+        # `system_note` events (slash control/status replies, checkpoints) are never rewind anchors;
+        # skipping `capture_rewind_base()` avoids 2 synchronous git subprocesses per note.
+        base = capture_rewind_base(workspace) if clean_kind != "system_note" else None
         eid = f"evt_{uuid.uuid4().hex[:10]}"
         now = time.time()
         with self._write(guard) as conn:
@@ -2069,12 +2086,19 @@ class EventLog:
             entry = self._live_runs.get(run["run_id"])
             if entry is None:
                 return run
-            if entry["red_version"] != entry["version"]:
-                entry["red_states"] = redact_nested(
-                    {h: dict(st) if isinstance(st, dict) else st for h, st in entry["states"].items()}
-                )
-                entry["red_version"] = entry["version"]
-            run["seat_states"] = {h: dict(st) if isinstance(st, dict) else st for h, st in entry["red_states"].items()}
+            if entry["red_version"] == entry["version"]:
+                run["seat_states"] = {h: dict(st) if isinstance(st, dict) else st for h, st in entry["red_states"].items()}
+                return run
+            version = entry["version"]
+            raw_copy = {h: dict(st) if isinstance(st, dict) else st for h, st in entry["states"].items()}
+        # Run heavy redaction OUTSIDE `_live_lock` so streaming writers never stall on polls.
+        red_copy = redact_nested(raw_copy)
+        with self._live_lock:
+            cur_entry = self._live_runs.get(run["run_id"])
+            if cur_entry is entry and entry["version"] == version:
+                entry["red_states"] = red_copy
+                entry["red_version"] = version
+        run["seat_states"] = {h: dict(st) if isinstance(st, dict) else st for h, st in red_copy.items()}
         return run
 
     def finish_run(

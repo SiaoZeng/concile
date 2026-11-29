@@ -617,3 +617,286 @@ process.stdout.write(JSON.stringify(cases));
     assert "<img" not in out["rawHtml"] and "<script" not in out["rawHtml"]
     assert "javascript:" not in out["jsLink"]
     assert "CONCILEMATHSLOT0END" in out["forgedSlot"]  # literal text stays literal
+
+
+# --------------------------------------------------------------------------- RCA Perf Regressions
+
+
+def test_idle_scheduler_does_not_bump_change_token_or_wake_long_poll(tmp_path):
+    from concile.scheduler import ConcileScheduler
+
+    log = EventLog(db_path=tmp_path / "concile.db")
+    orch = ConcileOrchestrator(event_log=log, agy=_QuietAdapter(), codex=_QuietAdapter())
+    srv = concile_server.ConcileServer(orch)
+    engine = ConcileScheduler(log, lambda _s: None)
+    try:
+        room = log.ensure_room(title="IdlePoll")
+        rid = room["room_id"]
+        init = _call(srv, "concile_app_state", {"room_id": rid, "compact": True})
+        tok_before = log.change_token()
+
+        # Polling empty due schedules must NOT open a write txn or bump change_token.
+        for _ in range(5):
+            assert engine.claim_due_schedules() == []
+        assert log.change_token() == tok_before
+
+        # Long-poll must stay asleep while idle scheduler ticks every 40ms.
+        stop_ticks = threading.Event()
+
+        def _tick_loop():
+            while not stop_ticks.is_set():
+                engine.claim_due_schedules()
+                time.sleep(0.04)
+
+        ticker = threading.Thread(target=_tick_loop, daemon=True)
+        ticker.start()
+        t0 = time.monotonic()
+        try:
+            idle = _call(
+                srv,
+                "concile_app_state",
+                {"room_id": rid, "after_seq": 0, "known_version": init["state_version"], "wait_ms": 280, "compact": True},
+            )
+        finally:
+            stop_ticks.set()
+            ticker.join(timeout=1.0)
+        elapsed = time.monotonic() - t0
+        assert idle.get("unchanged") is True
+        assert elapsed >= 0.22
+    finally:
+        orch.close()
+        log.close()
+
+
+def test_long_poll_waking_on_mutation_never_serves_stale_cache_and_compact_preserves_active_runs(tmp_path):
+    log = EventLog(db_path=tmp_path / "concile.db")
+    orch = ConcileOrchestrator(event_log=log, agy=_QuietAdapter(), codex=_QuietAdapter())
+    srv = concile_server.ConcileServer(orch)
+    try:
+        room = log.ensure_room(title="WakeFresh")
+        rid = room["room_id"]
+        e1 = log.append_event(rid, author_seat="user", kind="question", content="seed")
+
+        # Populate state cache for (rid, 160, e1.seq, compact=True) at token T1.
+        s1 = _call(srv, "concile_app_state", {"room_id": rid, "after_seq": e1["seq"], "compact": True})
+        v1 = s1["state_version"]
+        assert s1["events"] == []
+
+        # Trigger a real mutation 100ms into long-poll; must return NEW state_version and new event.
+        threading.Timer(
+            0.1,
+            lambda: log.append_event(rid, author_seat="codex", kind="proposal", content="fresh reply"),
+        ).start()
+        s2 = _call(
+            srv,
+            "concile_app_state",
+            {"room_id": rid, "after_seq": e1["seq"], "known_version": v1, "wait_ms": 3000, "compact": True},
+        )
+        assert s2.get("unchanged") is None
+        assert s2["state_version"] != v1
+        assert [ev["content"] for ev in s2["events"]] == ["fresh reply"]
+
+        # Compact mode strips duplicated partials from historical `runs` even while running,
+        # while keeping full live `partial_text`/`partial_thinking` intact in `active_runs`/`active_run`.
+        run = log.create_run(room_id=rid, round_id="r_live", mode="chat", prompt_preview="p", seat_configs=room["seat_configs"][:1])
+        hd = room["seat_configs"][0]["handle"]
+        log.update_run_seat(run["run_id"], hd, {"status": "streaming", "partial_text": "LIVE STREAM", "partial_thinking": "LIVE THINK"})
+        compact_live = _call(srv, "concile_app_state", {"room_id": rid, "compact": True})
+        hist_run = next(r for r in compact_live["runs"] if r["run_id"] == run["run_id"])
+        act_run = next(r for r in compact_live["active_runs"] if r["run_id"] == run["run_id"])
+        assert hist_run["seat_states"][hd]["partial_text"] == ""
+        assert hist_run["seat_states"][hd]["partial_thinking"] == ""
+        assert act_run["seat_states"][hd]["partial_text"] == "LIVE STREAM"
+        assert act_run["seat_states"][hd]["partial_thinking"] == "LIVE THINK"
+        assert compact_live["active_run"]["seat_states"][hd]["partial_text"] == "LIVE STREAM"
+    finally:
+        orch.close()
+        log.close()
+
+
+def test_redaction_prefilter_preserves_all_secret_patterns_and_is_fast():
+    # Construct synthetic secret-shaped fixtures dynamically (no literal credential strings).
+    cases = [
+        ("Bearer " + "AbCdEf1234567890" * 2, "AbCdEf1234567890"),
+        ("s" + "k-" + "abcDEF123456789012345678", "abcDEF123456789012345678"),
+        ("g" + "hp_" + "AbCdEf12345678901234567890", "AbCdEf12345678901234567890"),
+        ("AK" + "IA" + "0123456789ABCDEF", "0123456789ABCDEF"),
+        ("AI" + "za" + "SyAbCdEfGhIjKlMnOpQrStUvWxYz0123456789", "SyAbCdEfGhIjKlMnOpQrStUvWxYz0123456789"),
+        ("xo" + "xb-" + "1234567890-abcdefghij", "1234567890-abcdefghij"),
+        ("ey" + "JhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"),
+        ("https://alice:" + "mySecretPass99" + "@example.com/repo", "mySecretPass99"),
+        ("http://127.0.0.1:8787/#ca" + "p=" + "tok_ABCDEF1234567890", "tok_ABCDEF1234567890"),
+        ("concile_session" + "=" + "sess_ABCDEF1234567890", "sess_ABCDEF1234567890"),
+        ("api_" + "key=" + "supersecretvalue1234", "supersecretvalue1234"),
+        ("session_" + "proof=" + "proofvalue12345678", "proofvalue12345678"),
+        ("-----BEGIN " + "PRIVATE KEY-----\nabcdef123456\n-----END " + "PRIVATE KEY-----", "abcdef123456"),
+    ]
+    for sample, leaked in cases:
+        out = redact_text(sample)
+        assert leaked not in out, f"Failed to redact sample: {sample!r} -> {out!r}"
+
+    # Fast-reject throughput on 2,000 benign short strings (<256 chars, uncached).
+    benign = [f"seat-status-{i}: completed round {i % 17} cleanly" for i in range(2000)]
+    t0 = time.perf_counter()
+    for s in benign:
+        assert redact_text(s) == s
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 80.0, f"Redaction prefilter too slow: {elapsed_ms:.1f}ms for 2000 strings"
+
+
+def test_catalog_discovery_cache_avoids_repeated_agy_subprocess_calls(tmp_path):
+    class _CountingAgy(_QuietAdapter):
+        def __init__(self):
+            super().__init__(0.0)
+            self.agent_calls = 0
+
+        def list_agents(self, force_refresh: bool = False):
+            self.agent_calls += 1
+            return [{"id": "default", "label": "Default"}]
+
+    class _CountingCodex(_QuietAdapter):
+        def __init__(self):
+            super().__init__(0.0)
+            self.skill_calls = 0
+
+        def list_skills(self, workspace: str = "", force_refresh: bool = False):
+            self.skill_calls += 1
+            return []
+
+        def supports_structured_interview(self) -> bool:
+            return True
+
+    log = EventLog(db_path=tmp_path / "concile.db")
+    agy = _CountingAgy()
+    codex = _CountingCodex()
+    orch = ConcileOrchestrator(event_log=log, agy=agy, codex=codex)
+    try:
+        room = log.ensure_room(title="CatalogCache", workspace_path=str(tmp_path))
+        rid = room["room_id"]
+        orch.get_catalog(room_id=rid, force_refresh=False)
+        orch.get_catalog(room_id=rid, force_refresh=False)
+        orch.get_catalog(room_id=rid, force_refresh=False)
+        assert agy.agent_calls == 1
+        assert codex.skill_calls == 1
+
+        # force_refresh=True invalidates discovery cache and re-queries adapters.
+        orch.get_catalog(room_id=rid, force_refresh=True)
+        assert agy.agent_calls == 2
+        assert codex.skill_calls == 2
+    finally:
+        orch.close()
+        log.close()
+
+
+def test_orchestrator_coord_pool_stale_lease_import_and_batch_fences(tmp_path):
+    import concile.orchestrator as orch_mod
+    from concile.execution_ledger import ExecutionLedger, StaleLeaseOwnerError
+
+    assert hasattr(orch_mod, "StaleLeaseOwnerError")
+    assert orch_mod.StaleLeaseOwnerError is StaleLeaseOwnerError
+
+    log = EventLog(db_path=tmp_path / "concile.db")
+    orch = ConcileOrchestrator(event_log=log, agy=_QuietAdapter(), codex=_QuietAdapter())
+    try:
+        assert orch._coord_pool is not orch._pool
+        lock = orch._get_seat_lock("room_evict", "codex")
+        assert "room_evict:codex" in orch._seat_locks
+        orch.evict_room_locks("room_evict")
+        assert "room_evict:codex" not in orch._seat_locks
+        assert lock is not None
+
+        ledger = ExecutionLedger(log)
+        room = log.ensure_room(title="FenceBatch")
+        rid = room["room_id"]
+        lease = ledger.acquire_seat_lease(
+            room_id=rid,
+            seat_handle="codex",
+            owner_id="run_1",
+            owner_pid=os.getpid(),
+            ttl_seconds=60,
+        )
+        # Valid batch passes cleanly.
+        ledger.assert_fences([(lease["lease_key"], "run_1", int(lease["generation"]))])
+        # Wrong generation raises StaleLeaseOwnerError.
+        with pytest.raises(StaleLeaseOwnerError):
+            ledger.assert_fences([(lease["lease_key"], "run_1", int(lease["generation"]) + 99)])
+    finally:
+        orch.close()
+        log.close()
+
+
+def test_workspace_anchor_fast_ignored_detection_and_non_git_prior_reuse(tmp_path, monkeypatch):
+    import concile.workspace_evidence as we
+
+    # 1. Git repo with ignored directory sets truncated=True quickly without hanging on -uall.
+    repo = tmp_path / "git_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+    (repo / ".gitignore").write_text("cache/\n", encoding="utf-8")
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", ".gitignore", "app.py"], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
+    (repo / "cache" / "deep").mkdir(parents=True)
+    (repo / "cache" / "deep" / "blob.bin").write_bytes(b"secret" * 100)
+
+    t0 = time.monotonic()
+    anchor = we.capture_workspace_anchor(str(repo))
+    assert time.monotonic() - t0 < 2.0
+    assert anchor["kind"] == "git"
+    assert anchor["truncated"] is True
+
+    # 2. Non-git workspace reuses cached file hashes from prior_anchor when (size, mtime_ns) match.
+    plain = tmp_path / "plain_ws"
+    plain.mkdir()
+    (plain / "a.txt").write_text("hello world\n", encoding="utf-8")
+    a1 = we.capture_workspace_anchor(str(plain))
+    assert a1["kind"] == "non_git"
+    assert "a.txt" in (a1.get("file_meta") or {})
+
+    monkeypatch.setattr(we, "_sha256_file", lambda _p: (_ for _ in ()).throw(AssertionError("should reuse prior hash")))
+    a2 = we.capture_workspace_anchor(str(plain), prior_anchor=a1)
+    assert a2["file_hashes"]["a.txt"] == a1["file_hashes"]["a.txt"]
+
+
+@pytest.mark.skipif(not (_NODE and _ESBUILD.exists()), reason="node/esbuild not available")
+def test_markdown_renderer_perf_cache_display_math_and_code_fence_logs(tmp_path):
+    bundle = tmp_path / "md_perf.cjs"
+    subprocess.run(
+        [str(_ESBUILD), str(ROOT / "ui" / "src" / "markdown.ts"), "--bundle", "--platform=node", "--format=cjs", f"--outfile={bundle}"],
+        check=True,
+        capture_output=True,
+        cwd=str(ROOT / "ui"),
+    )
+    script = tmp_path / "check_perf.cjs"
+    script.write_text(
+        f"""
+const md = require({json.dumps(str(bundle))});
+// 1. Multi-line display math with blank line inside must NOT split mid-block.
+const mathSplit = md.splitStableMarkdownPrefix("Intro\\n\\n$$\\na = 1\\n\\nb = 2\\n$$");
+// 2. Activity log lines inside fenced code block must NOT be collapsed.
+const fencedLogs = "```text\\n" + Array.from({{length: 7}}, (_, i) => `Analyzed file_${{i}}.py`).join("\\n") + "\\n```";
+const fencedHtml = md.renderMarkdownHtml(fencedLogs, false);
+// 3. Adversarial table-like whitespace must finish linearly (no O(n^2) regex stall).
+const t0 = performance.now();
+const adv = "| col |" + " ".repeat(20000) + "\\nplain line";
+md.renderMarkdownHtml(adv, false);
+const advMs = performance.now() - t0;
+// 4. LRU cache hit returns identical HTML instantaneously on second static render.
+const doc = "# Title\\n\\n| A | B |\\n|---|---|\\n| 1 | 2 |\\n\\nParagraph with **bold**.";
+const h1 = md.renderMarkdownHtml(doc, false);
+const t1 = performance.now();
+const h2 = md.renderMarkdownHtml(doc, false);
+const cacheMs = performance.now() - t1;
+process.stdout.write(JSON.stringify({{ mathSplit, fencedHtml, advMs, same: h1 === h2, cacheMs }}));
+""",
+        encoding="utf-8",
+    )
+    out = json.loads(subprocess.run([_NODE, str(script)], check=True, capture_output=True, text=True).stdout)
+    assert out["mathSplit"]["frozen"] == "Intro\n"
+    assert "$$" in out["mathSplit"]["tail"]
+    assert "md-log-collapse" not in out["fencedHtml"]
+    assert out["advMs"] < 500.0
+    assert out["same"] is True
+    assert out["cacheMs"] < 5.0

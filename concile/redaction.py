@@ -50,7 +50,10 @@ _SECRET_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
         ),
         r"\1<REDACTED>",
     ),
-    (re.compile(r"-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+ PRIVATE KEY-----"), "<REDACTED_KEY>"),
+    (
+        re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"),
+        "<REDACTED_KEY>",
+    ),
 )
 
 VALID_EVENT_KINDS = frozenset({
@@ -179,7 +182,18 @@ def is_session_not_found_error(message: str, *, expected_session_id: Optional[st
     return True
 
 
+# Single C-level fast-reject prefilter matching any possible prefix/keyword of `_SECRET_PATTERNS`.
+# ~99% of short strings in snapshots (IDs, statuses, model names, handles, timestamps) exit in 1 C scan
+# instead of running all 8 compiled regex `.sub()` passes.
+_MAYBE_SECRET_RE = re.compile(
+    r"(?i)bearer\s|sk-|gh[pousr]_|AIza|AKIA|ASIA|xox[baprs]-|eyJ|://|#cap=|concile_session|"
+    r"key\b|token\b|secret\b|password\b|session[_-]?proof\b|capability\b|PRIVATE KEY|\d{8,10}:"
+)
+
+
 def _redact_uncached(text: str) -> str:
+    if len(text) < 10 or _MAYBE_SECRET_RE.search(text) is None:
+        return text
     cleaned = text
     for pattern, repl in _SECRET_PATTERNS:
         cleaned = pattern.sub(repl, cleaned)

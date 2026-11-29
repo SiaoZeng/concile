@@ -364,6 +364,12 @@ class ConcileServer:
                     "events": [],
                 }
                 return {"text": json.dumps({"unchanged": True}), "structured": unchanged, "pre_redacted": True}
+            # Re-evaluate cache freshness against the NEW post-wait token so waking long-polls
+            # NEVER serve the stale pre-wait cached snapshot!
+            now_after = time.time()
+            with self._state_cache_lock:
+                hit = self._state_cache.get(cache_key)
+            hit_fresh = hit is not None and hit[0] == token and (hit[2] is None or hit[2] > now_after)
 
         if hit_fresh:
             structured = hit[1]
@@ -375,18 +381,43 @@ class ConcileServer:
             truncated = after_seq > 0 and len(events) >= limit
             next_cursor = after_seq if truncated or not events else max(after_seq, int(events[-1]["seq"]))
             if compact:
-                # Strip duplicated partials only when the seat's output is already persisted in `events`
-                # (either as a final chat event or as a deduplicated `system_note` partial checkpoint).
+                # Strip duplicated partials from historical `runs`:
+                # - completed/persisted seats already live in `events`
+                # - running runs already stream their live partials via `active_runs`/`active_run`
+                # Shallow-copy run/seat_state dicts so `active_runs`/`active_run` are never mutated.
+                compact_runs = []
                 for run in snap.get("runs") or []:
-                    if run.get("status") != "running":
-                        for st in (run.get("seat_states") or {}).values():
-                            if isinstance(st, dict) and (
-                                st.get("status") == "completed"
-                                or st.get("event_id")
-                                or st.get("partial_event_id")
-                            ):
-                                st["partial_text"] = ""
-                                st["partial_thinking"] = ""
+                    if not isinstance(run, dict):
+                        compact_runs.append(run)
+                        continue
+                    is_running = run.get("status") == "running"
+                    raw_states = run.get("seat_states") or {}
+                    new_states: Dict[str, Any] = {}
+                    changed_any = False
+                    for seat_id, st in raw_states.items():
+                        if isinstance(st, dict) and (
+                            is_running
+                            or st.get("status") == "completed"
+                            or st.get("event_id")
+                            or st.get("partial_event_id")
+                        ):
+                            if st.get("partial_text") or st.get("partial_thinking"):
+                                st_copy = dict(st)
+                                st_copy["partial_text"] = ""
+                                st_copy["partial_thinking"] = ""
+                                new_states[seat_id] = st_copy
+                                changed_any = True
+                            else:
+                                new_states[seat_id] = st
+                        else:
+                            new_states[seat_id] = st
+                    if changed_any:
+                        run_copy = dict(run)
+                        run_copy["seat_states"] = new_states
+                        compact_runs.append(run_copy)
+                    else:
+                        compact_runs.append(run)
+                snap["runs"] = compact_runs
             structured = redact_nested(snap)
             # Versions are always scoped to the RESOLVED room so the follow-up poll (which names
             # that room explicitly) can be answered with `unchanged` right away.
@@ -655,6 +686,7 @@ class ConcileServer:
             except Exception:
                 pass
             self.orch.log.delete_room(rid)
+            self.orch.evict_room_locks(rid)
             try:
                 self.orch.attachments.cleanup_room_attachments(rid)
             except Exception:

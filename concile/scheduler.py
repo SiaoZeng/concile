@@ -941,6 +941,20 @@ class ConcileScheduler:
         assert claimer is not None
         now_ts = time.time() if now is None else float(now)
 
+        # Fast read-only pre-check so idle 1 Hz ticks NEVER open an empty `BEGIN IMMEDIATE`
+        # write transaction or bump `EventLog._local_version` / wake 20s long-pollers.
+        with self.log._read() as rconn:
+            has_due = rconn.execute(
+                """
+                SELECT 1 FROM schedules
+                WHERE status = 'active' AND next_run_at IS NOT NULL AND next_run_at <= ?
+                LIMIT 1
+                """,
+                (now_ts,),
+            ).fetchone()
+        if has_due is None:
+            return []
+
         claimed: List[Dict[str, Any]] = []
         with self.log._write() as conn:
             rows = conn.execute(

@@ -349,7 +349,7 @@ class WorktreeManager:
         rc_head, out_head, _ = _run_git(git_root, ["rev-parse", "--verify", "HEAD"])
         head = out_head.decode("utf-8", errors="replace").strip() if rc_head == 0 else ""
 
-        rc_st, out_st, _ = _run_git(git_root, ["status", "--porcelain=v1", "-z", "-uall"])
+        rc_st, out_st, _ = _run_git(git_root, ["status", "--porcelain=v1", "-z", "-unormal"])
         entries = _parse_porcelain_z(out_st) if rc_st == 0 else []
         dirty_files = sorted({p for _xy, p in entries})
         return {
@@ -901,11 +901,15 @@ class WorktreeManager:
         return True
 
     def _canonical_dirty_touched_files(self, git_root: Path, changed_files: Sequence[str]) -> List[str]:
-        rc_st, out_st, _ = _run_git(git_root, ["status", "--porcelain=v1", "-z", "-uall"])
+        rc_st, out_st, _ = _run_git(git_root, ["status", "--porcelain=v1", "-z", "-unormal"])
         if rc_st != 0:
             return list(changed_files)
         dirty_set = {rel for _xy, rel in _parse_porcelain_z(out_st)}
-        return sorted(f for f in changed_files if f in dirty_set)
+        dirty_dirs = tuple(d for d in dirty_set if d.endswith("/"))
+        return sorted(
+            f for f in changed_files
+            if f in dirty_set or (dirty_dirs and any(f.startswith(d) for d in dirty_dirs))
+        )
 
     def preview_patch(
         self,

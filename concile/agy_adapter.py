@@ -665,6 +665,7 @@ class AgyAdapter:
                     self._active_procs[run_key] = proc
                     self._cancelled_keys.discard(run_key)
             chunks = []
+            last_delta_cb = 0.0
             deadline = time.monotonic() + max(1, timeout)
             bound = False
             try:
@@ -721,7 +722,10 @@ class AgyAdapter:
                         if isinstance(delta, str) and delta:
                             chunks.append(delta)
                             if on_delta:
-                                on_delta("".join(chunks), delta)
+                                now_d = time.monotonic()
+                                if now_d - last_delta_cb >= 0.15:
+                                    last_delta_cb = now_d
+                                    on_delta("".join(chunks), delta)
                     if event.get("event") != "result":
                         continue
                     response = str(result.get("response") or "".join(chunks))

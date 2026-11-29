@@ -571,6 +571,15 @@ class ExecutionLedger:
         with self.log._read() as conn:
             self._assert_fence_locked(conn, fence)
 
+    def assert_fences(self, fences: Sequence[Optional[Fence]]) -> None:
+        """Verify multiple fencing tokens in a single pooled SQLite read checkout."""
+        active = [f for f in fences if f is not None]
+        if not active:
+            return
+        with self.log._read() as conn:
+            for f in active:
+                self._assert_fence_locked(conn, f)
+
     # Retain the generation counter after release so even the same process cannot
     # reuse a former fencing token for a subsequent run (ABA).
     _RELEASE_LEASE = ("UPDATE seat_leases SET owner_id = '', owner_pid = 0, run_id = '', "
