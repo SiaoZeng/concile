@@ -1,0 +1,263 @@
+import { getLocale, normalizeLocale, readStoredLocale, setLocale, t } from './i18n';
+import { escapeHtml } from './markdown';
+import { ScrollController } from './scroll';
+import { app, D, H, jumpToBottom, S } from './state';
+import { copyTextToClipboard } from './utils';
+
+export function updateShellLocale(): void {
+  if (!S.shellMounted) return;
+  D.elBrand.textContent = t('sidebar.projects');
+  D.elNewChatBtn.title = t('sidebar.newChatTitle');
+  D.elEmptyZone.innerHTML = `<h2>${escapeHtml(t('empty.title'))}</h2><p>${t('empty.bodyHtml')}</p>`;
+  D.elJumpBtn.textContent = t('canvas.jumpBottom');
+  D.elComposerTa.placeholder = t('composer.placeholder');
+}
+
+export function rerenderAllForLocale(): void {
+  updateShellLocale();
+  H.closeRoomMenu();
+  S.lastSidebarKey = '';
+  S.lastHeaderKey = '';
+  S.lastProviderKey = '';
+  S.lastBannerKey = '';
+  S.lastMentionKey = '';
+  S.lastAttachmentKey = '';
+  S.lastActionKey = '';
+  if (S.currentRoom) {
+    for (const refs of S.liveCards.values()) refs.card.remove();
+    S.liveCards.clear();
+    H.relayoutHistory(S.currentRoom);
+    H.updateSidebar();
+    H.updateHeader();
+    H.updateProviderPanel();
+    H.updateBanners();
+    H.updateMentionBar();
+    H.updateAttachmentBar();
+    H.updateComposerActions();
+    if (S.slashPopupOpen) H.updateSlashPopup(true);
+  }
+}
+
+
+export function mountShell(): void {
+  if (S.shellMounted) return;
+  const root = document.getElementById('app');
+  if (!root) return;
+  root.innerHTML = '';
+
+  // 1. Sidebar (Antigravity-style Projects tree + 8-item conversation menu)
+  D.elSidebar = document.createElement('aside');
+  D.elSidebar.className = 'sidebar';
+
+  const sHead = document.createElement('div');
+  sHead.className = 'sidebar-head';
+  D.elBrand = document.createElement('span');
+  D.elBrand.className = 'brand';
+  D.elBrand.textContent = t('sidebar.projects');
+  D.elNewChatBtn = document.createElement('button');
+  D.elNewChatBtn.className = 'sidebar-plus-btn';
+  D.elNewChatBtn.textContent = '+';
+  D.elNewChatBtn.title = t('sidebar.newChatTitle');
+  D.elNewChatBtn.onclick = () => {
+    void H.createConversationInProject(S.currentRoom?.workspace_path || S.catalog?.workspaces?.[0] || '');
+  };
+  sHead.append(D.elBrand, D.elNewChatBtn);
+
+  D.elRoomList = document.createElement('div');
+  D.elRoomList.className = 'room-list';
+  D.elSidebar.append(sHead, D.elRoomList);
+
+  // Close floating 3-dot context menu on outside click or Escape
+  document.addEventListener('click', (e) => {
+    if (!D.elContextMenu) return;
+    const t = e.target as HTMLElement | null;
+    if (t && (D.elContextMenu.contains(t) || t.closest('.conv-menu-trigger'))) return;
+    H.closeRoomMenu();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (D.elContextMenu) H.closeRoomMenu();
+      if (S.renamingRoomId) {
+        S.renamingRoomId = null;
+        S.lastSidebarKey = '';
+        H.updateSidebar();
+      }
+    }
+  });
+
+  // 2. Main grid
+  const main = document.createElement('div');
+  main.className = 'main';
+
+  D.elHeader = document.createElement('header');
+  D.elHeader.className = 'header';
+
+  D.elProviderSlot = document.createElement('div');
+  D.elProviderSlot.className = 'provider-slot';
+
+  D.elBannerSlot = document.createElement('div');
+  D.elBannerSlot.className = 'banner-slot';
+
+  // 3. Persistent Scroll Canvas (Two-Zone DOM!)
+  const canvasWrap = document.createElement('div');
+  canvasWrap.className = 'canvas-wrap';
+
+  D.elCanvas = document.createElement('div');
+  D.elCanvas.className = 'canvas';
+
+  D.elCanvasContent = document.createElement('div');
+  D.elCanvasContent.className = 'canvas-content';
+
+  D.elEmptyZone = document.createElement('div');
+  D.elEmptyZone.className = 'empty';
+  D.elEmptyZone.innerHTML = `<h2>${escapeHtml(t('empty.title'))}</h2><p>${t('empty.bodyHtml')}</p>`;
+
+  D.elHistoryZone = document.createElement('div');
+  D.elHistoryZone.className = 'history-zone';
+
+  D.elLiveZone = document.createElement('div');
+  D.elLiveZone.className = 'live-zone';
+
+  D.elCanvasContent.append(D.elEmptyZone, D.elHistoryZone, D.elLiveZone);
+  D.elCanvas.appendChild(D.elCanvasContent);
+
+  D.elJumpBtn = document.createElement('button');
+  D.elJumpBtn.type = 'button';
+  D.elJumpBtn.className = 'jump-bottom-btn';
+  D.elJumpBtn.textContent = t('canvas.jumpBottom');
+  D.elJumpBtn.style.display = 'none';
+  D.elJumpBtn.onclick = () => jumpToBottom();
+
+  // rAF-coalesced follow-end controller (wheel + scroll + ResizeObserver).
+  S.scrollCtrl?.dispose();
+  S.scrollCtrl = new ScrollController(D.elCanvas, D.elCanvasContent, D.elJumpBtn);
+
+  // Delegated click handler inside the transcript for external links (`app.openLink`) & file chips.
+  D.elCanvas.addEventListener('click', (e) => {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    const extLink = target.closest('a[data-ext-href]') as HTMLAnchorElement | null;
+    if (extLink) {
+      e.preventDefault();
+      const url = extLink.getAttribute('data-ext-href');
+      if (url) {
+        if (S.transportMode === 'http') {
+          window.open(url, '_blank', 'noopener,noreferrer');
+        } else {
+          void app.openLink({ url }).catch(() => {});
+        }
+      }
+      return;
+    }
+    const fileChip = target.closest('.md-file-chip[data-file-uri]') as HTMLElement | null;
+    if (fileChip) {
+      const uri = fileChip.getAttribute('data-file-uri') || '';
+      const cleanPath = uri.replace(/^file:\/\//i, '');
+      if (cleanPath) {
+        void copyTextToClipboard(cleanPath);
+      }
+      fileChip.title = t('canvas.pathCopied', { path: cleanPath });
+    }
+  });
+
+  canvasWrap.append(D.elCanvas, D.elJumpBtn);
+
+  // 4. Permanent Composer (NEVER unmounted on ticks!)
+  const composer = document.createElement('div');
+  composer.className = 'composer';
+
+  D.elSlashPopup = document.createElement('div');
+  D.elSlashPopup.className = 'slash-popup';
+  D.elSlashPopup.style.display = 'none';
+
+  D.elMentionBar = document.createElement('div');
+  D.elMentionBar.className = 'mention-bar';
+
+  D.elAttachmentBar = document.createElement('div');
+  D.elAttachmentBar.className = 'attachment-bar';
+  D.elAttachmentBar.style.display = 'none';
+
+  D.elAttachInput = document.createElement('input');
+  D.elAttachInput.type = 'file';
+  D.elAttachInput.style.display = 'none';
+  D.elAttachInput.onchange = () => {
+    const file = D.elAttachInput.files?.[0];
+    D.elAttachInput.value = '';
+    if (file) void H.handleAttachmentFileSelected(file);
+  };
+
+  D.elRoutePreview = document.createElement('span');
+  D.elRoutePreview.className = 'route-preview';
+
+  const cBox = document.createElement('div');
+  cBox.className = 'composer-box';
+
+  D.elComposerTa = document.createElement('textarea');
+  D.elComposerTa.id = 'concile-composer';
+  D.elComposerTa.placeholder = t('composer.placeholder');
+  D.elComposerTa.oninput = () => {
+    H.updateSlashPopup();
+    H.updateRoutePreview();
+  };
+  D.elComposerTa.onkeydown = (e) => {
+    if (S.slashPopupOpen && S.slashMatches.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        const prevIdx = S.slashSelectedIndex;
+        S.slashSelectedIndex = (S.slashSelectedIndex + 1) % S.slashMatches.length;
+        H.updateSlashSelection(prevIdx);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        const prevIdx = S.slashSelectedIndex;
+        S.slashSelectedIndex = (S.slashSelectedIndex - 1 + S.slashMatches.length) % S.slashMatches.length;
+        H.updateSlashSelection(prevIdx);
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        e.preventDefault();
+        H.applySlashChoice(S.slashMatches[S.slashSelectedIndex]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        H.closeSlashPopup();
+        return;
+      }
+    }
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      void H.handleSend();
+    }
+  };
+
+  D.elComposerActions = document.createElement('div');
+  D.elComposerActions.className = 'composer-actions';
+
+  cBox.append(D.elComposerTa, D.elComposerActions);
+  composer.append(D.elSlashPopup, D.elMentionBar, D.elAttachmentBar, D.elAttachInput, cBox);
+
+  main.append(D.elHeader, D.elProviderSlot, D.elBannerSlot, canvasWrap, composer);
+  root.append(D.elSidebar, main);
+  S.shellMounted = true;
+}
+
+
+export function applyHostDimensions(ctx: any): void {
+  const maxH = ctx?.containerDimensions?.maxHeight;
+  if (typeof maxH === 'number' && maxH > 200) {
+    document.documentElement.style.height = `${Math.min(maxH, 760)}px`;
+  } else {
+    document.documentElement.style.height = '100%';
+  }
+}
+
+export function maybeAdoptHostLocale(ctx: any): void {
+  if (S.urlForcedLocale || S.localeSyncedFromDb || readStoredLocale()) return;
+  const hostLoc = normalizeLocale(ctx?.locale);
+  if (hostLoc && hostLoc !== getLocale()) {
+    setLocale(hostLoc, false);
+    rerenderAllForLocale();
+  }
+}

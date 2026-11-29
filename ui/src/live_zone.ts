@@ -1,0 +1,283 @@
+import { localizedSeatStatus, t } from './i18n';
+import { escapeHtml, StreamingMarkdownView } from './markdown';
+import { D, H, S } from './state';
+import type { LiveCardRefs, Room, SeatRunState } from './types';
+import { providerClass, showToast } from './utils';
+
+function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId: string): LiveCardRefs {
+  const prov = st.provider || handle;
+  const card = document.createElement('div');
+  card.className = `msg-card streaming ${providerClass(prov, handle)}`;
+
+  const head = document.createElement('div');
+  head.className = 'msg-head';
+
+  const dot = document.createElement('span');
+  dot.className = `dot ${providerClass(prov, handle)} live`;
+  const sp = document.createElement('span');
+  sp.className = 'speaker';
+  sp.textContent = `@${handle}`;
+  head.append(dot, sp);
+
+  if (st.model) {
+    const mp = document.createElement('span');
+    mp.className = 'pill';
+    mp.textContent = st.model;
+    head.appendChild(mp);
+  }
+  if (st.effort) {
+    const ep = document.createElement('span');
+    ep.className = 'pill';
+    ep.textContent = t('msg.thinkingPill', { effort: st.effort });
+    head.appendChild(ep);
+  }
+  const statusPill = document.createElement('span');
+  statusPill.className = 'pill';
+  statusPill.textContent = localizedSeatStatus(st.status);
+  head.appendChild(statusPill);
+
+  const seatStopBtn = document.createElement('button');
+  seatStopBtn.type = 'button';
+  seatStopBtn.className = 'icon-btn';
+  seatStopBtn.style.marginLeft = 'auto';
+  seatStopBtn.textContent = '⏹';
+  seatStopBtn.title = `${t('menu.stop')} @${handle}`;
+  seatStopBtn.onclick = () => {
+    const stopKey = `${refs.runId}:${handle}`;
+    S.stoppingSeats.add(stopKey);
+    seatStopBtn.disabled = true;
+    statusPill.textContent = t('msg.statusStopping');
+    card.classList.add('stopping');
+    void H.dispatch({ action: 'stop_run', room_id: roomId, run_id: refs.runId, seat_handle: handle })
+      .then(() => {
+        showToast(t('toast.stopped'));
+        window.setTimeout(() => {
+          if (S.currentRoom?.room_id === roomId) void H.fetchState(roomId);
+        }, 350);
+      })
+      .catch((err) => {
+        S.stoppingSeats.delete(stopKey);
+        seatStopBtn.disabled = false;
+        card.classList.remove('stopping');
+        statusPill.textContent = localizedSeatStatus(refs.lastStatus || st.status);
+        H.handleActionError(err);
+      });
+  };
+  head.appendChild(seatStopBtn);
+  card.appendChild(head);
+
+  const activityEl = document.createElement('div');
+  activityEl.className = 'activity-line';
+  activityEl.style.display = 'none';
+  card.appendChild(activityEl);
+
+  const thinkingDetails = document.createElement('details');
+  thinkingDetails.className = 'thinking-box';
+  thinkingDetails.style.display = 'none';
+  const sum = document.createElement('summary');
+  sum.textContent = t('msg.thinkingLive');
+  const thinkingBody = document.createElement('div');
+  thinkingBody.className = 'thinking-content';
+  thinkingDetails.append(sum, thinkingBody);
+  card.appendChild(thinkingDetails);
+
+  const mdView = new StreamingMarkdownView();
+  card.appendChild(mdView.el);
+
+  const errorEl = document.createElement('div');
+  errorEl.style.color = 'var(--color-text-danger, #cf222e)';
+  errorEl.style.display = 'none';
+  card.appendChild(errorEl);
+
+  const placeholderEl = document.createElement('div');
+  placeholderEl.innerHTML = `<em>${escapeHtml(t('msg.placeholderWorking'))}</em>`;
+  card.appendChild(placeholderEl);
+
+  const refs: LiveCardRefs = {
+    card,
+    statusPill,
+    seatStopBtn,
+    activityEl,
+    thinkingDetails,
+    thinkingBody,
+    mdView,
+    errorEl,
+    placeholderEl,
+    steerRow: null,
+    runId,
+    lastTurnId: st.turn_id || '',
+    lastThinking: '',
+    lastText: '',
+    lastError: '',
+    lastStatus: '',
+    lastActivity: '',
+    thinkingDirty: false,
+  };
+
+  thinkingDetails.addEventListener('toggle', () => {
+    if (thinkingDetails.open && refs.thinkingDirty) {
+      refs.thinkingBody.textContent = refs.lastThinking;
+      refs.thinkingDirty = false;
+    }
+  });
+
+  if (['codex', 'pi', 'opencode', 'acp', 'hermes_acp'].includes(prov)) {
+    const steerRow = document.createElement('div');
+    steerRow.className = 'steer-row';
+    const inp = document.createElement('input');
+    inp.placeholder = t('msg.steerPlaceholder');
+    const sendSteer = () => {
+      const txt = inp.value.trim();
+      if (!txt) return;
+      inp.value = '';
+      const payload: Record<string, any> = {
+        action: 'steer_seat',
+        room_id: roomId,
+        seat_handle: handle,
+        run_id: refs.runId,
+        prompt: txt,
+      };
+      if (prov === 'codex') payload.expected_turn_id = refs.lastTurnId;
+      void H.dispatch(payload).catch((err) => {
+        if (!inp.value) inp.value = txt;
+        H.handleActionError(err);
+      });
+    };
+    inp.onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        sendSteer();
+      }
+    };
+    const btn = document.createElement('button');
+    btn.className = 'btn';
+    btn.textContent = t('msg.steerBtn');
+    btn.onclick = sendSteer;
+    steerRow.append(inp, btn);
+    card.appendChild(steerRow);
+    refs.steerRow = steerRow;
+  }
+
+  return refs;
+}
+
+export function reconcileLiveZone(room: Room): void {
+  const liveCls = room.layout === 'split' ? 'live-zone split' : 'live-zone';
+  if (D.elLiveZone.className !== liveCls) D.elLiveZone.className = liveCls;
+
+  const pendingEntries: Array<{ key: string; runId: string; handle: string; st: SeatRunState }> = [];
+  for (const run of S.activeRuns) {
+    if (run.status !== 'running') continue;
+    for (const [handle, st] of Object.entries(run.seat_states || {})) {
+      if (st.status !== 'completed') {
+        pendingEntries.push({ key: `${run.run_id}:${handle}`, runId: run.run_id, handle, st });
+      }
+    }
+  }
+
+  const activeKeys = new Set(pendingEntries.map((e) => e.key));
+
+  // Remove cards for seats that finished (their committed event is already appended above!)
+  for (const [key, refs] of S.liveCards.entries()) {
+    if (!activeKeys.has(key)) {
+      refs.card.remove();
+      S.liveCards.delete(key);
+      S.stoppingSeats.delete(key);
+    }
+  }
+  if (!S.activeRuns.some((r) => r.status === 'running')) {
+    S.stoppingRooms.delete(room.room_id);
+  }
+
+  // Create or patch active / queued streaming cards in-place
+  for (const { key, runId, handle, st } of pendingEntries) {
+    let refs = S.liveCards.get(key);
+    if (!refs) {
+      refs = createLiveCard(handle, st, room.room_id, runId);
+      S.liveCards.set(key, refs);
+      D.elLiveZone.appendChild(refs.card);
+    }
+    refs.lastTurnId = st.turn_id || refs.lastTurnId;
+    const isStopping = S.stoppingSeats.has(key) || S.stoppingRooms.has(room.room_id);
+    const effectiveStatusKey = isStopping ? `${st.status}:stopping` : st.status;
+
+    if (effectiveStatusKey !== refs.lastStatus) {
+      refs.lastStatus = effectiveStatusKey;
+      if (isStopping && (st.status === 'queued' || st.status === 'running' || st.status === 'streaming')) {
+        refs.statusPill.textContent = t('msg.statusStopping');
+        refs.card.classList.add('stopping');
+        refs.seatStopBtn.disabled = true;
+      } else {
+        S.stoppingSeats.delete(key);
+        refs.statusPill.textContent = localizedSeatStatus(st.status);
+        refs.card.classList.remove('stopping');
+        refs.seatStopBtn.disabled = false;
+      }
+      refs.seatStopBtn.style.display =
+        st.status === 'queued' || st.status === 'running' || st.status === 'streaming' ? '' : 'none';
+    }
+
+    const act = st.activity || '';
+    if (act !== refs.lastActivity) {
+      refs.lastActivity = act;
+      if (act) {
+        refs.activityEl.textContent = `⚙ ${act}`;
+        refs.activityEl.style.display = 'block';
+      } else {
+        refs.activityEl.style.display = 'none';
+      }
+    }
+
+    const think = st.partial_thinking || '';
+    if (think !== refs.lastThinking) {
+      const wasEmpty = !refs.lastThinking;
+      refs.lastThinking = think;
+      if (think) {
+        refs.thinkingDetails.style.display = 'block';
+        if (wasEmpty && !st.partial_text) refs.thinkingDetails.open = true;
+        if (refs.thinkingDetails.open) {
+          refs.thinkingBody.textContent = think;
+          refs.thinkingDirty = false;
+        } else {
+          refs.thinkingDirty = true;
+        }
+      } else {
+        refs.thinkingDetails.style.display = 'none';
+        refs.thinkingDirty = false;
+      }
+    }
+
+    const err = st.error || '';
+    if (err !== refs.lastError) {
+      refs.lastError = err;
+      if (err) {
+        refs.errorEl.textContent = err;
+        refs.errorEl.style.display = 'block';
+      } else {
+        refs.errorEl.style.display = 'none';
+      }
+    }
+
+    const txt = st.partial_text || '';
+    if (txt !== refs.lastText) {
+      refs.lastText = txt;
+      refs.mdView.update(txt, true);
+    }
+
+    const phMode = st.status === 'queued' ? 'queued' : 'working';
+    if (refs.placeholderEl.dataset.mode !== phMode) {
+      refs.placeholderEl.dataset.mode = phMode;
+      refs.placeholderEl.innerHTML =
+        phMode === 'queued'
+          ? `<em>${escapeHtml(t('msg.placeholderQueued'))}</em>`
+          : `<em>${escapeHtml(t('msg.placeholderWorking'))}</em>`;
+    }
+    const phDisplay = !txt && !err && !(phMode === 'queued' && act) ? 'block' : 'none';
+    if (refs.placeholderEl.style.display !== phDisplay) refs.placeholderEl.style.display = phDisplay;
+    if (refs.steerRow) {
+      const steerDisp = st.status === 'running' || st.status === 'streaming' ? 'flex' : 'none';
+      if (refs.steerRow.style.display !== steerDisp) refs.steerRow.style.display = steerDisp;
+    }
+  }
+}
+

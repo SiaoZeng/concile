@@ -341,7 +341,9 @@ export class App {
       this._pending.set(id, entry);
       entry.armTimeout();
 
-      Promise.resolve(transport.send(payload)).catch((sendErr) => {
+      Promise.resolve()
+        .then(() => transport.send(payload))
+        .catch((sendErr) => {
         if (!this._pending.has(id)) return;
         this._pending.delete(id);
         if (entry.timer !== null) clearTimeout(entry.timer);

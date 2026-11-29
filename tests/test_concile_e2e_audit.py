@@ -1205,7 +1205,10 @@ def test_e2e_stop_server_paths_orphaned_reap_and_goal_rejection_status(tmp_path)
 # ---------------------------------------------------------------------------
 
 def test_e2e_ui_bundle_and_contract_fixes():
-    main_ts = (ROOT / "ui" / "src" / "main.ts").read_text(encoding="utf-8")
+    ui_ts_all = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((ROOT / "ui" / "src").glob("*.ts"))
+    )
     i18n_ts = (ROOT / "ui" / "src" / "i18n.ts").read_text(encoding="utf-8")
     styles_css = (ROOT / "ui" / "src" / "styles.css").read_text(encoding="utf-8")
     dist_html = (ROOT / "ui" / "dist" / "concile.html").read_text(encoding="utf-8")
@@ -1226,7 +1229,7 @@ def test_e2e_ui_bundle_and_contract_fixes():
         "singleSeatHint",
         "requires_single_seat",
     ):
-        assert marker in main_ts, f"Missing UI fix marker in main.ts: {marker}"
+        assert marker in ui_ts_all, f"Missing UI fix marker in ui/src/*.ts: {marker}"
 
     # No hardcoded personal workspace path in German i18n placeholder.
     assert "/Users/jan/" not in i18n_ts

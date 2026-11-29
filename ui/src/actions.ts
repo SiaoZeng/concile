@@ -1,0 +1,621 @@
+import { getLocale, localizedSeatStatus, normalizeLocale, setLocale, t } from './i18n';
+import {
+  D,
+  H,
+  hasRunningRun,
+  jumpToBottom,
+  S,
+  scrollToEndIfFollowing,
+  updateEmptyState,
+  updateJumpButton,
+  useLongPoll,
+} from './state';
+import { callServerTool } from './transport';
+import type { Catalog, ConcileEvent, Room, SeatConfig, Snapshot } from './types';
+import {
+  copyTextToClipboard,
+  deferPanelRefreshOnBlur,
+  detectActiveSlash,
+  safeDigestHex,
+  safeRandomUuid,
+  showToast,
+} from './utils';
+
+export async function createConversationInProject(
+  workspacePath: string,
+  layout?: 'stream' | 'split',
+): Promise<void> {
+  H.closeRoomMenu();
+  const defaultTitle = t('sidebar.newMultiChatTitle');
+  const baseName = workspacePath ? workspacePath.split('/').filter(Boolean).pop() || 'Multi-Chat' : defaultTitle;
+  S.showConfigPanel = false;
+  try {
+    await dispatch({
+      action: 'create_room',
+      title: workspacePath ? `${baseName} Concile` : defaultTitle,
+      workspace: workspacePath,
+      layout: layout || S.currentRoom?.layout || 'stream',
+    });
+    D.elComposerTa?.focus();
+  } catch (err: any) {
+    S.statusError = String(err?.message || err);
+    S.statusErrorSource = 'action';
+    H.updateBanners();
+  }
+}
+
+export async function copyRoomItem(roomId: string, copyMode: 'markdown' | 'last_round' | 'room_id' | 'workspace', label: string): Promise<void> {
+  H.closeRoomMenu();
+  try {
+    const sc = await dispatch({ action: 'copy_room', room_id: roomId, copy_mode: copyMode });
+    const text = String(sc?.copied_text || '');
+    if (!text) {
+      showToast(t('toast.nothingToCopy'));
+      return;
+    }
+    const ok = await copyTextToClipboard(text);
+    showToast(ok ? t('toast.copied', { label }) : t('toast.clipboardBlocked'));
+  } catch (err: any) {
+    S.statusError = String(err?.message || err);
+    S.statusErrorSource = 'action';
+    H.updateBanners();
+  }
+}
+
+
+export function optimisticRoomPatch(roomId: string, patch: Partial<Room>): void {
+  S.allRooms = S.allRooms.map((r) => (r.room_id === roomId ? { ...r, ...patch } : r));
+  if (S.currentRoom && S.currentRoom.room_id === roomId) {
+    const layoutBefore = S.currentRoom.layout;
+    S.currentRoom = { ...currentRoom, ...patch };
+    if (patch.layout && patch.layout !== layoutBefore) H.relayoutHistory(S.currentRoom);
+  }
+  S.roomsHash = '';
+  S.lastSidebarKey = '';
+  H.updateSidebar();
+  H.updateHeader();
+  H.updateProviderPanel();
+  H.updateMentionBar();
+}
+
+export function handleActionError(err: any): void {
+  S.statusError = String(err?.message || err);
+  S.statusErrorSource = 'action';
+  H.updateBanners();
+  // Re-sync with the server so optimistic state never sticks after a failure.
+  void fetchState(S.desiredRoomId || S.currentRoom?.room_id, true);
+}
+
+export function setRoomFlags(roomId: string, flags: { pinned?: boolean; unread?: boolean; archived?: boolean }): Promise<boolean> {
+  const patch: Partial<Room> = { ...flags };
+  if (flags.archived) patch.pinned = false;
+  optimisticRoomPatch(roomId, patch);
+  return dispatch({ action: 'set_room_flags', room_id: roomId, ...flags })
+    .then(() => true)
+    .catch((err) => {
+      handleActionError(err);
+      return false;
+    });
+}
+
+export function setRoomLayout(roomId: string, layout: 'stream' | 'split'): Promise<any> {
+  optimisticRoomPatch(roomId, { layout });
+  return dispatch({ action: 'update_room', room_id: roomId, layout }).catch(handleActionError);
+}
+
+export function requestStop(roomId: string): Promise<any> {
+  S.stopRequestedAt = Date.now();
+  S.stoppingRooms.add(roomId);
+  if (S.currentRoom?.room_id === roomId) {
+    for (const refs of S.liveCards.values()) {
+      refs.statusPill.textContent = t('msg.statusStopping');
+      refs.card.classList.add('stopping');
+      refs.seatStopBtn.disabled = true;
+    }
+    S.lastActionKey = '';
+    H.updateComposerActions();
+  }
+  return dispatch({ action: 'stop_run', room_id: roomId })
+    .then((sc) => {
+      showToast(t('toast.stopped'));
+      if (S.currentRoom?.room_id === roomId && S.activeRuns.some((r) => r.status === 'running')) {
+        window.setTimeout(() => {
+          if (S.currentRoom?.room_id === roomId) void fetchState(roomId);
+        }, 350);
+      }
+      return sc;
+    })
+    .catch((err) => {
+      S.stoppingRooms.delete(roomId);
+      if (S.currentRoom?.room_id === roomId) {
+        for (const refs of S.liveCards.values()) {
+          refs.card.classList.remove('stopping');
+          refs.seatStopBtn.disabled = false;
+          if (refs.lastStatus) refs.statusPill.textContent = localizedSeatStatus(refs.lastStatus);
+        }
+      }
+      handleActionError(err);
+    })
+    .finally(() => {
+      S.stopRequestedAt = 0;
+      if (S.currentRoom?.room_id !== roomId || !S.activeRuns.some((r) => r.status === 'running')) {
+        S.stoppingRooms.delete(roomId);
+      }
+      S.lastActionKey = '';
+      H.updateComposerActions();
+    });
+}
+
+export function switchRoom(roomId: string): void {
+  if (!roomId) return;
+  if (roomId === S.currentRoom?.room_id && roomId === S.desiredRoomId) return;
+  S.desiredRoomId = roomId;
+  // Instant feedback: highlight target row + clear transcript while the snapshot loads.
+  for (const el of Array.from(D.elRoomList.querySelectorAll<HTMLElement>('.room-item[data-room-id]'))) {
+    el.classList.toggle('active', el.dataset.roomId === roomId);
+  }
+  D.elCanvas.classList.add('loading');
+  void fetchState(roomId, true);
+}
+
+
+export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): void {
+  if (!next || !next.room || !Array.isArray(next.events) || next.unchanged) return;
+  H.mountShell();
+
+  // Sync persisted DB locale across hosts (unless user explicitly forced ?lang= in URL).
+  const dbLoc = normalizeLocale(next.locale);
+  if (dbLoc && !S.urlForcedLocale) {
+    S.localeSyncedFromDb = true;
+    if (dbLoc !== getLocale()) {
+      setLocale(dbLoc, true);
+      H.updateShellLocale();
+      S.lastSidebarKey = '';
+      S.lastHeaderKey = '';
+      S.lastProviderKey = '';
+      S.lastBannerKey = '';
+      S.lastMentionKey = '';
+      S.lastAttachmentKey = '';
+      S.lastActionKey = '';
+      for (const refs of S.liveCards.values()) refs.card.remove();
+      S.liveCards.clear();
+      if (S.currentRoom) H.relayoutHistory(S.currentRoom);
+    }
+  }
+
+  const snap = next as Snapshot;
+  const room = snap.room;
+  const roomChanged = room.room_id !== S.lastRenderedRoomId;
+  const layoutChanged = !roomChanged && room.layout !== S.lastRenderedLayout;
+  S.desiredRoomId = room.room_id;
+  if (D.elCanvas.classList.contains('loading')) D.elCanvas.classList.remove('loading');
+  if (source === 'poll') {
+    S.stateVersion = typeof next.state_version === 'string' ? next.state_version : '';
+    if (S.stateVersion) S.serverSupportsVersion = true;
+    if (Array.isArray(next.rooms) && typeof next.rooms_hash === 'string') S.roomsHash = next.rooms_hash;
+    if (Array.isArray(next.runs) && typeof (next as any).runs_hash === 'string') S.runsHash = (next as any).runs_hash;
+  } else {
+    // Dispatch/tool-result snapshots carry no cursor token: next poll re-syncs version + rooms + runs.
+    S.stateVersion = '';
+    S.roomsHash = '';
+    S.runsHash = '';
+  }
+
+  S.currentRoom = room;
+  S.allRooms = snap.rooms || S.allRooms;
+  S.effectiveSeatPolicies = snap.effective_seat_policies || {};
+  S.pendingInteractions = Array.isArray(snap.pending_interactions) ? snap.pending_interactions : [];
+  if (Array.isArray(snap.attachments)) S.roomAttachments = snap.attachments;
+  else if (roomChanged) S.roomAttachments = [];
+  if (Array.isArray(snap.workflows)) S.roomWorkflows = snap.workflows;
+  else if (roomChanged) S.roomWorkflows = [];
+  if (Array.isArray(snap.worktrees)) S.roomWorktrees = snap.worktrees;
+  else if (roomChanged) S.roomWorktrees = [];
+  if (roomChanged) S.worktreePatchPreview = null;
+  if (Array.isArray(snap.runs)) S.latestRuns = snap.runs;
+  else if (roomChanged) S.latestRuns = [];
+  S.activeRun = snap.active_run || null;
+  S.activeRuns = Array.isArray(snap.active_runs)
+    ? snap.active_runs
+    : S.activeRun
+      ? [S.activeRun]
+      : [];
+
+  if (roomChanged) {
+    S.lastRenderedRoomId = room.room_id;
+    S.lastRenderedLayout = room.layout;
+    S.allEvents = [...snap.events];
+    S.lastEventSeq = S.allEvents.length > 0 ? S.allEvents[S.allEvents.length - 1].seq : 0;
+    H.resetHistoryDOM();
+    for (const refs of S.liveCards.values()) refs.card.remove();
+    S.liveCards.clear();
+    S.stoppingSeats.clear();
+    S.runsHash = Array.isArray(snap.runs) && typeof (next as any).runs_hash === 'string' ? (next as any).runs_hash : '';
+    S.scrollCtrl?.setFollowing(true);
+    H.appendCommittedEvents(S.allEvents, room);
+  } else if (layoutChanged) {
+    S.lastRenderedLayout = room.layout;
+    // Merge any fresh events first, then re-layout history cleanly once.
+    if (snap.incremental) {
+      for (const ev of snap.events) {
+        if (ev.seq > S.lastEventSeq) {
+          S.allEvents.push(ev);
+          S.lastEventSeq = ev.seq;
+        }
+      }
+    } else {
+      S.allEvents = [...snap.events];
+      S.lastEventSeq = S.allEvents.length > 0 ? S.allEvents[S.allEvents.length - 1].seq : 0;
+    }
+    H.resetHistoryDOM();
+    H.appendCommittedEvents(S.allEvents, room);
+  } else {
+    // Detect confirmed rewind in a full or incremental snapshot so removed events are reflected cleanly.
+    const isConfirmedRewindEvent = (ev: ConcileEvent): boolean =>
+      ev.seq > S.lastEventSeq &&
+      ev.metadata?.rewind === true &&
+      (ev.metadata?.decision === 'confirm_chat_only' || ev.metadata?.decision === 'confirm_chat_and_files');
+    const hasConfirmedRewind = snap.events.some(isConfirmedRewindEvent);
+    if ((!snap.incremental && hasConfirmedRewind) || (!snap.incremental && snap.events.length === 0 && S.allEvents.length > 0)) {
+      S.allEvents = [...snap.events];
+      S.lastEventSeq = S.allEvents.length > 0 ? S.allEvents[S.allEvents.length - 1].seq : 0;
+      H.resetHistoryDOM();
+      H.appendCommittedEvents(S.allEvents, room);
+    } else if (snap.incremental && hasConfirmedRewind) {
+      // Incremental snapshot saw a confirmed rewind: trigger a full reload to prune removed events.
+      void fetchState(room.room_id, true);
+    } else {
+      // Incremental append-only update!
+      const newlyArrived: ConcileEvent[] = [];
+      for (const ev of snap.events) {
+        if (ev.seq > S.lastEventSeq) {
+          S.allEvents.push(ev);
+          newlyArrived.push(ev);
+          S.lastEventSeq = ev.seq;
+        }
+      }
+      H.appendCommittedEvents(newlyArrived, room);
+    }
+  }
+
+  H.reconcileLiveZone(room);
+  updateEmptyState();
+  H.updateSidebar();
+  H.updateHeader();
+  H.updateProviderPanel();
+  H.updateBanners();
+  H.updateMentionBar();
+  H.updateAttachmentBar();
+  H.updateComposerActions();
+
+  // Keep seat-aware slash capabilities & workspace skills synchronized for the active room.
+  const scopeKey = JSON.stringify([
+    room.room_id,
+    room.workspace_path || '',
+    Boolean(room.worktree_enabled),
+    room.primary_writer || '',
+    (room.seat_configs || []).map((s) => [s.handle, s.provider, s.access_mode, s.plan_mode, s.enabled]),
+    S.effectiveSeatPolicies,
+    next.acp_command_revision || "",
+  ]);
+  if (scopeKey !== S.lastCatalogScopeKey) {
+    S.lastCatalogScopeKey = scopeKey;
+    void fetchCatalog(false, room.room_id);
+  }
+
+  if (S.scrollCtrl?.isFollowing()) {
+    scrollToEndIfFollowing();
+  } else {
+    updateJumpButton();
+  }
+  schedulePoll();
+}
+
+
+export async function fetchCatalog(forceRefresh = false, roomIdOverride?: string): Promise<void> {
+  try {
+    const sequence = ++S.catalogRequest;
+    const targetRoomId = roomIdOverride ?? S.currentRoom?.room_id ?? (S.desiredRoomId || undefined);
+    const args: Record<string, any> = { force_refresh: forceRefresh, locale: getLocale(), compact: true };
+    if (targetRoomId) args.room_id = targetRoomId;
+    const res = await callServerTool('concile_app_catalog', args);
+    if (sequence !== S.catalogRequest || (targetRoomId && S.currentRoom && targetRoomId !== S.currentRoom.room_id)) return;
+    if (res?.structuredContent?.providers) {
+      S.catalog = res.structuredContent as unknown as Catalog;
+      // Server answered from a stale cache while revalidating: pick up fresh models shortly.
+      if ((res.structuredContent as any).refreshing && S.catalogRetryTimer === null) {
+        S.catalogRetryTimer = window.setTimeout(() => {
+          S.catalogRetryTimer = null;
+          void fetchCatalog(false);
+        }, 8000);
+      }
+      S.lastSidebarKey = '';
+      H.updateSidebar();
+      if (!deferPanelRefreshOnBlur(D.elHeader, () => { S.lastHeaderKey = ''; H.updateHeader(); })) {
+        S.lastHeaderKey = '';
+        H.updateHeader();
+      }
+      if (!deferPanelRefreshOnBlur(D.elProviderSlot, () => { S.lastProviderKey = ''; H.updateProviderPanel(); })) {
+        S.lastProviderKey = '';
+        H.updateProviderPanel();
+      }
+      if (S.slashPopupOpen) H.updateSlashPopup(true);
+    }
+  } catch (err: any) {
+    if (!S.statusError || S.statusErrorSource === 'poll') {
+      S.statusError = String(err?.message || err);
+      S.statusErrorSource = 'poll';
+      H.updateBanners();
+    }
+  }
+}
+
+
+export async function fetchState(roomId?: string, fullReload = false): Promise<void> {
+  // Background polls never stack; explicit reloads (room switch) supersede whatever is in flight.
+  if (!fullReload && S.activePollSeq !== null) return;
+  const seq = ++S.stateReqSeq;
+  S.activePollSeq = seq;
+  if (S.pollAbort) {
+    S.pollAbort.abort();
+    S.pollAbort = null;
+  }
+  if (S.pollTimer !== null) {
+    window.clearTimeout(S.pollTimer);
+    S.pollTimer = null;
+  }
+  const targetRoomId = roomId || S.desiredRoomId || S.currentRoom?.room_id;
+  const sameRoom = Boolean(targetRoomId && targetRoomId === S.lastRenderedRoomId);
+  const args: Record<string, any> = {};
+  if (targetRoomId) args.room_id = targetRoomId;
+  if (!fullReload && sameRoom && S.lastEventSeq > 0) {
+    args.after_seq = S.lastEventSeq;
+  }
+  let longPoll = false;
+  if (S.serverSupportsVersion) {
+    args.compact = true;
+    if (!fullReload && sameRoom && S.roomsHash) args.known_rooms_hash = S.roomsHash;
+    if (!fullReload && sameRoom && S.runsHash) args.known_runs_hash = S.runsHash;
+    if (!fullReload && sameRoom && S.stateVersion) {
+      args.known_version = S.stateVersion;
+      if (useLongPoll()) {
+        longPoll = true;
+        args.wait_ms = hasRunningRun() ? 1500 : 20000;
+      }
+    }
+  }
+  const controller = S.transportMode === 'http' && typeof AbortController !== 'undefined' ? new AbortController() : null;
+  if (controller && longPoll) S.pollAbort = controller;
+  let failed = false;
+  try {
+    const res = await callServerTool('concile_app_state', args, controller?.signal);
+    if (seq !== S.stateReqSeq) return; // superseded by a room switch / dispatch
+    const sc = res?.structuredContent;
+    if (S.statusError && S.statusErrorSource === 'poll') {
+      S.statusError = '';
+      S.statusErrorSource = '';
+      H.updateBanners();
+    }
+    if (sc?.unchanged) return;
+    if (sc) {
+      if (!fullReload && S.desiredRoomId && sc.room?.room_id && sc.room.room_id !== S.desiredRoomId) return;
+      applySnapshot(sc, 'poll');
+    }
+  } catch (err: any) {
+    if (err?.name === 'AbortError' || seq !== S.stateReqSeq) return;
+    failed = true;
+    S.stateVersion = '';
+    S.statusError = String(err?.message || err || t('error.loadFailed'));
+    S.statusErrorSource = 'poll';
+    H.updateBanners();
+  } finally {
+    if (S.pollAbort === controller) S.pollAbort = null;
+    if (S.activePollSeq === seq) {
+      S.activePollSeq = null;
+      schedulePoll(failed ? 2500 : undefined);
+    }
+  }
+}
+
+export function schedulePoll(delayOverride?: number): void {
+  if (S.pollTimer !== null) {
+    window.clearTimeout(S.pollTimer);
+    S.pollTimer = null;
+  }
+  if (S.httpAuthRequired) return;
+  if (S.activePollSeq !== null) return; // the in-flight request reschedules itself when it settles
+  const running = hasRunningRun();
+  let delay: number;
+  if (delayOverride !== undefined) {
+    delay = delayOverride;
+  } else if (document.hidden) {
+    delay = running ? 3000 : 20000; // background tab: keep sidebar fresh at minimal cost
+  } else if (useLongPoll() && S.stateVersion) {
+    delay = running ? 150 : 250; // server holds the request until something changes; cap cross-room churn
+  } else {
+    delay = running ? 400 : 2500;
+  }
+  S.pollTimer = window.setTimeout(() => {
+    S.pollTimer = null;
+    void fetchState();
+  }, delay);
+}
+
+export async function dispatch(args: Record<string, any>): Promise<any> {
+  const key = 'concile.pending.' + (await safeDigestHex(JSON.stringify(args)));
+  let requestId = S.pendingDispatchIds.get(key);
+  try { requestId ??= sessionStorage.getItem(key) || undefined; } catch { /* Embedded storage may be disabled. */ }
+  requestId ??= safeRandomUuid();
+  S.pendingDispatchIds.set(key, requestId);
+  if (S.pendingDispatchIds.size > 64) {
+    const oldest = S.pendingDispatchIds.keys().next().value;
+    if (oldest !== undefined) S.pendingDispatchIds.delete(oldest);
+  }
+  try { sessionStorage.setItem(key, requestId); } catch { /* The in-memory identity remains valid. */ }
+  args = { ...args, client_request_id: requestId };
+  const isIdempotentControl =
+    args.action === 'stop_run' ||
+    args.action === 'copy_room' ||
+    (args.action === 'worktree_action' && (args.subaction === 'prune' || args.subaction === 'preview_patch'));
+  const forget = () => {
+    S.pendingDispatchIds.delete(key);
+    try { sessionStorage.removeItem(key); } catch { /* Storage unavailable. */ }
+  };
+  let res;
+  try {
+    res = await callServerTool('concile_app_dispatch', args);
+  } catch (error: any) {
+    if (error?.serverReplied || error?.status === 401) {
+      if (!error?.requestStatus || error.requestStatus === 'failed' || (isIdempotentControl && error.requestStatus === 'outcome_unknown')) {
+        forget();
+      }
+      throw error;
+    }
+    res = await callServerTool('concile_app_dispatch', {
+      action: 'request_status', room_id: args.room_id, client_request_id: requestId,
+    });
+  }
+  const sc = res?.structuredContent as any;
+  if (!sc) throw new Error(t('error.loadFailed'));
+  if (sc.error) {
+    if (!sc.request_status || sc.request_status === 'failed' || (isIdempotentControl && sc.request_status === 'outcome_unknown')) {
+      forget();
+    }
+    throw new Error(String(sc.error));
+  }
+  forget();
+  if (S.statusError && S.statusErrorSource === 'action') {
+    S.statusError = '';
+    S.statusErrorSource = '';
+    H.updateBanners();
+  }
+  const isBgRoomAction =
+    ['set_room_flags', 'update_room', 'stop_run', 'delete_room', 'copy_room'].includes(String(args.action || '')) &&
+    Boolean(S.currentRoom && args.room_id && args.room_id !== S.currentRoom.room_id && args.room_id !== S.desiredRoomId);
+  if (isBgRoomAction) {
+    if (Array.isArray(sc.rooms)) {
+      S.allRooms = sc.rooms;
+      S.roomsHash = '';
+      S.lastSidebarKey = '';
+      H.updateSidebar();
+    }
+  } else if (sc?.room) {
+    // Authoritative snapshot: drop any in-flight (now stale) poll result.
+    S.stateReqSeq++;
+    if (S.pollAbort) {
+      S.pollAbort.abort();
+      S.pollAbort = null;
+    }
+    applySnapshot(sc, 'other');
+  }
+  return sc;
+}
+
+export async function saveSeats(nextSeats: SeatConfig[]): Promise<void> {
+  if (!S.currentRoom) return;
+  optimisticRoomPatch(S.currentRoom.room_id, { seat_configs: nextSeats });
+  try {
+    await dispatch({
+      action: 'update_seats',
+      room_id: S.currentRoom.room_id,
+      seat_configs: nextSeats,
+    });
+    S.statusError = '';
+    S.statusErrorSource = '';
+  } catch (err: any) {
+    handleActionError(err);
+  }
+}
+
+export async function handleSend(): Promise<void> {
+  if (!S.currentRoom || S.dispatching) return;
+  const roomId = S.currentRoom.room_id;
+  const selected = S.roomAttachments.map(a => a.attachment_id).filter(id => S.draftAttachments.get(roomId)?.has(id));
+  const text = D.elComposerTa.value.trim();
+  if (!text) return;
+  const activeSlash = detectActiveSlash(text);
+  if (activeSlash) {
+    const cmds = H.getSlashCatalog();
+    const matchedCmd = cmds.find(c => c.name === activeSlash.cmd + ' ' + activeSlash.sub) ||
+      cmds.find(c => c.name === activeSlash.cmd);
+    if (matchedCmd) {
+      const blockedMsg = H.getSlashBlockedMessage(matchedCmd, 'submit');
+      if (blockedMsg) {
+        H.closeSlashPopup();
+        S.statusError = blockedMsg;
+        S.statusErrorSource = 'action';
+        H.updateBanners();
+        showToast(blockedMsg);
+        return;
+      }
+    }
+  }
+  S.dispatching = true;
+  S.scrollCtrl?.setFollowing(true);
+  S.statusError = '';
+  S.statusErrorSource = '';
+  H.closeSlashPopup();
+  // Optimistic UI: clear the composer and show the message immediately.
+  const isMeta = /^\/(?:stop)\b/i.test(text);
+  const pendingEl = isMeta ? null : H.addPendingUserBubble(text);
+  D.elComposerTa.value = '';
+  H.updateRoutePreview();
+  if (S.showConfigPanel) {
+    S.showConfigPanel = false;
+    H.updateHeader();
+    H.updateProviderPanel();
+  }
+  S.lastActionKey = '';
+  H.updateComposerActions();
+  H.updateBanners();
+  jumpToBottom();
+  try {
+    await dispatch({
+      action: 'send',
+      room_id: roomId,
+      prompt: text,
+      ...(selected.length ? { attachment_ids: selected } : {}),
+    });
+    for (const id of selected) S.draftAttachments.get(roomId)?.delete(id);
+    H.updateAttachmentBar();
+  } catch (err: any) {
+    // Restore the draft so nothing typed is ever lost.
+    if (!D.elComposerTa.value.trim()) D.elComposerTa.value = text;
+    H.updateRoutePreview();
+    S.statusError = String(err?.message || err);
+    S.statusErrorSource = 'action';
+    H.updateBanners();
+  } finally {
+    if (pendingEl && pendingEl.isConnected) H.removePendingUserBubble(pendingEl);
+    updateEmptyState();
+    S.dispatching = false;
+    S.lastActionKey = '';
+    H.updateComposerActions();
+    schedulePoll();
+  }
+}
+
+export async function handleDiscuss(): Promise<void> {
+  if (!S.currentRoom || S.dispatching) return;
+  S.dispatching = true;
+  S.scrollCtrl?.setFollowing(true);
+  S.statusError = '';
+  S.statusErrorSource = '';
+  H.updateComposerActions();
+  try {
+    await dispatch({
+      action: 'discuss',
+      room_id: S.currentRoom.room_id,
+    });
+    jumpToBottom();
+  } catch (err: any) {
+    S.statusError = String(err?.message || err);
+    S.statusErrorSource = 'action';
+    H.updateBanners();
+  } finally {
+    S.dispatching = false;
+    H.updateComposerActions();
+    schedulePoll();
+  }
+}
+

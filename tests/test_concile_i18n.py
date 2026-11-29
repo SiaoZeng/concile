@@ -362,8 +362,11 @@ console.log('UI_I18N_OK');
     assert "UI_I18N_OK" in proc.stdout
 
     # A new room asks the backend for per-provider defaults, even when the previous room was privileged.
-    main_ts = (ui_dir / "src" / "main.ts").read_text(encoding="utf-8")
-    create_room = main_ts.split("async function createConversationInProject(", 1)[1].split("\n}", 1)[0]
+    ui_ts_all = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((ui_dir / "src").glob("*.ts"))
+    )
+    create_room = ui_ts_all.split("async function createConversationInProject(", 1)[1].split("\n}", 1)[0]
     assert "action: 'create_room'" in create_room and "access_mode:" not in create_room
     assert "Safe Mode (Read-Only)" not in (ui_dir / "src" / "i18n.ts").read_text(encoding="utf-8")
 
