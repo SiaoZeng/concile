@@ -1,4 +1,4 @@
-# Architecture Overview — Concile v1.0.1
+# Architecture Overview — Concile v1.1.0
 
 > 🌐 Languages: [English README](../README.md) · [Deutsch](../README.de.md) · [繁體中文（台灣）](../README.zh-TW.md)
 

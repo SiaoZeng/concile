@@ -1,5 +1,5 @@
 /**
- * Concile Full-Page Multi-Provider Chat UI (v1.0.1)
+ * Concile Full-Page Multi-Provider Chat UI (v1.1.0)
  *
  * Thin bootstrap wiring the acyclic UI module DAG:
  * - Layer 0: `types`, `i18n`, `markdown`, `scroll`, `mcp_app_bridge`

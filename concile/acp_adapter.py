@@ -46,7 +46,7 @@ PermissionCallback = Callable[[Dict[str, Any]], Dict[str, Any]]
 CommandsCallback = Callable[[List[Dict[str, Any]]], None]
 
 ACP_PROTOCOL_VERSION = 1
-ACP_CLIENT_INFO: Dict[str, str] = {"name": "concile", "version": "1.0.1"}
+ACP_CLIENT_INFO: Dict[str, str] = {"name": "concile", "version": "1.1.0"}
 
 ACP_PROVIDER_PRESETS: Dict[str, Dict[str, Any]] = {
     "agy_acp": {

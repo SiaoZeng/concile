@@ -3,6 +3,20 @@
 All notable changes to **Concile** are documented in this file.  
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] — 2026-12-03
+
+Concile Autopilot, Native Auto-Compact, and Open-Source Release Hygiene across all 4 desktop hosts (`Antigravity`, `Codex`, `Claude Desktop`, `Hermes`).
+
+### Added
+- **Concile Autopilot (`concile/autopilot.py`, `concile/orchestrator_turns.py`):** Autonomous multi-round continuation modes (`off`, `consensus`, `complete`, configurable `1–50` max rounds, default `12`) with Jidoka-Andon safety stops, cross-seat Quorum termination, workspace-delta stagnation detection, peer-handoff / blocker-discussion routing, and `[CONCILE_STATUS ...]` parsing across EN / DE / zh-TW UI controls.
+- **Native Auto-Compact (`concile/autopilot.py`, `concile/event_log_rooms.py`):** Threshold-based automatic native context compaction for providers with verified native compaction (`codex`, `antigravity`), including window-percentage (`75%` standard / `90%` emergency), token/cache-delta triggers, cooldown guards, and post-compact baseline tracking.
+- **Autopilot & Auto-Compact Regression Suite (`tests/test_concile_autopilot.py`):** Added comprehensive regression tests covering consensus/complete loops, safety stops, stagnation detection, and auto-compact triggers (`359` passing tests total).
+- **Open-Source Release Hygiene:** Added MIT [`LICENSE`](LICENSE), GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml) running Python `3.9` & `3.12` `compileall`/`pytest` and `ui` build verification), and live GitHub repository links across EN / DE / zh-TW READMEs and `docs/INSTALLATION.md`.
+
+### Changed
+- **Version Bump to `1.1.0`:** Unified version across `concile/__init__.py`, `concile/http_transport.py`, `concile/codex_adapter.py`, `concile/acp_adapter.py`, `ui/package.json`, `ui/src/main.ts`, `ui/src/state.ts`, `ui/dist/concile.html`, and all host plugin manifests (`antigravity`, `codex`, `hermes`).
+- **Sanitized Public Documentation:** Removed machine-local artifact links from historical review docs in `docs/` and updated README badges (`359 passing`, `398.5 KiB` UI bundle).
+
 ## [1.0.1] — 2026-11-29
 
 Speedup & Concile Lean release across all 4 desktop hosts (`Antigravity`, `Codex`, `Claude Desktop`, `Hermes`) and all 6 first-class provider harnesses (`AGY`, `Codex`, `Claude`, `ACP`, `Pi`, `Hermes`).

@@ -339,7 +339,7 @@ def test_acp_handshake_capabilities_steering_and_sandbox_flag(tmp_path):
                     "fs": {"readTextFile": False, "writeTextFile": False},
                     "terminal": False,
                 },
-                "clientInfo": {"name": "concile", "version": "1.0.1"},
+                "clientInfo": {"name": "concile", "version": "1.1.0"},
             },
         }
 
