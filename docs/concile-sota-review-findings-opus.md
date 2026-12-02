@@ -25,7 +25,7 @@ Geprüft wurden die [Spec v2](concile-sota-spec-v2.md), der [Implementierungspla
 | UI-Build in temporärer Kopie | Bytegleich mit `ui/dist/concile.html` (772.394 B, SHA-256 `fcb597002ec4…`) |
 | i18n-Schlüssel | UI: 205 Schlüssel je Locale. Backend `_MESSAGES`: 87 je Locale. Viele Dispatch-Texte liegen außerhalb dieser Tabellen (F19). |
 
-Die Gegenproben liegen in [scratch/](file:///Users/jan/.gemini/antigravity/brain/a8404be9-0283-4986-9f32-361def5007b0/scratch/) (`p0a/`, `p0b/`, `p1/`, `p2/`). Sie nutzen temporäre Datenbanken, Workspaces, Git-Repos und freie Ports, dazu Fake-Adapter und Fake-RPC. Es lief kein bezahlter Provider-Turn. Die einzigen echten CLI-Aufrufe waren `claude --help`/`--version`, ein Argument-Parse-Lauf mit leerem stdin und `strings` auf dem `agy`-Binary.
+Die Gegenproben wurden in isolierten temporären Verzeichnissen (`p0a/`, `p0b/`, `p1/`, `p2/`) ausgeführt. Sie nutzen temporäre Datenbanken, Workspaces, Git-Repos und freie Ports, dazu Fake-Adapter und Fake-RPC. Es lief kein bezahlter Provider-Turn. Die einzigen echten CLI-Aufrufe waren `claude --help`/`--version`, ein Argument-Parse-Lauf mit leerem stdin und `strings` auf dem `agy`-Binary.
 
 ## 2. Status der vorhandenen Befunde
 

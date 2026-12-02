@@ -6,10 +6,11 @@
 支援 **Google Antigravity**、**ChatGPT / Codex Desktop**、**Claude Desktop** 與 **Hermes Desktop / CLI**
 
 [![版本](https://img.shields.io/badge/版本-1.0.1-1A73E8)](#)
+[![授權: MIT](https://img.shields.io/badge/授權-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20純標準函式庫-3776AB)](#)
 [![協定](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
-[![UI 封裝](https://img.shields.io/badge/UI%20單檔-393.5%20KiB%20CSP%20安全-orange)](docs/RELEASE_v1.0.0.md)
-[![測試](https://img.shields.io/badge/測試-343%20項通過-brightgreen)](#測試與開發)
+[![UI 封裝](https://img.shields.io/badge/UI%20單檔-398.5%20KiB%20CSP%20安全-orange)](docs/RELEASE_v1.0.0.md)
+[![測試](https://img.shields.io/badge/測試-359%20項通過-brightgreen)](#測試與開發)
 
 <p>
   <a href="README.md">English</a> ·
@@ -28,7 +29,8 @@
 - **真正的平行多席次（Parallel Multi-Seat）共識協作：** 發送一次訊息或 Slash 指令，所有已啟用的席次**預設平行執行**（各聊天室可按需切換為 `Serial` 序列模式），共享完整上下文，支援 `@seat` 指定模型與 `/discuss` 同儕討論回合及分歧偵測。
 - **單層防遞迴與精簡 MCP 模式（Lean / Full MCPs）：** `concile` MCP 僅存在於宿主層（`CONCILE_CHILD_SEAT=1` 阻止子席次遞迴啟動 Concile 伺服器），聊天室預設啟用 `Lean MCPs`（可一鍵切換為 `Full MCPs`），並內建聊天室一鍵 Effort 切換與 `/compact` 上下文使用率徽章。
 - **跨宿主即時同步：** 所有桌面宿主共用一份本機 SQLite WAL 資料庫（`~/.concile/concile.db`，首次啟動時自動建立全新空白資料庫），並透過單一擁有者、使用者私有的 Worker（`~/.concile/run/worker.sock`，權限 `0700`/`0600`）連線。
-- **零外部 Python 執行期相依套件：** 後端完全以 **Python 3.9+ 標準函式庫** 運作，並內附預先編譯完成的單檔零連線 UI（`ui/dist/concile.html`，`393.5 KiB`，完全符合 `default-src 'none'` CSP）。
+- **零外部 Python 執行期相依套件：** 後端完全以 **Python 3.9+ 標準函式庫** 運作，並內附預先編譯完成的單檔零連線 UI（`ui/dist/concile.html`，`398.5 KiB`，完全符合 `default-src 'none'` CSP）。
+- **Concile Autopilot 與原生 Auto-Compact：** 提供可選的自主共識／收斂迴圈（`concile/autopilot.py`）與長對話自動壓縮機制。
 - **內建即時多語系切換（`EN` / `DE` / `zh-TW`）：** 可在標頭列即時切換（`🌐 EN` / `🌐 繁中` / `🌐 DE`），或透過網址參數 `?lang=zh-TW`、Hermes 指令 `/concile lang zh-TW` 與環境變數 `CONCILE_LANG=zh-TW` 設定。
 
 ---
@@ -40,7 +42,7 @@
 ### 1. 下載專案並執行安裝腳本（支援重複更新）
 
 ```bash
-git clone <你的-repo-網址> concile
+git clone https://github.com/SiaoZeng/concile.git concile
 cd concile
 chmod +x scripts/install.sh
 
@@ -127,7 +129,7 @@ Concile 採用嚴格的 **Fail-Closed（預設封閉）** 權限模型：新建�
 # 驗證 Python 3.9+ 語法與位元組碼相容性
 /usr/bin/python3 -m compileall -q concile concile_server.py
 
-# 執行完整回歸測試套件（343 項測試）
+# 執行完整回歸測試套件（359 項測試）
 uv run --with pytest pytest tests/ -q
 
 # 修改 ui/src/* 後重新建置單檔 UI
@@ -148,3 +150,9 @@ npm --prefix ui run build
 | **[CHANGELOG.md](CHANGELOG.md)** | 版本異動紀錄與發佈重點 |
 | **[CONTRIBUTING.md](CONTRIBUTING.md)** | 開發準則、無環 DAG 規範、建置與 PR 檢查清單 |
 | **[SECURITY.md](SECURITY.md)** | 安全模型、CSP、本機迴路認證、Worktree 防護與漏洞回報方式 |
+
+---
+
+## 授權條款
+
+本專案採用 **[MIT 授權條款](LICENSE)** 釋出。

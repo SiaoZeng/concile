@@ -1,6 +1,6 @@
 # Unabhängiger Gegencheck der H-Net-RCA
 
-**Stand** 28. November 2026. **Urteil** Der Concile-Watchdog, die erneute AGY-Expansion aus dem Gesprächskontext und der Verlust der Fehleranzeige sind bestätigt. Die Erklärung und die vorgeschlagene Abhilfe brauchen die folgenden Präzisierungen. Die historische RCA wurde als Hypothese gegen Logs, SQLite, den Laufzeitstand und isolierte Proben geprüft. [Carbon-Gegenreview](/Users/jan/.gemini/antigravity/brain/7272e24b-9d6e-436d-b212-d2c797cd74aa/review_carbon_rca_hnet_teilausfall.md) · [Ursprüngliche RCA](/Users/jan/.gemini/antigravity/brain/7272e24b-9d6e-436d-b212-d2c797cd74aa/rca_concile_hnet_teilausfall.md)
+**Stand** 28. November 2026. **Urteil** Der Concile-Watchdog, die erneute AGY-Expansion aus dem Gesprächskontext und der Verlust der Fehleranzeige sind bestätigt. Die Erklärung und die vorgeschlagene Abhilfe brauchen die folgenden Präzisierungen. Die historische RCA wurde als Hypothese gegen Logs, SQLite, den Laufzeitstand und isolierte Proben geprüft *(Verweise auf lokale Session-Artefakte vor Veröffentlichung entfernt)*.
 
 ## Gegenhypothesen und Befunde
 

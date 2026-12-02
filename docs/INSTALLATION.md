@@ -24,7 +24,7 @@ Concile runs on pure **Python 3.9+ standard library** (zero external Python runt
 Clone the repository and run the installer. It automatically prepares `~/.concile` (empty SQLite WAL database created on first start — **zero pre-seeded SQL data**), writes host configs pointing to your local checkout, and can be re-run safely after updates.
 
 ```bash
-git clone <your-repo-url> concile
+git clone https://github.com/SiaoZeng/concile.git concile
 cd concile
 chmod +x scripts/install.sh
 
