@@ -17,6 +17,7 @@ from concile.db_schema import (  # noqa: F401 (re-exported)
     MAX_ADAPTER_RESPONSE_CHARS,
     MAX_EVENT_CHARS,
     VALID_ACCESS_MODES,
+    VALID_AUTO_MODES,
     VALID_CHAT_MODES,
     VALID_LAYOUTS,
     VALID_PROVIDERS,

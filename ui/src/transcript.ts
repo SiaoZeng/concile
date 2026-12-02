@@ -164,6 +164,20 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
     head.appendChild(ap);
   }
 
+  const apMeta = ev.metadata?.autopilot && typeof ev.metadata.autopilot === 'object' ? ev.metadata.autopilot : null;
+  if (apMeta?.status) {
+    const apPill = document.createElement('span');
+    const st = String(apMeta.status);
+    apPill.className = `pill${st === 'need_human' || st === 'discuss' ? ' warn' : ''}`;
+    const icon = st === 'done' ? '✓' : st === 'discuss' || st === 'handoff' ? '💬' : st === 'need_human' ? '⚠' : '↻';
+    const rTag = apMeta.round ? `R${apMeta.round} ` : '';
+    apPill.textContent = `${icon} ${rTag}${st}`;
+    if (apMeta.reason) apPill.title = String(apMeta.reason);
+    head.appendChild(apPill);
+  }
+
+  const strippedContent = ev.content.replace(/\s*`?\[CONCILE_STATUS\s+[^\]]+\]`?\s*$/i, '').trimEnd();
+
   if ((ev.kind === 'proposal' || ev.kind === 'critique') && ev.author_seat !== 'user') {
     const decBtn = document.createElement('button');
     decBtn.type = 'button';
@@ -172,7 +186,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
     decBtn.title = t('msg.recordDecisionTitle');
     // Extract compact strings up front so the click closure does not pin the full ConcileEvent.
     const decisionRoomId = ev.room_id;
-    const compact = ev.content.slice(0, 600).replace(/\s+/g, ' ').trim();
+    const compact = (strippedContent || ev.content).slice(0, 600).replace(/\s+/g, ' ').trim();
     const summary = compact.length > 280 ? `${compact.slice(0, 280)}…` : compact;
     const decisionPrompt = `@${ev.author_seat}: ${summary}`;
     decBtn.onclick = () => {
@@ -219,7 +233,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
 
   const body = document.createElement('div');
   body.className = 'md-root';
-  body.innerHTML = renderMarkdownHtml(ev.content, false);
+  body.innerHTML = renderMarkdownHtml(strippedContent || ev.content, false);
   card.appendChild(body);
 
   // Compact structured telemetry pills (append-only, safe textContent DOM)

@@ -125,6 +125,10 @@ class OrchestratorCancelMixin:
         """Cancel this process's in-flight turns of a room (all runs/seats, or scoped to `run_ids`/`seat_handles`)."""
         norm_seats = {normalize_seat_handle(h) for h in (seat_handles or set())} if seat_handles else None
         with self._run_lock:
+            if norm_seats is None and run_ids:
+                for entry in self._autopilot_sessions.get(room_id, ()):
+                    if entry.get("run_id") in run_ids:
+                        entry["cancel_ev"].set()
             targets = {
                 rid: info for rid, info in self._inflight_runs.items()
                 if info["room_id"] == room_id and rid in run_ids
@@ -254,6 +258,11 @@ class OrchestratorCancelMixin:
         if not room:
             return {"stopped": []}
         norm_seats = [normalize_seat_handle(h) for h in (seat_handles or []) if str(h or "").strip()]
+        if not norm_seats:
+            with self._run_lock:
+                for entry in self._autopilot_sessions.get(room["room_id"], ()):
+                    if run_id is None or entry.get("run_id") == run_id:
+                        entry["cancel_ev"].set()
         runs = self.log.request_cancel(room["room_id"], seat_handles=norm_seats or None, run_id=run_id)
         stopped = self._cancel_local(
             room["room_id"],

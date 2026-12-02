@@ -21,6 +21,8 @@ export function updateProviderPanel(): void {
     seats: room.seat_configs,
     serialWriters: Boolean(room.serial_writers),
     mcpProfile: room.mcp_profile || 'lean',
+    autoCompact: room.auto_compact !== false,
+    autoMaxRounds: Number(room.auto_max_rounds || 12),
     policies: S.effectiveSeatPolicies,
     catLoaded: Boolean(S.catalog),
   });
@@ -76,6 +78,46 @@ export function updateProviderPanel(): void {
   }
 
   runtimeBar.append(modeSeg, mcpSeg);
+  if (room.auto_mode !== undefined) {
+    const curAutoCompact = room.auto_compact !== false;
+    const acBtn = document.createElement('button');
+    acBtn.type = 'button';
+    acBtn.className = `effort-quick-sel${curAutoCompact ? ' auto-active' : ''}`;
+    acBtn.textContent = curAutoCompact ? t('provider.autoCompactOn') : t('provider.autoCompactOff');
+    acBtn.title = t('provider.autoCompactTitle');
+    acBtn.onclick = () => {
+      const curRoom = S.currentRoom;
+      if (!curRoom) return;
+      const nextVal = !(curRoom.auto_compact !== false);
+      H.optimisticRoomPatch(curRoom.room_id, { auto_compact: nextVal });
+      void H.dispatch({ action: 'update_room', room_id: curRoom.room_id, auto_compact: nextVal }).catch(H.handleActionError);
+    };
+
+    const curMaxRounds = Math.max(1, Math.min(50, Number(room.auto_max_rounds || 12)));
+    const rSel = document.createElement('select');
+    rSel.className = 'effort-quick-sel';
+    rSel.title = t('provider.autoRoundsTitle');
+    rSel.setAttribute('aria-label', t('provider.autoRoundsTitle'));
+    const roundChoices = [6, 12, 20, 30];
+    if (!roundChoices.includes(curMaxRounds)) roundChoices.push(curMaxRounds);
+    roundChoices.sort((a, b) => a - b);
+    for (const n of roundChoices) {
+      const opt = document.createElement('option');
+      opt.value = String(n);
+      opt.textContent = `Max ${n}R`;
+      if (n === curMaxRounds) opt.selected = true;
+      rSel.appendChild(opt);
+    }
+    rSel.onchange = () => {
+      const curRoom = S.currentRoom;
+      const nextR = Number(rSel.value || 12);
+      if (!curRoom || nextR === Number(curRoom.auto_max_rounds || 12)) return;
+      H.optimisticRoomPatch(curRoom.room_id, { auto_max_rounds: nextR });
+      void H.dispatch({ action: 'update_room', room_id: curRoom.room_id, auto_max_rounds: nextR }).catch(H.handleActionError);
+    };
+
+    runtimeBar.append(acBtn, rSel);
+  }
   D.elProviderSlot.appendChild(runtimeBar);
 
   const pbar = document.createElement('div');

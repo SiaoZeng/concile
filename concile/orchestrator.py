@@ -127,6 +127,7 @@ class ConcileOrchestrator(
         self._seat_locks: Dict[str, threading.Lock] = {}
         self._seat_locks_guard = threading.Lock()
         self._room_cancel_events: Dict[str, List[threading.Event]] = {}
+        self._autopilot_sessions: Dict[str, List[Dict[str, Any]]] = {}
         # In-flight bookkeeping for fast, race-free Stop (local + cross-process).
         self._inflight_runs: Dict[str, Dict[str, Any]] = {}
         self._active_seats: Dict[str, Dict[str, Any]] = {}
@@ -284,6 +285,9 @@ class ConcileOrchestrator(
         with self._run_lock:
             for info in self._inflight_runs.values():
                 info["cancel_ev"].set()
+            for entries in self._autopilot_sessions.values():
+                for entry in entries:
+                    entry["cancel_ev"].set()
         with self._interaction_waiters_lock:
             for _iid, (ev, box) in list(self._interaction_waiters.items()):
                 self.ledger.cancel_pending_interactions(interaction_id=_iid)

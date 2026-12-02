@@ -191,6 +191,9 @@ function summarizeSeatContext(usage: Record<string, any> | undefined): { label: 
   const lastObj = usage.last && typeof usage.last === 'object' ? usage.last : null;
   const ctxWin = Number(usage.modelContextWindow ?? usage.context_window ?? 0);
   const lastTok = Number(lastObj?.totalTokens ?? lastObj?.inputTokens ?? 0);
+  if (ctxWin > 0 && lastObj?.compacted && lastTok <= 0) {
+    return { label: t('composer.ctxCompacted'), level: 'ok' };
+  }
   if (ctxWin > 0 && lastTok > 0) {
     const pct = Math.min(999, Math.round((lastTok / ctxWin) * 100));
     const level = pct >= 80 ? 'danger' : pct >= 65 ? 'warn' : 'ok';
@@ -198,9 +201,17 @@ function summarizeSeatContext(usage: Record<string, any> | undefined): { label: 
   }
   const totalTok = Number(usage.total_tokens ?? usage.totalTokens ?? 0);
   const cacheTok = Number(usage.cache_read_tokens ?? 0);
+  const base = usage.compact_baseline && typeof usage.compact_baseline === 'object' ? usage.compact_baseline : null;
+  const baseTotal = Number(base?.total_tokens ?? 0);
+  const baseCache = Number(base?.cache_read_tokens ?? 0);
+  const deltaTok = base && totalTok >= baseTotal ? totalTok - baseTotal : totalTok;
+  const deltaCache = base && cacheTok >= baseCache ? cacheTok - baseCache : cacheTok;
   if (totalTok > 0) {
-    const level = totalTok >= 4_000_000 || cacheTok >= 50_000_000 ? 'danger' : totalTok >= 1_500_000 ? 'warn' : 'ok';
-    return { label: `${formatCompactTokens(totalTok)} tok`, level };
+    if (base && deltaTok === 0 && deltaCache === 0) {
+      return { label: t('composer.ctxCompacted'), level: 'ok' };
+    }
+    const level = deltaTok >= 3_500_000 || deltaCache >= 45_000_000 ? 'danger' : deltaTok >= 1_500_000 ? 'warn' : 'ok';
+    return { label: `${base ? 'Δ' : ''}${formatCompactTokens(deltaTok)} tok`, level };
   }
   return null;
 }
@@ -212,6 +223,7 @@ export function updateMentionBar(): void {
   const key = JSON.stringify({
     loc: getLocale(),
     roomId: room.room_id,
+    autoMode: room.auto_mode || 'off',
     seats: room.seat_configs.map((c) => [c.handle, c.provider, c.model, c.effort, c.access_mode, Boolean(c.plan_mode), c.label, c.profile, c.enabled]),
     sessSummary,
   });
@@ -327,6 +339,34 @@ export function updateMentionBar(): void {
       void H.saveSeats(next);
     };
     D.elMentionBar.appendChild(effSel);
+  }
+
+  // Room-wide Autopilot selector (rendered only when worker supports auto_mode)
+  if (room.auto_mode !== undefined) {
+    const curAuto = room.auto_mode === 'consensus' || room.auto_mode === 'complete' ? room.auto_mode : 'off';
+    const autoSel = document.createElement('select');
+    autoSel.className = `effort-quick-sel auto-quick-sel${curAuto !== 'off' ? ' auto-active' : ''}`;
+    autoSel.title = t('composer.autoTitle');
+    autoSel.setAttribute('aria-label', t('composer.autoTitle'));
+    for (const [val, labelKey] of [
+      ['off', 'composer.autoOff'],
+      ['consensus', 'composer.autoConsensus'],
+      ['complete', 'composer.autoComplete'],
+    ] as const) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = t(labelKey);
+      if (val === curAuto) opt.selected = true;
+      autoSel.appendChild(opt);
+    }
+    autoSel.onchange = () => {
+      const curRoom = S.currentRoom;
+      const nextAuto = autoSel.value as 'off' | 'consensus' | 'complete';
+      if (!curRoom || (curRoom.auto_mode || 'off') === nextAuto) return;
+      H.optimisticRoomPatch(curRoom.room_id, { auto_mode: nextAuto });
+      void H.dispatch({ action: 'update_room', room_id: curRoom.room_id, auto_mode: nextAuto }).catch(H.handleActionError);
+    };
+    D.elMentionBar.appendChild(autoSel);
   }
 
   // Compact context-usage chips with 1-click `/compact`

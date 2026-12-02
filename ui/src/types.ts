@@ -37,6 +37,9 @@ export interface Room {
   primary_writer?: string;
   serial_writers?: boolean;
   mcp_profile?: 'lean' | 'full';
+  auto_mode?: 'off' | 'consensus' | 'complete';
+  auto_max_rounds?: number;
+  auto_compact?: boolean;
   pinned?: boolean;
   unread?: boolean;
   archived?: boolean;

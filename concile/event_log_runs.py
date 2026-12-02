@@ -714,6 +714,7 @@ class EventLogRunsMixin:
         current_round_id: str = "",
         budget_chars: int = DEFAULT_PROJECTION_BUDGET,
         prompt_override: str = "",
+        extra_instruction: str = "",
         parallel_writers: int = 1,
         force_full_history: bool = False,
         room: Optional[Dict[str, Any]] = None,
@@ -819,6 +820,8 @@ class EventLogRunsMixin:
             "Respond naturally, concisely, and directly as part of this shared project chat."
         )
         footer = "\n## Turn Instruction\n" + instruction
+        if extra_instruction:
+            footer += "\n" + redact_text(str(extra_instruction).strip())
         if prompt_override:
             footer += "\n[User]: " + truncate_text(redact_text(str(prompt_override).strip()), max_chars - len(header) - len(footer) - 200)
         lines = [header]

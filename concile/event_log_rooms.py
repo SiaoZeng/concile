@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 from concile.db_schema import (
     MAX_EVENT_CHARS,
     VALID_ACCESS_MODES,
+    VALID_AUTO_MODES,
     VALID_LAYOUTS,
     VALID_MCP_PROFILES,
     default_seat_configs,
@@ -82,6 +83,17 @@ class EventLogRoomsMixin:
                 if "mcp_profile" in keys and str(row["mcp_profile"] or "") in VALID_MCP_PROFILES
                 else "lean"
             ),
+            "auto_mode": (
+                str(row["auto_mode"] or "off")
+                if "auto_mode" in keys and str(row["auto_mode"] or "") in VALID_AUTO_MODES
+                else "off"
+            ),
+            "auto_max_rounds": (
+                max(1, min(50, int(row["auto_max_rounds"] or 12)))
+                if "auto_max_rounds" in keys
+                else 12
+            ),
+            "auto_compact": bool(row["auto_compact"]) if "auto_compact" in keys else True,
             "extra_dirs": extra_dirs,
             "has_running": bool(has_running),
             "created_at": row["created_at"],
@@ -227,6 +239,9 @@ class EventLogRoomsMixin:
             default_access_mode=src["default_access_mode"],
             serial_writers=bool(src.get("serial_writers", False)),
             mcp_profile=str(src.get("mcp_profile") or "lean"),
+            auto_mode=str(src.get("auto_mode") or "off"),
+            auto_max_rounds=int(src.get("auto_max_rounds") or 12),
+            auto_compact=bool(src.get("auto_compact", True)),
         )
         events = self.list_events(src["room_id"], limit=500)
         parent_seq = int(events[-1]["seq"]) if events else 0
@@ -400,6 +415,9 @@ class EventLogRoomsMixin:
         default_access_mode: Optional[str] = None,
         serial_writers: Optional[bool] = None,
         mcp_profile: Optional[str] = None,
+        auto_mode: Optional[str] = None,
+        auto_max_rounds: Optional[int] = None,
+        auto_compact: Optional[bool] = None,
     ) -> Dict[str, Any]:
         rid = validate_id(room_id, "room_id")
         ws = normalize_workspace_path(workspace_path) if workspace_path is not None else None
@@ -409,6 +427,15 @@ class EventLogRoomsMixin:
         clean_mcp = str(mcp_profile).strip().lower() if mcp_profile is not None else None
         if clean_mcp not in VALID_MCP_PROFILES:
             clean_mcp = None
+        clean_auto_mode = str(auto_mode).strip().lower() if auto_mode is not None else None
+        if clean_auto_mode not in VALID_AUTO_MODES:
+            clean_auto_mode = None
+        clean_auto_rounds: Optional[int] = None
+        if auto_max_rounds is not None:
+            try:
+                clean_auto_rounds = max(1, min(50, int(auto_max_rounds)))
+            except (TypeError, ValueError):
+                clean_auto_rounds = None
         clean_cfgs = sanitize_seat_configs(seat_configs) if seat_configs is not None else None
 
         with self._write() as conn:
@@ -437,11 +464,15 @@ class EventLogRoomsMixin:
                 new_access = clean_access or room["default_access_mode"]
                 new_serial = bool(serial_writers) if serial_writers is not None else bool(room.get("serial_writers", False))
                 new_mcp = clean_mcp or str(room.get("mcp_profile") or "lean")
+                new_auto_mode = clean_auto_mode or str(room.get("auto_mode") or "off")
+                new_auto_rounds = clean_auto_rounds if clean_auto_rounds is not None else int(room.get("auto_max_rounds") or 12)
+                new_auto_compact = bool(auto_compact) if auto_compact is not None else bool(room.get("auto_compact", True))
                 conn.execute(
                     """
                     UPDATE rooms
                     SET title = ?, workspace_path = ?, active_seats_json = ?, seat_configs_json = ?,
-                        layout = ?, default_access_mode = ?, serial_writers = ?, mcp_profile = ?, updated_at = ?
+                        layout = ?, default_access_mode = ?, serial_writers = ?, mcp_profile = ?,
+                        auto_mode = ?, auto_max_rounds = ?, auto_compact = ?, updated_at = ?
                     WHERE room_id = ?
                     """,
                     (
@@ -453,6 +484,9 @@ class EventLogRoomsMixin:
                         new_access,
                         1 if new_serial else 0,
                         new_mcp,
+                        new_auto_mode,
+                        new_auto_rounds,
+                        1 if new_auto_compact else 0,
                         now,
                         room["room_id"],
                     ),
@@ -471,9 +505,9 @@ class EventLogRoomsMixin:
                 INSERT INTO rooms (
                     room_id, title, workspace_path, conversation_id, active_seats_json,
                     seat_configs_json, layout, default_access_mode, serial_writers, mcp_profile,
-                    created_at, updated_at
+                    auto_mode, auto_max_rounds, auto_compact, created_at, updated_at
                 )
-                VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     new_rid,
@@ -485,6 +519,9 @@ class EventLogRoomsMixin:
                     clean_access or "read-only",
                     1 if bool(serial_writers) else 0,
                     clean_mcp or "lean",
+                    clean_auto_mode or "off",
+                    clean_auto_rounds if clean_auto_rounds is not None else 12,
+                    1 if (True if auto_compact is None else bool(auto_compact)) else 0,
                     now,
                     now,
                 ),
@@ -502,6 +539,9 @@ class EventLogRoomsMixin:
         default_access_mode: str = "read-only",
         serial_writers: bool = False,
         mcp_profile: str = "lean",
+        auto_mode: str = "off",
+        auto_max_rounds: int = 12,
+        auto_compact: bool = True,
     ) -> Dict[str, Any]:
         new_rid = f"room_{uuid.uuid4().hex[:8]}"
         return self.ensure_room(
@@ -513,6 +553,9 @@ class EventLogRoomsMixin:
             default_access_mode=default_access_mode,
             serial_writers=serial_writers,
             mcp_profile=mcp_profile,
+            auto_mode=auto_mode,
+            auto_max_rounds=auto_max_rounds,
+            auto_compact=auto_compact,
         )
 
     @staticmethod

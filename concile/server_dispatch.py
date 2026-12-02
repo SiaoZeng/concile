@@ -222,6 +222,9 @@ class ServerDispatchMixin:
                 default_access_mode=str(args.get("access_mode") or "read-only"),
                 serial_writers=bool(args.get("serial_writers", False)),
                 mcp_profile=str(args.get("mcp_profile") or "lean"),
+                auto_mode=str(args.get("auto_mode") or "off"),
+                auto_max_rounds=args.get("auto_max_rounds") if "auto_max_rounds" in args else 12,
+                auto_compact=bool(args.get("auto_compact", True)),
             )
             snap = self.orch.get_snapshot(room["room_id"])
             return {"text": t("dispatch.app.room_created", room=room["room_id"]), "structured": {"action": action, **snap}}
@@ -256,6 +259,9 @@ class ServerDispatchMixin:
                 default_access_mode=args.get("access_mode"),
                 serial_writers=args.get("serial_writers") if "serial_writers" in args else None,
                 mcp_profile=args.get("mcp_profile") if "mcp_profile" in args else None,
+                auto_mode=args.get("auto_mode") if "auto_mode" in args else None,
+                auto_max_rounds=args.get("auto_max_rounds") if "auto_max_rounds" in args else None,
+                auto_compact=args.get("auto_compact") if "auto_compact" in args else None,
             )
             snap = self.orch.get_snapshot(rid)
             return {"text": t("dispatch.app.room_updated", room=rid), "structured": {"action": action, **snap}}

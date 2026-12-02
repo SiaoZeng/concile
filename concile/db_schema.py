@@ -61,6 +61,7 @@ VALID_ACCESS_MODES = frozenset({"read-only", "workspace-edit", "full-access", "t
 VALID_LAYOUTS = frozenset({"stream", "split"})
 VALID_CHAT_MODES = frozenset({"chat", "discuss", "blind", "critique", "direct"})
 VALID_MCP_PROFILES = frozenset({"lean", "full"})
+VALID_AUTO_MODES = frozenset({"off", "consensus", "complete"})
 
 
 def default_seat_configs() -> List[Dict[str, Any]]:
@@ -373,6 +374,9 @@ _ROOM_COLUMN_MIGRATIONS = (
     ("extra_dirs_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("serial_writers", "INTEGER NOT NULL DEFAULT 0"),
     ("mcp_profile", "TEXT NOT NULL DEFAULT 'lean'"),
+    ("auto_mode", "TEXT NOT NULL DEFAULT 'off'"),
+    ("auto_max_rounds", "INTEGER NOT NULL DEFAULT 12"),
+    ("auto_compact", "INTEGER NOT NULL DEFAULT 1"),
 )
 _SEAT_SESSION_COLUMN_MIGRATIONS = (
     ("parent_thread_id", "TEXT NOT NULL DEFAULT ''"),
