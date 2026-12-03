@@ -48,6 +48,29 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
   }
 
   if (ev.kind === 'system_note') {
+    if (ev.metadata?.queued_guidance) {
+      const u = document.createElement('div');
+      u.className = 'user-msg queued-note';
+      const meta = document.createElement('div');
+      meta.className = 'user-msg-meta';
+      const tag = document.createElement('strong');
+      tag.textContent = t('msg.queuedNoteTag');
+      const recips = Array.isArray(ev.target_seats) && ev.target_seats.length
+        ? ev.target_seats.map((h) => `@${h}`).join(', ')
+        : '';
+      const tm = document.createElement('span');
+      tm.className = 'msg-time';
+      tm.textContent = `${recips ? `→ ${recips} · ` : ''}${formatTime(ev.created_at)}`;
+      meta.append(tag, tm);
+      const body = document.createElement('div');
+      body.className = 'queued-note-body';
+      body.textContent =
+        typeof ev.metadata?.note_body === 'string' && ev.metadata.note_body.trim()
+          ? ev.metadata.note_body
+          : ev.content;
+      u.append(meta, body);
+      return u;
+    }
     if (ev.metadata?.partial_checkpoint || ev.metadata?.terminal_notice) {
       const hasPartial = ev.metadata?.partial_checkpoint === true && ev.metadata?.has_partial_text !== false;
       const cfg = seatByHandle.get(ev.author_seat);
@@ -319,11 +342,19 @@ export function appendCommittedEvents(newEvents: ConcileEvent[], room: Room): vo
   for (const ev of newEvents) {
     if (S.renderedEventSeqs.has(ev.seq)) continue;
     S.renderedEventSeqs.add(ev.seq);
-    if (ev.author_seat === 'user' && ev.kind === 'question' && S.pendingUserBubbles.length > 0) {
-      const idx = S.pendingUserBubbles.findIndex((p) => p.text === ev.content.trim());
-      if (idx >= 0) {
-        S.pendingUserBubbles[idx].el.remove();
-        S.pendingUserBubbles.splice(idx, 1);
+    if (ev.author_seat === 'user' && S.pendingUserBubbles.length > 0) {
+      const matchText =
+        ev.kind === 'question'
+          ? ev.content.trim()
+          : ev.kind === 'system_note' && ev.metadata?.queued_guidance && typeof ev.metadata?.raw_text === 'string'
+            ? ev.metadata.raw_text.trim()
+            : '';
+      if (matchText) {
+        const idx = S.pendingUserBubbles.findIndex((p) => p.text === matchText);
+        if (idx >= 0) {
+          S.pendingUserBubbles[idx].el.remove();
+          S.pendingUserBubbles.splice(idx, 1);
+        }
       }
     }
     const node = createCommittedNode(ev, seatByHandle);

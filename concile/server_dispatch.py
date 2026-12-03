@@ -328,13 +328,23 @@ class ServerDispatchMixin:
             return {"text": t("dispatch.app.decision", event=ev["event_id"]), "structured": {"action": action, "event": ev, **snap}}
 
         if action in ("steer_codex", "steer_seat"):
-            res = self.orch.steer_seat(
-                rid,
-                str(args.get("prompt") or ""),
-                seat_handle=str(args.get("seat_handle") or ""),
-                run_id=str(args.get("run_id") or ""),
-                expected_turn_id=str(args.get("expected_turn_id") or ""),
-            )
+            try:
+                res = self.orch.steer_seat(
+                    rid,
+                    str(args.get("prompt") or ""),
+                    seat_handle=str(args.get("seat_handle") or ""),
+                    run_id=str(args.get("run_id") or ""),
+                    expected_turn_id=str(args.get("expected_turn_id") or ""),
+                )
+            except ValueError as exc:
+                if reserved_request:
+                    self.orch.ledger.update_request(
+                        reserved_request[0],
+                        scope_room_id=reserved_request[1],
+                        status="failed",
+                        result={"error": redact_text(str(exc))[:400]},
+                    )
+                raise
             snap = self.orch.get_snapshot(rid)
             return {"text": t("dispatch.app.steer", room=rid), "structured": {"action": action, "steer": res, **snap}}
 

@@ -226,7 +226,7 @@ export function mountShell(): void {
         return;
       }
     }
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && (e as any).keyCode !== 229) {
       e.preventDefault();
       void H.handleSend();
     }

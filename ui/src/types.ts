@@ -73,6 +73,7 @@ export interface SeatRunState {
   partial_text?: string;
   partial_thinking?: string;
   activity?: string;
+  queued_note_mode?: 'both' | 'inline' | '';
   transport?: string;
   thread_id?: string;
   turn_id?: string;
@@ -310,15 +311,23 @@ export interface Catalog {
 
 export interface LiveCardRefs {
   card: HTMLDivElement;
+  dotEl: HTMLSpanElement;
   statusPill: HTMLSpanElement;
   seatStopBtn: HTMLButtonElement;
   activityEl: HTMLDivElement;
   thinkingDetails: HTMLDetailsElement;
+  thinkingSummary: HTMLElement;
   thinkingBody: HTMLDivElement;
   mdView: StreamingMarkdownView;
   errorEl: HTMLDivElement;
   placeholderEl: HTMLDivElement;
   steerRow: HTMLDivElement | null;
+  steerInput?: HTMLInputElement | null;
+  steerBtn?: HTMLButtonElement | null;
+  supportsLiveSteer?: boolean;
+  isQueued?: boolean;
+  steerBusy?: boolean;
+  steerModeKey?: string;
   runId: string;
   lastTurnId: string;
   lastThinking: string;

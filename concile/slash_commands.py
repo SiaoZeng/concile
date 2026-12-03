@@ -493,9 +493,9 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/worktree ",
         "i18n": {
-            "en": {"usage": "/worktree status | create [@seat] | diff [@seat] | apply @seat | prune", "description": "Manage isolated Git worktrees per writer seat with verified patch application.", "badges": ["Concile"]},
-            "zh-TW": {"usage": "/worktree status | create [@seat] | diff [@seat] | apply @seat | prune", "description": "為各寫入成員管理隔離的 Git worktree 與驗證後修補套用。", "badges": ["Concile"]},
-            "de": {"usage": "/worktree status | create [@seat] | diff [@seat] | apply @seat | prune", "description": "Verwaltet isolierte Git-Worktrees pro schreibendem Seat inkl. geprüfter Patch-Übernahme.", "badges": ["Concile"]},
+            "en": {"usage": "/worktree enable | disable | status | create [@seat] | diff [@seat] | apply @seat | prune", "description": "Manage isolated Git worktrees per writer seat with verified patch application.", "badges": ["Concile"]},
+            "zh-TW": {"usage": "/worktree enable | disable | status | create [@seat] | diff [@seat] | apply @seat | prune", "description": "為各寫入成員管理隔離的 Git worktree 與驗證後修補套用。", "badges": ["Concile"]},
+            "de": {"usage": "/worktree enable | disable | status | create [@seat] | diff [@seat] | apply @seat | prune", "description": "Verwaltet isolierte Git-Worktrees pro schreibendem Seat inkl. geprüfter Patch-Übernahme.", "badges": ["Concile"]},
         },
     },
     {

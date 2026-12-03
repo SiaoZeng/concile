@@ -1,8 +1,18 @@
-import { localizedSeatStatus, t } from './i18n';
+import { getLocale, localizedSeatStatus, t } from './i18n';
 import { escapeHtml, StreamingMarkdownView } from './markdown';
 import { D, H, S } from './state';
 import type { LiveCardRefs, Room, SeatRunState } from './types';
 import { providerBadgeMeta, providerClass, showToast, stripModelPath } from './utils';
+
+function rescueDraftToComposer(handle: string, draft: string): void {
+  const clean = draft.trim();
+  if (!clean) return;
+  const cur = D.elComposerTa.value.trim();
+  const entry = `@${handle} ${clean}`;
+  D.elComposerTa.value = cur ? `${cur}\n${entry}` : entry;
+  H.updateRoutePreview();
+  showToast(t('msg.draftMovedToComposer', { seat: handle }));
+}
 
 function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId: string): LiveCardRefs {
   const prov = st.provider || handle;
@@ -13,7 +23,7 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
   head.className = 'msg-head';
 
   const dot = document.createElement('span');
-  dot.className = `dot ${providerClass(prov, handle)} live`;
+  dot.className = `dot ${providerClass(prov, handle)}`;
   const sp = document.createElement('span');
   sp.className = 'speaker';
   sp.textContent = `@${handle}`;
@@ -53,6 +63,7 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
     seatStopBtn.disabled = true;
     statusPill.textContent = t('msg.statusStopping');
     card.classList.add('stopping');
+    if (refs.steerRow) refs.steerRow.style.display = 'none';
     void H.dispatch({ action: 'stop_run', room_id: roomId, run_id: refs.runId, seat_handle: handle })
       .then(() => {
         showToast(t('toast.stopped'));
@@ -71,11 +82,6 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
   head.appendChild(seatStopBtn);
   card.appendChild(head);
 
-  const activityEl = document.createElement('div');
-  activityEl.className = 'activity-line';
-  activityEl.style.display = 'none';
-  card.appendChild(activityEl);
-
   const thinkingDetails = document.createElement('details');
   thinkingDetails.className = 'thinking-box';
   thinkingDetails.style.display = 'none';
@@ -89,21 +95,29 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
   const mdView = new StreamingMarkdownView();
   card.appendChild(mdView.el);
 
+  const placeholderEl = document.createElement('div');
+  placeholderEl.innerHTML = `<em>${escapeHtml(t('msg.placeholderWorking'))}</em>`;
+  card.appendChild(placeholderEl);
+
+  // Live step/tool activity stays pinned at the bottom of the card so long prose never hides live progress.
+  const activityEl = document.createElement('div');
+  activityEl.className = 'activity-line';
+  activityEl.style.display = 'none';
+  card.appendChild(activityEl);
+
   const errorEl = document.createElement('div');
   errorEl.style.color = 'var(--color-text-danger, #cf222e)';
   errorEl.style.display = 'none';
   card.appendChild(errorEl);
 
-  const placeholderEl = document.createElement('div');
-  placeholderEl.innerHTML = `<em>${escapeHtml(t('msg.placeholderWorking'))}</em>`;
-  card.appendChild(placeholderEl);
-
   const refs: LiveCardRefs = {
     card,
+    dotEl: dot,
     statusPill,
     seatStopBtn,
     activityEl,
     thinkingDetails,
+    thinkingSummary: sum,
     thinkingBody,
     mdView,
     errorEl,
@@ -120,48 +134,75 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
   };
 
   thinkingDetails.addEventListener('toggle', () => {
-    if (thinkingDetails.open && refs.thinkingDirty) {
-      refs.thinkingBody.textContent = refs.lastThinking;
-      refs.thinkingDirty = false;
+    if (thinkingDetails.open) {
+      if (refs.thinkingDirty) {
+        refs.thinkingBody.textContent = refs.lastThinking;
+        refs.thinkingDirty = false;
+      }
+      refs.thinkingBody.scrollTop = refs.thinkingBody.scrollHeight;
     }
   });
 
-  if (['codex', 'pi', 'opencode', 'acp', 'hermes_acp'].includes(prov)) {
-    const steerRow = document.createElement('div');
-    steerRow.className = 'steer-row';
-    const inp = document.createElement('input');
-    inp.placeholder = t('msg.steerPlaceholder');
-    const sendSteer = () => {
-      const txt = inp.value.trim();
-      if (!txt) return;
-      inp.value = '';
-      const payload: Record<string, any> = {
-        action: 'steer_seat',
-        room_id: roomId,
-        seat_handle: handle,
-        run_id: refs.runId,
-        prompt: txt,
-      };
-      if (prov === 'codex') payload.expected_turn_id = refs.lastTurnId;
-      void H.dispatch(payload).catch((err) => {
-        if (!inp.value) inp.value = txt;
+  const supportsLiveSteer = ['codex', 'pi', 'opencode', 'acp', 'hermes_acp'].includes(prov);
+  const steerRow = document.createElement('div');
+  steerRow.className = 'steer-row';
+  const inp = document.createElement('input');
+  inp.placeholder = prov === 'codex' ? t('msg.steerPlaceholder') : t('msg.steerProviderPlaceholder', { seat: handle });
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'btn';
+  btn.textContent = t('msg.steerBtn');
+  const sendSteer = () => {
+    if (refs.steerBusy) return;
+    const txt = inp.value.trim();
+    if (!txt) return;
+    const wasQueued = Boolean(refs.isQueued);
+    if (!wasQueued && prov === 'codex' && !refs.lastTurnId) return;
+    inp.value = '';
+    refs.steerBusy = true;
+    btn.disabled = true;
+    const payload: Record<string, any> = {
+      action: 'steer_seat',
+      room_id: roomId,
+      seat_handle: handle,
+      run_id: refs.runId,
+      prompt: txt,
+    };
+    if (prov === 'codex' && !wasQueued) payload.expected_turn_id = refs.lastTurnId;
+    void H.dispatch(payload)
+      .then((res: any) => {
+        const queuedAck = Boolean(res?.steer?.queued || wasQueued);
+        showToast(t(queuedAck ? 'msg.queuedNoteAdded' : 'msg.steerSent', { seat: handle }));
+      })
+      .catch((err) => {
+        if (wasQueued && !supportsLiveSteer) {
+          rescueDraftToComposer(handle, txt);
+        } else if (!inp.value) {
+          inp.value = txt;
+        }
         H.handleActionError(err);
+      })
+      .finally(() => {
+        refs.steerBusy = false;
+        btn.disabled = false;
       });
-    };
-    inp.onkeydown = (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        sendSteer();
-      }
-    };
-    const btn = document.createElement('button');
-    btn.className = 'btn';
-    btn.textContent = t('msg.steerBtn');
-    btn.onclick = sendSteer;
-    steerRow.append(inp, btn);
-    card.appendChild(steerRow);
-    refs.steerRow = steerRow;
-  }
+  };
+  inp.onkeydown = (e) => {
+    if (e.key === 'Enter' && !e.isComposing && (e as any).keyCode !== 229) {
+      e.preventDefault();
+      sendSteer();
+    }
+  };
+  btn.onclick = sendSteer;
+  steerRow.append(inp, btn);
+  card.appendChild(steerRow);
+  refs.steerRow = steerRow;
+  refs.steerInput = inp;
+  refs.steerBtn = btn;
+  refs.supportsLiveSteer = supportsLiveSteer;
+  refs.isQueued = st.status === 'queued';
+  refs.steerBusy = false;
+  refs.steerModeKey = '';
 
   return refs;
 }
@@ -206,9 +247,13 @@ export function reconcileLiveZone(room: Room): void {
     const isStopping = S.stoppingSeats.has(key) || S.stoppingRooms.has(room.room_id);
     const effectiveStatusKey = isStopping ? `${st.status}:stopping` : st.status;
 
+    const isQueued = st.status === 'queued';
+    const isActive = st.status === 'running' || st.status === 'streaming';
+    const isTerminal = !isQueued && !isActive;
+
     if (effectiveStatusKey !== refs.lastStatus) {
       refs.lastStatus = effectiveStatusKey;
-      if (isStopping && (st.status === 'queued' || st.status === 'running' || st.status === 'streaming')) {
+      if (isStopping && (isQueued || isActive)) {
         refs.statusPill.textContent = t('msg.statusStopping');
         refs.card.classList.add('stopping');
         refs.seatStopBtn.disabled = true;
@@ -218,8 +263,9 @@ export function reconcileLiveZone(room: Room): void {
         refs.card.classList.remove('stopping');
         refs.seatStopBtn.disabled = false;
       }
-      refs.seatStopBtn.style.display =
-        st.status === 'queued' || st.status === 'running' || st.status === 'streaming' ? '' : 'none';
+      refs.dotEl.classList.toggle('live', isActive && !isStopping);
+      refs.card.classList.toggle('queued', isQueued);
+      refs.seatStopBtn.style.display = isQueued || isActive ? '' : 'none';
     }
 
     const act = st.activity || '';
@@ -234,6 +280,14 @@ export function reconcileLiveZone(room: Room): void {
     }
 
     const think = st.partial_thinking || '';
+    const thinkLabel = isTerminal
+      ? t('msg.showThinking')
+      : think.length >= 1000
+        ? `${t('msg.thinkingLive')} · ${t('msg.charsK', { k: Math.max(1, Math.round(think.length / 1000)) })}`
+        : t('msg.thinkingLive');
+    if (refs.thinkingSummary.textContent !== thinkLabel) {
+      refs.thinkingSummary.textContent = thinkLabel;
+    }
     if (think !== refs.lastThinking) {
       const wasEmpty = !refs.lastThinking;
       refs.lastThinking = think;
@@ -241,8 +295,11 @@ export function reconcileLiveZone(room: Room): void {
         refs.thinkingDetails.style.display = 'block';
         if (wasEmpty && !st.partial_text) refs.thinkingDetails.open = true;
         if (refs.thinkingDetails.open) {
-          refs.thinkingBody.textContent = think;
+          const tb = refs.thinkingBody;
+          const nearBottom = tb.scrollHeight - tb.scrollTop - tb.clientHeight < 28;
+          tb.textContent = think;
           refs.thinkingDirty = false;
+          if (nearBottom || wasEmpty) tb.scrollTop = tb.scrollHeight;
         } else {
           refs.thinkingDirty = true;
         }
@@ -269,7 +326,7 @@ export function reconcileLiveZone(room: Room): void {
       refs.mdView.update(txt, true);
     }
 
-    const phMode = st.status === 'queued' ? 'queued' : 'working';
+    const phMode = isQueued ? 'queued' : 'working';
     if (refs.placeholderEl.dataset.mode !== phMode) {
       refs.placeholderEl.dataset.mode = phMode;
       refs.placeholderEl.innerHTML =
@@ -280,8 +337,33 @@ export function reconcileLiveZone(room: Room): void {
     const phDisplay = !txt && !err && !(phMode === 'queued' && act) ? 'block' : 'none';
     if (refs.placeholderEl.style.display !== phDisplay) refs.placeholderEl.style.display = phDisplay;
     if (refs.steerRow) {
-      const steerDisp = st.status === 'running' || st.status === 'streaming' ? 'flex' : 'none';
+      const prevQueued = Boolean(refs.isQueued);
+      refs.isQueued = isQueued;
+      const queuedAllowsNote = isQueued && (st.queued_note_mode === 'both' || st.queued_note_mode === 'inline');
+      const showSteer = !isStopping && (queuedAllowsNote || (isActive && Boolean(refs.supportsLiveSteer)));
+      // Rescue any unsent inline draft when a non-live-steer seat transitions out of `queued`.
+      if (!showSteer && prevQueued && refs.steerInput && refs.steerInput.value.trim()) {
+        const draft = refs.steerInput.value;
+        refs.steerInput.value = '';
+        rescueDraftToComposer(handle, draft);
+      }
+      const steerDisp = showSteer ? 'flex' : 'none';
       if (refs.steerRow.style.display !== steerDisp) refs.steerRow.style.display = steerDisp;
+      if (showSteer && refs.steerInput && refs.steerBtn) {
+        const prov = st.provider || handle;
+        const modeKey = `${isQueued ? 'queued' : 'live'}:${prov}:${getLocale()}`;
+        if (refs.steerModeKey !== modeKey) {
+          refs.steerModeKey = modeKey;
+          refs.steerInput.placeholder = isQueued
+            ? t('msg.queuedNotePlaceholder')
+            : prov === 'codex'
+              ? t('msg.steerPlaceholder')
+              : t('msg.steerProviderPlaceholder', { seat: handle });
+          refs.steerBtn.textContent = isQueued ? t('msg.queuedNoteBtn') : t('msg.steerBtn');
+        }
+        const awaitingCodexTurn = !isQueued && prov === 'codex' && !refs.lastTurnId;
+        refs.steerBtn.disabled = Boolean(refs.steerBusy) || awaitingCodexTurn;
+      }
     }
   }
 }

@@ -3,15 +3,195 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Set
 
 from concile.i18n import t
 from concile.redaction import normalize_seat_handle, redact_text
+from concile.slash_commands import find_embedded_agy_slash
+
+
+def _strip_leading_target_mentions(text: str, handles: Sequence[str]) -> str:
+    """Remove redundant leading `@handle` prefixes already captured by `handles`."""
+    handle_set = {normalize_seat_handle(h) for h in handles if normalize_seat_handle(h)}
+    if not handle_set:
+        return text.strip()
+    rem = text.strip()
+    while rem.startswith("@"):
+        m = re.match(r"^@([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,63})(?:[:,;]+)?(?:\s+|$)", rem)
+        if not m:
+            break
+        tok = normalize_seat_handle(m.group(1))
+        if tok not in handle_set:
+            break
+        rest = rem[m.end():].lstrip()
+        if not rest:
+            break
+        rem = rest
+    return rem
+
 
 class OrchestratorCancelMixin:
     """Active turn steering, adapter cancellation, cancel retry watcher, and room stop control."""
+
+    def _attach_queued_seat_guidance(
+        self,
+        room_id: str,
+        target_handles: Sequence[str],
+        text: str,
+        *,
+        run_id: str = "",
+        raw_prompt: str = "",
+        locale: Optional[str] = None,
+        allow_any_unstarted: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Attach user guidance to seat(s) still queued before projection in an active run."""
+        clean_raw = redact_text(str(text or "").strip())
+        if not clean_raw:
+            return None
+        handles: List[str] = []
+        seen: Set[str] = set()
+        for raw_h in target_handles:
+            nh = normalize_seat_handle(raw_h)
+            if nh and nh not in seen:
+                seen.add(nh)
+                handles.append(nh)
+        if not handles:
+            return None
+        clean = _strip_leading_target_mentions(clean_raw, handles) or clean_raw
+
+        with self._run_lock:
+            candidates = [
+                (rid_cand, info)
+                for rid_cand, info in reversed(list(self._inflight_runs.items()))
+                if info.get("room_id") == room_id and (not run_id or rid_cand == run_id)
+            ]
+
+        matched_run_id = ""
+        matched_info: Optional[Dict[str, Any]] = None
+        note_items: List[Dict[str, Any]] = []
+        note_counts: Dict[str, int] = {}
+        waiting_for = ""
+        eff_locale = locale or self._effective_locale()
+
+        for rid_cand, info in candidates:
+            s_lock = info.get("serial_lock")
+            pending = info.get("unstarted_seats") if allow_any_unstarted else info.get("pending_serial_seats")
+            cancelled = info.get("serial_cancelled_seats") or set()
+            cancelled_seats = info.get("cancelled_seats") or set()
+            cancel_ev = info.get("cancel_ev")
+            seat_cancel_evs = info.get("seat_cancel_evs") or {}
+            if s_lock is None or pending is None:
+                continue
+            if cancel_ev is not None and cancel_ev.is_set():
+                continue
+            with s_lock:
+                if not all(
+                    h in pending
+                    and h not in cancelled
+                    and h not in cancelled_seats
+                    and not (seat_cancel_evs.get(h) is not None and seat_cancel_evs[h].is_set())
+                    for h in handles
+                ):
+                    continue
+                agy_native = info.get("agy_native_slash_handles") or set()
+                if any(h in agy_native for h in handles):
+                    embedded = find_embedded_agy_slash(clean)
+                    if embedded:
+                        raise ValueError(
+                            f"Embedded slash token `{embedded}` cannot be attached to a queued native Antigravity slash turn."
+                        )
+                pending_guidance = info.setdefault("pending_guidance", {})
+                pub_ev = threading.Event()
+                for h in handles:
+                    item: Dict[str, Any] = {
+                        "text": clean,
+                        "seq": 0,
+                        "published": pub_ev,
+                        "failed": False,
+                    }
+                    pending_guidance.setdefault(h, []).append(item)
+                    note_items.append(item)
+                    note_counts[h] = len(pending_guidance[h])
+                waiting_for = str(info.get("serial_current_seat") or "").strip()
+                eff_locale = str(info.get("locale") or eff_locale)
+                matched_run_id = rid_cand
+                matched_info = info
+                break
+
+        if not matched_run_id or matched_info is None:
+            return None
+
+        recips = ", ".join("@" + h for h in handles)
+        s_lock = matched_info.get("serial_lock")
+        ev: Optional[Dict[str, Any]] = None
+        try:
+            ev = self.log.append_event(
+                room_id,
+                author_seat="user",
+                kind="system_note",
+                content=f"[Queued-Note → {recips}] {clean}",
+                target_seats=handles,
+                metadata={
+                    "queued_guidance": True,
+                    "seat_handles": handles,
+                    "target_run_id": matched_run_id,
+                    "note_body": clean,
+                    **({"raw_text": redact_text(str(raw_prompt).strip())} if raw_prompt else {}),
+                },
+            )
+            ev_seq = int(ev.get("seq") or 0)
+            if s_lock is not None:
+                with s_lock:
+                    for item in note_items:
+                        item["seq"] = ev_seq
+        except Exception:
+            if s_lock is not None:
+                with s_lock:
+                    pg = matched_info.get("pending_guidance") or {}
+                    for h in handles:
+                        lst = pg.get(h)
+                        if lst:
+                            pg[h] = [it for it in lst if it not in note_items]
+                    for item in note_items:
+                        item["failed"] = True
+            raise
+        finally:
+            if note_items:
+                note_items[0]["published"].set()
+
+        assert ev is not None
+        ev_seq = int(ev.get("seq") or 0)
+        if s_lock is not None:
+            with s_lock:
+                still_pending = (
+                    matched_info.get("unstarted_seats")
+                    if allow_any_unstarted
+                    else matched_info.get("pending_serial_seats")
+                ) or set()
+                waiting_now = str(matched_info.get("serial_current_seat") or waiting_for).strip()
+                updates: List[tuple] = []
+                for h in handles:
+                    if h in still_pending:
+                        cnt = len((matched_info.get("pending_guidance") or {}).get(h) or ()) or note_counts.get(h, 1)
+                        if waiting_now and waiting_now != h:
+                            act = t("status.queued_serial_peer_noted", eff_locale, seat="@" + waiting_now, count=cnt)
+                        else:
+                            act = t("status.queued_noted", eff_locale, count=cnt)
+                        updates.append((h, act))
+            for h, act in updates:
+                self.log.update_run_seat(matched_run_id, h, {"activity": act}, only_if_status="queued")
+
+        return {
+            "queued": True,
+            "run_id": matched_run_id,
+            "seat_handles": handles,
+            "event_id": ev["event_id"],
+            "seq": ev_seq,
+            "note_count": note_counts,
+        }
 
     def steer_seat(
         self,
@@ -22,7 +202,7 @@ class OrchestratorCancelMixin:
         run_id: str = "",
         expected_turn_id: str = "",
     ) -> Dict[str, Any]:
-        """Native mid-turn live steering across Codex, Pi, and OpenCode (never falls back to prompt template)."""
+        """Native mid-turn live steering across Codex, Pi, and OpenCode, plus pre-turn notes for queued seats."""
         clean = redact_text(str(text or "").strip())
         if not clean:
             raise ValueError("`text` must be non-empty.")
@@ -32,6 +212,24 @@ class OrchestratorCancelMixin:
         norm_h = normalize_seat_handle(seat_handle) if seat_handle else ""
         cfg = next((c for c in (room.get("seat_configs") or []) if c.get("handle") == norm_h), None) if norm_h else None
         provider = str((cfg or {}).get("provider") or "codex")
+        if norm_h:
+            queued_res = self._attach_queued_seat_guidance(
+                room_id,
+                [norm_h],
+                clean,
+                run_id=run_id,
+                allow_any_unstarted=True,
+            )
+            if queued_res is not None:
+                return {
+                    "ok": True,
+                    "queued": True,
+                    "seat_handle": norm_h,
+                    "provider": provider,
+                    "run_id": queued_res["run_id"],
+                    "event_id": queued_res["event_id"],
+                    "note_count": queued_res["note_count"].get(norm_h, 1),
+                }
         if provider == "codex":
             return self.steer_codex(
                 room_id,
@@ -152,28 +350,48 @@ class OrchestratorCancelMixin:
                 and (norm_seats is None or info["seat_handle"] in norm_seats)
             }
             serial_targets = [
-                (rid, info["serial_lock"], info["pending_serial_seats"], info["serial_cancelled_seats"], info["locale"])
+                (
+                    rid,
+                    info["serial_lock"],
+                    info.get("pending_serial_seats"),
+                    info.get("unstarted_seats"),
+                    info.get("pending_guidance"),
+                    info["serial_cancelled_seats"],
+                    info["locale"],
+                )
                 for rid, info in targets.items()
-                if info.get("serial_lock") is not None and info.get("pending_serial_seats")
+                if info.get("serial_lock") is not None
+                and (info.get("pending_serial_seats") or info.get("unstarted_seats"))
             ]
         stopped: List[str] = []
-        for rid, s_lock, pending_set, cancelled_set, loc in serial_targets:
+        for rid, s_lock, pending_set, unstarted_set, p_guidance, cancelled_set, loc in serial_targets:
+            cancel_patches: List[str] = []
             with s_lock:
-                to_cancel = sorted(pending_set if norm_seats is None else (pending_set & norm_seats))
-                for h in to_cancel:
-                    pending_set.discard(h)
-                    cancelled_set.add(h)
-                    self.log.update_run_seat(
-                        rid,
-                        h,
-                        {
-                            "status": "cancelled",
-                            "error": t("error.cancelled_queued", loc),
-                            "activity": "",
-                            "duration_ms": 0,
-                        },
-                    )
-                    stopped.append(h)
+                if unstarted_set:
+                    to_unstart = list(unstarted_set if norm_seats is None else (unstarted_set & norm_seats))
+                    for h in to_unstart:
+                        unstarted_set.discard(h)
+                        if p_guidance is not None:
+                            p_guidance.pop(h, None)
+                if pending_set:
+                    to_cancel = sorted(pending_set if norm_seats is None else (pending_set & norm_seats))
+                    for h in to_cancel:
+                        pending_set.discard(h)
+                        cancelled_set.add(h)
+                        cancel_patches.append(h)
+            for h in cancel_patches:
+                self.log.update_run_seat(
+                    rid,
+                    h,
+                    {
+                        "status": "cancelled",
+                        "error": t("error.cancelled_queued", loc),
+                        "activity": "",
+                        "queued_note_mode": "",
+                        "duration_ms": 0,
+                    },
+                )
+                stopped.append(h)
         done = set()
         for key, info in active.items():
             if self._adapter_cancel(key, info):
