@@ -10,8 +10,8 @@ Concile enforces **fail-closed access policies**: restricted modes (`read-only`,
 
 | Provider | Transport | `read-only` | `workspace-edit` | `full-access` / `turbo` | Highlights |
 |---|---|---|---|---|---|
-| **Antigravity** (`antigravity`) | `agy` CLI (`stream-json` Turn-1 warm pool) | Blocked *(no verified boundary)* | Blocked *(no verified boundary)* | `turbo` (explicit) | Gemini 4 / Claude models, `--effort`, native `/goal` start, Turn-1 warm streaming pool, Lean/Full MCP settings |
-| **ChatGPT / Codex** (`codex`) | `codex app-server` (persistent stdio) | Blocked *(external MCP tools)* | Blocked *(external MCP tools)* | `full-access` (explicit) | GPT-5.x / 6.x, reasoning effort, native `/goal` lifecycle, `/compact`, `/review`, `/fork`, `/grill-me`, live `/steer`, attachments, Lean/Full MCP routing |
+| **Antigravity** (`antigravity`) | `agy` CLI (`stream-json` Turn-1 warm pool) | **Verified** (`--sandbox --settings` deny rules) | Blocked *(no stdio approval bridge)* | `turbo` (default for fresh rooms) | Gemini 4 / Claude models, `--effort`, native `/goal` start, Turn-1 warm streaming pool, Lean/Full MCP settings |
+| **ChatGPT / Codex** (`codex`) | `codex app-server` (persistent stdio) | Blocked *(external MCP tools)* | Blocked *(external MCP tools)* | `full-access` (default for fresh rooms) | GPT-5.x / 6.x, reasoning effort, native `/goal` lifecycle (clean `usage_limited` lease release), `/compact`, `/review`, `/fork`, `/grill-me`, live `/steer`, attachments, Lean/Full MCP routing |
 | **Claude Code** (`claude`) | `claude` CLI (`stream-json` + host permission bridge) | **Verified** (`--restricted --strict-mcp-config`) | **Verified** (bidirectional approval bridge) | `full-access` | Opus / Sonnet / Haiku, `--effort`, native `/goal`, `--max-budget-usd`, `--add-dir`, `--fork-session` |
 | **Pi Coding Agent** (`pi`) | `pi --mode rpc` | **Verified** (`--tools read,grep,find,ls --no-mcp --no-extensions`) | Blocked *(no path jail)* | `full-access` | Persistent RPC stream, native live `/steer`, warm LRU+TTL pool |
 | **OpenCode** (`opencode`) | `opencode acp` (ACP v1) | Blocked *(unbounded tools)* | Blocked *(unbounded tools)* | `full-access` | Dynamic `available_commands_update`, `session/request_permission` approval bridge, live `/steer` |
@@ -19,7 +19,7 @@ Concile enforces **fail-closed access policies**: restricted modes (`read-only`,
 | **Hermes ACP** (`hermes_acp`) | `hermes acp` (ACP v1) | Blocked | Blocked | `full-access` | Capability-gated ACP v1 session + permission prompts |
 | **Hermes Agent** (`hermes`) | `hermes` CLI (optional) | Blocked *(honestly `unavailable`)* | Blocked *(honestly `unavailable`)* | `full-access` | Profiles, `--reasoning` |
 
-> **Default Fresh Room Behavior:** A newly created room starts with `antigravity`, `codex`, and `hermes` configured in `read-only` mode (blocking writes until you explicitly pick elevated access or enable a verified read-only seat such as **Claude Code** or **Pi**).
+> **Default Fresh Room Behavior:** A newly created room (`create_room` / `open_room`) starts ready-to-run in **`Turbo / Full-Access`** (`antigravity: turbo`, `codex`/`claude`/`hermes`: `full-access`, zero blocked seats; existing rooms preserve their saved modes). Switching a room or seat to `read-only` or `workspace-edit` remains strictly fail-closed: **Antigravity**, **Claude Code**, and **Pi** run in verified `read-only`, while unverified modes stay blocked with a **1-click unlock button** and **provider-switch auto-heal**.
 
 ---
 
@@ -50,6 +50,6 @@ Concile uses a unified declarative command registry (`concile/slash_commands.py`
 
 ## 4. Interactive Approvals, Attachments & Scheduler
 
-- **Bidirectional Interactions (`pending_interactions`):** Supports `approval`, `user_input`, `reconcile_confirm`, `rewind_confirm`, and `handover_confirm` — all bound to exact room, seat, and policy/anchor hashes with fail-closed expiration.
+- **Bidirectional Interactions (`pending_interactions` & Cross-Room Recovery):** Supports `approval`, `user_input`, `reconcile_confirm`, `rewind_confirm`, and `handover_confirm` — all bound to exact room, seat, and policy/anchor hashes with fail-closed expiration. Pending `reconcile_confirm` recovery banners also surface across sibling rooms sharing the same canonical workspace (`workspace_recovery_interactions`, respecting isolated worktree bindings) so blocked workspaces can be resolved in-place without leaving the active room. Deterministic provider usage/rate-limit errors on durable `/goal` runs transition cleanly to `usage_limited` and release workspace/seat/session leases instead of deadlocking sibling seats.
 - **Attachments (max 10 MiB/file):** Composer-scoped attachments for the next regular message. Supported images and UTF-8 text files are forwarded to authorized Codex seats; unsupported MIME types or recipients are rejected before provider invocation.
 - **Durable Scheduler:** Every due one-shot (`once`) or `cron` schedule gets a persisted execution ID before dispatch, checks budget/policy/provider conflicts at admission, and transitions cleanly to terminal status.

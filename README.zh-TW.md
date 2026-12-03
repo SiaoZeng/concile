@@ -9,8 +9,8 @@
 [![授權: MIT](https://img.shields.io/badge/授權-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20純標準函式庫-3776AB)](#)
 [![協定](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
-[![UI 封裝](https://img.shields.io/badge/UI%20單檔-398.5%20KiB%20CSP%20安全-orange)](docs/RELEASE_v1.0.0.md)
-[![測試](https://img.shields.io/badge/測試-359%20項通過-brightgreen)](#測試與開發)
+[![UI 封裝](https://img.shields.io/badge/UI%20單檔-392.1%20KiB%20CSP%20安全-orange)](docs/RELEASE_v1.0.0.md)
+[![測試](https://img.shields.io/badge/測試-363%20項通過-brightgreen)](#測試與開發)
 
 <p>
   <a href="README.md">English</a> ·
@@ -29,7 +29,7 @@
 - **真正的平行多席次（Parallel Multi-Seat）共識協作：** 發送一次訊息或 Slash 指令，所有已啟用的席次**預設平行執行**（各聊天室可按需切換為 `Serial` 序列模式），共享完整上下文，支援 `@seat` 指定模型與 `/discuss` 同儕討論回合及分歧偵測。
 - **單層防遞迴與精簡 MCP 模式（Lean / Full MCPs）：** `concile` MCP 僅存在於宿主層（`CONCILE_CHILD_SEAT=1` 阻止子席次遞迴啟動 Concile 伺服器），聊天室預設啟用 `Lean MCPs`（可一鍵切換為 `Full MCPs`），並內建聊天室一鍵 Effort 切換與 `/compact` 上下文使用率徽章。
 - **跨宿主即時同步：** 所有桌面宿主共用一份本機 SQLite WAL 資料庫（`~/.concile/concile.db`，首次啟動時自動建立全新空白資料庫），並透過單一擁有者、使用者私有的 Worker（`~/.concile/run/worker.sock`，權限 `0700`/`0600`）連線。
-- **零外部 Python 執行期相依套件：** 後端完全以 **Python 3.9+ 標準函式庫** 運作，並內附預先編譯完成的單檔零連線 UI（`ui/dist/concile.html`，`398.5 KiB`，完全符合 `default-src 'none'` CSP）。
+- **零外部 Python 執行期相依套件：** 後端完全以 **Python 3.9+ 標準函式庫** 運作，並內附預先編譯完成的單檔零連線 UI（`ui/dist/concile.html`，`392.1 KiB`，完全符合 `default-src 'none'` CSP）。
 - **Concile Autopilot 與原生 Auto-Compact：** 提供可選的自主共識／收斂迴圈（`concile/autopilot.py`）與長對話自動壓縮機制。
 - **內建即時多語系切換（`EN` / `DE` / `zh-TW`）：** 可在標頭列即時切換（`🌐 EN` / `🌐 繁中` / `🌐 DE`），或透過網址參數 `?lang=zh-TW`、Hermes 指令 `/concile lang zh-TW` 與環境變數 `CONCILE_LANG=zh-TW` 設定。
 
@@ -79,10 +79,10 @@ chmod +x scripts/install.sh
 
 ## 支援的 Provider 與權限控管
 
-Concile 採用嚴格的 **Fail-Closed（預設封閉）** 權限模型：新建聊天室預設為 `read-only`（唯讀），無法強制保證唯讀邊界的 Provider 將主動封鎖啟動，直到使用者明確切換權限模式。
+Concile 採用 **Fail-Closed（預設封閉）** 權限模型：全新建立的聊天室預設即為開箱可用的 **`Turbo / Full-Access`**（既有聊天室保留原有設定）；切換至 `read-only` 或 `workspace-edit` 時，無法強制保證工具邊界的 Provider 將主動封鎖啟動，並提供**一鍵切換按鈕**與**切換 Provider 自動修正**。
 
-- **Antigravity (`agy` CLI)：** Gemini 4 / Claude 模型、`--effort`、原生 `/goal` 啟動、第一輪即啟用常駐 `stream-json` 預熱池（需明確啟用 `turbo`）。
-- **ChatGPT / Codex (`codex app-server`)：** GPT-5.x / 6.x、推理強度、完整原生 `/goal` 生命週期、`/compact`、`/review`、`/fork`、`/grill-me`、即時 `/steer`、附件傳送與 Lean / Full MCP 路由（需明確啟用 `full-access`）。
+- **Antigravity (`agy` CLI)：** Gemini 4 / Claude 模型、**經實測驗證之 `read-only`**（`--sandbox --settings` 拒絕規則）、`turbo` 第一輪常駐 `stream-json` 預熱池、`--effort`、原生 `/goal` 啟動（無 stdio 核准橋接時 `workspace-edit` 維持封鎖）。
+- **ChatGPT / Codex (`codex app-server`)：** GPT-5.x / 6.x、推理強度、完整原生 `/goal` 生命週期（配額達上限時乾淨轉為 `usage_limited` 並釋放租約）、`/compact`、`/review`、`/fork`、`/grill-me`、即時 `/steer`、附件傳送與 Lean / Full MCP 路由（`full-access`）。
 - **Claude Code (`claude` CLI)：** Opus / Sonnet / Haiku、**經實測驗證之 `read-only`**（`--restricted --strict-mcp-config`）、**雙向核准橋接 `workspace-edit`**、`full-access`、原生 `/goal`、`--max-budget-usd`、`--fork-session`。
 - **Pi Coding Agent (`pi --mode rpc`)：** **經實測驗證之 `read-only`**（`--tools read,grep,find,ls --no-mcp --no-extensions`）、持久化 RPC 串流、原生即時 `/steer`、LRU+TTL 預熱池。
 - **OpenCode / Antigravity / Hermes ACP (`* acp`)：** ACP v1 能力閘控、動態指令探索與一次性 `session/request_permission` 權限核准。
@@ -101,7 +101,7 @@ Concile 採用嚴格的 **Fail-Closed（預設封閉）** 權限模型：新建�
   - 檢視與設定：`/plan`、`/grill-me`、`/boost`、`/diff`、`/context`、`/usage`、`/tasks`、`/add-dir`、`/worktree`、`/model`、`/effort`、`/mode`、`/skills`、`/agents`、`/mcp`、`/hooks`
   - 結構化工作流：`/teamwork`、`/swarm`、`/research`、`/brainstorm`、`/learn`、`/alien-science`
 - **每席次獨立 Git Worktree 隔離：** 多個可寫入席次可在相同 `base_commit` 上各自於獨立 detached Git Worktree 平行開發，並透過 SHA-256 驗證的 `preview_patch` → `apply_patch` 防漂移合併與乾淨清理。
-- **雙向核准與 Verifier 工作流：** 所有 `pending_interactions`（`approval`、`user_input`、`reconcile_confirm`、`rewind_confirm`、`handover_confirm`）皆綁定聊天室、席次與政策雜湊，逾時自動 Fail-Closed。
+- **雙向核准、跨聊天室復原與 Verifier 工作流：** 所有 `pending_interactions`（`approval`、`user_input`、`reconcile_confirm`、`rewind_confirm`、`handover_confirm`）皆綁定聊天室、席次與政策雜湊，共用工作區的跨聊天室 `workspace_recovery_interactions` 復原橫幅可直接就地處理，並具對稱式單席次／平行工作區鎖保護與逾時自動 Fail-Closed。
 - **附件與持久化排程器：** 單檔上限 `10 MiB` 的訊息附件，以及具備日誌紀錄、預算與衝突檢查的單次／Cron 排程引擎。
 
 ---
@@ -110,14 +110,14 @@ Concile 採用嚴格的 **Fail-Closed（預設封閉）** 權限模型：新建�
 
 | 指標項目 | 優化前 | Concile v1.0.1 實測 | 改善幅度 |
 |---|---:|---:|---:|
-| 單檔 UI 封裝大小（`ui/dist/concile.html`） | `759.1 KiB` | **`393.5 KiB`** | **-48.2%** |
+| 單檔 UI 封裝大小（`ui/dist/concile.html`） | `759.1 KiB` | **`392.1 KiB`** | **-48.3%** |
 | UI npm 相依套件數 | `103` 個套件 | **`6` 個套件**（`0` 漏洞） | **-97 個套件** |
 | 雙席次平行回合開銷（Mock 穩態） | `65.4 ms` / `63` 交易 | **`1.73 ms`** / **`17` 寫入交易** | **-97.4% 開銷** |
 | `concile_app_state` 增量輪詢 | `25.4 KiB` | **`3.7 KiB`**（`1.25 ms`） | **-85.4%** |
 | `concile_app_state` 無變更快速路徑 | 完整快照 | **`302 B`**（`0.93 ms`） | **-99.9%** |
 | `concile_app_catalog` 精簡模式（預熱） | `230.2 KiB` | **`149.4 KiB`**（`11.34 ms`） | **-35.1%** |
 | SQLite 熱路徑查詢 `TEMP B-TREE` | 4 張資料表 | **`0`**（5 組複合索引） | **100% 索引覆蓋** |
-| 模組架構 | 巨石檔案（`4.6k–5.3k LOC`） | **19 UI + 41 Python 無環模組** | **0 循環匯入** |
+| 模組架構 | 巨石檔案（`4.6k–5.3k LOC`） | **19 UI + 42 Python 無環模組** | **0 循環匯入** |
 
 完整效能報告與獨立唯讀複審結果： **[docs/RELEASE_v1.0.0.md](docs/RELEASE_v1.0.0.md)**。
 
@@ -129,8 +129,8 @@ Concile 採用嚴格的 **Fail-Closed（預設封閉）** 權限模型：新建�
 # 驗證 Python 3.9+ 語法與位元組碼相容性
 /usr/bin/python3 -m compileall -q concile concile_server.py
 
-# 執行完整回歸測試套件（359 項測試）
-uv run --with pytest pytest tests/ -q
+# 執行完整回歸測試套件（363 項測試 — CI 驗證 Python 3.9 via uv、3.12 與 3.13）
+uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
 
 # 修改 ui/src/* 後重新建置單檔 UI
 npm --prefix ui install
@@ -145,7 +145,7 @@ npm --prefix ui run build
 |---|---|
 | **[docs/INSTALLATION.md](docs/INSTALLATION.md)** | 系統需求、安裝腳本參數、手動 MCP 設定、Lean MCP 調校、HTTP 認證、升級回滾與疑難排解 |
 | **[docs/PROVIDERS_AND_SLASH.md](docs/PROVIDERS_AND_SLASH.md)** | 8 種 Provider 傳輸協定、實測權限矩陣、完整 Slash 指令、Worktree 隔離與工作流說明 |
-| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 系統架構圖、UDS v2 Worker、SQLite WAL 設計、19 個 UI 模組與 41 個 Python 模組 DAG |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 系統架構圖、UDS v2 Worker、SQLite WAL 設計、19 個 UI 模組與 42 個 Python 模組 DAG |
 | **[docs/RELEASE_v1.0.0.md](docs/RELEASE_v1.0.0.md)** | v1.0.0 完整發佈、效能基準與 3 輪 Gemini 4 Neon 複審報告 |
 | **[CHANGELOG.md](CHANGELOG.md)** | 版本異動紀錄與發佈重點 |
 | **[CONTRIBUTING.md](CONTRIBUTING.md)** | 開發準則、無環 DAG 規範、建置與 PR 檢查清單 |

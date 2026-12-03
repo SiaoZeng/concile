@@ -2,7 +2,7 @@
 
 > 🌐 Languages: [English README](../README.md) · [Deutsch](../README.de.md) · [繁體中文（台灣）](../README.zh-TW.md)
 
-Concile runs on pure **Python 3.9+ standard library** (zero external Python runtime dependencies) and ships with a pre-built, single-file, CSP-safe UI bundle (`ui/dist/concile.html`, `393.5 KiB`).  
+Concile runs on pure **Python 3.9+ standard library** (zero external Python runtime dependencies) and ships with a pre-built, single-file, CSP-safe UI bundle (`ui/dist/concile.html`, `392.1 KiB`).  
 **Node.js is only required if you modify TypeScript/CSS sources under `ui/src/`** and want to rebuild the UI bundle.
 
 ---
@@ -132,8 +132,8 @@ CONCILE_CODEX_MCP_ALLOWLIST="github,postgres" \
 npm --prefix ui install
 npm --prefix ui run build
 
-# 3. Run the complete 343-test suite
-uv run --with pytest pytest tests/ -q
+# 3. Run the complete 363-test suite (CI verifies Python 3.9 via uv, 3.12 & 3.13)
+uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
 ```
 
 ---
@@ -158,6 +158,7 @@ uv run --with pytest pytest tests/ -q
 | Symptom | Cause & Fix |
 |---|---|
 | `Concile UI bundle missing` | Ensure `ui/dist/concile.html` exists, or run `npm --prefix ui install && npm --prefix ui run build`. |
-| New room blocks Antigravity / Codex / Hermes in default `read-only` mode | By design (fail-closed): these providers lack an enforceable read-only sandbox boundary. Switch the seat to `full-access`/`turbo` explicitly, or enable **Claude Code** / **Pi** for verified read-only turns. |
+| Seat blocked when switched to `read-only` or `workspace-edit` | By design (fail-closed): brand-new rooms default to `Turbo / Full-Access`, while explicit `read-only` runs verified on **Antigravity**, **Claude Code**, and **Pi** (`workspace-edit` requires a verified approval bridge such as **Claude Code**). Use the 1-click **Switch to Turbo / Full Access** button inside the seat warning to unblock. |
+| Workspace lease awaiting / requiring recovery | A durable `/goal` turn ended with an unknown outcome (`needs_reconcile`) and holds the shared workspace lease fail-closed. Resolve the **Recovery** banner (surfaced automatically in any room sharing that workspace) via **Resume** or **Discard** to unlock. |
 | Worker protocol mismatch after update | Drain and stop the older worker (`--drain`), then let the updated `concile_server.py` spawn the new worker cleanly. |
 | Changing UI language | Use the header switcher (`🌐 EN` / `🌐 繁中` / `🌐 DE`), URL query `?lang=en|de|zh-TW`, Hermes `/concile lang <locale>`, or `CONCILE_LANG=zh-TW`. |

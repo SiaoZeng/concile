@@ -20,6 +20,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.1
         with:
           python-version: "3.9"
+          enable-cache: false
       - name: Syntax & bytecode check (Python 3.9)
         run: uv run --python 3.9 --no-project python -m compileall -q concile concile_server.py
       - name: Run pytest suite (Python 3.9)

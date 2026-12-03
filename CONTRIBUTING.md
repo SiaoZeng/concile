@@ -27,8 +27,8 @@ npm --prefix ui run build
 # 3. Verify Python 3.9 syntax & bytecode compatibility
 /usr/bin/python3 -m compileall -q concile concile_server.py
 
-# 4. Run the full regression test suite (343 tests)
-uv run --with pytest pytest tests/ -q
+# 4. Run the full regression test suite (363 tests — CI verifies Python 3.9 via uv, 3.12 & 3.13)
+uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
 ```
 
 ---
@@ -37,6 +37,6 @@ uv run --with pytest pytest tests/ -q
 
 - [ ] `npm --prefix ui run build` succeeds and `ui/dist/concile.html` is up to date if `ui/src/` changed.
 - [ ] `/usr/bin/python3 -m compileall -q concile concile_server.py` passes with 0 errors.
-- [ ] `uv run --with pytest pytest tests/ -q` passes completely (including DAG, i18n, SEP-1865, KaTeX parity, and security tests).
+- [ ] `uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q` passes completely (including DAG, i18n, SEP-1865, KaTeX parity, and security tests).
 - [ ] No hardcoded personal paths, credentials, or SQLite database files are staged.
 - [ ] Documentation (`README.md`, `README.de.md`, `README.zh-TW.md`, `CHANGELOG.md`, `docs/`) updated for user-facing changes.
