@@ -167,6 +167,7 @@ export function updateHeader(): void {
     S.showConfigPanel = !S.showConfigPanel;
     updateHeader();
     H.updateProviderPanel();
+    if (S.showConfigPanel) void H.fetchCatalog(false);
   };
 
   const langSel = document.createElement('select');

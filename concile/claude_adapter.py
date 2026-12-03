@@ -15,6 +15,7 @@ Supports Claude Code CLI 2.x (`--print --output-format stream-json --verbose
 from __future__ import annotations
 
 import collections
+import hashlib
 import json
 import os
 import shutil
@@ -202,9 +203,60 @@ class ClaudeCodeAdapter:
         binary = self._claude_bin or find_claude_bin()
         return {"available": bool(binary), "binary": binary}
 
+    @staticmethod
+    def _settings_path() -> Path:
+        cfg_dir = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+        if cfg_dir:
+            return Path(cfg_dir).expanduser().resolve() / "settings.json"
+        return (Path.home() / ".claude" / "settings.json").resolve()
+
+    def config_signature(self) -> str:
+        """Fast mtime+env signature for Claude Code's configured default model."""
+        env_model = (os.environ.get("ANTHROPIC_MODEL") or "").strip()
+        path = self._settings_path()
+        try:
+            st = path.stat()
+            stat_part = f"{st.st_mtime_ns}:{st.st_size}"
+        except OSError:
+            stat_part = "none"
+        return hashlib.sha256(f"{path}|{stat_part}|{env_model}".encode("utf-8")).hexdigest()[:12]
+
+    def _configured_model_id(self) -> str:
+        env_model = (os.environ.get("ANTHROPIC_MODEL") or "").strip()
+        if env_model:
+            return env_model
+        path = self._settings_path()
+        if not path.is_file():
+            return ""
+        try:
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            return ""
+        if isinstance(data, dict) and isinstance(data.get("model"), str):
+            return data["model"].strip()
+        return ""
+
     def list_models(self, *, force_refresh: bool = False) -> List[Dict[str, Any]]:
         _ = force_refresh
-        return [dict(m, efforts=list(m["efforts"])) for m in CLAUDE_MODELS]
+        models = [dict(m, efforts=list(m["efforts"])) for m in CLAUDE_MODELS]
+        configured = self._configured_model_id()
+        if configured:
+            known_ids = {m["id"].lower() for m in models}
+            try:
+                safe_id = validate_cli_token(configured, "model")
+            except ValueError:
+                safe_id = ""
+            if safe_id and safe_id.lower() not in known_ids:
+                models.insert(
+                    0,
+                    {
+                        "id": safe_id,
+                        "displayName": f"{safe_id} (Configured)",
+                        "defaultEffort": "high",
+                        "efforts": list(CLAUDE_EFFORTS),
+                    },
+                )
+        return models
 
     def cancel(self, key: str) -> bool:
         with self._procs_lock:

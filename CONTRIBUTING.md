@@ -27,7 +27,7 @@ npm --prefix ui run build
 # 3. Verify Python 3.9 syntax & bytecode compatibility
 /usr/bin/python3 -m compileall -q concile concile_server.py
 
-# 4. Run the full regression test suite (363 tests — CI verifies Python 3.9 via uv, 3.12 & 3.13)
+# 4. Run the full regression test suite (371 tests — CI verifies Python 3.9 via uv, 3.12 & 3.13)
 uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
 ```
 

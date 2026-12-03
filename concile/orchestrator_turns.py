@@ -1622,11 +1622,13 @@ class OrchestratorTurnMixin:
                                 add_dirs=None if room.get("worktree_enabled") else list(room.get("extra_dirs") or []) or None,
                             )
                         if provider == "hermes":
+                            hermes_prov = str(cfg.get("hermes_provider") or "").strip()
                             return self.hermes.run_turn(
                                 adapted_prompt,
                                 run_key=run_key,
                                 workspace_path=seat_ws,
                                 profile=profile,
+                                **({"hermes_provider": hermes_prov} if hermes_prov else {}),
                                 model=model,
                                 effort=effort,
                                 access_mode=access_mode,

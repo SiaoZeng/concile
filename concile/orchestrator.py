@@ -94,18 +94,26 @@ class ConcileOrchestrator(
         self.hermes = hermes or HermesAdapter()
         data_dir = self.log.db_path.parent
         notify_commands = lambda _commands: self.log._notify_change()
+        notify_models = lambda _models: self.log._notify_change()
         self.opencode = opencode or AcpAdapter(
             "opencode",
             on_commands_updated=notify_commands,
+            on_models_updated=notify_models,
             approval_bridge_enabled=self._interactive_approvals_enabled,
         )
         self.pi = pi or PiAdapter(session_dir=str(data_dir / "pi_sessions"))
         self.acp = acp or AcpAdapter(
             "agy_acp",
             on_commands_updated=notify_commands,
+            on_models_updated=notify_models,
             approval_bridge_enabled=self._interactive_approvals_enabled,
         )
-        self.hermes_acp = hermes_acp or AcpAdapter("hermes_acp", on_commands_updated=notify_commands, approval_bridge_enabled=self._interactive_approvals_enabled)
+        self.hermes_acp = hermes_acp or AcpAdapter(
+            "hermes_acp",
+            on_commands_updated=notify_commands,
+            on_models_updated=notify_models,
+            approval_bridge_enabled=self._interactive_approvals_enabled,
+        )
         self.worktrees = WorktreeManager(data_dir)
         self.workflows = WorkflowEngine(self.log, self.ledger, resolve_workspace=self._seat_execution_scope)
         self.attachments = attachments or AttachmentStore(data_dir)
@@ -145,6 +153,8 @@ class ConcileOrchestrator(
         self._catalog_load_lock = threading.Lock()
         self._catalog_providers: Optional[Dict[str, Any]] = None
         self._catalog_ts = 0.0
+        self._catalog_version = ""
+        self._catalog_fast_sigs: Dict[str, str] = {}
         self._catalog_refreshing = False
         self._discovery_cache = CatalogDiscoveryCache(ttl_seconds=60.0)
 

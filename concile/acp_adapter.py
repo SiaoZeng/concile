@@ -18,6 +18,7 @@ Pure Python 3.9+ standard library — zero external runtime dependencies.
 from __future__ import annotations
 
 import collections
+import hashlib
 import json
 import os
 import re
@@ -527,6 +528,7 @@ class AcpClient:
         approval_bridge_enabled: bool = True,
         permission_timeout: float = 300.0,
         on_commands_updated: Optional[CommandsCallback] = None,
+        on_models_updated: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
     ) -> None:
         self._provider_id = (provider_id or "acp").strip().lower()
         self._custom_command = list(command) if command else None
@@ -534,6 +536,7 @@ class AcpClient:
         self._approval_bridge_enabled = bool(approval_bridge_enabled)
         self._permission_timeout = max(0.05, float(permission_timeout))
         self._on_commands_updated = on_commands_updated
+        self._on_models_updated = on_models_updated
 
         self._connect_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -560,10 +563,21 @@ class AcpClient:
         self._supports_mid_turn_steering: bool = False
         self._available_commands: List[Dict[str, Any]] = []
         self._commands_by_session: Dict[str, List[Dict[str, Any]]] = {}
+        self._session_settings: Dict[str, Dict[str, Any]] = {}
+        self._discovered_models: List[Dict[str, Any]] = []
+        self._discovered_models_rev: int = 0
 
     @property
     def provider_id(self) -> str:
         return self._provider_id
+
+    def discovered_models(self) -> List[Dict[str, Any]]:
+        with self._state_lock:
+            return [dict(m, efforts=list(m.get("efforts") or ["medium"])) for m in self._discovered_models]
+
+    def discovered_models_revision(self) -> int:
+        with self._state_lock:
+            return self._discovered_models_rev
 
     def set_approval_bridge_enabled(self, enabled: bool) -> None:
         with self._state_lock:
@@ -620,6 +634,9 @@ class AcpClient:
             self._protocol_version = None
             self._available_commands = []
             self._commands_by_session.clear()
+            self._session_settings.clear()
+            if hasattr(self, "_open_sessions"):
+                self._open_sessions.clear()
             self._spawned_cmd = []
             self._spawned_sandbox = False
             for ev, box in list(self._pending.values()):
@@ -1221,6 +1238,14 @@ class AcpClient:
         def session_id_from(res: Dict[str, Any], fallback_sid: str = "") -> str:
             return str(res.get("sessionId") or res.get("session_id") or fallback_sid).strip()
 
+        def _remember_session(sid_val: str, res_obj: Dict[str, Any]) -> None:
+            with self._state_lock:
+                if not hasattr(self, "_open_sessions"):
+                    self._open_sessions = set()
+                self._open_sessions.add(sid_val)
+                if isinstance(res_obj, dict):
+                    self._session_settings[sid_val] = dict(res_obj)
+
         if want_sid:
             with self._state_lock:
                 open_sessions = getattr(self, "_open_sessions", None)
@@ -1228,11 +1253,12 @@ class AcpClient:
                     open_sessions = set()
                     self._open_sessions = open_sessions
                 already_open = (not fork_session) and (want_sid in open_sessions)
+                cached_settings = dict(self._session_settings.get(want_sid) or {"sessionId": want_sid})
                 can_load = self._supports_load_session
                 can_resume = self._supports_resume_session
                 can_fork = self._supports_fork_session
             if already_open:
-                return want_sid, False, {"sessionId": want_sid}
+                return want_sid, False, cached_settings
 
             if fork_session:
                 if can_fork:
@@ -1241,6 +1267,7 @@ class AcpClient:
                         new_sid = session_id_from(res)
                         if not new_sid:
                             raise RuntimeError("ACP `session/fork` returned no sessionId")
+                        _remember_session(new_sid, res)
                         return new_sid, False, res
                     except AcpRpcError as exc:
                         if is_session_not_found_error(exc.rpc_message, expected_session_id=want_sid) or exc.code == -32002:
@@ -1268,6 +1295,7 @@ class AcpClient:
                 new_sid = session_id_from(res)
                 if not new_sid:
                     raise RuntimeError("ACP `session/new` returned no sessionId")
+                _remember_session(new_sid, res)
                 return new_sid, True, res
 
             last_method_not_found = False
@@ -1275,6 +1303,7 @@ class AcpClient:
                 try:
                     res = self._request(method_name, {**base_params, "sessionId": want_sid}, timeout=25.0)
                     bound_sid = session_id_from(res, fallback_sid=want_sid)
+                    _remember_session(bound_sid, res)
                     return bound_sid, False, res
                 except AcpRpcError as exc:
                     if is_session_not_found_error(exc.rpc_message, expected_session_id=want_sid) or exc.code == -32002:
@@ -1295,17 +1324,90 @@ class AcpClient:
                 new_sid = session_id_from(res)
                 if not new_sid:
                     raise RuntimeError("ACP `session/new` returned no sessionId")
+                _remember_session(new_sid, res)
                 return new_sid, True, res
 
         res = self._request("session/new", base_params, timeout=25.0)
         new_sid = session_id_from(res)
         if not new_sid:
             raise RuntimeError("ACP `session/new` returned no sessionId")
-        with self._state_lock:
-            if not hasattr(self, "_open_sessions"):
-                self._open_sessions = set()
-            self._open_sessions.add(new_sid)
+        _remember_session(new_sid, res)
         return new_sid, False, res
+
+    @staticmethod
+    def _extract_session_models(settings: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Extract selectable model cards from ACP `configOptions` or `models.availableModels`."""
+        if not isinstance(settings, dict):
+            return []
+        found: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+
+        def _add(mid: str, name: str = "", group: str = "") -> None:
+            clean_id = str(mid or "").strip()
+            if not clean_id or clean_id in seen:
+                return
+            seen.add(clean_id)
+            disp = str(name or "").strip() or (clean_id.rsplit("/", 1)[-1] if "/" in clean_id else clean_id)
+            grp = str(group or "").strip()
+            if not grp and "/" in clean_id and not clean_id.startswith("/"):
+                grp = clean_id.split("/", 1)[0]
+            entry: Dict[str, Any] = {
+                "id": clean_id,
+                "displayName": disp,
+                "defaultEffort": "medium",
+                "efforts": ["medium"],
+            }
+            if grp:
+                entry["group"] = grp
+            found.append(entry)
+
+        options = settings.get("configOptions") or settings.get("config_options") or []
+        if isinstance(options, list):
+            for option in options:
+                if not isinstance(option, dict):
+                    continue
+                if option.get("category") != "model" and option.get("id") != "model":
+                    continue
+                raw_opts = option.get("options") or option.get("values") or []
+                if isinstance(raw_opts, list):
+                    for item in raw_opts:
+                        if isinstance(item, dict):
+                            if isinstance(item.get("options"), list):
+                                grp_name = str(item.get("name") or item.get("group") or "")
+                                for sub in item["options"]:
+                                    if isinstance(sub, dict):
+                                        _add(str(sub.get("value") or sub.get("id") or ""), str(sub.get("name") or ""), grp_name)
+                            else:
+                                _add(str(item.get("value") or item.get("id") or ""), str(item.get("name") or ""))
+                        elif isinstance(item, str):
+                            _add(item)
+
+        models_obj = settings.get("models")
+        if isinstance(models_obj, dict):
+            avail = models_obj.get("availableModels") or models_obj.get("available_models") or []
+            if isinstance(avail, list):
+                for item in avail:
+                    if isinstance(item, dict):
+                        _add(str(item.get("modelId") or item.get("model_id") or item.get("id") or ""), str(item.get("name") or item.get("displayName") or ""))
+                    elif isinstance(item, str):
+                        _add(item)
+        return found
+
+    def _record_discovered_models(self, settings: Dict[str, Any]) -> None:
+        discovered = self._extract_session_models(settings)
+        if not discovered:
+            return
+        cb = None
+        with self._state_lock:
+            if discovered != self._discovered_models:
+                self._discovered_models = [dict(m, efforts=list(m["efforts"])) for m in discovered]
+                self._discovered_models_rev += 1
+                cb = self._on_models_updated
+        if cb is not None:
+            try:
+                cb([dict(m, efforts=list(m["efforts"])) for m in discovered])
+            except Exception:
+                pass
 
     @staticmethod
     def _model_option(settings: Dict[str, Any]) -> Tuple[str, str]:
@@ -1333,9 +1435,20 @@ class AcpClient:
             _, selected = self._model_option(updated)
             if selected != desired:
                 raise RuntimeError("ACP provider did not confirm the selected model.")
+            if isinstance(updated, dict):
+                with self._state_lock:
+                    merged = dict(self._session_settings.get(sid) or settings)
+                    merged.update(updated)
+                    self._session_settings[sid] = merged
         else:
             # Older ACP servers acknowledge session/set_model with an empty result.
             self._request("session/set_model", {"sessionId": sid, "modelId": desired}, timeout=30.0)
+            with self._state_lock:
+                merged = dict(self._session_settings.get(sid) or settings)
+                models_obj = dict(merged.get("models") or {}) if isinstance(merged.get("models"), dict) else {}
+                models_obj["currentModelId"] = desired
+                merged["models"] = models_obj
+                self._session_settings[sid] = merged
         return desired
 
     def cancel_session(self, session_id: str, *, terminate_grace: float = 1.5) -> bool:
@@ -1470,6 +1583,7 @@ class AcpClient:
         if sid and on_session_bound is not None:
             on_session_bound(sid, transport)
 
+        self._record_discovered_models(settings)
         resolved_model = self._select_model(sid, settings, model)
 
         eff_perm_timeout = self._permission_timeout if permission_timeout is None else max(0.05, float(permission_timeout))
@@ -1615,17 +1729,24 @@ class AcpAdapter:
         approval_bridge_enabled: bool = True,
         permission_timeout: float = 300.0,
         on_commands_updated: Optional[CommandsCallback] = None,
+        on_models_updated: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
     ) -> None:
         self._provider_id = (provider_id or "acp").strip().lower()
         self._custom_command = list(command) if command else None
         self._approval_bridge_enabled = bool(approval_bridge_enabled)
         self._client_options = dict(provider_id=self._provider_id, command=self._custom_command,
                                     env=env, permission_timeout=permission_timeout,
-                                    on_commands_updated=on_commands_updated)
+                                    on_commands_updated=on_commands_updated,
+                                    on_models_updated=on_models_updated)
         self._client = AcpClient(**self._client_options, approval_bridge_enabled=self._approval_bridge_enabled)
         self._active_lock = threading.Lock()
         self._active_sessions: Dict[str, str] = {}
         self._seat_clients: Dict[str, AcpClient] = {}
+        self._cli_models_lock = threading.Lock()
+        self._cli_models_fetch_lock = threading.Lock()
+        self._cli_models_cache: Optional[List[Dict[str, Any]]] = None
+        self._cli_models_ts: float = 0.0
+        self._cli_models_ttl: float = 120.0
 
     @property
     def provider_id(self) -> str:
@@ -1688,8 +1809,91 @@ class AcpAdapter:
             "capabilities": primary.capabilities(),
         }
 
+    def _runtime_discovered_models(self) -> List[Dict[str, Any]]:
+        with self._active_lock:
+            clients = [self._client, *self._seat_clients.values()]
+        seen: set[str] = set()
+        out: List[Dict[str, Any]] = []
+        for client in clients:
+            for item in client.discovered_models():
+                mid = str(item.get("id") or "").strip()
+                if mid and mid not in seen:
+                    seen.add(mid)
+                    out.append(item)
+        return out
+
+    def models_revision(self) -> str:
+        ids = [str(m.get("id") or "") for m in self._runtime_discovered_models() if m.get("id")]
+        if not ids:
+            return "0"
+        return hashlib.sha256("\n".join(sorted(ids)).encode("utf-8")).hexdigest()[:10]
+
+    def _discover_opencode_cli_models(self, *, force_refresh: bool = False) -> List[Dict[str, Any]]:
+        if self._provider_id != "opencode" or self._custom_command is not None:
+            return []
+        now = time.monotonic()
+        with self._cli_models_lock:
+            if not force_refresh and self._cli_models_cache is not None and (now - self._cli_models_ts) < self._cli_models_ttl:
+                return [dict(m, efforts=list(m["efforts"])) for m in self._cli_models_cache]
+        with self._cli_models_fetch_lock:
+            now = time.monotonic()
+            with self._cli_models_lock:
+                if not force_refresh and self._cli_models_cache is not None and (now - self._cli_models_ts) < self._cli_models_ttl:
+                    return [dict(m, efforts=list(m["efforts"])) for m in self._cli_models_cache]
+            cmd = find_acp_command("opencode")
+            if not cmd:
+                return []
+            binary = cmd[0]
+            if Path(binary).name.lower() not in ("opencode", "opencode.exe"):
+                return []
+            models: List[Dict[str, Any]] = []
+            seen: set[str] = set()
+            try:
+                proc = subprocess.run(
+                    [binary, "models"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                    env=child_seat_env(),
+                )
+                if proc.returncode == 0:
+                    ansi_re = re.compile(r"\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+                    line_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:@/-]*$")
+                    for raw in (proc.stdout or "").splitlines():
+                        clean = ansi_re.sub("", raw).strip()
+                        if not clean or not line_re.fullmatch(clean) or clean in seen:
+                            continue
+                        seen.add(clean)
+                        grp, short = clean.split("/", 1)
+                        models.append(
+                            {
+                                "id": clean,
+                                "displayName": short or clean,
+                                "group": grp,
+                                "defaultEffort": "medium",
+                                "efforts": ["medium"],
+                            }
+                        )
+            except Exception:
+                pass
+            with self._cli_models_lock:
+                self._cli_models_cache = [dict(m, efforts=list(m["efforts"])) for m in models]
+                self._cli_models_ts = time.monotonic()
+                self._cli_models_ttl = 120.0 if models else 20.0
+            return models
+
     def list_models(self, *, force_refresh: bool = False) -> List[Dict[str, Any]]:
-        _ = force_refresh
+        discovered: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in self._discover_opencode_cli_models(force_refresh=force_refresh) + self._runtime_discovered_models():
+            mid = str(item.get("id") or "").strip()
+            if mid and mid not in seen:
+                seen.add(mid)
+                discovered.append(item)
+        if discovered:
+            return discovered
         preset = ACP_PROVIDER_PRESETS.get(self._provider_id) or {}
         label = str(preset.get("display_name") or f"ACP ({self._provider_id})")
         return [{"id": self._provider_id, "displayName": label, "defaultEffort": "medium", "efforts": ["medium"]}]
