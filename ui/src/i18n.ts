@@ -227,6 +227,13 @@ const EN = {
   'composer.slashGoal': '⚡ /goal (AGY native + Codex thread/goal/set · up to 8h) · ',
   'composer.slashCompact': '⚡ /compact (AGY native + Codex thread/compact/start) · ',
   'composer.slashReview': '⚡ /review (Codex review/start + all) · ',
+  'composer.slashBtw': '⚡ /btw (side question · keeps Autopilot running) · ',
+  'composer.slashBtwIdle': '⚡ /btw (side question) · ',
+  'autopilot.continueBtn': '▶ Continue',
+  'autopilot.replyBtn': '✎ Reply',
+  'autopilot.continuePrompt': 'Continue cleanly from the last completed step and execute the remaining tasks.',
+  'autopilot.continueConsensusPrompt': 'Continue the discussion from the last point and work toward consensus.',
+  'autopilot.continueOffHint': 'Autopilot is currently Off — sends a single follow-up round',
 
   // Messages & Live Cards
   'msg.you': 'You',
@@ -511,6 +518,13 @@ const ZH_TW: Record<MessageKey, string> = {
   'composer.slashGoal': '⚡ /goal（AGY 原生 + Codex thread/goal/set · 最長 8 小時）· ',
   'composer.slashCompact': '⚡ /compact（AGY 原生 + Codex thread/compact/start）· ',
   'composer.slashReview': '⚡ /review（Codex review/start + 全部）· ',
+  'composer.slashBtw': '⚡ /btw（旁白提問 · 不中斷自動駕駛）· ',
+  'composer.slashBtwIdle': '⚡ /btw（旁白提問）· ',
+  'autopilot.continueBtn': '▶ 繼續執行',
+  'autopilot.replyBtn': '✎ 回覆',
+  'autopilot.continuePrompt': '請從上一步已完成進度繼續執行剩餘工作。',
+  'autopilot.continueConsensusPrompt': '請從上一個討論進度繼續，直到達成共識。',
+  'autopilot.continueOffHint': '目前自動駕駛已關閉 — 將送出單輪接續訊息',
 
   // Messages & Live Cards
   'msg.you': '你',
@@ -793,6 +807,13 @@ const DE: Record<MessageKey, string> = {
   'composer.slashGoal': '⚡ /goal (AGY nativ + Codex thread/goal/set · bis 8 h) · ',
   'composer.slashCompact': '⚡ /compact (AGY nativ + Codex thread/compact/start) · ',
   'composer.slashReview': '⚡ /review (Codex review/start + alle) · ',
+  'composer.slashBtw': '⚡ /btw (Seitenfrage · unterbricht Autopilot nicht) · ',
+  'composer.slashBtwIdle': '⚡ /btw (Seitenfrage) · ',
+  'autopilot.continueBtn': '▶ Weiterführen',
+  'autopilot.replyBtn': '✎ Antworten',
+  'autopilot.continuePrompt': 'Bitte nahtlos am letzten abgeschlossenen Stand weitermachen und die offenen Schritte umsetzen.',
+  'autopilot.continueConsensusPrompt': 'Bitte die Diskussion am letzten Stand fortsetzen und auf eine gemeinsame Einigung hinarbeiten.',
+  'autopilot.continueOffHint': 'Autopilot ist derzeit aus — sendet eine einzelne Anschlussrunde',
 
   // Messages & Live Cards
   'msg.you': 'Du',

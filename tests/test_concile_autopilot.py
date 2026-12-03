@@ -1010,3 +1010,377 @@ def test_codex_no_cumulative_fallthrough_session_reset_and_trailing_strip(
     finally:
         orch.close()
         log.close()
+
+
+def test_workspace_anchor_scan_cap_hit_separates_from_gitignore_and_hash_stable(tmp_path: Path) -> None:
+    """P0-1/P0-2: .gitignore entries never trip scan_cap_hit; overflow trips scan_cap_hit without mtime hash drift."""
+    import os
+    import subprocess
+    from concile.workspace_evidence import capture_workspace_anchor, compare_anchors
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+    (repo / ".gitignore").write_text(".venv/\n__pycache__/\n", encoding="utf-8")
+    (repo / "README.md").write_text("init\n", encoding="utf-8")
+    subprocess.run(["git", "add", ".gitignore", "README.md"], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
+
+    # Normal Git repo with ignored `.venv`: fail-closed `coverage_incomplete` stays True, but `scan_cap_hit` MUST be False!
+    (repo / ".venv").mkdir()
+    (repo / ".venv" / "pkg.py").write_text("x = 1\n", encoding="utf-8")
+    a1 = capture_workspace_anchor(str(repo), max_files=12)
+    assert a1["truncated"] is True
+    assert a1["scan_cap_hit"] is False
+    cmp_clean = compare_anchors(a1, capture_workspace_anchor(str(repo), max_files=12))
+    assert cmp_clean["coverage_incomplete"] is True
+    assert cmp_clean["scan_cap_hit"] is False
+    assert cmp_clean["changed"] is False
+
+    # Overflow untracked tree beyond walk cap: `scan_cap_hit` flips True, and dir mtime jitter never drifts `anchor_hash`.
+    dir_a = repo / "aaa_overflow"
+    dir_b = repo / "zzz_tail"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    for i in range(85):
+        (dir_a / f"f_{i:03d}.txt").write_text(f"{i}\n", encoding="utf-8")
+    (dir_b / "tail.txt").write_text("tail\n", encoding="utf-8")
+
+    b1 = capture_workspace_anchor(str(repo), max_files=10)
+    assert b1["scan_cap_hit"] is True
+    assert "untracked_dir_mtimes" not in b1
+    # Touch directory mtime without altering tracked/observed content
+    os.utime(dir_b, (time.time() + 10, time.time() + 10))
+    b2 = capture_workspace_anchor(str(repo), max_files=10)
+    assert b2["scan_cap_hit"] is True
+    assert b1["anchor_hash"] == b2["anchor_hash"]
+    cmp_over = compare_anchors(b1, b2)
+    assert cmp_over["scan_cap_hit"] is True
+    assert cmp_over["changed"] is False
+
+
+def test_artifact_fingerprint_containment_freshness_and_skew_protection(tmp_path: Path) -> None:
+    """P1-1: Artifact progress strictly enforces allowed_roots, rejects .git/.concile/symlinks, 50ms window & future skew."""
+    import os
+    from concile.workspace_evidence import capture_artifact_fingerprint, detect_artifact_progress
+
+    ws = tmp_path / "ws"
+    extra = tmp_path / "extra_dir"
+    outside = tmp_path / "outside"
+    ws.mkdir()
+    extra.mkdir()
+    outside.mkdir()
+
+    inside_file = ws / "notes.md"
+    extra_file = extra / "bench.json"
+    outside_file = outside / "secret.txt"
+    git_file = ws / ".git" / "HEAD"
+    concile_file = ws / ".concile" / "state.db"
+    git_file.parent.mkdir()
+    concile_file.parent.mkdir()
+    for f in (inside_file, extra_file, outside_file, git_file, concile_file):
+        f.write_text("v1\n", encoding="utf-8")
+
+    escape_link = ws / "escape.txt"
+    escape_link.symlink_to(outside_file)
+
+    fps = capture_artifact_fingerprint(
+        [
+            "notes.md",
+            str(extra_file),
+            str(outside_file),
+            str(git_file),
+            str(concile_file),
+            str(escape_link),
+        ],
+        workspace_root=str(ws),
+        allowed_roots=[str(ws), str(extra)],
+    )
+    assert str(inside_file.resolve()) in fps
+    assert str(extra_file.resolve()) in fps
+    assert str(outside_file.resolve()) not in fps
+    assert str(git_file.resolve()) not in fps
+    assert str(concile_file.resolve()) not in fps
+    assert str(escape_link.resolve()) not in fps
+
+    # Untouched old file (>50ms before round start) must NOT trigger progress.
+    old_ns = time.time_ns() - 500_000_000
+    os.utime(inside_file, ns=(old_ns, old_ns))
+    round_start_ns = time.time_ns()
+    fp_old = capture_artifact_fingerprint(["notes.md"], workspace_root=str(ws))
+    assert detect_artifact_progress({}, fp_old, round_started_ns=round_start_ns) is False
+
+    # Future-skewed mtime (>5s in future) on untouched file must NOT trigger progress.
+    future_ns = time.time_ns() + 60_000_000_000
+    os.utime(inside_file, ns=(future_ns, future_ns))
+    fp_future = capture_artifact_fingerprint(["notes.md"], workspace_root=str(ws))
+    assert detect_artifact_progress({}, fp_future, round_started_ns=round_start_ns) is False
+
+    # Fresh write during the round DOES trigger progress, and subsequent edit to tracked artifact DOES too.
+    inside_file.write_text("v2 freshly written\n", encoding="utf-8")
+    fp_fresh = capture_artifact_fingerprint(["notes.md"], workspace_root=str(ws))
+    assert detect_artifact_progress({}, fp_fresh, round_started_ns=round_start_ns) is True
+    assert detect_artifact_progress(fp_fresh, fp_fresh, round_started_ns=round_start_ns) is False
+    inside_file.write_text("v3 updated again\n", encoding="utf-8")
+    fp_v3 = capture_artifact_fingerprint(["notes.md"], workspace_root=str(ws))
+    assert detect_artifact_progress(fp_fresh, fp_v3, round_started_ns=round_start_ns) is True
+
+
+def test_autopilot_bounded_prose_grace_oscillation_handoff_and_truncated_reason() -> None:
+    """P0-1: Bounded stagnation stops A/B oscillation, handoff ping-pong, and counter bumps while tolerating real work."""
+    # 1. Counter-only bump normalizes to the same signature -> stops on Round 2!
+    r1 = [{"handle": "codex", "ok": True, "text": '[CONCILE_STATUS status=continue reason="retrying benchmark verification attempt 1"]'}]
+    r2 = [{"handle": "codex", "ok": True, "text": '[CONCILE_STATUS status=continue reason="retrying benchmark verification attempt 2"]'}]
+    d1 = evaluate_autopilot_round(
+        auto_mode="complete", round_num=1, max_rounds=10, results=r1, enabled_handles=["codex"],
+        done_seats=set(), dissent=None, workspace_changed=False, no_progress_streak=0,
+    )
+    assert d1["action"] == "continue_work"
+    d2 = evaluate_autopilot_round(
+        auto_mode="complete", round_num=2, max_rounds=10, results=r2, enabled_handles=["codex"],
+        done_seats=d1["done_seats"], dissent=None, workspace_changed=False,
+        no_progress_streak=d1["no_progress_streak"], prev_progress_sig=d1["progress_sig"],
+        seen_progress_sigs=[d1["progress_sig"]],
+    )
+    assert d2["action"] == "stop_andon"
+    assert d2["reason_code"] == "stagnation"
+
+    # 2. A/B prose oscillation with long distinct reasons -> stops on Round 3 when A repeats!
+    rA = [{"handle": "codex", "ok": True, "text": '[CONCILE_STATUS status=continue reason="preparing synthetic training dataset on remote gpu"]'}]
+    rB = [{"handle": "codex", "ok": True, "text": '[CONCILE_STATUS status=continue reason="evaluating holdout validation metrics on remote gpu"]'}]
+    seen: List[str] = []
+    streak = 0
+    prev_sig = ""
+    done_set: set = set()
+    for rnd, batch in enumerate([rA, rB, rA], start=1):
+        dec = evaluate_autopilot_round(
+            auto_mode="complete", round_num=rnd, max_rounds=10, results=batch, enabled_handles=["codex"],
+            done_seats=done_set, dissent=None, workspace_changed=False, no_progress_streak=streak,
+            prev_progress_sig=prev_sig, seen_progress_sigs=seen, workspace_scan_capped=True,
+        )
+        done_set = dec["done_seats"]
+        streak = dec["no_progress_streak"]
+        prev_sig = dec["progress_sig"]
+        seen.append(prev_sig)
+        if rnd < 3:
+            assert dec["action"] == "continue_work"
+        else:
+            assert dec["action"] == "stop_andon"
+            assert dec["reason_code"] == "stagnation"
+            assert "partial workspace scan" in dec["reason_text"].lower()
+
+    # 3. Handoff ping-pong with long distinct reasons NEVER bypasses stagnation (stops on Round 2)!
+    h1 = [
+        {"handle": "antigravity", "ok": True, "text": '[CONCILE_STATUS status=handoff to=@codex reason="please inspect parser edge cases in depth"]'},
+        {"handle": "codex", "ok": True, "text": '[CONCILE_STATUS status=handoff to=@antigravity reason="please inspect planner edge cases in depth"]'},
+    ]
+    h2 = [
+        {"handle": "antigravity", "ok": True, "text": '[CONCILE_STATUS status=handoff to=@codex reason="rechecking routing edge cases thoroughly"]'},
+        {"handle": "codex", "ok": True, "text": '[CONCILE_STATUS status=handoff to=@antigravity reason="rechecking locking edge cases thoroughly"]'},
+    ]
+    hd1 = evaluate_autopilot_round(
+        auto_mode="complete", round_num=1, max_rounds=10, results=h1, enabled_handles=["antigravity", "codex"],
+        done_seats=set(), dissent=None, workspace_changed=False, no_progress_streak=0, workspace_scan_capped=True,
+    )
+    assert hd1["action"] == "continue_discuss"
+    hd2 = evaluate_autopilot_round(
+        auto_mode="complete", round_num=2, max_rounds=10, results=h2, enabled_handles=["antigravity", "codex"],
+        done_seats=hd1["done_seats"], dissent=None, workspace_changed=False,
+        no_progress_streak=hd1["no_progress_streak"], prev_progress_sig=hd1["progress_sig"],
+        seen_progress_sigs=[hd1["progress_sig"]], workspace_scan_capped=True,
+    )
+    assert hd2["action"] == "stop_andon"
+    assert hd2["reason_code"] == "stagnation"
+
+
+def test_autopilot_artifact_progress_and_btw_leading_mention_scoping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end orchestrator: artifact_changed keeps overflow repo running; /btw targets leading mentions & tags replies."""
+    import subprocess
+
+    repo = tmp_path / "overflow_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+    (repo / "README.md").write_text("root\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
+
+    # Create >570 untracked files in an earlier-sorted directory so `zzz_out/` falls past git's 500-file walk cap!
+    bulk = repo / "aaa_bulk"
+    out_dir = repo / "zzz_out"
+    bulk.mkdir()
+    out_dir.mkdir()
+    for i in range(575):
+        (bulk / f"b_{i:04d}.txt").write_text("x\n", encoding="utf-8")
+
+    log = EventLog(tmp_path / "concile.db")
+    orch = ConcileOrchestrator(log)
+    try:
+        room = log.create_room(
+            title="OverflowAndBtwRoom",
+            workspace_path=str(repo),
+            seat_configs=_two_seat_configs(),
+            default_access_mode="full-access",
+            auto_mode="complete",
+            auto_max_rounds=6,
+        )
+        rid = room["room_id"]
+        agy_calls: List[str] = []
+        codex_calls: List[str] = []
+
+        def fake_agy(prompt: str, **kw: Any) -> Dict[str, Any]:
+            agy_calls.append(prompt)
+            return {
+                "response": 'Done.\n[CONCILE_STATUS status=done reason="ready"]',
+                "thread_id": "agy-o1",
+                "transport": "agy_mock",
+                "model": "gemini-4-neon",
+            }
+
+        def fake_codex(prompt: str, **kw: Any) -> Dict[str, Any]:
+            codex_calls.append(prompt)
+            n = len(codex_calls)
+            if "/btw" in prompt or "SIDE QUESTION" in prompt:
+                return {
+                    "response": "Quick side answer about @antigravity.",
+                    "thread_id": "codex-o1",
+                    "transport": "codex_mock",
+                    "model": "gpt-6.2-astra",
+                }
+            # Write new artifact inside overflow dir `zzz_out/` (invisible to capped git anchor!)
+            art = out_dir / f"report_step_{n}.md"
+            art.write_text(f"Step {n} results\n", encoding="utf-8")
+            if n < 4:
+                return {
+                    "response": f'Wrote `{art}`.\n[CONCILE_STATUS status=continue reason="step"]',
+                    "thread_id": "codex-o1",
+                    "transport": "codex_mock",
+                    "model": "gpt-6.2-astra",
+                }
+            return {
+                "response": f'Wrote final `{art}`.\n[CONCILE_STATUS status=done reason="all complete"]',
+                "thread_id": "codex-o1",
+                "transport": "codex_mock",
+                "model": "gpt-6.2-astra",
+            }
+
+        monkeypatch.setattr(orch.agy, "run_warm_turn", fake_agy)
+        monkeypatch.setattr(orch.agy, "run_turn", fake_agy)
+        monkeypatch.setattr(orch.codex, "run_turn", fake_codex)
+
+        # 1. `/btw` with leading `@codex` and body mention `@antigravity` targets ONLY `@codex` and tags reply metadata!
+        btw_res = orch.send_message(
+            room_id=rid,
+            prompt="@codex /btw What did @antigravity change?",
+            wait_seconds=10,
+        )
+        assert btw_res["targets"] == ["codex"]
+        assert len(agy_calls) == 0
+        assert len(codex_calls) == 1
+        btw_events = [e for e in log.list_events(rid, limit=20) if e["author_seat"] == "codex"]
+        assert btw_events[-1]["metadata"].get("slash") == "btw"
+        codex_calls.clear()
+
+        # 2. Autopilot in overflow repo detects real file progress in `zzz_out/` across 4 rounds -> quorum_done!
+        res = orch.send_message(
+            room_id=rid,
+            prompt="@codex Generate 4 overflow reports",
+            wait_seconds=20,
+        )
+        assert res["autopilot"]["rounds"] == 4
+        assert res["autopilot"]["stop_reason"] == "quorum_done"
+    finally:
+        orch.close()
+        log.close()
+
+
+def test_btw_skips_workspace_write_lease_and_enforces_readonly_where_supported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S1 Finding #2: /btw during active workspace write lease succeeds without LeaseConflictError and uses read-only."""
+    import hashlib
+    import os
+    from concile.workspace_evidence import detect_git_root
+
+    ws = tmp_path / "shared_ws"
+    ws.mkdir()
+    log = EventLog(tmp_path / "concile.db")
+    orch = ConcileOrchestrator(log)
+    try:
+        room = log.create_room(
+            title="BtwLeaseRoom",
+            workspace_path=str(ws),
+            seat_configs=_two_seat_configs(),
+            default_access_mode="full-access",
+            serial_writers=True,
+        )
+        rid = room["room_id"]
+        agy_modes: List[str] = []
+        codex_prompts: List[str] = []
+
+        def fake_agy(prompt: str, **kw: Any) -> Dict[str, Any]:
+            agy_modes.append(str(kw.get("access_mode") or ""))
+            return {
+                "response": "AGY read-only btw answer.",
+                "thread_id": "agy-btw-1",
+                "transport": "agy_mock",
+                "model": "gemini-4-neon",
+            }
+
+        def fake_codex(prompt: str, **kw: Any) -> Dict[str, Any]:
+            codex_prompts.append(prompt)
+            return {
+                "response": "Codex side answer while workspace lease is held.",
+                "thread_id": "codex-btw-1",
+                "transport": "codex_mock",
+                "model": "gpt-6.2-astra",
+            }
+
+        monkeypatch.setattr(orch.agy, "run_warm_turn", fake_agy)
+        monkeypatch.setattr(orch.agy, "run_turn", fake_agy)
+        monkeypatch.setattr(orch.codex, "run_turn", fake_codex)
+
+        # Simulate an active durable `/goal` writer holding the canonical workspace write lease.
+        root = str(detect_git_root(str(ws)) or ws.resolve())
+        writer_key = "workspace:" + hashlib.sha256(os.fsencode(root)).hexdigest()
+        held_lease = orch.ledger.acquire_workspace_lease(
+            writer_key,
+            room_id=rid,
+            seat_handle="antigravity",
+            owner_id="other_goal_owner",
+            owner_pid=os.getpid(),
+            run_id="run_active_goal",
+            attempt_id="att_active_goal",
+        )
+        try:
+            # 1. `@codex /btw Stand?` MUST succeed despite active workspace write lease held by another run!
+            res_codex = orch.send_message(room_id=rid, prompt="@codex /btw Stand?", wait_seconds=10)
+            assert res_codex["targets"] == ["codex"]
+            assert len(codex_prompts) == 1
+            assert "READ-ONLY" in codex_prompts[0]
+            evs = [e for e in log.list_events(rid, limit=20) if e["author_seat"] == "codex"]
+            assert evs[-1]["content"] == "Codex side answer while workspace lease is held."
+            assert evs[-1]["metadata"].get("slash") == "btw"
+            # Held workspace lease remains untouched with original owner/generation!
+            still_held = orch.ledger.get_lease(writer_key)
+            assert still_held is not None
+            assert still_held["owner_id"] == "other_goal_owner"
+            assert still_held["generation"] == held_lease["generation"]
+
+            # 2. `@antigravity /btw ...` (seat configured as `turbo`) MUST automatically downgrade to `read-only`!
+            res_agy = orch.send_message(room_id=rid, prompt="@antigravity /btw Status?", wait_seconds=10)
+            assert res_agy["targets"] == ["antigravity"]
+            assert agy_modes == ["read-only"]
+            agy_evs = [e for e in log.list_events(rid, limit=20) if e["author_seat"] == "antigravity"]
+            assert agy_evs[-1]["metadata"].get("effective_access_mode") == "read-only"
+            assert agy_evs[-1]["metadata"].get("slash") == "btw"
+        finally:
+            orch.ledger.release_lease(writer_key, "other_goal_owner", held_lease["generation"])
+    finally:
+        orch.close()
+        log.close()

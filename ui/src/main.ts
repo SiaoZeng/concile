@@ -37,6 +37,7 @@ import {
   relayoutHistory,
   removePendingUserBubble,
   resetHistoryDOM,
+  syncAutopilotPauseCards,
 } from './transcript';
 import { reconcileLiveZone } from './live_zone';
 import {
@@ -53,6 +54,7 @@ import {
   requestStop,
   saveSeats,
   schedulePoll,
+  sendPrompt,
   setRoomFlags,
   setRoomLayout,
   switchRoom,
@@ -88,6 +90,7 @@ registerUiHooks({
   updateMentionBar,
   updateComposerActions,
   appendCommittedEvents,
+  syncAutopilotPauseCards,
   resetHistoryDOM,
   addPendingUserBubble,
   removePendingUserBubble,
@@ -106,6 +109,7 @@ registerUiHooks({
   schedulePoll,
   dispatch,
   saveSeats,
+  sendPrompt,
   handleSend,
   handleDiscuss,
 });

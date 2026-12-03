@@ -300,6 +300,7 @@ class EventLogRunsMixin:
         goal_id: str = "",
         attempt_id: str = "",
         expected_workspace: Optional[str] = None,
+        slash_name: str = "",
     ) -> Dict[str, Any]:
         rid = validate_id(room_id, "room_id")
         if not rid:
@@ -309,6 +310,7 @@ class EventLogRunsMixin:
             clean_mode = "chat"
         clean_goal_id = (validate_id(goal_id, "goal_id") or "") if goal_id else ""
         clean_attempt_id = (validate_id(attempt_id, "attempt_id") or "") if attempt_id else ""
+        clean_slash = str(slash_name or "").strip().lower()[:40]
         run_id = validate_id(run_id, "run_id") if run_id else f"run_{uuid.uuid4().hex[:10]}"
         now = time.time()
         seat_states = {
@@ -319,6 +321,7 @@ class EventLogRunsMixin:
                 "model": cfg.get("model", ""),
                 "effort": cfg.get("effort", ""),
                 "access_mode": cfg.get("access_mode", ""),
+                **({"slash": clean_slash} if clean_slash else {}),
                 "partial_text": "",
                 "partial_thinking": "",
                 "activity": "",

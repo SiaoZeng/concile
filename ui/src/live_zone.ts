@@ -33,6 +33,14 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
   pb.textContent = `${pMeta.icon} ${pMeta.short}`;
   head.append(dot, sp, pb);
 
+  if (st.slash === 'btw') {
+    card.classList.add('btw-reply');
+    const btwPill = document.createElement('span');
+    btwPill.className = 'pill slash-pill';
+    btwPill.textContent = '/btw';
+    head.appendChild(btwPill);
+  }
+
   const cleanModel = stripModelPath(st.model || '');
   if (cleanModel && cleanModel.toLowerCase() !== handle.toLowerCase()) {
     const mp = document.createElement('span');

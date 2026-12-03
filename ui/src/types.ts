@@ -70,6 +70,7 @@ export interface SeatRunState {
   model?: string;
   effort?: string;
   access_mode?: string;
+  slash?: string;
   partial_text?: string;
   partial_thinking?: string;
   activity?: string;

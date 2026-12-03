@@ -145,6 +145,19 @@ export function createKatexMathmlOnlyPlugin(katexDir = katexPkgDir) {
         contents: 'export const sizeToMaxHeight = [0, 1.2, 1.8, 2.4, 3.0]; export const makeSqrtImage = () => ({ span: null, ruleWidth: 0, advanceWidth: 0 }); export const makeSizedDelim = () => null; export const makeCustomSizedDelim = () => null; export const makeLeftRightDelim = () => null; export default { sizeToMaxHeight, makeSqrtImage, makeSizedDelim, makeCustomSizedDelim, makeLeftRightDelim };',
       }));
 
+      build.onLoad({ filter: /katex[\\/]src[\\/]stretchy\.ts$/ }, (args) => {
+        const src = fs.readFileSync(args.path, 'utf8');
+        const cut = src.indexOf('export const stretchySvg');
+        if (cut === -1) return null;
+        // Keep upstream `stretchyCodePoint` + `stretchyMathML` verbatim; omit HTML-only SVG builders.
+        const mathmlHead = src.slice(0, cut).replace(/const katexImagesData[\s\S]*$/, '');
+        return {
+          loader: 'ts',
+          resolveDir: path.dirname(args.path),
+          contents: `${mathmlHead}\nexport const stretchySvg = (): any => null;\nexport const stretchyEnclose = (): any => null;\n`,
+        };
+      });
+
       build.onLoad({ filter: /katex[\\/]src[\\/]fontMetricsData\.js$/ }, async (args) => ({
         loader: 'js',
         contents: await buildCompactFontMetricsSource(args.path),

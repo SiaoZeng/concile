@@ -138,7 +138,8 @@ export function updateRoutePreview(): void {
   const raw = D.elComposerTa.value;
   const activeSlash = detectActiveSlash(raw);
   const isGoal = activeSlash?.cmd === 'goal';
-  const targetSource = isGoal ? raw.split('/')[0] : raw;
+  const isLeadingOnlySlash = isGoal || activeSlash?.cmd === 'btw';
+  const targetSource = isLeadingOnlySlash ? raw.split('/')[0] : raw;
   const { targets, isMention } = resolvePreviewTargets(targetSource, S.currentRoom.seat_configs);
   const names = targets.map((t) => `@${t.handle}`).join(', ') || t('composer.noOneActive');
   const busy = getBusySeats();
@@ -153,6 +154,9 @@ export function updateRoutePreview(): void {
       slashTag = t('composer.slashCompact');
     } else if (activeSlash.cmd === 'review') {
       slashTag = t('composer.slashReview');
+    } else if (activeSlash.cmd === 'btw') {
+      const autoOn = S.currentRoom.auto_mode === 'consensus' || S.currentRoom.auto_mode === 'complete';
+      slashTag = t(autoOn ? 'composer.slashBtw' : 'composer.slashBtwIdle');
     } else {
       slashTag = `⚡ /${activeSlash.cmd} · `;
     }
@@ -462,6 +466,7 @@ export function updateComposerActions(): void {
   const hasEvents = S.allEvents.length > 0;
   const stopping = S.stopRequestedAt > 0 || S.stoppingRooms.has(S.currentRoom.room_id);
   const key = `${getLocale()}:${S.dispatching}:${isRunning}:${hasEvents}:${S.currentRoom.room_id}:${stopping}`;
+  H.syncAutopilotPauseCards?.();
   if (key === S.lastActionKey) return;
   S.lastActionKey = key;
 

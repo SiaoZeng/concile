@@ -156,6 +156,7 @@ export interface UiHooks {
   updateMentionBar: () => void;
   updateComposerActions: () => void;
   appendCommittedEvents: (newEvents: ConcileEvent[], room: Room) => void;
+  syncAutopilotPauseCards: () => void;
   resetHistoryDOM: () => void;
   addPendingUserBubble: (text: string) => HTMLElement;
   removePendingUserBubble: (el: HTMLElement) => void;
@@ -178,6 +179,10 @@ export interface UiHooks {
   schedulePoll: (delayOverride?: number) => void;
   dispatch: (args: Record<string, any>) => Promise<any>;
   saveSeats: (nextSeats: SeatConfig[]) => Promise<void>;
+  sendPrompt: (
+    text: string,
+    opts?: { expectedRoomId?: string; attachmentIds?: string[]; restoreDraftOnError?: boolean },
+  ) => Promise<boolean>;
   handleSend: () => Promise<void>;
   handleDiscuss: () => Promise<void>;
 }

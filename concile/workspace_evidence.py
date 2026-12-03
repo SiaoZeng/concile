@@ -301,6 +301,8 @@ def _capture_git_anchor(
     untracked_hashes: Dict[str, str] = {}
     truncated = False
     unobserved_count = 0
+    seen_count = 0
+    hit_walk_cap = False
 
     # Fast top-level ignored probe first (~8ms). `--no-renames` avoids O(N^2) rename detection (~250ms faster).
     top_ignored = _has_top_level_ignored(git_root)
@@ -323,9 +325,7 @@ def _capture_git_anchor(
     if rc_st == 0 and out_st:
         tokens = out_st.split(b"\x00")
         idx = 0
-        seen_count = 0
         deferred_walk_files: List[Tuple[str, Path]] = []
-        hit_walk_cap = False
         while idx < len(tokens):
             entry = tokens[idx]
             idx += 1
@@ -432,6 +432,7 @@ def _capture_git_anchor(
         truncated = True
 
     status_lines.sort()
+    scan_cap_hit = bool(hit_walk_cap or seen_count > max_files)
     hash_basis = {
         "kind": "git",
         "git_root": str(git_root),
@@ -445,6 +446,7 @@ def _capture_git_anchor(
     }
     return {
         **hash_basis,
+        "scan_cap_hit": scan_cap_hit,
         "workspace_path": str(ws),
         "captured_at": time.time(),
         "captured_at_ns": time.time_ns(),
@@ -462,6 +464,7 @@ def _capture_non_git_anchor(
     file_hashes: Dict[str, str] = {}
     file_meta: Dict[str, List[int]] = {}
     truncated = False
+    scan_cap_hit = False
     unobserved_count = 0
 
     if not ws.is_dir():
@@ -492,6 +495,7 @@ def _capture_non_git_anchor(
             safe_rel = redact_text(rel)
             if len(file_hashes) >= max_files:
                 truncated = True
+                scan_cap_hit = True
                 unobserved_count += 1
                 continue
             try:
@@ -530,6 +534,7 @@ def _capture_non_git_anchor(
     }
     return {
         **hash_basis,
+        "scan_cap_hit": scan_cap_hit,
         "file_meta": file_meta,
         "captured_at": time.time(),
         "captured_at_ns": time.time_ns(),
@@ -551,6 +556,7 @@ def capture_workspace_anchor(
             "kind": "none",
             "workspace_path": "",
             "truncated": True,
+            "scan_cap_hit": False,
             "unobserved_paths_count": 0,
             "captured_at": time.time(),
             "captured_at_ns": time.time_ns(),
@@ -642,6 +648,7 @@ def compare_anchors(
 
     changed_files = sorted(changed_set)[:200]
     untracked_sorted = sorted(untracked_changed)[:200]
+    scan_cap_hit = bool(b.get("scan_cap_hit") or a.get("scan_cap_hit"))
     changed = bool(
         (before_hash and after_hash and before_hash != after_hash)
         or changed_files
@@ -670,8 +677,110 @@ def compare_anchors(
         "untracked_changed": untracked_sorted,
         "head_changed": head_changed,
         "coverage_incomplete": coverage_incomplete,
+        "scan_cap_hit": scan_cap_hit,
         "external_effects_present": ext_present,
         "before_hash": before_hash,
         "after_hash": after_hash,
         "summary": redact_text("; ".join(parts)),
     }
+
+
+def _is_within_allowed_roots(resolved: Path, roots: Sequence[Path]) -> bool:
+    for root in roots:
+        try:
+            rel = resolved.relative_to(root)
+        except ValueError:
+            continue
+        if any(part in (".git", ".concile") for part in rel.parts):
+            return False
+        return True
+    return False
+
+
+def capture_artifact_fingerprint(
+    paths: Sequence[str],
+    *,
+    workspace_root: str = "",
+    allowed_roots: Optional[Sequence[str]] = None,
+    max_paths: int = 128,
+) -> Dict[str, Tuple[int, int]]:
+    """Fast O(1)-stat `(size, mtime_ns)` fingerprint for explicit file paths inside allowed workspace roots.
+
+    Detects newly written/updated files even beyond git's 500-file anchor scan cap or inside
+    explicitly attached room `extra_dirs` / worktrees without recursive walks or external leaks.
+    """
+    roots: List[Path] = []
+    seen_roots: Set[str] = set()
+    ws_base: Optional[Path] = None
+    for idx, raw_root in enumerate((workspace_root, *(allowed_roots or ()))):
+        norm_r = normalize_workspace_path(str(raw_root or ""))
+        if not norm_r:
+            continue
+        try:
+            res_r = Path(norm_r).resolve()
+        except OSError:
+            continue
+        r_key = str(res_r)
+        if idx == 0:
+            ws_base = res_r
+        if r_key not in seen_roots:
+            seen_roots.add(r_key)
+            roots.append(res_r)
+    if not roots:
+        return {}
+    if ws_base is None:
+        ws_base = roots[0]
+
+    cap = max(1, int(max_paths))
+    max_candidates = cap * 4
+    out: Dict[str, Tuple[int, int]] = {}
+    seen: Set[str] = set()
+    inspected = 0
+    for raw in paths or ():
+        if len(out) >= cap or inspected >= max_candidates:
+            break
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        inspected += 1
+        p = Path(s).expanduser()
+        if not p.is_absolute():
+            p = ws_base / p
+        try:
+            resolved = p.resolve(strict=True)
+        except OSError:
+            continue
+        norm_key = str(resolved)
+        if norm_key in seen:
+            continue
+        seen.add(norm_key)
+        if not _is_within_allowed_roots(resolved, roots):
+            continue
+        try:
+            st = os.lstat(resolved)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        out[norm_key] = (int(st.st_size), int(st.st_mtime_ns))
+    return out
+
+
+def detect_artifact_progress(
+    prev_fingerprints: Dict[str, Tuple[int, int]],
+    cur_fingerprints: Dict[str, Tuple[int, int]],
+    *,
+    round_started_ns: int = 0,
+) -> bool:
+    """Return True iff any referenced artifact changed since last round or was modified during this round."""
+    # Tight 50ms filesystem granularity buffer plus upper bound against future-skewed mtimes.
+    min_fresh_ns = max(0, int(round_started_ns) - 50_000_000) if round_started_ns > 0 else 0
+    max_fresh_ns = time.time_ns() + 5_000_000_000
+    for path_key, cur_meta in cur_fingerprints.items():
+        prev_meta = prev_fingerprints.get(path_key)
+        if prev_meta is not None:
+            if prev_meta != cur_meta:
+                return True
+        elif min_fresh_ns > 0 and min_fresh_ns <= cur_meta[1] <= max_fresh_ns:
+            return True
+    return False

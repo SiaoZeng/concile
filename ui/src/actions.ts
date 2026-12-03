@@ -77,6 +77,7 @@ export function optimisticRoomPatch(roomId: string, patch: Partial<Room>): void 
   H.updateHeader();
   H.updateProviderPanel();
   H.updateMentionBar();
+  H.syncAutopilotPauseCards?.();
 }
 
 export function handleActionError(err: any): void {
@@ -306,6 +307,7 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
   H.updateMentionBar();
   H.updateAttachmentBar();
   H.updateComposerActions();
+  H.syncAutopilotPauseCards();
 
   // Keep seat-aware slash capabilities & workspace skills synchronized for the active room.
   const scopeKey = JSON.stringify([
@@ -554,6 +556,70 @@ export async function saveSeats(nextSeats: SeatConfig[]): Promise<void> {
   }
 }
 
+export async function sendPrompt(
+  rawText: string,
+  opts?: { expectedRoomId?: string; attachmentIds?: string[]; restoreDraftOnError?: boolean },
+): Promise<boolean> {
+  if (!S.currentRoom || S.dispatching) return false;
+  const roomId = S.currentRoom.room_id;
+  if (opts?.expectedRoomId && opts.expectedRoomId !== roomId) return false;
+  if (S.desiredRoomId && S.desiredRoomId !== roomId) return false;
+  const text = rawText.trim();
+  if (!text) return false;
+  const selected = opts?.attachmentIds || [];
+
+  S.dispatching = true;
+  S.scrollCtrl?.setFollowing(true);
+  S.statusError = '';
+  S.statusErrorSource = '';
+  H.closeSlashPopup();
+  const isMeta = /^\/(?:stop)\b/i.test(text);
+  const pendingEl = isMeta ? null : H.addPendingUserBubble(text);
+  if (opts?.restoreDraftOnError) {
+    D.elComposerTa.value = '';
+    H.updateRoutePreview();
+  }
+  if (S.showConfigPanel) {
+    S.showConfigPanel = false;
+    H.updateHeader();
+    H.updateProviderPanel();
+  }
+  S.lastActionKey = '';
+  H.updateComposerActions();
+  H.updateBanners();
+  H.syncAutopilotPauseCards();
+  jumpToBottom();
+  let ok = false;
+  try {
+    await dispatch({
+      action: 'send',
+      room_id: roomId,
+      prompt: text,
+      ...(selected.length ? { attachment_ids: selected } : {}),
+    });
+    for (const id of selected) S.draftAttachments.get(roomId)?.delete(id);
+    if (selected.length) H.updateAttachmentBar();
+    ok = true;
+  } catch (err: any) {
+    if (opts?.restoreDraftOnError && !D.elComposerTa.value.trim()) {
+      D.elComposerTa.value = text;
+      H.updateRoutePreview();
+    }
+    S.statusError = String(err?.message || err);
+    S.statusErrorSource = 'action';
+    H.updateBanners();
+  } finally {
+    if (pendingEl && pendingEl.isConnected) H.removePendingUserBubble(pendingEl);
+    updateEmptyState();
+    S.dispatching = false;
+    S.lastActionKey = '';
+    H.updateComposerActions();
+    H.syncAutopilotPauseCards();
+    schedulePoll();
+  }
+  return ok;
+}
+
 export async function handleSend(): Promise<void> {
   if (!S.currentRoom || S.dispatching) return;
   const roomId = S.currentRoom.room_id;
@@ -577,49 +643,7 @@ export async function handleSend(): Promise<void> {
       }
     }
   }
-  S.dispatching = true;
-  S.scrollCtrl?.setFollowing(true);
-  S.statusError = '';
-  S.statusErrorSource = '';
-  H.closeSlashPopup();
-  // Optimistic UI: clear the composer and show the message immediately.
-  const isMeta = /^\/(?:stop)\b/i.test(text);
-  const pendingEl = isMeta ? null : H.addPendingUserBubble(text);
-  D.elComposerTa.value = '';
-  H.updateRoutePreview();
-  if (S.showConfigPanel) {
-    S.showConfigPanel = false;
-    H.updateHeader();
-    H.updateProviderPanel();
-  }
-  S.lastActionKey = '';
-  H.updateComposerActions();
-  H.updateBanners();
-  jumpToBottom();
-  try {
-    await dispatch({
-      action: 'send',
-      room_id: roomId,
-      prompt: text,
-      ...(selected.length ? { attachment_ids: selected } : {}),
-    });
-    for (const id of selected) S.draftAttachments.get(roomId)?.delete(id);
-    H.updateAttachmentBar();
-  } catch (err: any) {
-    // Restore the draft so nothing typed is ever lost.
-    if (!D.elComposerTa.value.trim()) D.elComposerTa.value = text;
-    H.updateRoutePreview();
-    S.statusError = String(err?.message || err);
-    S.statusErrorSource = 'action';
-    H.updateBanners();
-  } finally {
-    if (pendingEl && pendingEl.isConnected) H.removePendingUserBubble(pendingEl);
-    updateEmptyState();
-    S.dispatching = false;
-    S.lastActionKey = '';
-    H.updateComposerActions();
-    schedulePoll();
-  }
+  await sendPrompt(text, { expectedRoomId: roomId, attachmentIds: selected, restoreDraftOnError: true });
 }
 
 export async function handleDiscuss(): Promise<void> {
