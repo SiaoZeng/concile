@@ -20,6 +20,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from concile.agy_adapter import AgyAdapter
+from concile.catalog_service import compact_catalog_payload
 from concile.claude_adapter import ClaudeCodeAdapter
 from concile.codex_adapter import CodexAdapter
 from concile.event_log import EventLog
@@ -232,9 +233,23 @@ class ConcileServer(ServerDispatchMixin):
             except Exception:
                 pass
 
-    def _state_token(self) -> str:
+    def _log_change_token(self) -> str:
         token_fn = getattr(self.orch.log, "change_token", None)
         return str(token_fn()) if token_fn is not None else f"t{time.monotonic_ns()}"
+
+    def _catalog_revision(self) -> str:
+        rev_fn = getattr(self.orch, "catalog_revision", None)
+        if callable(rev_fn):
+            try:
+                return str(rev_fn() or "")
+            except Exception:
+                return ""
+        return ""
+
+    def _state_token(self) -> str:
+        log_token = self._log_change_token()
+        cat_rev = self._catalog_revision()
+        return f"{log_token}:{cat_rev}" if cat_rev else log_token
 
     def _tool_open(self, args: Dict[str, Any]) -> Dict[str, Any]:
         self.warm_catalog()
@@ -270,7 +285,9 @@ class ConcileServer(ServerDispatchMixin):
             wait_ms = 0
         prefix = f"{req_room}|{limit}|{after_seq}|{'c' if compact else 'f'}|"
 
-        token = self._state_token()
+        log_token = self._log_change_token()
+        cat_rev = self._catalog_revision()
+        token = f"{log_token}:{cat_rev}" if cat_rev else log_token
         cache_key = (req_room, limit, after_seq, compact)
         now_ts = time.time()
         with self._state_cache_lock:
@@ -286,7 +303,9 @@ class ConcileServer(ServerDispatchMixin):
                 if hit is not None and hit[2] is not None:
                     max_wait = max(0.0, min(max_wait, hit[2] - time.time()))
                 if max_wait > 0:
-                    token = self.orch.log.wait_for_change(token, max_wait)
+                    log_token = self.orch.log.wait_for_change(log_token, max_wait)
+                    cat_rev = self._catalog_revision()
+                    token = f"{log_token}:{cat_rev}" if cat_rev else log_token
             expired_after_wait = hit is not None and hit[2] is not None and hit[2] <= time.time()
             if known == prefix + token and not expired_after_wait:
                 unchanged = {
@@ -441,43 +460,7 @@ class ConcileServer(ServerDispatchMixin):
             room_id=args.get("room_id") if isinstance(args.get("room_id"), str) else None,
         )
         if bool(args.get("compact")):
-            # Slim UI wire catalog: hoist repeated `min_versions` once to top-level, drop fields
-            # never read by the UI (`provider_modes`, per-seat `min_version`, `path`, `wire_name`,
-            # `family`, `is_control`, `required_access`, `seat_sessions`), and cap skill descriptions.
-            raw_cmds = cat.get("slashCommands") or []
-            hoisted_min_versions: Dict[str, Any] = {}
-            slim_cmds: List[Dict[str, Any]] = []
-            _DROP_CMD_KEYS = {
-                "provider_modes",
-                "min_versions",
-                "path",
-                "wire_name",
-                "family",
-                "is_control",
-                "required_access",
-                "seat_sessions",
-            }
-            for cmd in raw_cmds:
-                if not isinstance(cmd, dict):
-                    slim_cmds.append(cmd)
-                    continue
-                if not hoisted_min_versions and isinstance(cmd.get("min_versions"), dict):
-                    hoisted_min_versions = dict(cmd["min_versions"])
-                slim = {k: v for k, v in cmd.items() if k not in _DROP_CMD_KEYS}
-                desc = slim.get("description")
-                if isinstance(desc, str) and len(desc) > 200:
-                    slim["description"] = desc[:197].rstrip() + "…"
-                scaps = slim.get("seat_capabilities")
-                if isinstance(scaps, dict):
-                    slim["seat_capabilities"] = {
-                        h: ({ck: cv for ck, cv in cap.items() if ck != "min_version"} if isinstance(cap, dict) else cap)
-                        for h, cap in scaps.items()
-                    }
-                slim_cmds.append(slim)
-            cat = dict(cat)
-            cat["slashCommands"] = slim_cmds
-            if hoisted_min_versions:
-                cat["min_versions"] = hoisted_min_versions
+            cat = compact_catalog_payload(cat)
         return {"text": t("dispatch.app.catalog", cat.get("locale")), "structured": cat}
 
     def _tool_app_dispatch(self, args: Dict[str, Any]) -> Dict[str, Any]:

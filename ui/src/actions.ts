@@ -215,6 +215,9 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
     S.seatSessions = [];
   }
   S.effectiveSeatPolicies = snap.effective_seat_policies || {};
+  if (Array.isArray(snap.goals)) S.roomGoals = snap.goals;
+  else if (roomChanged) S.roomGoals = [];
+  if (roomChanged) S.editingSeatHandle = null;
   S.pendingInteractions = Array.isArray(snap.pending_interactions) ? snap.pending_interactions : [];
   S.workspaceRecoveryInteractions = Array.isArray(snap.workspace_recovery_interactions)
     ? snap.workspace_recovery_interactions
@@ -296,7 +299,9 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
   updateEmptyState();
   H.updateSidebar();
   H.updateHeader();
-  H.updateProviderPanel();
+  if (!deferPanelRefreshOnBlur(D.elProviderSlot, () => { S.lastProviderKey = ''; H.updateProviderPanel(); })) {
+    H.updateProviderPanel();
+  }
   H.updateBanners();
   H.updateMentionBar();
   H.updateAttachmentBar();
@@ -312,8 +317,11 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
     S.effectiveSeatPolicies,
     next.acp_command_revision || "",
   ]);
-  if (scopeKey !== S.lastCatalogScopeKey) {
+  const snapCatRev = typeof next.catalog_revision === 'string' ? next.catalog_revision : '';
+  const catRevChanged = Boolean(snapCatRev && snapCatRev !== S.lastCatalogRevision);
+  if (scopeKey !== S.lastCatalogScopeKey || catRevChanged) {
     S.lastCatalogScopeKey = scopeKey;
+    if (snapCatRev) S.lastCatalogRevision = snapCatRev;
     void fetchCatalog(false, room.room_id);
   }
 
@@ -336,6 +344,9 @@ export async function fetchCatalog(forceRefresh = false, roomIdOverride?: string
     if (sequence !== S.catalogRequest || (targetRoomId && S.currentRoom && targetRoomId !== S.currentRoom.room_id)) return;
     if (res?.structuredContent?.providers) {
       S.catalog = res.structuredContent as unknown as Catalog;
+      if (typeof S.catalog.catalogRevision === 'string' && S.catalog.catalogRevision) {
+        S.lastCatalogRevision = S.catalog.catalogRevision;
+      }
       // Server answered from a stale cache while revalidating: pick up fresh models shortly.
       if ((res.structuredContent as any).refreshing && S.catalogRetryTimer === null) {
         S.catalogRetryTimer = window.setTimeout(() => {

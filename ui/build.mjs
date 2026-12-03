@@ -153,6 +153,50 @@ export function createKatexMathmlOnlyPlugin(katexDir = katexPkgDir) {
   };
 }
 
+/**
+ * Deduplicates the 3x-repeated i18n message key names (`EN`, `ZH_TW`, `DE`) in the
+ * built single-file bundle without altering `ui/src/i18n.ts` readability or runtime behavior.
+ */
+export function createCompactI18nPlugin() {
+  return {
+    name: 'compact-i18n-keys',
+    setup(build) {
+      build.onLoad({ filter: /[\\/]src[\\/]i18n\.ts$/ }, async (args) => {
+        const src = fs.readFileSync(args.path, 'utf8');
+        const start = src.indexOf('const EN = {');
+        const endMarker = 'const CATALOGS: Record<Locale, Record<MessageKey, string>> = {';
+        const endIdx = src.indexOf(endMarker);
+        if (start === -1 || endIdx === -1) return null;
+        const closeIdx = src.indexOf('};', endIdx);
+        if (closeIdx === -1) return null;
+        const blockTs = src.slice(start, closeIdx + 2);
+        const js = (await esbuild.transform(blockTs, { loader: 'ts', target: 'es2022' })).code;
+        const { EN, ZH_TW, DE } = new Function(`${js}; return { EN, ZH_TW, DE };`)();
+        const keys = Object.keys(EN);
+        for (const [name, tbl] of [['ZH_TW', ZH_TW], ['DE', DE]]) {
+          for (const k of keys) {
+            if (!(k in tbl)) throw new Error(`Missing i18n key ${k} in ${name}`);
+          }
+        }
+        const compact = [
+          `const _K = ${JSON.stringify(keys)};`,
+          `const _mk = (v: string[]) => Object.fromEntries(_K.map((k, i) => [k, v[i]])) as Record<string, string>;`,
+          `const EN = _mk(${JSON.stringify(keys.map((k) => EN[k]))});`,
+          `export type MessageKey = string;`,
+          `const ZH_TW = _mk(${JSON.stringify(keys.map((k) => ZH_TW[k]))});`,
+          `const DE = _mk(${JSON.stringify(keys.map((k) => DE[k]))});`,
+          `const CATALOGS: Record<Locale, Record<string, string>> = { en: EN, 'zh-TW': ZH_TW, de: DE };`,
+        ].join('\n');
+        return {
+          contents: src.slice(0, start) + compact + src.slice(closeIdx + 2),
+          loader: 'ts',
+          resolveDir: path.dirname(args.path),
+        };
+      });
+    },
+  };
+}
+
 export async function buildUi({ write = true, metafile = false } = {}) {
   const distDir = path.join(__dirname, 'dist');
   if (write) fs.mkdirSync(distDir, { recursive: true });
@@ -164,7 +208,7 @@ export async function buildUi({ write = true, metafile = false } = {}) {
     charset: 'utf8',
     format: 'iife',
     target: ['es2022'],
-    plugins: [createKatexMathmlOnlyPlugin()],
+    plugins: [createKatexMathmlOnlyPlugin(), createCompactI18nPlugin()],
     metafile,
     write: false,
   });

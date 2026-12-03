@@ -459,6 +459,90 @@ class EventLogRoomsMixin:
                     conn.execute("DELETE FROM seat_sessions WHERE room_id=?", (room["room_id"],))
                     conn.execute("UPDATE rooms SET extra_dirs_json='[]' WHERE room_id=?", (room["room_id"],))
                 new_cfgs = clean_cfgs if clean_cfgs is not None else room["seat_configs"]
+                if clean_cfgs is not None:
+                    old_list = list(room.get("seat_configs") or [])
+                    old_by_handle = {str(c.get("handle") or ""): c for c in old_list}
+                    new_by_handle = {str(c.get("handle") or ""): c for c in new_cfgs}
+                    renamed_map: Dict[str, str] = {}
+                    # Preserve provider session thread when a seat is purely renamed (same provider/profile/hermes_provider).
+                    if len(old_list) == len(new_cfgs):
+                        for old_c, new_c in zip(old_list, new_cfgs):
+                            oh = str(old_c.get("handle") or "")
+                            nh = str(new_c.get("handle") or "")
+                            if (
+                                oh
+                                and nh
+                                and oh != nh
+                                and oh not in new_by_handle
+                                and nh not in old_by_handle
+                                and old_c.get("provider") == new_c.get("provider")
+                                and (
+                                    new_c.get("provider") != "hermes"
+                                    or (
+                                        (old_c.get("profile") or "default") == (new_c.get("profile") or "default")
+                                        and (old_c.get("hermes_provider") or "") == (new_c.get("hermes_provider") or "")
+                                    )
+                                )
+                            ):
+                                renamed_map[oh] = nh
+                    for old_h, new_h in renamed_map.items():
+                        if not room.get("worktree_enabled"):
+                            conn.execute(
+                                "UPDATE seat_sessions SET seat_handle = ?, updated_at = ? "
+                                "WHERE room_id = ? AND seat_handle = ?",
+                                (new_h, now, room["room_id"], old_h),
+                            )
+                    stale_handles = []
+                    for old_h, old_c in old_by_handle.items():
+                        if not old_h or old_h in renamed_map:
+                            continue
+                        new_c = new_by_handle.get(old_h)
+                        if new_c is None:
+                            stale_handles.append(old_h)
+                            continue
+                        if (
+                            old_c.get("provider") != new_c.get("provider")
+                            or (
+                                new_c.get("provider") == "hermes"
+                                and (
+                                    (old_c.get("profile") or "default") != (new_c.get("profile") or "default")
+                                    or (old_c.get("hermes_provider") or "") != (new_c.get("hermes_provider") or "")
+                                )
+                            )
+                        ):
+                            stale_handles.append(old_h)
+                    for sh in stale_handles:
+                        if room.get("worktree_enabled") and sh in new_by_handle:
+                            conn.execute(
+                                "UPDATE seat_sessions SET external_thread_id='', transport='', "
+                                "parent_thread_id='', last_projected_seq=0, delivered_seqs_json='[]', "
+                                "last_usage_json='{}', updated_at=? WHERE room_id = ? AND seat_handle = ?",
+                                (now, room["room_id"], sh),
+                            )
+                        else:
+                            conn.execute(
+                                "DELETE FROM seat_sessions WHERE room_id = ? AND seat_handle = ? "
+                                "AND COALESCE(worktree_path, '') = ''",
+                                (room["room_id"], sh),
+                            )
+                            conn.execute(
+                                "UPDATE seat_sessions SET external_thread_id='', transport='', "
+                                "parent_thread_id='', last_projected_seq=0, delivered_seqs_json='[]', "
+                                "last_usage_json='{}', updated_at=? WHERE room_id = ? AND seat_handle = ?",
+                                (now, room["room_id"], sh),
+                            )
+                    old_pw = str(room.get("primary_writer") or "")
+                    if old_pw and not room.get("worktree_enabled"):
+                        if old_pw in renamed_map:
+                            conn.execute(
+                                "UPDATE rooms SET primary_writer = ? WHERE room_id = ?",
+                                (renamed_map[old_pw], room["room_id"]),
+                            )
+                        elif old_pw not in new_by_handle:
+                            conn.execute(
+                                "UPDATE rooms SET primary_writer = '' WHERE room_id = ?",
+                                (room["room_id"],),
+                            )
                 new_active = [c["handle"] for c in new_cfgs if c.get("enabled")]
                 new_layout = clean_layout or room["layout"]
                 new_access = clean_access or room["default_access_mode"]

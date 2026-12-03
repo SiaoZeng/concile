@@ -22,6 +22,8 @@ export interface SeatConfig {
   access_mode: string;
   plan_mode?: boolean;
   profile: string;
+  hermes_provider?: string;
+  custom_handle?: boolean;
   enabled: boolean;
 }
 
@@ -215,6 +217,12 @@ export interface SeatSessionRecord {
   last_usage?: Record<string, any>;
 }
 
+export interface GoalSummary {
+  goal_id: string;
+  seat_handle: string;
+  status: string;
+}
+
 export interface Snapshot {
   incremental?: boolean;
   after_seq?: number;
@@ -225,6 +233,8 @@ export interface Snapshot {
   runs: ConcileRun[];
   active_run: ConcileRun | null;
   active_runs?: ConcileRun[];
+  goals?: GoalSummary[];
+  catalog_revision?: string;
   effective_seat_policies?: Record<string, EffectiveSeatPolicy>;
   pending_interactions?: PendingInteraction[];
   workspace_recovery_interactions?: PendingInteraction[];
@@ -236,16 +246,23 @@ export interface Snapshot {
 
 export interface ModelEntry {
   id: string;
-  displayName: string;
-  defaultEffort: string;
-  efforts: string[];
+  displayName?: string;
+  defaultEffort?: string;
+  efforts?: string[];
   profile?: string;
+  hermesProvider?: string;
+  group?: string;
+  groupKind?: string;
+  resolvedModel?: string;
+  resolvedProvider?: string;
 }
 
 export interface ProviderCatalog {
   label: string;
   available: boolean;
   models: ModelEntry[];
+  defaultEffort?: string;
+  defaultEfforts?: string[];
   profiles?: string[];
   accessModes: { id: string; label: string; blocked?: boolean }[];
 }
@@ -287,6 +304,7 @@ export interface Catalog {
   providers: Partial<Record<ProviderId, ProviderCatalog>>;
   workspaces: string[];
   slashCommands?: SlashCommandSpec[];
+  catalogRevision?: string;
 }
 
 

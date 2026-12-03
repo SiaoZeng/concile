@@ -2,7 +2,7 @@ import { localizedSeatStatus, t } from './i18n';
 import { escapeHtml, renderMarkdownHtml } from './markdown';
 import { D, H, S, updateEmptyStateFlag } from './state';
 import type { ConcileEvent, Room, SeatConfig } from './types';
-import { accessLabel, formatTime, providerClass, showToast } from './utils';
+import { accessLabel, formatTime, providerBadgeMeta, providerClass, showToast, stripModelPath } from './utils';
 
 function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatConfig>): HTMLElement {
   if (ev.author_seat === 'user' && ev.kind === 'question') {
@@ -63,15 +63,19 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
       const sp = document.createElement('span');
       sp.className = 'speaker';
       sp.textContent = `@${ev.author_seat}`;
-      head.append(dot, sp);
+      const pMeta = providerBadgeMeta(prov);
+      const pb = document.createElement('span');
+      pb.className = `provider-badge ${pMeta.cls}`;
+      pb.textContent = `${pMeta.icon} ${pMeta.short}`;
+      head.append(dot, sp, pb);
 
       const badge = document.createElement('span');
       badge.className = 'pill warn';
       badge.textContent = hasPartial ? t('msg.partialCheckpoint') : t('msg.terminalErrorNotice');
       head.appendChild(badge);
 
-      const model = String(ev.metadata?.model || cfg?.model || '');
-      if (model) {
+      const model = stripModelPath(String(ev.metadata?.model || cfg?.model || ''));
+      if (model && model.toLowerCase() !== ev.author_seat.toLowerCase()) {
         const mp = document.createElement('span');
         mp.className = 'pill';
         mp.textContent = model;
@@ -134,7 +138,11 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
   const sp = document.createElement('span');
   sp.className = 'speaker';
   sp.textContent = `@${ev.author_seat}`;
-  head.append(dot, sp);
+  const pMeta = providerBadgeMeta(prov);
+  const pb = document.createElement('span');
+  pb.className = `provider-badge ${pMeta.cls}`;
+  pb.textContent = `${pMeta.icon} ${pMeta.short}`;
+  head.append(dot, sp, pb);
 
   if (ev.kind === 'decision') {
     const dp = document.createElement('span');
@@ -142,8 +150,8 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
     dp.textContent = t('msg.decisionBadge');
     head.appendChild(dp);
   }
-  const model = String(ev.metadata?.model || cfg?.model || '');
-  if (model) {
+  const model = stripModelPath(String(ev.metadata?.model || cfg?.model || ''));
+  if (model && model.toLowerCase() !== ev.author_seat.toLowerCase()) {
     const mp = document.createElement('span');
     mp.className = 'pill';
     mp.textContent = model;

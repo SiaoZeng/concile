@@ -1,6 +1,6 @@
 import { getLocale, localizedAccessBadge, t } from './i18n';
 import { D, H, S } from './state';
-import type { SeatConfig } from './types';
+import type { ModelEntry, ProviderId, SeatConfig } from './types';
 
 export function formatTime(ts: number): string {
   if (!ts) return '';
@@ -64,11 +64,130 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
 }
 
 
+export function stripModelPath(raw: string): string {
+  const s = (raw || '').trim();
+  if (!s) return '';
+  if (s.startsWith('/') || s.includes('\\')) {
+    const parts = s.replace(/\\/g, '/').split('/').filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : s;
+  }
+  return s;
+}
+
 export function shortModelTag(cfg: SeatConfig): string {
-  const m = (cfg.model || cfg.profile || cfg.provider || '').trim();
+  const m = stripModelPath(cfg.model || cfg.profile || cfg.provider || '');
   if (!m) return cfg.provider;
   const parts = m.split(/[-_/]/).filter(Boolean);
   return parts.length >= 2 ? parts.slice(-1)[0] : m;
+}
+
+const DEFAULT_AUTO_HANDLES = new Set([
+  'antigravity', 'codex', 'claude', 'hermes', 'opencode', 'pi', 'acp', 'hermes_acp', 'hermes-acp', 'agent', 'seat',
+]);
+export const RESERVED_SEAT_HANDLES = new Set(['default', 'all', 'alle', 'everyone', 'user', 'system']);
+const GEMINI_GENERIC_TIERS = new Set([
+  'pro', 'flash', 'ultra', 'nano', 'high', 'low', 'medium', 'lite', 'mini', 'thinking', 'preview', 'latest',
+]);
+const MODEL_NOISE_RE = /-(?:latest|free|thinking|preview|nvfp4|fp8|bf16|fp16|uncensored|instruct|chat)$/;
+const TERMINAL_SEAT_STATUSES = new Set(['completed', 'failed', 'cancelled', 'stopped']);
+const TERMINAL_GOAL_STATUSES = new Set(['completed', 'cancelled', 'failed']);
+
+export function sanitizeHandleInput(raw: string): string {
+  const cleaned = (raw || '')
+    .trim()
+    .replace(/^@+/, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/\.{2,}/g, '.')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[._-]+|[._-]+$/g, '');
+  return cleaned.slice(0, 28).replace(/[._-]+$/, '');
+}
+
+export function normalizeHandleToken(raw: string): string {
+  return sanitizeHandleInput(raw) || 'seat';
+}
+
+export function matchesDerivedHandle(handle: string, base: string): boolean {
+  const h = (handle || '').trim().toLowerCase();
+  const b = (base || '').trim().toLowerCase();
+  return Boolean(h && b) && (h === b || (h.startsWith(`${b}-`) && /^\d+$/.test(h.slice(b.length + 1))));
+}
+
+export function deriveModelHandleBase(
+  provider: ProviderId,
+  modelId: string,
+  opts?: { profile?: string; resolvedModel?: string },
+): string {
+  let raw = (modelId || '').trim();
+  if (raw === provider || raw === 'agy_acp') raw = '';
+  if (!raw && provider === 'hermes') {
+    raw = (opts?.resolvedModel || '').trim() || (opts?.profile && opts.profile !== 'default' ? opts.profile : 'hermes');
+  }
+  if (!raw) raw = provider === 'hermes_acp' ? 'hermes-acp' : provider;
+  const seg = raw.replace(/\\/g, '/').split('/').filter(Boolean).pop() || raw;
+  let slug = normalizeHandleToken(seg.replace(/:/g, '-'));
+  const gemMatch = /^gemini-\d+(?:\.\d+)?-([a-z][a-z0-9-]+)$/.exec(slug);
+  if (gemMatch && !GEMINI_GENERIC_TIERS.has(gemMatch[1].split('-')[0])) {
+    slug = gemMatch[1];
+  }
+  while (MODEL_NOISE_RE.test(slug)) {
+    const trimmed = slug.replace(MODEL_NOISE_RE, '');
+    if (trimmed.length < 4) break;
+    slug = trimmed;
+  }
+  if (slug.length > 24) {
+    const cut = slug.slice(0, 24);
+    const lastSep = Math.max(cut.lastIndexOf('-'), cut.lastIndexOf('.'));
+    slug = (lastSep >= 8 ? cut.slice(0, lastSep) : cut).replace(/[._-]+$/, '');
+  }
+  const res = normalizeHandleToken(slug || provider);
+  return RESERVED_SEAT_HANDLES.has(res) ? normalizeHandleToken(provider) : res;
+}
+
+export function pickUniqueHandle(base: string, otherHandlesLower: Set<string>): string {
+  const cleanBase = normalizeHandleToken(base);
+  if (!otherHandlesLower.has(cleanBase)) return cleanBase;
+  let n = 2;
+  while (otherHandlesLower.has(`${cleanBase}-${n}`)) n++;
+  return `${cleanBase}-${n}`;
+}
+
+export function isAutoDerivedHandle(cfg: SeatConfig, prevModel?: ModelEntry): boolean {
+  if (cfg.custom_handle) return false;
+  const raw = (cfg.handle || '').trim().toLowerCase();
+  if (!raw || DEFAULT_AUTO_HANDLES.has(raw.replace(/-\d+$/, ''))) return true;
+  const derived = deriveModelHandleBase(cfg.provider, cfg.model, {
+    profile: cfg.profile,
+    resolvedModel: prevModel?.resolvedModel,
+  });
+  return matchesDerivedHandle(raw, derived);
+}
+
+export function isSeatHandleLocked(handle: string): boolean {
+  if (!handle) return false;
+  if (S.currentRoom?.worktree_enabled && S.currentRoom.primary_writer === handle) return true;
+  for (const run of S.activeRuns) {
+    const st = run?.seat_states?.[handle];
+    if (st && !TERMINAL_SEAT_STATUSES.has(String(st.status || '').toLowerCase())) return true;
+  }
+  if (S.roomGoals.some((g) => g.seat_handle === handle && !TERMINAL_GOAL_STATUSES.has(String(g.status || '').toLowerCase()))) {
+    return true;
+  }
+  if (
+    S.roomWorkflows.some(
+      (wf) =>
+        !TERMINAL_GOAL_STATUSES.has(String(wf.status || '').toLowerCase()) &&
+        (wf.builder_seat === handle ||
+          wf.verifier_seat === handle ||
+          (wf.steps || []).some((st) => (st.seat || st.seat_handle) === handle)),
+    )
+  ) {
+    return true;
+  }
+  if (S.roomWorktrees.some((w) => w.seat_handle === handle)) return true;
+  if (S.pendingInteractions.some((i) => i.seat_handle === handle)) return true;
+  return false;
 }
 
 export function formatBytes(bytes: number): string {
@@ -157,6 +276,8 @@ export function deferPanelRefreshOnBlur(container: HTMLElement | null, refreshFn
           window.setTimeout(() => {
             if (!container.contains(document.activeElement)) {
               refreshFn();
+            } else {
+              deferPanelRefreshOnBlur(container, refreshFn);
             }
           }, delayMs);
         },

@@ -4,6 +4,7 @@ import {
   detectActiveSlash,
   formatBytes,
   parseLeadingSlashQuery,
+  providerBadgeMeta,
   resolvePreviewTargets,
   shortModelTag,
   showToast,
@@ -156,8 +157,9 @@ export function updateRoutePreview(): void {
       slashTag = `⚡ /${activeSlash.cmd} · `;
     }
   }
+  const isUnmatchedMention = isMention && targets.length === 0;
   const base = isMention
-    ? t('composer.routeTargeted', { slashTag, names })
+    ? `${isUnmatchedMention ? '⚠ ' : ''}${t('composer.routeTargeted', { slashTag, names })}`
     : t('composer.routeGroup', { slashTag, names });
   const matchedSlash = activeSlash
     ? H.getSlashCatalog().find((c) => c.name === `${activeSlash.cmd} ${activeSlash.sub}`) ||
@@ -177,6 +179,7 @@ export function updateRoutePreview(): void {
   if (nextText !== S.lastRoutePreviewText) {
     S.lastRoutePreviewText = nextText;
     D.elRoutePreview.textContent = nextText;
+    D.elRoutePreview.style.color = isUnmatchedMention ? 'var(--color-text-warning, #9a6700)' : '';
   }
 }
 
@@ -224,7 +227,7 @@ export function updateMentionBar(): void {
     loc: getLocale(),
     roomId: room.room_id,
     autoMode: room.auto_mode || 'off',
-    seats: room.seat_configs.map((c) => [c.handle, c.provider, c.model, c.effort, c.access_mode, Boolean(c.plan_mode), c.label, c.profile, c.enabled]),
+    seats: room.seat_configs.map((c) => [c.handle, c.provider, c.model, c.effort, c.access_mode, Boolean(c.plan_mode), c.label, c.profile, c.hermes_provider || '', c.enabled]),
     sessSummary,
   });
   if (key === S.lastMentionKey) {
@@ -298,7 +301,20 @@ export function updateMentionBar(): void {
     const chip = document.createElement('button');
     chip.type = 'button';
     chip.className = 'mention-chip';
-    chip.textContent = `@${cfg.handle} (${shortModelTag(cfg)})`;
+    if (!cfg.enabled) chip.style.opacity = '0.5';
+    const tag = shortModelTag(cfg);
+    const hRaw = cfg.handle.toLowerCase();
+    const hBase = hRaw.replace(/-\d+$/, '');
+    const tLow = tag.toLowerCase();
+    const useCli =
+      !tag ||
+      tLow === 'default' ||
+      hRaw === tLow ||
+      hBase === tLow ||
+      hRaw.endsWith(`-${tLow}`) ||
+      hRaw.endsWith(`.${tLow}`) ||
+      hBase.endsWith(`-${tLow}`);
+    chip.textContent = useCli ? `@${cfg.handle} · ${providerBadgeMeta(cfg.provider).short}` : `@${cfg.handle} (${tag})`;
     chip.onclick = () => insertMention(`@${cfg.handle}`);
     D.elMentionBar.appendChild(chip);
   }

@@ -2,7 +2,7 @@ import { localizedSeatStatus, t } from './i18n';
 import { escapeHtml, StreamingMarkdownView } from './markdown';
 import { D, H, S } from './state';
 import type { LiveCardRefs, Room, SeatRunState } from './types';
-import { providerClass, showToast } from './utils';
+import { providerBadgeMeta, providerClass, showToast, stripModelPath } from './utils';
 
 function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId: string): LiveCardRefs {
   const prov = st.provider || handle;
@@ -17,12 +17,17 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
   const sp = document.createElement('span');
   sp.className = 'speaker';
   sp.textContent = `@${handle}`;
-  head.append(dot, sp);
+  const pMeta = providerBadgeMeta(prov);
+  const pb = document.createElement('span');
+  pb.className = `provider-badge ${pMeta.cls}`;
+  pb.textContent = `${pMeta.icon} ${pMeta.short}`;
+  head.append(dot, sp, pb);
 
-  if (st.model) {
+  const cleanModel = stripModelPath(st.model || '');
+  if (cleanModel && cleanModel.toLowerCase() !== handle.toLowerCase()) {
     const mp = document.createElement('span');
     mp.className = 'pill';
-    mp.textContent = st.model;
+    mp.textContent = cleanModel;
     head.appendChild(mp);
   }
   if (st.effort) {

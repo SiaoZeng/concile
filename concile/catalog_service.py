@@ -136,3 +136,89 @@ class CatalogDiscoveryCache:
                 while len(self._entries) > self._max_entries:
                     self._entries.popitem(last=False)
             return _shallow_copy_cached(value)
+
+
+_DROP_COMPACT_CMD_KEYS = frozenset({
+    "provider_modes",
+    "min_versions",
+    "path",
+    "wire_name",
+    "family",
+    "is_control",
+    "required_access",
+    "seat_sessions",
+})
+
+
+def compact_catalog_payload(cat: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a slimmed wire copy of `get_catalog()` for UI consumers.
+
+    Hoists repeated `min_versions` and per-provider `defaultEfforts`/`defaultEffort`,
+    drops UI-unused slash fields, and caps verbose skill descriptions.
+    """
+    raw_cmds = cat.get("slashCommands") or []
+    hoisted_min_versions: Dict[str, Any] = {}
+    slim_cmds: List[Any] = []
+    for cmd in raw_cmds:
+        if not isinstance(cmd, dict):
+            slim_cmds.append(cmd)
+            continue
+        if not hoisted_min_versions and isinstance(cmd.get("min_versions"), dict):
+            hoisted_min_versions = dict(cmd["min_versions"])
+        slim = {k: v for k, v in cmd.items() if k not in _DROP_COMPACT_CMD_KEYS}
+        desc = slim.get("description")
+        if isinstance(desc, str) and len(desc) > 200:
+            slim["description"] = desc[:197].rstrip() + "…"
+        scaps = slim.get("seat_capabilities")
+        if isinstance(scaps, dict):
+            slim["seat_capabilities"] = {
+                h: ({ck: cv for ck, cv in cap.items() if ck != "min_version"} if isinstance(cap, dict) else cap)
+                for h, cap in scaps.items()
+            }
+        slim_cmds.append(slim)
+
+    out = dict(cat)
+    out["slashCommands"] = slim_cmds
+    if hoisted_min_versions:
+        out["min_versions"] = hoisted_min_versions
+
+    raw_provs = out.get("providers")
+    if isinstance(raw_provs, dict):
+        slim_provs: Dict[str, Any] = {}
+        for pk, pv in raw_provs.items():
+            if not isinstance(pv, dict):
+                slim_provs[pk] = pv
+                continue
+            p_copy = dict(pv)
+            raw_models = p_copy.get("models")
+            if isinstance(raw_models, list) and raw_models:
+                first_effs = raw_models[0].get("efforts") if isinstance(raw_models[0], dict) else None
+                first_def = raw_models[0].get("defaultEffort") if isinstance(raw_models[0], dict) else None
+                if isinstance(first_effs, list) and first_effs:
+                    p_copy["defaultEfforts"] = list(first_effs)
+                if isinstance(first_def, str) and first_def:
+                    p_copy["defaultEffort"] = first_def
+                slim_models: List[Any] = []
+                for m in raw_models:
+                    if not isinstance(m, dict):
+                        slim_models.append(m)
+                        continue
+                    mc = dict(m)
+                    if first_effs and mc.get("efforts") == first_effs:
+                        mc.pop("efforts", None)
+                    if first_def and mc.get("defaultEffort") == first_def:
+                        mc.pop("defaultEffort", None)
+                    if mc.get("displayName") and mc.get("displayName") == mc.get("id"):
+                        mc.pop("displayName", None)
+                    if mc.get("hermesProvider") == "":
+                        mc.pop("hermesProvider", None)
+                    if pk == "hermes" and mc.get("profile") == "default":
+                        mc.pop("profile", None)
+                    if mc.get("groupKind") and mc.get("groupKind") != "profile":
+                        mc.pop("groupKind", None)
+                    mc.pop("resolvedProvider", None)
+                    slim_models.append(mc)
+                p_copy["models"] = slim_models
+            slim_provs[pk] = p_copy
+        out["providers"] = slim_provs
+    return out

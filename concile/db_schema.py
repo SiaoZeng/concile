@@ -137,19 +137,27 @@ def sanitize_seat_configs(raw_seats: Sequence[Dict[str, Any]]) -> List[Dict[str,
         if access not in VALID_ACCESS_MODES:
             access = "read-only"
         seen.add(handle)
-        cleaned.append(
-            {
-                "handle": handle,
-                "label": redact_text(str(item.get("label") or handle).strip())[:60],
-                "provider": provider,
-                "model": str(item.get("model") or "").strip()[:120],
-                "effort": str(item.get("effort") or "medium").strip().lower()[:24],
-                "access_mode": access,
-                "plan_mode": bool(item.get("plan_mode", False)),
-                "profile": str(item.get("profile") or ("default" if provider == "hermes" else "")).strip()[:64],
-                "enabled": bool(item.get("enabled", True)),
-            }
+        hermes_prov = (
+            str(item.get("hermes_provider") or "").strip()[:64]
+            if provider == "hermes"
+            else ""
         )
+        entry: Dict[str, Any] = {
+            "handle": handle,
+            "label": redact_text(str(item.get("label") or handle).strip())[:60],
+            "provider": provider,
+            "model": str(item.get("model") or "").strip()[:204],
+            "effort": str(item.get("effort") or "medium").strip().lower()[:24],
+            "access_mode": access,
+            "plan_mode": bool(item.get("plan_mode", False)),
+            "profile": str(item.get("profile") or ("default" if provider == "hermes" else "")).strip()[:64],
+            "enabled": bool(item.get("enabled", True)),
+        }
+        if hermes_prov:
+            entry["hermes_provider"] = hermes_prov
+        if bool(item.get("custom_handle", False)):
+            entry["custom_handle"] = True
+        cleaned.append(entry)
     return cleaned or default_seat_configs()
 
 

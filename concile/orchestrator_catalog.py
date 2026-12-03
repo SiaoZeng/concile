@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import json
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -51,11 +52,59 @@ class OrchestratorCatalogMixin:
         except Exception:
             return default
 
+    @staticmethod
+    def _call_list_models(adapter: Any, force_refresh: bool) -> List[Dict[str, Any]]:
+        fn = getattr(adapter, "list_models", None)
+        if fn is None:
+            return []
+        try:
+            res = fn(force_refresh=force_refresh)
+        except TypeError:
+            try:
+                res = fn()
+            except Exception:
+                return []
+        except Exception:
+            return []
+        return res if isinstance(res, list) else []
+
+    def _fast_catalog_signatures(self) -> Dict[str, str]:
+        """Collect lightweight (< 1 ms, no subprocess) change signatures for local-file / runtime providers."""
+        sigs: Dict[str, str] = {}
+        hermes_sig = getattr(self.hermes, "catalog_signature", None)
+        if callable(hermes_sig):
+            val = self._safe_call(hermes_sig, "")
+            if val:
+                sigs["hermes"] = str(val)
+        claude_sig = getattr(self.claude, "config_signature", None)
+        if callable(claude_sig):
+            val = self._safe_call(claude_sig, "")
+            if val:
+                sigs["claude"] = str(val)
+        for prov in ("opencode", "acp", "hermes_acp"):
+            adapter = self._adapter_for(prov)
+            rev_fn = getattr(adapter, "models_revision", None)
+            if callable(rev_fn):
+                val = self._safe_call(rev_fn, "")
+                if val and val != "0":
+                    sigs[prov] = str(val)
+        return sigs
+
+    def catalog_revision(self) -> str:
+        """Compact revision token covering cached CLI models + live Hermes/Claude config + ACP model discovery."""
+        with self._catalog_lock:
+            base = self._catalog_version
+        sigs = self._fast_catalog_signatures()
+        if not base and not sigs:
+            return ""
+        raw = json.dumps({"v": base, "s": sigs}, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
     def _load_provider_entry(self, provider: str, force_refresh: bool) -> Dict[str, Any]:
         adapter = self._adapter_for(provider)
         available = bool(self._safe_call(getattr(adapter, "is_available", None), provider == "hermes"))
         if provider == "hermes":
-            models = self._safe_call(getattr(adapter, "list_models", None), [])
+            models = self._call_list_models(adapter, force_refresh)
             seats = self._safe_call(getattr(adapter, "list_seats", None), [])
             entry: Dict[str, Any] = {
                 "label": _PROVIDER_LABELS[provider],
@@ -65,7 +114,7 @@ class OrchestratorCatalogMixin:
                 "accessModes": [dict(a) for a in _ACCESS_MODES[provider]],
             }
             return entry
-        models = self._safe_call(getattr(adapter, "list_models", None), [], force_refresh=force_refresh)
+        models = self._call_list_models(adapter, force_refresh)
         return {
             "label": _PROVIDER_LABELS[provider],
             "available": available,
@@ -97,15 +146,52 @@ class OrchestratorCatalogMixin:
             ex.shutdown(wait=False)
         return out
 
-    def _store_providers(self, providers: Dict[str, Any]) -> None:
+    @staticmethod
+    def _providers_fingerprint(providers: Dict[str, Any]) -> str:
+        # Exclude fast-signature file/runtime providers (`hermes`, `claude`, `acp`, `hermes_acp`)
+        # from the slow-provider fingerprint so file/runtime edits flip `catalog_revision()` once
+        # (never twice: once on sig change and again after lazy reload).
+        _FAST_ONLY = frozenset({"hermes", "claude", "acp", "hermes_acp"})
+        slim = {
+            k: {
+                "a": bool(v.get("available")),
+                "m": v.get("models") or [],
+                "p": v.get("profiles") or [],
+            }
+            for k, v in providers.items()
+            if isinstance(v, dict) and k not in _FAST_ONLY
+        }
+        return hashlib.sha256(
+            json.dumps(slim, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:16]
+
+    def _store_providers(
+        self,
+        providers: Dict[str, Any],
+        *,
+        fast_sigs: Optional[Dict[str, str]] = None,
+        update_ts: bool = True,
+    ) -> bool:
+        fp = self._providers_fingerprint(providers)
+        sigs = dict(fast_sigs) if fast_sigs is not None else self._fast_catalog_signatures()
         with self._catalog_lock:
+            changed = fp != self._catalog_version or sigs != self._catalog_fast_sigs
             self._catalog_providers = providers
-            self._catalog_ts = time.monotonic()
+            if update_ts:
+                self._catalog_ts = time.monotonic()
+            self._catalog_version = fp
+            self._catalog_fast_sigs = sigs
+        return changed
 
     def _background_refresh(self) -> None:
         try:
             with self._catalog_load_lock:
-                self._store_providers(self._load_providers(force_refresh=True))
+                fast_sigs = self._fast_catalog_signatures()
+                changed = self._store_providers(self._load_providers(force_refresh=True), fast_sigs=fast_sigs)
+            if changed:
+                notify = getattr(self.log, "_notify_change", None)
+                if callable(notify):
+                    notify()
         except Exception:
             pass
         finally:
@@ -116,21 +202,45 @@ class OrchestratorCatalogMixin:
         requested_at = time.monotonic()
         with self._catalog_lock:
             cached = self._catalog_providers
-            age = requested_at - self._catalog_ts
-            if cached is not None and not force_refresh:
+            prev_sigs = dict(self._catalog_fast_sigs)
+        if cached is not None and not force_refresh:
+            cur_sigs = self._fast_catalog_signatures()
+            dirty_fast = [p for p in set(cur_sigs) | set(prev_sigs) if cur_sigs.get(p) != prev_sigs.get(p)]
+            if dirty_fast:
+                refreshed_entries: Dict[str, Any] = {}
+                for p in dirty_fast:
+                    try:
+                        refreshed_entries[p] = self._load_provider_entry(p, force_refresh=False)
+                    except Exception:
+                        pass
+                if refreshed_entries:
+                    with self._catalog_lock:
+                        base = dict(self._catalog_providers or cached)
+                        base.update(refreshed_entries)
+                        self._catalog_providers = base
+                        self._catalog_version = self._providers_fingerprint(base)
+                        for p in refreshed_entries:
+                            if p in cur_sigs:
+                                self._catalog_fast_sigs[p] = cur_sigs[p]
+                            else:
+                                self._catalog_fast_sigs.pop(p, None)
+                        cached = base
+            with self._catalog_lock:
+                age = time.monotonic() - self._catalog_ts
                 if age > CATALOG_TTL_SECONDS and not self._catalog_refreshing and not self._closed:
                     # Stale-while-revalidate: answer instantly, refresh in the background.
                     self._catalog_refreshing = True
                     threading.Thread(target=self._background_refresh, daemon=True, name="concile-catalog-refresh").start()
-                return cached
+            return cached
         with self._catalog_load_lock:  # single-flight: concurrent callers share one load
             with self._catalog_lock:
                 if self._catalog_providers is not None and (
                     not force_refresh or self._catalog_ts >= requested_at
                 ):
                     return self._catalog_providers
+            fast_sigs = self._fast_catalog_signatures()
             providers = self._load_providers(force_refresh)
-            self._store_providers(providers)
+            self._store_providers(providers, fast_sigs=fast_sigs)
             return providers
 
     def warm_catalog_async(self) -> threading.Thread:
@@ -478,6 +588,7 @@ class OrchestratorCatalogMixin:
             "providers": localized_providers,
             "workspaces": ws_list,
             "slashCommands": slash_catalog,
+            "catalogRevision": self.catalog_revision(),
             "catalogAgeSeconds": round(age, 1),
             "refreshing": refreshing,
         }
@@ -579,6 +690,7 @@ class OrchestratorCatalogMixin:
             "seat_sessions": sessions,
             "effective_seat_policies": effective_policies,
             "acp_command_revision": hashlib.sha256(repr(self._acp_commands(rid, room["seat_configs"], sessions)).encode()).hexdigest()[:16],
+            "catalog_revision": self.catalog_revision(),
             "goals": self.ledger.list_goals(rid, include_all_open=True),
             "pending_interactions": self.ledger.list_pending_interactions(rid),
             "workspace_recovery_interactions": self._workspace_recovery_interactions(room, rooms),

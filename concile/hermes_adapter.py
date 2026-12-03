@@ -7,6 +7,7 @@ with zero external runtime dependencies.
 from __future__ import annotations
 
 import collections
+import hashlib
 import json
 import os
 import re
@@ -15,7 +16,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from concile.i18n import current_locale, t
 from concile.proc_utils import child_seat_env, popen_group_kwargs, reap_after_stream, terminate_tree
@@ -35,6 +36,8 @@ StatusCallback = Callable[[str], None]
 
 HERMES_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_HERMES_PATH_MODEL_RE = re.compile(r"^/[A-Za-z0-9._/@:+-]{1,200}$")
+_MAX_HERMES_CACHE_BYTES = 2 * 1024 * 1024
 
 
 def _hermes_root() -> Path:
@@ -61,30 +64,291 @@ def find_hermes_bin() -> Optional[str]:
     return None
 
 
-def _parse_default_model_from_config(config_path: Path) -> str:
-    """Lightweight stdlib YAML extractor for `model.default` in a Hermes config.yaml."""
-    if not config_path.is_file():
+_YAML_NULL_LITERALS = frozenset({"null", "~", "{}", "[]"})
+
+
+def _strip_yaml_scalar(raw: str) -> str:
+    s = raw.strip()
+    if not s or s.startswith("#"):
         return ""
+    if (s.startswith('"') and s.endswith('"') and len(s) >= 2) or (
+        s.startswith("'") and s.endswith("'") and len(s) >= 2
+    ):
+        return s[1:-1].strip()
+    # Strip trailing inline comment preceded by whitespace
+    idx = s.find(" #")
+    if idx != -1:
+        s = s[:idx].strip()
+    s = s.strip("'\"")
+    if not s or s.startswith("#") or s.lower() in _YAML_NULL_LITERALS:
+        return ""
+    return s
+
+
+def _split_yaml_kv(line: str) -> Optional[Tuple[str, str]]:
+    """Split a YAML `key: value` line outside quotes where `:` is followed by whitespace or EOL."""
+    in_quote = ""
+    escaped = False
+    n = len(line)
+    for i, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_quote:
+            if ch == "\\" and in_quote == '"':
+                escaped = True
+            elif ch == in_quote:
+                in_quote = ""
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+        elif ch == ":" and (i + 1 == n or line[i + 1] in (" ", "\t")):
+            return line[:i], line[i + 1 :]
+    return None
+
+
+def _short_model_label(model_id: str) -> str:
+    """Return a clean display label for a model ID without leaking local home directory paths."""
+    raw = str(model_id or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("/") or "\\" in raw:
+        tail = raw.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        return tail or raw
+    return raw
+
+
+def _validate_hermes_model_token(value: str) -> str:
+    """Validate a Hermes `--model` value (standard CLI token OR safe absolute local model path)."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if text.startswith("/"):
+        if ".." in text.split("/") or not _HERMES_PATH_MODEL_RE.fullmatch(text):
+            raise ValueError("Invalid Hermes model path.")
+        return text
+    return validate_cli_token(text, "model")
+
+
+def _is_valid_hermes_provider_id(pid: str) -> bool:
+    try:
+        return bool(validate_cli_token(pid, "provider"))
+    except ValueError:
+        return False
+
+
+def _is_valid_hermes_model_id(mid: str) -> bool:
+    try:
+        return bool(_validate_hermes_model_token(mid))
+    except ValueError:
+        return False
+
+
+def _parse_hermes_config(config_path: Path) -> Dict[str, Any]:
+    """Lightweight stdlib YAML extractor for Hermes `model:` and `providers:` sections.
+
+    Intentionally ignores secrets (`api_key`, `key_env`, `base_url`, `api`) so credentials
+    never enter the catalog.
+    """
+    out: Dict[str, Any] = {"default_model": "", "default_provider": "", "providers": []}
+    if not config_path.is_file():
+        return out
     try:
         lines = config_path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return ""
-    in_model = False
+        return out
+
+    section = ""
+    model_child_indent: Optional[int] = None
+    prov_indent: Optional[int] = None
+    prov_child_indent: Optional[int] = None
+    cur_prov: Optional[Dict[str, Any]] = None
+    in_models_indent: Optional[int] = None
+    models_is_list = False
+    providers_by_id: Dict[str, Dict[str, Any]] = {}
+    providers_order: List[str] = []
+
     for raw in lines:
-        if not raw.strip() or raw.lstrip().startswith("#"):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
             continue
-        if not raw.startswith((" ", "\t")):
-            in_model = raw.strip().startswith("model:")
-            if in_model:
-                rest = raw.split(":", 1)[1].strip().strip("'\"")
-                if rest:
-                    return rest
+        expanded = raw.expandtabs(2)
+        indent = len(expanded) - len(expanded.lstrip(" "))
+        if indent == 0:
+            cur_prov = None
+            model_child_indent = None
+            prov_indent = None
+            prov_child_indent = None
+            in_models_indent = None
+            models_is_list = False
+            kv = _split_yaml_kv(stripped)
+            if kv is None:
+                section = ""
+                continue
+            top_k = _strip_yaml_scalar(kv[0])
+            top_v = _strip_yaml_scalar(kv[1])
+            if top_k == "model":
+                section = "model"
+                if top_v:
+                    out["default_model"] = top_v
+            elif top_k == "providers":
+                section = "providers"
+            else:
+                section = ""
             continue
-        if in_model:
-            s = raw.strip()
-            if s.startswith("default:"):
-                return s.split(":", 1)[1].strip().strip("'\"")
-    return ""
+
+        if section == "model":
+            if model_child_indent is None:
+                model_child_indent = indent
+            if indent != model_child_indent:
+                continue
+            kv = _split_yaml_kv(stripped)
+            if kv is None:
+                continue
+            k = _strip_yaml_scalar(kv[0])
+            val = _strip_yaml_scalar(kv[1])
+            if k == "default" and val:
+                out["default_model"] = val
+            elif k == "provider" and val:
+                out["default_provider"] = val
+            continue
+
+        if section == "providers":
+            if prov_indent is None:
+                prov_indent = indent
+            if indent == prov_indent:
+                in_models_indent = None
+                models_is_list = False
+                prov_child_indent = None
+                kv = _split_yaml_kv(stripped)
+                if kv is None:
+                    cur_prov = None
+                    continue
+                pid = _strip_yaml_scalar(kv[0])
+                if not pid:
+                    cur_prov = None
+                    continue
+                if pid not in providers_by_id:
+                    providers_by_id[pid] = {"id": pid, "name": "", "default_model": "", "models": []}
+                    providers_order.append(pid)
+                cur_prov = providers_by_id[pid]
+                continue
+
+            if cur_prov is None:
+                continue
+
+            if in_models_indent is not None and (
+                indent > in_models_indent or (indent == in_models_indent and stripped.startswith("- "))
+            ):
+                if stripped.startswith("- "):
+                    models_is_list = True
+                    item_body = stripped[2:].strip()
+                    item_kv = _split_yaml_kv(item_body)
+                    if item_kv is not None:
+                        ik = _strip_yaml_scalar(item_kv[0])
+                        iv = _strip_yaml_scalar(item_kv[1])
+                        if ik in ("id", "model") and iv and iv not in cur_prov["models"]:
+                            cur_prov["models"].append(iv)
+                    else:
+                        mid = _strip_yaml_scalar(item_body)
+                        if mid and mid not in cur_prov["models"]:
+                            cur_prov["models"].append(mid)
+                elif models_is_list:
+                    # Sub-properties of a list-of-dicts model item (e.g. `  id: foo` or `  context_length: 128000`)
+                    item_kv = _split_yaml_kv(stripped)
+                    if item_kv is not None:
+                        ik = _strip_yaml_scalar(item_kv[0])
+                        iv = _strip_yaml_scalar(item_kv[1])
+                        if ik in ("id", "model") and iv and iv not in cur_prov["models"]:
+                            cur_prov["models"].append(iv)
+                else:
+                    kv_m = _split_yaml_kv(stripped)
+                    if kv_m is not None:
+                        if cur_prov.get("_model_key_indent") is None:
+                            cur_prov["_model_key_indent"] = indent
+                        if indent == cur_prov["_model_key_indent"]:
+                            mid = _strip_yaml_scalar(kv_m[0])
+                            if mid and mid not in cur_prov["models"]:
+                                cur_prov["models"].append(mid)
+                continue
+            else:
+                in_models_indent = None
+                models_is_list = False
+                cur_prov.pop("_model_key_indent", None)
+
+            if prov_child_indent is None:
+                prov_child_indent = indent
+            if indent != prov_child_indent:
+                continue
+            kv = _split_yaml_kv(stripped)
+            if kv is None:
+                continue
+            k = _strip_yaml_scalar(kv[0])
+            val = _strip_yaml_scalar(kv[1])
+            if k == "name" and val:
+                cur_prov["name"] = val
+            elif k in ("default_model", "model") and val and not cur_prov["default_model"]:
+                cur_prov["default_model"] = val
+            elif k == "models":
+                in_models_indent = indent
+                models_is_list = False
+                cur_prov.pop("_model_key_indent", None)
+                raw_rest = kv[1].strip()
+                if raw_rest.startswith("[") and raw_rest.endswith("]"):
+                    for piece in raw_rest[1:-1].split(","):
+                        mid = _strip_yaml_scalar(piece)
+                        if mid and mid not in cur_prov["models"]:
+                            cur_prov["models"].append(mid)
+                    in_models_indent = None
+
+    for pid in providers_order:
+        p = providers_by_id[pid]
+        p.pop("_model_key_indent", None)
+        if p["default_model"] and p["default_model"] not in p["models"]:
+            p["models"].insert(0, p["default_model"])
+        out["providers"].append(p)
+    return out
+
+
+def _parse_default_model_from_config(config_path: Path) -> str:
+    """Lightweight stdlib YAML extractor for `model.default` in a Hermes config.yaml."""
+    return str(_parse_hermes_config(config_path).get("default_model") or "")
+
+
+def _load_provider_models_cache(cache_path: Path) -> List[Tuple[str, List[str]]]:
+    """Read Hermes' `provider_models_cache.json` (`{provider: {models: [...]}}`)."""
+    if not cache_path.is_file():
+        return []
+    try:
+        with cache_path.open("rb") as fh:
+            raw = fh.read(_MAX_HERMES_CACHE_BYTES + 1)
+        if len(raw) > _MAX_HERMES_CACHE_BYTES:
+            return []
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    out: List[Tuple[str, List[str]]] = []
+    for prov_id, entry in data.items():
+        pid = str(prov_id or "").strip()
+        if not pid or not isinstance(entry, dict):
+            continue
+        raw_models = entry.get("models")
+        if not isinstance(raw_models, list):
+            continue
+        clean_models: List[str] = []
+        seen: set[str] = set()
+        for item in raw_models:
+            mid = item.get("id") if isinstance(item, dict) else item
+            if isinstance(mid, str):
+                mid_s = mid.strip()
+                if mid_s and mid_s not in seen:
+                    seen.add(mid_s)
+                    clean_models.append(mid_s)
+        if clean_models:
+            out.append((pid, clean_models))
+    return out
 
 
 def resolve_hermes_access_policy(access_mode: str) -> Dict[str, Any]:
@@ -145,6 +409,9 @@ class HermesAdapter:
         self._active_procs: Dict[str, subprocess.Popen[str]] = {}
         self._cancelled_keys: set[str] = set()
         self._probed_caps: Optional[Dict[str, Any]] = None
+        self._catalog_lock = threading.Lock()
+        self._cached_sig: str = ""
+        self._cached_models: Optional[List[Dict[str, Any]]] = None
 
     def list_native_schedules(self, *, room_id: str, seat_handle: str, profile: str = "") -> List[Dict[str, Any]]:
         """Read Hermes' per-profile schedule inventory without exposing prompts or delivery settings."""
@@ -222,16 +489,44 @@ class HermesAdapter:
         cli = self._hermes_bin or find_hermes_bin()
         return {"available": bool(cli), "binary": cli}
 
+    def catalog_signature(self) -> str:
+        """Fast mtime+size signature over Hermes configs and provider model caches (< 1 ms)."""
+        root = _hermes_root()
+        parts: List[str] = [str(root)]
+        files: List[Tuple[str, Path]] = [
+            ("config.yaml", root / "config.yaml"),
+            ("provider_models_cache.json", root / "provider_models_cache.json"),
+        ]
+        profiles_dir = root / "profiles"
+        if profiles_dir.is_dir():
+            try:
+                for entry in sorted(profiles_dir.iterdir()):
+                    if entry.is_dir() and _PROFILE_NAME_RE.fullmatch(entry.name):
+                        parts.append(f"p/{entry.name}")
+                        files.append((f"p/{entry.name}/config.yaml", entry / "config.yaml"))
+                        files.append((f"p/{entry.name}/cache.json", entry / "provider_models_cache.json"))
+            except OSError:
+                pass
+        for rel, path in files:
+            try:
+                st = path.stat()
+                parts.append(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
+            except OSError:
+                pass
+        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
     def list_seats(self) -> List[Dict[str, Any]]:
         root = _hermes_root()
         if not root.is_dir() and not self.is_available():
             return []
+        root_cfg = _parse_hermes_config(root / "config.yaml")
         seats: List[Dict[str, Any]] = [
             {
                 "handle": "hermes",
                 "kind": "hermes_profile",
                 "target": "default",
-                "model": _parse_default_model_from_config(root / "config.yaml"),
+                "model": root_cfg["default_model"],
+                "provider": root_cfg["default_provider"],
                 "available": self.is_available(),
             }
         ]
@@ -240,12 +535,14 @@ class HermesAdapter:
             try:
                 for entry in sorted(profiles_dir.iterdir()):
                     if entry.is_dir() and _PROFILE_NAME_RE.fullmatch(entry.name):
+                        p_cfg = _parse_hermes_config(entry / "config.yaml")
                         seats.append(
                             {
                                 "handle": entry.name,
                                 "kind": "hermes_profile",
                                 "target": entry.name,
-                                "model": _parse_default_model_from_config(entry / "config.yaml"),
+                                "model": p_cfg["default_model"],
+                                "provider": p_cfg["default_provider"],
                                 "available": self.is_available(),
                             }
                         )
@@ -253,34 +550,127 @@ class HermesAdapter:
                 pass
         return seats
 
-    def list_models(self) -> List[Dict[str, Any]]:
+    def list_models(self, *, force_refresh: bool = False) -> List[Dict[str, Any]]:
+        sig = self.catalog_signature()
+        with self._catalog_lock:
+            if not force_refresh and self._cached_models is not None and self._cached_sig == sig:
+                return [dict(m, efforts=list(m["efforts"])) for m in self._cached_models]
+
+        root = _hermes_root()
         models: List[Dict[str, Any]] = []
-        seen = set()
-        for seat in self.list_seats():
-            mid = seat["model"] or ""
-            key = f"{seat['target']}:{mid}"
-            if key in seen:
+        seen_keys: set[Tuple[str, str, str]] = set()
+
+        # 1. Profile defaults (root + ~/.hermes/profiles/*)
+        profile_configs: List[Tuple[str, Path, Dict[str, Any]]] = []
+        if root.is_dir() or self.is_available():
+            root_cfg = _parse_hermes_config(root / "config.yaml")
+            profile_configs.append(("default", root, root_cfg))
+            profiles_dir = root / "profiles"
+            if profiles_dir.is_dir():
+                try:
+                    for entry in sorted(profiles_dir.iterdir()):
+                        if entry.is_dir() and _PROFILE_NAME_RE.fullmatch(entry.name):
+                            profile_configs.append((entry.name, entry, _parse_hermes_config(entry / "config.yaml")))
+                except OSError:
+                    pass
+
+        for prof_name, _prof_dir, cfg in profile_configs:
+            res_model = str(cfg.get("default_model") or "")
+            res_prov = str(cfg.get("default_provider") or "")
+            short_res = _short_model_label(res_model)
+            key = (prof_name, "", "")
+            if key in seen_keys:
                 continue
-            seen.add(key)
-            label = f"{seat['handle']} ({mid})" if mid else seat["handle"]
-            models.append(
-                {
-                    "id": mid,
-                    "profile": seat["target"],
-                    "displayName": label,
-                    "defaultEffort": "medium",
-                    "efforts": list(HERMES_EFFORTS),
-                }
-            )
-        return models or [
+            seen_keys.add(key)
+            prof_label = "default" if prof_name == "default" else prof_name
+            display = f"{prof_label} ({short_res})" if short_res else prof_label
+            entry: Dict[str, Any] = {
+                "id": "",
+                "profile": prof_name,
+                "hermesProvider": "",
+                "group": "Profiles",
+                "groupKind": "profile",
+                "displayName": display,
+                "defaultEffort": "medium",
+                "efforts": list(HERMES_EFFORTS),
+            }
+            if res_model:
+                entry["resolvedModel"] = short_res
+            if res_prov:
+                entry["resolvedProvider"] = res_prov
+            models.append(entry)
+
+        # 2. User-defined `providers:` in config.yaml and profiles/*/config.yaml
+        for prof_name, _prof_dir, cfg in profile_configs:
+            for prov in cfg.get("providers") or []:
+                pid = str(prov.get("id") or "").strip()
+                if not pid or not _is_valid_hermes_provider_id(pid):
+                    continue
+                pname = str(prov.get("name") or pid).strip()
+                group_lbl = pname if prof_name == "default" else f"{pname} ({prof_name})"
+                for mid in prov.get("models") or []:
+                    mid_s = str(mid or "").strip()
+                    if not mid_s or not _is_valid_hermes_model_id(mid_s):
+                        continue
+                    key = (prof_name, pid, mid_s)
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    models.append(
+                        {
+                            "id": mid_s,
+                            "profile": prof_name,
+                            "hermesProvider": pid,
+                            "group": group_lbl,
+                            "groupKind": "custom",
+                            "displayName": _short_model_label(mid_s),
+                            "defaultEffort": "medium",
+                            "efforts": list(HERMES_EFFORTS),
+                        }
+                    )
+
+        # 3. Live-cached built-in/OAuth providers in `provider_models_cache.json`
+        for prof_name, prof_dir, _cfg in profile_configs:
+            for pid, cached_models in _load_provider_models_cache(prof_dir / "provider_models_cache.json"):
+                if not _is_valid_hermes_provider_id(pid):
+                    continue
+                group_lbl = pid if prof_name == "default" else f"{pid} ({prof_name})"
+                for mid_s in cached_models:
+                    if not _is_valid_hermes_model_id(mid_s):
+                        continue
+                    key = (prof_name, pid, mid_s)
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    models.append(
+                        {
+                            "id": mid_s,
+                            "profile": prof_name,
+                            "hermesProvider": pid,
+                            "group": group_lbl,
+                            "groupKind": "cached",
+                            "displayName": _short_model_label(mid_s),
+                            "defaultEffort": "medium",
+                            "efforts": list(HERMES_EFFORTS),
+                        }
+                    )
+
+        result = models or [
             {
                 "id": "",
                 "profile": "default",
+                "hermesProvider": "",
+                "group": "Profiles",
+                "groupKind": "profile",
                 "displayName": "Hermes Default",
                 "defaultEffort": "medium",
                 "efforts": list(HERMES_EFFORTS),
             }
         ]
+        with self._catalog_lock:
+            self._cached_sig = sig
+            self._cached_models = [dict(m, efforts=list(m["efforts"])) for m in result]
+        return result
 
     def cancel(self, key: str) -> bool:
         with self._procs_lock:
@@ -306,6 +696,7 @@ class HermesAdapter:
         run_key: str = "",
         workspace_path: str = "",
         profile: Optional[str] = None,
+        hermes_provider: Optional[str] = None,
         model: Optional[str] = None,
         effort: Optional[str] = None,
         access_mode: str = "read-only",
@@ -324,7 +715,8 @@ class HermesAdapter:
             raise RuntimeError(t("hermes.not_found", turn_locale))
 
         clean_profile = None if (not profile or profile in ("default", "hermes")) else validate_cli_token(profile, "profile")
-        clean_model = validate_cli_token(model, "model") if model else None
+        clean_provider = validate_cli_token(hermes_provider, "provider") if (hermes_provider or "").strip() else None
+        clean_model = _validate_hermes_model_token(model) if (model or "").strip() else None
         clean_effort = (effort or "").strip().lower()
         if clean_effort not in HERMES_EFFORTS:
             clean_effort = ""
@@ -344,6 +736,8 @@ class HermesAdapter:
         cmd.extend(["chat", "--query-file", "-", "-Q", "--format", "stream-json"])
         if ws:
             cmd.extend(["--in", ws])
+        if clean_provider:
+            cmd.extend(["--provider", clean_provider])
         if clean_model:
             cmd.append(f"--model={clean_model}")
         if clean_effort:
