@@ -443,7 +443,15 @@ export function syncAutopilotPauseCards(): void {
   if (nodes.length === 0) return;
 
   let latestPauseSeq = -1;
+  const btwRoundIds = new Set<string>();
+  const roundOriginSeq = new Map<string, number>();
   for (const ev of S.allEvents) {
+    const slashMeta = ev.metadata?.slash;
+    const slashName = typeof slashMeta === 'string' ? slashMeta : slashMeta?.name;
+    if (slashName === 'btw' && ev.round_id) btwRoundIds.add(ev.round_id);
+    if (ev.round_id && ev.kind === 'question' && !roundOriginSeq.has(ev.round_id)) {
+      roundOriginSeq.set(ev.round_id, ev.seq);
+    }
     if (
       ev.kind === 'system_note' &&
       ev.metadata?.autopilot &&
@@ -455,14 +463,19 @@ export function syncAutopilotPauseCards(): void {
   }
   const hasNewerActivity =
     latestPauseSeq >= 0 &&
-    S.allEvents.some(
-      (ev) =>
-        ev.seq > latestPauseSeq &&
-        (ev.kind === 'question' ||
-          ev.kind === 'proposal' ||
-          ev.kind === 'critique' ||
-          ev.metadata?.autopilot_event === 'stop_done'),
-    );
+    S.allEvents.some((ev) => {
+      if (ev.seq <= latestPauseSeq) return false;
+      if (ev.metadata?.autopilot_event === 'stop_done') return true;
+      const slashMeta = ev.metadata?.slash;
+      const slashName = typeof slashMeta === 'string' ? slashMeta : slashMeta?.name;
+      if (slashName === 'btw' || (ev.round_id && btwRoundIds.has(ev.round_id))) return false;
+      if (ev.kind === 'question') return true;
+      if (ev.kind === 'proposal' || ev.kind === 'critique') {
+        const origin = ev.round_id ? roundOriginSeq.get(ev.round_id) : undefined;
+        return origin === undefined || origin > latestPauseSeq;
+      }
+      return false;
+    });
   const busy = S.dispatching || hasRunningRun();
   const autoOff = (S.currentRoom?.auto_mode || 'off') === 'off';
 

@@ -1186,7 +1186,9 @@ _NON_AGY_MANDATES: Dict[str, str] = {
         "BROWSER WORKFLOW MODE (`/browser`): Inspect and verify the requested web page or UI flow carefully."
     ),
     "btw": (
-        "SIDE QUESTION (`/btw`): Answer this brief side question concisely without altering active goal plans."
+        "SIDE QUESTION (`/btw`, READ-ONLY): Answer this brief side question concisely "
+        "without editing, creating, or deleting any files, running mutating commands, "
+        "or altering active goals or Autopilot state."
     ),
 }
 

@@ -9,8 +9,8 @@ for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-3776AB)](#)
 [![Protocol](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
-[![UI Bundle](https://img.shields.io/badge/UI%20bundle-399.0%20KiB%20CSP--safe-orange)](docs/RELEASE_v1.0.0.md)
-[![Tests](https://img.shields.io/badge/tests-388%20passing-brightgreen)](#tests--development)
+[![UI Bundle](https://img.shields.io/badge/UI%20bundle-399.4%20KiB%20CSP--safe-orange)](docs/RELEASE_v1.0.0.md)
+[![Tests](https://img.shields.io/badge/tests-389%20passing-brightgreen)](#tests--development)
 
 <p>
   <strong>🌐 English</strong> ·
@@ -29,7 +29,7 @@ for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and
 - **True Parallel Multi-Seat Consensus:** Send a prompt or slash command once — enabled seats run **in parallel by default** (optional per-room `Serial` toggle for strict single-writer ordering), share room history, support `@seat` targeting, and run structured `/discuss` peer-review rounds with dissent detection.
 - **Single-Layer Anti-Recursion & Lean MCP Diet:** `concile` MCP lives strictly on the host layer (`CONCILE_CHILD_SEAT=1` prevents child seats from spawning recursive Concile servers), and rooms default to `Lean MCPs` (toggleable to `Full MCPs` per room) with quick room-wide Effort & `/compact` controls.
 - **Shared Cross-Host State:** All desktop hosts share one local SQLite WAL database (`~/.concile/concile.db`, created empty on first launch) through a user-private single-owner worker (`~/.concile/run/worker.sock`, `0700`/`0600`).
-- **Zero External Python Runtime Dependencies:** Runs cleanly on pure **Python 3.9+ stdlib** and ships a pre-built, single-file, zero-network UI (`ui/dist/concile.html`, `399.0 KiB`, strict CSP `default-src 'none'`).
+- **Zero External Python Runtime Dependencies:** Runs cleanly on pure **Python 3.9+ stdlib** and ships a pre-built, single-file, zero-network UI (`ui/dist/concile.html`, `399.4 KiB`, strict CSP `default-src 'none'`).
 - **Concile Autopilot & Native Auto-Compact:** Optional autonomous consensus/completion loops (`concile/autopilot.py`) and native context auto-compaction for long multi-seat sessions.
 - **Built-in Live Multilingual UI (`EN` / `DE` / `zh-TW`):** Instant language switching in the header (`🌐 EN` / `🌐 DE` / `🌐 繁中`), via `?lang=en|de|zh-TW`, Hermes `/concile lang <locale>`, or `CONCILE_LANG`.
 
@@ -110,7 +110,7 @@ Full provider capability matrix and every slash command family: **[docs/PROVIDER
 
 | Metric | Before | Concile v1.0.1 | Improvement |
 |---|---:|---:|---:|
-| Single-file UI bundle (`ui/dist/concile.html`) | `759.1 KiB` | **`399.0 KiB`** | **-47.4%** |
+| Single-file UI bundle (`ui/dist/concile.html`) | `759.1 KiB` | **`399.4 KiB`** | **-47.4%** |
 | UI npm dependencies | `103` packages | **`6` packages** (`0` vulns) | **-97 packages** |
 | 2-seat parallel turn overhead (mock steady-state) | `65.4 ms` / `63` txns | **`1.73 ms`** / **`17` write txns** | **-97.4% overhead** |
 | Incremental `concile_app_state` poll | `25.4 KiB` | **`3.7 KiB`** (`1.25 ms`) | **-85.4%** |
@@ -129,7 +129,7 @@ Full benchmark methodology and independent counter-audit gate results: **[docs/R
 # Python 3.9+ syntax & bytecode verification
 /usr/bin/python3 -m compileall -q concile concile_server.py
 
-# Run complete test suite (388 tests — CI verifies Python 3.9 via uv, 3.12 & 3.13)
+# Run complete test suite (389 tests — CI verifies Python 3.9 via uv, 3.12 & 3.13)
 uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
 
 # Rebuild single-file UI bundle after editing ui/src/*

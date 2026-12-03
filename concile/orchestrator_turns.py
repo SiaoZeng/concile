@@ -773,8 +773,11 @@ class OrchestratorTurnMixin:
             # AND at least one unblocked worker seat remains; otherwise run writer seats collaboratively.
             if ro_candidates:
                 verifier_handle = ro_candidates[-1]
-        writers = [handle for handle, policy in target_policies.items()
-                   if handle != verifier_handle and not policy.get("blocked") and not policy.get("blocks_file_writes")]
+        is_btw_slash = bool(parsed_slash and parsed_slash.name == "btw")
+        writers = [] if is_btw_slash else [
+            handle for handle, policy in target_policies.items()
+            if handle != verifier_handle and not policy.get("blocked") and not policy.get("blocks_file_writes")
+        ]
         shared_writers = not room.get("worktree_enabled") and len(writers) > 1
         strict_serial = bool(room.get("serial_writers", False))
         is_goal_slash = bool(parsed_slash and parsed_slash.name == "goal")
@@ -1142,6 +1145,14 @@ class OrchestratorTurnMixin:
                     access_mode = "read-only"
                     seat_policy = self.resolve_seat_access_policy(provider, access_mode, locale=run_locale)
                     effective_access_mode = seat_policy["effective_access_mode"]
+                elif is_btw_slash and access_mode != "read-only":
+                    # Enforce read-only for `/btw` on every provider where read-only is supported
+                    # so side questions never mutate workspace files or pollute Autopilot anchors.
+                    ro_pol = self.resolve_seat_access_policy(provider, "read-only", locale=run_locale)
+                    if not ro_pol.get("blocked"):
+                        access_mode = "read-only"
+                        seat_policy = ro_pol
+                        effective_access_mode = str(ro_pol.get("effective_access_mode") or "read-only")
                 profile = cfg.get("profile") or None
                 run_key = f"{room_id}:{handle}"
                 seat_goal = seat_goals.get(handle)
@@ -1294,7 +1305,7 @@ class OrchestratorTurnMixin:
                         raise
 
                     seat_fence = (seat_lease["lease_key"], self._owner_id, seat_lease["generation"])
-                    if not seat_policy.get("blocks_file_writes"):
+                    if not seat_policy.get("blocks_file_writes") and not is_btw_slash:
                         cwd = seat_ws or os.getcwd()
                         root = str(detect_git_root(cwd) or Path(cwd).resolve())
                         writer_key = "workspace:" + hashlib.sha256(os.fsencode(root)).hexdigest()

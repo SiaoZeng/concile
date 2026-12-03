@@ -562,6 +562,24 @@ def test_browser_end_to_end_ui_ux_flows(tmp_path: Path, monkeypatch: pytest.Monk
                     (ctrl_dir / "set_finish").unlink()
                     autopilot_phase["mode"] = "finish"
                     (ctrl_dir / "finish_set").write_text("1")
+                if (ctrl_dir / "inject_late_btw_reply").exists():
+                    (ctrl_dir / "inject_late_btw_reply").unlink()
+                    # Counterfactual #1 (room_92c3a1a8 seq=280 + seq=281): a historical `/btw` reply arriving
+                    # AFTER `stop_andon` (without `metadata.slash` on the reply, matched via earlier `/btw` round_id)
+                    evs_all = log.list_events(rid, limit=200)
+                    earlier_btw_q = next(
+                        (e for e in evs_all if e["kind"] == "question" and isinstance(e["metadata"].get("slash"), dict) and e["metadata"]["slash"].get("name") == "btw"),
+                        None,
+                    )
+                    log.append_event(
+                        rid,
+                        author_seat="astra",
+                        kind="proposal",
+                        round_id=(earlier_btw_q["round_id"] if earlier_btw_q else "rnd_pre_pause_btw"),
+                        content="Late arriving pre-pause `/btw` side reply.",
+                        metadata={"provider": "codex", "model": "gpt-6.2-astra"},
+                    )
+                    (ctrl_dir / "late_btw_reply_injected").write_text("1")
                 if (ctrl_dir / "inject_need_human").exists():
                     (ctrl_dir / "inject_need_human").unlink()
                     log.append_event(
@@ -764,6 +782,25 @@ function signalAndWait(triggerName, ackName, timeoutMs = 8000) {
   const contBtn = page.locator(`${pauseSel} .autopilot-pause-btn`);
   assert.equal(await contBtn.isVisible(), true);
   assert.ok((await contBtn.getAttribute('class')).includes('btn-primary'));
+
+  // Counterfactual #1a: Late pre-pause `/btw` reply (like room_92c3a1a8 seq=280 + seq=281) MUST NOT supersede pause card!
+  signalAndWait('inject_late_btw_reply', 'late_btw_reply_injected');
+  await page.waitForFunction(
+    () => (document.querySelector('.history-zone')?.textContent || '').includes('Late arriving pre-pause'),
+    { timeout: 6000 },
+  );
+  assert.equal(await contBtn.isVisible(), true, 'Late /btw reply must NOT hide Continue button');
+  assert.equal(await page.locator(pauseSel).evaluate((el) => el.classList.contains('superseded')), false);
+
+  // Counterfactual #1b: Fresh post-pause `/btw` side question MUST ALSO keep ▶ Continue visible & active!
+  await composer.fill('@astra /btw Quick check while paused');
+  await page.locator('.composer-actions .btn-primary').click();
+  await page.waitForFunction(
+    () => document.querySelectorAll('.history-zone .msg-card.btw-reply').length >= 2,
+    { timeout: 8000 },
+  );
+  assert.equal(await contBtn.isVisible(), true, 'Post-pause /btw must NOT hide Continue button');
+  assert.equal(await contBtn.isDisabled(), false, 'Post-pause /btw must keep Continue enabled');
 
   // Arm finish phase and click ▶ Continue
   signalAndWait('set_finish', 'finish_set');

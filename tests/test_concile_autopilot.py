@@ -1297,3 +1297,90 @@ def test_autopilot_artifact_progress_and_btw_leading_mention_scoping(
     finally:
         orch.close()
         log.close()
+
+
+def test_btw_skips_workspace_write_lease_and_enforces_readonly_where_supported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S1 Finding #2: /btw during active workspace write lease succeeds without LeaseConflictError and uses read-only."""
+    import hashlib
+    import os
+    from concile.workspace_evidence import detect_git_root
+
+    ws = tmp_path / "shared_ws"
+    ws.mkdir()
+    log = EventLog(tmp_path / "concile.db")
+    orch = ConcileOrchestrator(log)
+    try:
+        room = log.create_room(
+            title="BtwLeaseRoom",
+            workspace_path=str(ws),
+            seat_configs=_two_seat_configs(),
+            default_access_mode="full-access",
+            serial_writers=True,
+        )
+        rid = room["room_id"]
+        agy_modes: List[str] = []
+        codex_prompts: List[str] = []
+
+        def fake_agy(prompt: str, **kw: Any) -> Dict[str, Any]:
+            agy_modes.append(str(kw.get("access_mode") or ""))
+            return {
+                "response": "AGY read-only btw answer.",
+                "thread_id": "agy-btw-1",
+                "transport": "agy_mock",
+                "model": "gemini-4-neon",
+            }
+
+        def fake_codex(prompt: str, **kw: Any) -> Dict[str, Any]:
+            codex_prompts.append(prompt)
+            return {
+                "response": "Codex side answer while workspace lease is held.",
+                "thread_id": "codex-btw-1",
+                "transport": "codex_mock",
+                "model": "gpt-6.2-astra",
+            }
+
+        monkeypatch.setattr(orch.agy, "run_warm_turn", fake_agy)
+        monkeypatch.setattr(orch.agy, "run_turn", fake_agy)
+        monkeypatch.setattr(orch.codex, "run_turn", fake_codex)
+
+        # Simulate an active durable `/goal` writer holding the canonical workspace write lease.
+        root = str(detect_git_root(str(ws)) or ws.resolve())
+        writer_key = "workspace:" + hashlib.sha256(os.fsencode(root)).hexdigest()
+        held_lease = orch.ledger.acquire_workspace_lease(
+            writer_key,
+            room_id=rid,
+            seat_handle="antigravity",
+            owner_id="other_goal_owner",
+            owner_pid=os.getpid(),
+            run_id="run_active_goal",
+            attempt_id="att_active_goal",
+        )
+        try:
+            # 1. `@codex /btw Stand?` MUST succeed despite active workspace write lease held by another run!
+            res_codex = orch.send_message(room_id=rid, prompt="@codex /btw Stand?", wait_seconds=10)
+            assert res_codex["targets"] == ["codex"]
+            assert len(codex_prompts) == 1
+            assert "READ-ONLY" in codex_prompts[0]
+            evs = [e for e in log.list_events(rid, limit=20) if e["author_seat"] == "codex"]
+            assert evs[-1]["content"] == "Codex side answer while workspace lease is held."
+            assert evs[-1]["metadata"].get("slash") == "btw"
+            # Held workspace lease remains untouched with original owner/generation!
+            still_held = orch.ledger.get_lease(writer_key)
+            assert still_held is not None
+            assert still_held["owner_id"] == "other_goal_owner"
+            assert still_held["generation"] == held_lease["generation"]
+
+            # 2. `@antigravity /btw ...` (seat configured as `turbo`) MUST automatically downgrade to `read-only`!
+            res_agy = orch.send_message(room_id=rid, prompt="@antigravity /btw Status?", wait_seconds=10)
+            assert res_agy["targets"] == ["antigravity"]
+            assert agy_modes == ["read-only"]
+            agy_evs = [e for e in log.list_events(rid, limit=20) if e["author_seat"] == "antigravity"]
+            assert agy_evs[-1]["metadata"].get("effective_access_mode") == "read-only"
+            assert agy_evs[-1]["metadata"].get("slash") == "btw"
+        finally:
+            orch.ledger.release_lease(writer_key, "other_goal_owner", held_lease["generation"])
+    finally:
+        orch.close()
+        log.close()

@@ -9,8 +9,8 @@
 [![授權: MIT](https://img.shields.io/badge/授權-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20純標準函式庫-3776AB)](#)
 [![協定](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
-[![UI 封裝](https://img.shields.io/badge/UI%20單檔-399.0%20KiB%20CSP%20安全-orange)](docs/RELEASE_v1.0.0.md)
-[![測試](https://img.shields.io/badge/測試-388%20項通過-brightgreen)](#測試與開發)
+[![UI 封裝](https://img.shields.io/badge/UI%20單檔-399.4%20KiB%20CSP%20安全-orange)](docs/RELEASE_v1.0.0.md)
+[![測試](https://img.shields.io/badge/測試-389%20項通過-brightgreen)](#測試與開發)
 
 <p>
   <a href="README.md">English</a> ·
@@ -29,7 +29,7 @@
 - **真正的平行多席次（Parallel Multi-Seat）共識協作：** 發送一次訊息或 Slash 指令，所有已啟用的席次**預設平行執行**（各聊天室可按需切換為 `Serial` 序列模式），共享完整上下文，支援 `@seat` 指定模型與 `/discuss` 同儕討論回合及分歧偵測。
 - **單層防遞迴與精簡 MCP 模式（Lean / Full MCPs）：** `concile` MCP 僅存在於宿主層（`CONCILE_CHILD_SEAT=1` 阻止子席次遞迴啟動 Concile 伺服器），聊天室預設啟用 `Lean MCPs`（可一鍵切換為 `Full MCPs`），並內建聊天室一鍵 Effort 切換與 `/compact` 上下文使用率徽章。
 - **跨宿主即時同步：** 所有桌面宿主共用一份本機 SQLite WAL 資料庫（`~/.concile/concile.db`，首次啟動時自動建立全新空白資料庫），並透過單一擁有者、使用者私有的 Worker（`~/.concile/run/worker.sock`，權限 `0700`/`0600`）連線。
-- **零外部 Python 執行期相依套件：** 後端完全以 **Python 3.9+ 標準函式庫** 運作，並內附預先編譯完成的單檔零連線 UI（`ui/dist/concile.html`，`399.0 KiB`，完全符合 `default-src 'none'` CSP）。
+- **零外部 Python 執行期相依套件：** 後端完全以 **Python 3.9+ 標準函式庫** 運作，並內附預先編譯完成的單檔零連線 UI（`ui/dist/concile.html`，`399.4 KiB`，完全符合 `default-src 'none'` CSP）。
 - **Concile Autopilot 與原生 Auto-Compact：** 提供可選的自主共識／收斂迴圈（`concile/autopilot.py`）與長對話自動壓縮機制。
 - **內建即時多語系切換（`EN` / `DE` / `zh-TW`）：** 可在標頭列即時切換（`🌐 EN` / `🌐 繁中` / `🌐 DE`），或透過網址參數 `?lang=zh-TW`、Hermes 指令 `/concile lang zh-TW` 與環境變數 `CONCILE_LANG=zh-TW` 設定。
 
@@ -110,7 +110,7 @@ Concile 採用 **Fail-Closed（預設封閉）** 權限模型：全新建立的�
 
 | 指標項目 | 優化前 | Concile v1.0.1 實測 | 改善幅度 |
 |---|---:|---:|---:|
-| 單檔 UI 封裝大小（`ui/dist/concile.html`） | `759.1 KiB` | **`399.0 KiB`** | **-47.4%** |
+| 單檔 UI 封裝大小（`ui/dist/concile.html`） | `759.1 KiB` | **`399.4 KiB`** | **-47.4%** |
 | UI npm 相依套件數 | `103` 個套件 | **`6` 個套件**（`0` 漏洞） | **-97 個套件** |
 | 雙席次平行回合開銷（Mock 穩態） | `65.4 ms` / `63` 交易 | **`1.73 ms`** / **`17` 寫入交易** | **-97.4% 開銷** |
 | `concile_app_state` 增量輪詢 | `25.4 KiB` | **`3.7 KiB`**（`1.25 ms`） | **-85.4%** |
@@ -129,7 +129,7 @@ Concile 採用 **Fail-Closed（預設封閉）** 權限模型：全新建立的�
 # 驗證 Python 3.9+ 語法與位元組碼相容性
 /usr/bin/python3 -m compileall -q concile concile_server.py
 
-# 執行完整回歸測試套件（388 項測試 — CI 驗證 Python 3.9 via uv、3.12 與 3.13）
+# 執行完整回歸測試套件（389 項測試 — CI 驗證 Python 3.9 via uv、3.12 與 3.13）
 uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
 
 # 修改 ui/src/* 後重新建置單檔 UI
