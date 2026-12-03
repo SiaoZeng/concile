@@ -3,6 +3,28 @@
 All notable changes to **Concile** are documented in this file.  
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Toyota-style RCA remediation for Antigravity access policies, Turbo-first room defaults, durable `/goal` workspace lease fencing, and actionable cross-room recovery UX.
+
+### Added
+- **Verified Antigravity `read-only` Mode (`concile/agy_adapter.py`):** Unlocked empirically verified `read-only` enforcement on `agy --print` via `--sandbox --settings` deny rules (`write_file(*)`, `command(*)`, `mcp(*)`, `execute_url(*)`, `download_url(*)`) while keeping `workspace-edit` honestly blocked without a stdio approval bridge.
+- **Cross-Room Workspace Recovery Banner (`concile/orchestrator_catalog.py`, `concile/ledger_interactions.py`, `ui/src/banners.ts`, `ui/src/actions.ts`):** `get_snapshot()` now exposes `workspace_recovery_interactions` for pending `reconcile_confirm` interactions in sibling rooms sharing the same canonical workspace root (respecting isolated worktree bindings), allowing 1-click Resume/Discard without switching away from the active room.
+- **1-Click Policy Unlock Button (`ui/src/provider_panel.ts`, `ui/src/i18n.ts`):** Blocked seat policy warnings now include a localized 1-click button (`Switch to …` / `Auf … wechseln` / `切換至 …`) whenever a mode change can unblock the seat (hidden for worktree/`plan_mode`-induced locks).
+- **RCA Regression Suite (`tests/test_concile_rca_lease_and_policy.py`):** Covers terminal `usage_limited` lease release, symmetric single/parallel workspace fencing (pre- and post-expiry), cross-room recovery resolution, `is_usage_limit_error` false-positive hardening, paused-goal survival across workspace contention, and `read-only` verifier priority (`363` passing tests, 0 warnings).
+
+### Changed
+- **Turbo / Full-Access Default for New Rooms (`concile/db_schema.py`, `concile/event_log_rooms.py`, `concile/server_dispatch.py`):** Brand-new rooms created via `create_room` or `open_room`/`concile_open` now default to `full-access` (`antigravity: turbo`, `codex`/`claude`/`hermes`: `full-access`) with zero blocked seats; existing rooms preserve their saved modes untouched.
+- **Auto-Heal on Provider Switch & Seat Add (`ui/src/provider_panel.ts`):** Switching a seat's provider or adding a seat automatically translates `turbo` ↔ `full-access` and heals blocked access modes (including static fallback before catalog hydration).
+- **UTF-8 Minified UI Bundle (`ui/build.mjs`):** Enabled `charset: 'utf8'` for esbuild JS/CSS minification and removed dead i18n keys/exports, reducing `ui/dist/concile.html` by `~8 KiB` to **`392.1 KiB`** (`401,473` bytes).
+
+### Fixed
+- **Usage-Limit Workspace Lease Deadlock (`concile/orchestrator_turns.py`, `concile/autopilot.py`):** Deterministic provider usage/rate-limit errors (`TurnExecutionError` with `outcome_unknown=False`) on durable `/goal` runs now transition cleanly to `usage_limited` and release `workspace:`, `seat:`, and `session:` leases instead of stranding peers in `needs_reconcile`; tightened `_USAGE_LIMIT_RE` to eliminate false positives on line/port numbers (`1429`, `:5429`, `_429`) and `recursion limit`.
+- **Symmetric Workspace Fencing & Enriched Recovery Errors (`concile/ledger_leases.py`, `concile/orchestrator_turns.py`):** Both single-seat writers and `parallel_shared_writers` now reject recovery-held (`outcome_unknown`) and expired non-reclaimable workspace leases identically from second 0 with actionable room title/ID, `@seat`, and `goal_id` context.
+- **Paused-Goal Preservation on Workspace Lock Contention (`concile/orchestrator_turns.py`):** `_finish_unstarted(False)` now runs on `acquire_workspace_lease` conflicts so resuming a `paused` goal against a busy workspace keeps it `paused` instead of marking it terminal `failed`.
+- **Multi-Seat Workflow Verifier Selection (`concile/orchestrator_turns.py`):** Prevents writer rooms (`@antigravity` in `turbo` + `@codex`) from hijacking `@antigravity` as a read-only verifier, prioritizes schema-enforced `@claude` when multiple seats are `read-only`, and ensures at least one unblocked worker remains.
+- **Pre-Spawn AGY Guard & Stale-Room Refresh (`concile/agy_adapter.py`, `ui/src/banners.ts`):** Direct blocked `AgyAdapter.run_turn()` calls raise `PermissionError` before spawning `agy models` and close warm stdio pipes on teardown; cross-room recovery refresh tracks `S.desiredRoomId` instead of snapping back to a previous room.
+
 ## [1.1.0] — 2026-12-03
 
 Concile Autopilot, Native Auto-Compact, and Open-Source Release Hygiene across all 4 desktop hosts (`Antigravity`, `Codex`, `Claude Desktop`, `Hermes`).
