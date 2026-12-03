@@ -1,6 +1,6 @@
 import { localizedSeatStatus, t } from './i18n';
 import { escapeHtml, renderMarkdownHtml } from './markdown';
-import { D, H, S, updateEmptyStateFlag } from './state';
+import { D, H, hasRunningRun, S, updateEmptyStateFlag } from './state';
 import type { ConcileEvent, Room, SeatConfig } from './types';
 import { accessLabel, formatTime, providerBadgeMeta, providerClass, showToast, stripModelPath } from './utils';
 
@@ -142,6 +142,55 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
       }
       return card;
     }
+    if (ev.metadata?.autopilot && ev.metadata?.autopilot_event === 'stop_andon' && ev.metadata?.reason_code !== 'auto_off') {
+      const reasonCode = String(ev.metadata?.reason_code || '');
+      const eventRoomId = ev.room_id;
+      const pauseAutoMode = String(ev.metadata?.auto_mode || '');
+      const note = document.createElement('div');
+      note.className = 'sys-note autopilot-paused';
+      note.dataset.pauseSeq = String(ev.seq);
+      note.dataset.pauseRoom = eventRoomId;
+      note.dataset.pauseReason = reasonCode;
+      const txt = document.createElement('span');
+      txt.textContent = ev.content;
+      note.appendChild(txt);
+      if (reasonCode === 'need_human') {
+        const replyBtn = document.createElement('button');
+        replyBtn.type = 'button';
+        replyBtn.className = 'btn btn-primary autopilot-pause-btn';
+        replyBtn.dataset.pauseAction = 'reply';
+        replyBtn.textContent = t('autopilot.replyBtn');
+        replyBtn.onclick = () => {
+          D.elComposerTa?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          D.elComposerTa?.focus();
+          const len = D.elComposerTa?.value.length || 0;
+          try {
+            D.elComposerTa?.setSelectionRange(len, len);
+          } catch {
+            /* ignore unsupported selection APIs */
+          }
+        };
+        note.appendChild(replyBtn);
+      } else if (ev.metadata?.resumable !== false) {
+        const isPrimary = reasonCode === 'stagnation' || reasonCode === 'max_rounds';
+        const contBtn = document.createElement('button');
+        contBtn.type = 'button';
+        contBtn.className = `btn${isPrimary ? ' btn-primary' : ''} autopilot-pause-btn`;
+        contBtn.dataset.pauseAction = 'continue';
+        contBtn.textContent = t('autopilot.continueBtn');
+        contBtn.onclick = () => {
+          if (!S.currentRoom || S.currentRoom.room_id !== eventRoomId || S.dispatching || hasRunningRun()) return;
+          const modeForPrompt = pauseAutoMode || S.currentRoom.auto_mode || 'complete';
+          const prompt =
+            modeForPrompt === 'consensus'
+              ? t('autopilot.continueConsensusPrompt')
+              : t('autopilot.continuePrompt');
+          void H.sendPrompt(prompt, { expectedRoomId: eventRoomId });
+        };
+        note.appendChild(contBtn);
+      }
+      return note;
+    }
     const note = document.createElement('div');
     note.className = 'sys-note';
     note.textContent = ev.content;
@@ -166,6 +215,14 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
   pb.className = `provider-badge ${pMeta.cls}`;
   pb.textContent = `${pMeta.icon} ${pMeta.short}`;
   head.append(dot, sp, pb);
+
+  if (ev.metadata?.slash === 'btw') {
+    card.classList.add('btw-reply');
+    const btwPill = document.createElement('span');
+    btwPill.className = 'pill slash-pill';
+    btwPill.textContent = '/btw';
+    head.appendChild(btwPill);
+  }
 
   if (ev.kind === 'decision') {
     const dp = document.createElement('span');
@@ -376,6 +433,50 @@ export function appendCommittedEvents(newEvents: ConcileEvent[], room: Room): vo
   }
   if (fragHasNodes) {
     D.elHistoryZone.appendChild(frag);
+  }
+  syncAutopilotPauseCards();
+}
+
+export function syncAutopilotPauseCards(): void {
+  if (!D.elHistoryZone) return;
+  const nodes = D.elHistoryZone.querySelectorAll<HTMLElement>('.sys-note.autopilot-paused[data-pause-seq]');
+  if (nodes.length === 0) return;
+
+  let latestPauseSeq = -1;
+  for (const ev of S.allEvents) {
+    if (
+      ev.kind === 'system_note' &&
+      ev.metadata?.autopilot &&
+      ev.metadata?.autopilot_event === 'stop_andon' &&
+      ev.metadata?.reason_code !== 'auto_off'
+    ) {
+      if (ev.seq > latestPauseSeq) latestPauseSeq = ev.seq;
+    }
+  }
+  const hasNewerActivity =
+    latestPauseSeq >= 0 &&
+    S.allEvents.some(
+      (ev) =>
+        ev.seq > latestPauseSeq &&
+        (ev.kind === 'question' ||
+          ev.kind === 'proposal' ||
+          ev.kind === 'critique' ||
+          ev.metadata?.autopilot_event === 'stop_done'),
+    );
+  const busy = S.dispatching || hasRunningRun();
+  const autoOff = (S.currentRoom?.auto_mode || 'off') === 'off';
+
+  for (const note of Array.from(nodes)) {
+    const seq = Number(note.dataset.pauseSeq || -1);
+    const isActive = seq === latestPauseSeq && !hasNewerActivity;
+    note.classList.toggle('superseded', !isActive);
+    const btn = note.querySelector<HTMLButtonElement>('.autopilot-pause-btn');
+    if (!btn) continue;
+    btn.style.display = isActive ? '' : 'none';
+    if (btn.dataset.pauseAction === 'continue') {
+      btn.disabled = !isActive || busy;
+      btn.title = autoOff ? t('autopilot.continueOffHint') : '';
+    }
   }
 }
 

@@ -250,9 +250,9 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/btw ",
         "i18n": {
-            "en": {"usage": "/btw <quick question>", "description": "Ephemeral side question that does not disturb active goal state.", "badges": ["Concile"]},
-            "zh-TW": {"usage": "/btw <快速提問>", "description": "臨時旁白提問，不干擾目前進行中的目標狀態。", "badges": ["Concile"]},
-            "de": {"usage": "/btw <Rückfrage>", "description": "Kurze Seitenfrage ohne Störung des aktiven Zielzustands.", "badges": ["Concile"]},
+            "en": {"usage": "/btw <quick question>", "description": "Quick side question without interrupting active Autopilot or goals.", "badges": ["Concile"]},
+            "zh-TW": {"usage": "/btw <快速提問>", "description": "快速旁白提問，不中斷進行中的自動駕駛或目標。", "badges": ["Concile"]},
+            "de": {"usage": "/btw <Rückfrage>", "description": "Kurze Seitenfrage, ohne laufenden Autopilot oder aktive Ziele zu unterbrechen.", "badges": ["Concile"]},
         },
     },
     # --- Control & Automation ---

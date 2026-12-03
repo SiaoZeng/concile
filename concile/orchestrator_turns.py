@@ -64,7 +64,13 @@ from concile.slash_commands import (
     validate_slash_dispatch,
 )
 from concile.workflows import WORKFLOW_KINDS, WorkflowError
-from concile.workspace_evidence import capture_workspace_anchor, compare_anchors, detect_git_root
+from concile.workspace_evidence import (
+    capture_artifact_fingerprint,
+    capture_workspace_anchor,
+    compare_anchors,
+    detect_artifact_progress,
+    detect_git_root,
+)
 
 class OrchestratorTurnMixin:
     """Multi-seat turn dispatch, streaming execution, dissent checks, and workflow step handoffs."""
@@ -313,9 +319,9 @@ class OrchestratorTurnMixin:
         elif explicit_targets:
             addresses = " ".join("@" + normalize_seat_handle(h) for h in explicit_targets)
             targets = parse_mentions(addresses, seat_configs, locale=self._effective_locale())
-        elif parsed_slash and parsed_slash.name == "goal":
-            # I1: For `/goal`, only leading `@mentions` select target seats; `@mentions` inside the
-            # objective text remain plain data and never steer seat selection.
+        elif parsed_slash and parsed_slash.name in ("goal", "btw"):
+            # I1: For `/goal` and `/btw`, only leading `@mentions` select target seats; `@mentions`
+            # inside the body text remain plain data and never steer seat selection.
             if parsed_slash.leading_mentions:
                 targets = parse_mentions(" ".join(f"@{m}" for m in parsed_slash.leading_mentions), seat_configs, locale=self._effective_locale())
             else:
@@ -930,6 +936,7 @@ class OrchestratorTurnMixin:
             seat_configs=targets,
             goal_id=active_goal_id,
             expected_workspace=room["workspace_path"],
+            slash_name=(parsed_slash.name if parsed_slash else ""),
         )
         run_id = run["run_id"]
         if active_workflow_id:
@@ -1956,6 +1963,7 @@ class OrchestratorTurnMixin:
                             "effective_access_mode": effective_access_mode,
                             "transport": transport,
                             "duration_ms": elapsed_ms,
+                            **({"slash": parsed_slash.name} if parsed_slash else {}),
                             **({"goal_id": seat_goal_id} if seat_goal_id else {}),
                             **({"workflow_id": active_workflow_id} if active_workflow_id else {}),
                             **({"autopilot": {**seat_signal, "round": _autopilot_round, "max_rounds": ap_max_rounds}}
@@ -2333,6 +2341,8 @@ class OrchestratorTurnMixin:
             dissent: Dict[str, Any] = {"detected": False, "notes": []}
             try:
                 ap_prev_anchors: Dict[str, Dict[str, Any]] = {}
+                ap_artifact_fps: Dict[str, Any] = {}
+                ap_round_started_ns = time.time_ns()
                 if autopilot_active and _autopilot_round == 1 and effective_auto_mode == "complete":
                     init_ws_paths = sorted({
                         str(seat_scopes[c["handle"]][0] or workspace)
@@ -2482,11 +2492,15 @@ class OrchestratorTurnMixin:
                     done_seats: Set[str] = set()
                     no_progress_streak = 0
                     stance_key = ""
+                    progress_sig = ""
+                    seen_progress_sigs: Set[str] = set()
                     final_run_id = run_id
 
                     while True:
                         live_room = self.log.get_room(room_id)
                         ws_changed = False
+                        ws_scan_capped = False
+                        artifact_changed = False
                         if effective_auto_mode == "complete":
                             live_seat_map = {
                                 c["handle"]: c for c in ((live_room or {}).get("seat_configs") or [])
@@ -2507,9 +2521,42 @@ class OrchestratorTurnMixin:
                                 try:
                                     prev_a = ap_prev_anchors.get(ws_p)
                                     cur_a = capture_workspace_anchor(ws_p, prior_anchor=prev_a)
-                                    if prev_a is not None and compare_anchors(prev_a, cur_a).get("changed"):
-                                        ws_changed = True
+                                    if prev_a is not None:
+                                        cmp_res = compare_anchors(prev_a, cur_a)
+                                        if cmp_res.get("changed"):
+                                            ws_changed = True
+                                        if cmp_res.get("scan_cap_hit"):
+                                            ws_scan_capped = True
+                                    elif cur_a.get("scan_cap_hit"):
+                                        ws_scan_capped = True
                                     ap_prev_anchors[ws_p] = cur_a
+                                except Exception:
+                                    pass
+                            round_refs: List[str] = []
+                            for res_item in cur_results:
+                                ev_obj = res_item.get("event") if isinstance(res_item.get("event"), dict) else {}
+                                ev_meta = ev_obj.get("metadata") if isinstance(ev_obj.get("metadata"), dict) else {}
+                                frefs = ev_meta.get("file_refs")
+                                if isinstance(frefs, list):
+                                    round_refs.extend(str(p) for p in frefs if p)
+                            if round_refs:
+                                try:
+                                    extra_roots = [
+                                        str(p) for p in ((live_room or {}).get("extra_dirs") or ()) if p
+                                    ]
+                                    allowed_roots = sorted(active_ws_paths | set(extra_roots))
+                                    cur_art_fps = capture_artifact_fingerprint(
+                                        round_refs,
+                                        workspace_root=workspace,
+                                        allowed_roots=allowed_roots,
+                                    )
+                                    if detect_artifact_progress(
+                                        ap_artifact_fps,
+                                        cur_art_fps,
+                                        round_started_ns=ap_round_started_ns,
+                                    ):
+                                        artifact_changed = True
+                                    ap_artifact_fps.update(cur_art_fps)
                                 except Exception:
                                     pass
 
@@ -2544,10 +2591,20 @@ class OrchestratorTurnMixin:
                             phase=cur_phase,
                             user_cancelled=user_stopped,
                             locale=run_locale,
+                            workspace_scan_capped=ws_scan_capped,
+                            artifact_changed=artifact_changed,
+                            prev_progress_sig=progress_sig,
+                            seen_progress_sigs=seen_progress_sigs,
                         )
                         done_seats = decision["done_seats"]
                         no_progress_streak = decision["no_progress_streak"]
                         stance_key = decision["stance_key"]
+                        next_sig = str(decision.get("progress_sig") or "")
+                        if no_progress_streak == 0:
+                            seen_progress_sigs.clear()
+                        if next_sig:
+                            progress_sig = next_sig
+                            seen_progress_sigs.add(next_sig)
 
                         if decision["action"] in ("stop_done", "stop_andon"):
                             ap_summary["rounds"] = cur_round
@@ -2564,7 +2621,11 @@ class OrchestratorTurnMixin:
                                             "autopilot": True,
                                             "autopilot_event": decision["action"],
                                             "reason_code": decision["reason_code"],
+                                            "auto_mode": effective_auto_mode,
                                             "round": cur_round,
+                                            "workspace_scan_capped": ws_scan_capped,
+                                            "resumable": decision["action"] == "stop_andon"
+                                            and decision["reason_code"] not in ("auto_off", "need_human"),
                                         },
                                     )
                                 except Exception:
@@ -2635,6 +2696,7 @@ class OrchestratorTurnMixin:
                             else f"Autopilot Round {cur_round + 1}/{ap_max_rounds}: Continue implementing, testing, and verifying the next concrete step."
                         )
                         next_results: List[Dict[str, Any]] = []
+                        ap_round_started_ns = time.time_ns()
                         try:
                             next_out = self.send_message(
                                 room_id=room_id,
@@ -2662,7 +2724,14 @@ class OrchestratorTurnMixin:
                                     author_seat="user",
                                     kind="system_note",
                                     content=t("autopilot.stop.error", run_locale, seats=err_label),
-                                    metadata={"autopilot": True, "autopilot_event": "stop_andon", "reason_code": "seat_error"},
+                                    metadata={
+                                        "autopilot": True,
+                                        "autopilot_event": "stop_andon",
+                                        "reason_code": "seat_error",
+                                        "auto_mode": effective_auto_mode,
+                                        "round": cur_round,
+                                        "resumable": True,
+                                    },
                                 )
                             except Exception:
                                 pass

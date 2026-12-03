@@ -979,6 +979,9 @@ html, body {
 .msg-card.prov-pi { border-left-color: #db2777; }
 .msg-card.prov-acp { border-left-color: #ca8a04; }
 .msg-card.streaming { border-style: dashed; }
+.msg-card.btw-reply {
+  background: color-mix(in srgb, var(--color-background-info, rgba(26, 115, 232, 0.08)) 35%, var(--color-background-primary, #ffffff));
+}
 .msg-card.partial-checkpoint {
   border-style: dashed;
   border-color: var(--color-border-warning, #d4a72c);
@@ -1318,6 +1321,33 @@ html, body {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   padding: 4px 11px;
+}
+
+.sys-note.autopilot-paused {
+  display: flex;
+  align-items: center;
+  gap: 8px 10px;
+  flex-wrap: wrap;
+  border-color: var(--color-border-warning, #d4a72c);
+  background: color-mix(in srgb, var(--color-background-warning, rgba(212, 167, 44, 0.12)) 40%, var(--color-background-secondary, #f6f8fa));
+  color: var(--color-text-primary, #1b1f24);
+  padding: 6px 12px;
+}
+
+.sys-note.autopilot-paused > span {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.sys-note.autopilot-paused > .autopilot-pause-btn {
+  flex-shrink: 0;
+  margin-left: auto;
+  padding: 3px 10px;
+  font-size: 11.5px;
+}
+
+.sys-note.autopilot-paused.superseded {
+  opacity: 0.78;
 }
 
 .banner.interaction {

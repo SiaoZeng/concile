@@ -265,6 +265,64 @@ def parse_seat_signal(
     return {"status": "continue", "to": [], "reason": "jidoka_default_continue", "explicit": False}
 
 
+_ROUND_PREFIX_RE = re.compile(r"^\s*(?:round|runde|step|schritt)\s+\d+(?:\s*/\s*\d+)?\s*[:\-–—]?\s*", re.IGNORECASE)
+_STANDALONE_NUM_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
+_GENERIC_PROGRESS_REASONS = frozenset({
+    "",
+    "thinking",
+    "same blocker",
+    "jidoka_default_continue",
+    "open_discussion",
+    "next_work_detected",
+    "blocker_detected",
+    "peer_handoff_detected",
+    "agreement_detected",
+    "no_objection",
+})
+
+
+def _normalize_progress_reason(reason: str) -> str:
+    cleaned = _ROUND_PREFIX_RE.sub("", str(reason or "").strip().lower())
+    # Collapse bare counters ("attempt 1" vs "attempt 2") so trivial counter bumps cannot bypass stagnation.
+    cleaned = _STANDALONE_NUM_RE.sub("#", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:160]
+
+
+def _build_progress_signature(
+    signals: Dict[str, Dict[str, Any]],
+    results: Sequence[Dict[str, Any]],
+) -> Tuple[str, bool]:
+    """Build a compact per-round progress signature from active seat reasons and artifact basenames."""
+    refs_by_seat: Dict[str, List[str]] = {}
+    for item in results:
+        h = str(item.get("handle") or "")
+        ev = item.get("event") if isinstance(item.get("event"), dict) else {}
+        meta = ev.get("metadata") if isinstance(ev.get("metadata"), dict) else {}
+        raw_refs = meta.get("file_refs") if isinstance(meta.get("file_refs"), list) else []
+        if h and raw_refs:
+            names = sorted({str(p).replace("\\", "/").rsplit("/", 1)[-1] for p in raw_refs if p})[:16]
+            if names:
+                refs_by_seat[h] = names
+
+    parts: List[str] = []
+    has_substantive_reason = False
+    for h in sorted(signals):
+        sig = signals[h]
+        st = str(sig.get("status") or "")
+        norm_reason = _normalize_progress_reason(str(sig.get("reason") or ""))
+        if (
+            st in ("continue", "discuss")
+            and sig.get("explicit")
+            and len(norm_reason) >= 24
+            and norm_reason not in _GENERIC_PROGRESS_REASONS
+        ):
+            has_substantive_reason = True
+        ref_str = ",".join(refs_by_seat.get(h) or ())
+        parts.append(f"{h}:{st}:{norm_reason}:{ref_str}")
+    return "|".join(parts), has_substantive_reason
+
+
 def evaluate_autopilot_round(
     *,
     auto_mode: str,
@@ -281,6 +339,10 @@ def evaluate_autopilot_round(
     phase: str = "chat",
     user_cancelled: bool = False,
     locale: Optional[str] = None,
+    workspace_scan_capped: bool = False,
+    artifact_changed: bool = False,
+    prev_progress_sig: str = "",
+    seen_progress_sigs: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Deterministically decide whether Autopilot stops (Quorum/Andon) or runs the next round."""
     clean_mode = normalize_auto_mode(auto_mode)
@@ -559,22 +621,44 @@ def evaluate_autopilot_round(
             seats=", ".join(f"@{h}" for h in next_targets),
         )
 
-    made_progress = bool(
+    progress_sig, has_substantive_reason = _build_progress_signature(signals, results)
+    seen_sigs: Set[str] = {str(s) for s in (seen_progress_sigs or ()) if s}
+    if prev_progress_sig:
+        seen_sigs.add(str(prev_progress_sig))
+    is_repeated_sig = bool(progress_sig and progress_sig in seen_sigs)
+    hard_progress = bool(
         workspace_changed
+        or artifact_changed
         or newly_done
         or (phase != next_mode)
     )
-    next_streak = 0 if made_progress else (no_progress_streak + 1)
-    if next_streak >= 2:
+    if hard_progress:
+        next_streak = 0
+        stagnation_limit = 2
+    else:
+        # Prose-only rounds NEVER reset `no_progress_streak` indefinitely; grant strictly bounded
+        # grace rounds only for genuinely new, non-repeated substantive progress (never handoff loops).
+        next_streak = no_progress_streak + 1
+        if is_repeated_sig or not has_substantive_reason or handoff_targets:
+            stagnation_limit = 2
+        elif workspace_scan_capped:
+            stagnation_limit = 4
+        else:
+            stagnation_limit = 3
+
+    if next_streak >= stagnation_limit:
+        stag_key = "autopilot.stop.stagnation_work_truncated" if workspace_scan_capped else "autopilot.stop.stagnation_work"
         return {
             "action": "stop_andon",
             "next_targets": [],
             "next_mode": "chat",
             "reason_code": "stagnation",
-            "reason_text": t("autopilot.stop.stagnation_work", locale),
+            "reason_text": t(stag_key, locale),
             "done_seats": updated_done,
             "no_progress_streak": next_streak,
             "stance_key": stance_key,
+            "progress_sig": progress_sig,
+            "workspace_scan_capped": workspace_scan_capped,
         }
 
     return {
@@ -586,6 +670,8 @@ def evaluate_autopilot_round(
         "done_seats": updated_done,
         "no_progress_streak": next_streak,
         "stance_key": stance_key,
+        "progress_sig": progress_sig,
+        "workspace_scan_capped": workspace_scan_capped,
     }
 
 

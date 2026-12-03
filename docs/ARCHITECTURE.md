@@ -58,7 +58,7 @@ Every major subsystem is decomposed into focused, circular-import-free modules b
 
 ## 3. Frontend UI Module DAG (`ui/src/` — 19 Strictly Acyclic TypeScript Modules)
 
-Bundled by [ui/build.mjs](../ui/build.mjs) (UTF-8 minified + build-time i18n key deduplication) into a single self-contained HTML artifact (`ui/dist/concile.html`, `398.6 KiB`, zero external network requests, CSP `default-src 'none'`):
+Bundled by [ui/build.mjs](../ui/build.mjs) (UTF-8 minified + build-time i18n key deduplication + MathML-only KaTeX stretchy strip) into a single self-contained HTML artifact (`ui/dist/concile.html`, `399.0 KiB`, zero external network requests, CSP `default-src 'none'`):
 
 - **Layer 0 (Primitives, zero internal deps):** `types.ts`, `i18n.ts` (`en` / `de` / `zh-TW`), `markdown.ts` (`marked` + MathML-only `katex` + `O(delta)` `StreamingMarkdownView`), `scroll.ts` (Pi-style `follow: "end"` rAF controller), `mcp_app_bridge.ts` (zero-dependency SEP-1865 `postMessage` JSON-RPC 2.0 client).
 - **Layer 1 (Shared State & Pure Utils):** `state.ts` (central `S` state, `D` DOM refs, typed `H` hook registry), `utils.ts` (formatting, badges, slash parsing, blur-safe panel deferral, safe UUID/SHA-256).
