@@ -64,6 +64,11 @@ export function getSlashBlockedMessage(entry: SlashCommandSpec, mode: 'insert' |
     }
   }
   if (entry.available === false) {
+    // `/worktree enable | disable | status` are always allowed even before worktrees are globally toggled on.
+    if (entry.name === 'worktree' && mode === 'submit') {
+      const subMatch = D.elComposerTa.value.match(/\/worktree\s+(enable|disable|status)\b/i);
+      if (subMatch) return null;
+    }
     return t('slash.unavailableBlocked', { reason: getSlashUnavailableHint(entry) || t('slash.unavailable') });
   }
   return null;

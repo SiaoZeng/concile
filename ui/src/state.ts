@@ -214,6 +214,18 @@ export function getBusySeats(): Set<string> {
   return busy;
 }
 
+export function canAttachComposerQueuedNote(handles: string[]): boolean {
+  if (!handles.length) return false;
+  for (const r of S.activeRuns) {
+    if (r.status !== 'running') continue;
+    const states = r.seat_states || {};
+    if (handles.every((h) => states[h]?.status === 'queued' && states[h]?.queued_note_mode === 'both')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 
 export function updateEmptyStateFlag(hasPending = S.pendingUserBubbles.length > 0): void {
   const showEmpty = S.allEvents.length === 0 && !hasPending && !S.activeRuns.some((r) => r.status === 'running');

@@ -342,6 +342,54 @@ class OrchestratorTurnMixin:
         if not targets:
             _reject_pre_dispatch(ValueError(t("error.no_active_seats", run_locale)))
 
+        # Targeted follow-up addressed solely to seat(s) currently queued in an active serial run
+        # attaches cleanly as pre-turn guidance instead of colliding with the active workspace lease.
+        if (
+            mode == "chat"
+            and parsed_slash is None
+            and not attachment_ids
+            and scheduled_limits is None
+            and not workflow_id
+            and clean_prompt
+            and bool(explicit_targets or _MENTION_RE.search(clean_prompt))
+        ):
+            try:
+                queued_res = self._attach_queued_seat_guidance(
+                    room_id,
+                    [c["handle"] for c in targets],
+                    clean_prompt,
+                    raw_prompt=clean_prompt,
+                    locale=run_locale,
+                )
+            except ValueError as q_exc:
+                _reject_pre_dispatch(q_exc)
+                queued_res = None
+            if queued_res is not None:
+                q_req, q_scope = reserved_request or (dedup_req_id, room_id)
+                if q_req:
+                    self.ledger.update_request(
+                        q_req,
+                        scope_room_id=q_scope,
+                        status="completed",
+                        run_id=queued_res["run_id"],
+                        result={
+                            "room_id": room_id,
+                            "queued_guidance": True,
+                            "event_id": queued_res["event_id"],
+                            "question_event_id": queued_res["event_id"],
+                            "targets": queued_res["seat_handles"],
+                        },
+                    )
+                return {
+                    "run_id": queued_res["run_id"],
+                    "round_id": "",
+                    "room_id": room_id,
+                    "targets": queued_res["seat_handles"],
+                    "question_event_id": queued_res["event_id"],
+                    "queued_guidance": True,
+                    "run": self.log.get_run(queued_res["run_id"]),
+                }
+
         attachment_inputs = []
         if attachment_ids:
             if any(cfg["provider"] != "codex" or not cfg.get("enabled") for cfg in targets):
@@ -952,9 +1000,39 @@ class OrchestratorTurnMixin:
         done_ev = threading.Event()
         cancel_ev = threading.Event()
         seat_cancel_evs: Dict[str, threading.Event] = {c["handle"]: threading.Event() for c in targets}
+        is_workflow_run = bool(active_workflow_id or workflow_serial)
         serial_lock = threading.Lock()
         pending_serial_seats: Set[str] = {c["handle"] for c in targets} if serial_chat else set()
+        unstarted_seats: Set[str] = set() if is_workflow_run else {c["handle"] for c in targets}
         serial_cancelled_seats: Set[str] = set()
+        pending_guidance: Dict[str, List[Dict[str, Any]]] = {}
+        agy_native_slash_handles: Set[str] = (
+            set()
+            if is_workflow_run
+            else {
+                c["handle"]
+                for c in targets
+                if c.get("provider") == "antigravity"
+                and parsed_slash is not None
+                and parsed_slash.name in AGY_NATIVE_SLASH
+                and parsed_slash.action in ("run", "start")
+                and not parsed_slash.escaped
+            }
+        )
+        inflight_entry: Dict[str, Any] = {
+            "room_id": room_id,
+            "cancel_ev": cancel_ev,
+            "seat_cancel_evs": seat_cancel_evs,
+            "cancelled_seats": set(),
+            "serial_lock": serial_lock,
+            "pending_serial_seats": pending_serial_seats,
+            "unstarted_seats": unstarted_seats,
+            "serial_cancelled_seats": serial_cancelled_seats,
+            "pending_guidance": pending_guidance,
+            "serial_current_seat": targets[0]["handle"] if (serial_chat and targets) else "",
+            "agy_native_slash_handles": agy_native_slash_handles,
+            "locale": run_locale,
+        }
         with self._run_lock:
             self._run_events[run_id] = done_ev
             self._room_cancel_events.setdefault(room_id, []).append(cancel_ev)
@@ -966,22 +1044,28 @@ class OrchestratorTurnMixin:
                     self._autopilot_sessions.setdefault(room_id, []).append(ap_session)
                 else:
                     ap_session["run_id"] = run_id
-            self._inflight_runs[run_id] = {
-                "room_id": room_id,
-                "cancel_ev": cancel_ev,
-                "seat_cancel_evs": seat_cancel_evs,
-                "cancelled_seats": set(),
-                "serial_lock": serial_lock,
-                "pending_serial_seats": pending_serial_seats,
-                "serial_cancelled_seats": serial_cancelled_seats,
-                "locale": run_locale,
-            }
+            self._inflight_runs[run_id] = inflight_entry
         if serial_chat and len(targets) > 1:
             wait_msg = t("status.queued_serial_peer", run_locale, seat="@" + targets[0]["handle"])
+            init_peer_updates: List[tuple] = []
             with serial_lock:
                 for waiting_cfg in targets[1:]:
-                    if waiting_cfg["handle"] in pending_serial_seats:
-                        self.log.update_run_seat(run_id, waiting_cfg["handle"], {"activity": wait_msg})
+                    w_h = waiting_cfg["handle"]
+                    if w_h in pending_serial_seats:
+                        w_notes = len(pending_guidance.get(w_h) or ())
+                        msg = (
+                            t("status.queued_serial_peer_noted", run_locale, seat="@" + targets[0]["handle"], count=w_notes)
+                            if w_notes > 0
+                            else wait_msg
+                        )
+                        init_peer_updates.append((w_h, msg))
+            for w_h, msg in init_peer_updates:
+                self.log.update_run_seat(
+                    run_id,
+                    w_h,
+                    {"activity": msg, "queued_note_mode": "both"},
+                    only_if_status="queued",
+                )
         self._ensure_cancel_watcher()
 
         effective_parallel = 1 if serial_chat else max(1, len(writers))
@@ -1037,7 +1121,7 @@ class OrchestratorTurnMixin:
 
             def _run_seat(cfg: Dict[str, Any], *, workflow_prompt=None, workflow_schema=None,
                           parsed_slash=parsed_slash, slash_payload=slash_payload, timeout_clamped=timeout_clamped,
-                          verifier=False, workflow_usd=None) -> None:
+                          verifier=False, workflow_usd=None, queued_notes=None) -> None:
                 handle = cfg["handle"]
                 provider = cfg["provider"]
                 model = cfg.get("model") or None
@@ -1081,6 +1165,9 @@ class OrchestratorTurnMixin:
                         seat_attempt_id = ""
 
                 if seat_policy.get("blocked"):
+                    with serial_lock:
+                        unstarted_seats.discard(handle)
+                        pending_guidance.pop(handle, None)
                     _finish_unstarted(False)
                     block_msg = t(
                         "policy.mode_blocked",
@@ -1131,10 +1218,14 @@ class OrchestratorTurnMixin:
                         {
                             "status": "queued",
                             "activity": t("status.queued_waiting", run_locale),
+                            "queued_note_mode": "" if is_workflow_run else "inline",
                         },
                     )
                     while not seat_lock.acquire(timeout=0.2):
                         if _is_seat_cancelled():
+                            with serial_lock:
+                                unstarted_seats.discard(handle)
+                                pending_guidance.pop(handle, None)
                             stopped = _stop_requested()
                             status = "cancelled" if stopped else "interrupted"
                             _finish_unstarted(stopped)
@@ -1142,7 +1233,7 @@ class OrchestratorTurnMixin:
                             self.log.update_run_seat(
                                 run_id,
                                 handle,
-                                {"status": status, "error": err_text, "activity": "", "duration_ms": 0},
+                                {"status": status, "error": err_text, "activity": "", "queued_note_mode": "", "duration_ms": 0},
                             )
                             with res_lock:
                                 results.append({"handle": handle, "ok": False, "status": status, "error": err_text, "text": ""})
@@ -1262,6 +1353,17 @@ class OrchestratorTurnMixin:
 
                     # Build projection AFTER acquiring the seat lock so we always see the
                     # latest external_thread_id, last_projected_seq, and peer replies.
+                    with serial_lock:
+                        unstarted_seats.discard(handle)
+                        extra_queued_notes = list(pending_guidance.pop(handle, ()))
+                    raw_queued_notes = list(queued_notes or ()) + extra_queued_notes
+                    effective_queued_notes: List[Dict[str, Any]] = []
+                    for q_item in raw_queued_notes:
+                        pub_ev = q_item.get("published")
+                        if pub_ev is not None:
+                            pub_ev.wait(timeout=2.0)
+                        if not q_item.get("failed"):
+                            effective_queued_notes.append(q_item)
                     ap_extra_instr = (
                         build_autopilot_instruction(
                             effective_auto_mode,
@@ -1300,6 +1402,43 @@ class OrchestratorTurnMixin:
                         turn_projected_seqs = list(proj.get("projected_seqs") or [])
                     if workflow_prompt is not None:
                         turn_projected_seqs = []
+                    # Inject queued user guidance added while this seat waited to start.
+                    # Never inject or acknowledge queued notes on `workflow_prompt` turns (I7).
+                    isolated_guidance_block = ""
+
+                    def _apply_queued_notes(target_proj: Dict[str, Any], target_seqs: List[int]) -> str:
+                        if not effective_queued_notes or workflow_prompt is not None:
+                            return ""
+                        proj_seq_set = set(target_seqs)
+                        missing_notes: List[tuple] = []
+                        for q_item in effective_queued_notes:
+                            q_seq = int(q_item.get("seq") or 0)
+                            q_txt = redact_text(str(q_item.get("text") or "").strip())
+                            if not q_txt:
+                                continue
+                            if isolated_command or q_seq <= 0 or q_seq not in proj_seq_set:
+                                missing_notes.append((q_seq, q_txt))
+                        if not missing_notes:
+                            return ""
+                        guidance_lines = "\n".join(f"- {txt}" for _, txt in missing_notes)
+                        if isolated_command:
+                            if agy_native_slash_active and find_embedded_agy_slash(guidance_lines):
+                                return ""
+                            for q_seq, _ in missing_notes:
+                                if q_seq > 0 and q_seq not in proj_seq_set:
+                                    target_seqs.append(q_seq)
+                                    proj_seq_set.add(q_seq)
+                            return f"\n\n[Additional user guidance]:\n{guidance_lines}"
+                        target_proj["text"] = (
+                            f"{target_proj['text']}\n\n## Queued User Guidance (added before your turn)\n{guidance_lines}"
+                        )
+                        for q_seq, _ in missing_notes:
+                            if q_seq > 0 and q_seq not in proj_seq_set:
+                                target_seqs.append(q_seq)
+                                proj_seq_set.add(q_seq)
+                        return ""
+
+                    isolated_guidance_block = _apply_queued_notes(proj, turn_projected_seqs)
                     context_delivered_flag = [False]
 
                     sess = proj.get("session") if isinstance(proj.get("session"), dict) else (self.log.get_seat_session(room_id, handle) or {})
@@ -1324,7 +1463,14 @@ class OrchestratorTurnMixin:
                     self.log.update_run_seat(
                         run_id,
                         handle,
-                        {"status": "running", "partial_text": "", "partial_thinking": "", "activity": "", "event_id": ""},
+                        {
+                            "status": "running",
+                            "partial_text": "",
+                            "partial_thinking": "",
+                            "activity": "",
+                            "queued_note_mode": "",
+                            "event_id": "",
+                        },
                     )
 
                     last_status_ts = [0.0]
@@ -1346,7 +1492,8 @@ class OrchestratorTurnMixin:
                         now_s = time.monotonic()
                         if activity == last_status_text[0] and (now_s - last_status_ts[0]) < 1.0:
                             return
-                        if (now_s - last_status_ts[0]) < 0.25 and activity and last_status_text[0]:
+                        is_rich = activity.startswith("Step #")
+                        if not is_rich and (now_s - last_status_ts[0]) < 0.25 and activity and last_status_text[0]:
                             return
                         last_status_text[0] = activity
                         last_status_ts[0] = now_s
@@ -1501,6 +1648,8 @@ class OrchestratorTurnMixin:
                             adapted_prompt += f"\n{prompt_text}"
                         if provider == "claude" and parsed_slash and parsed_slash.name == "goal" and parsed_slash.action == "resume" and seat_goal is not None:
                             adapted_prompt = "/goal " + seat_goal["objective"]
+                        if isolated_guidance_block:
+                            adapted_prompt = adapted_prompt + isolated_guidance_block
                         room_mcp_profile = str(room.get("mcp_profile") or "lean")
                         if provider == "antigravity":
                             agy_extra: Dict[str, Any] = {}
@@ -1740,6 +1889,7 @@ class OrchestratorTurnMixin:
                             )
                             if not agy_native_slash_active and workflow_prompt is None:
                                 turn_projected_seqs = list(full_proj.get("projected_seqs") or [])
+                                _apply_queued_notes(full_proj, turn_projected_seqs)
                             ext_tid = ""
                             out = _invoke_provider(full_proj["text"], None)
 
@@ -2052,6 +2202,9 @@ class OrchestratorTurnMixin:
                     with res_lock:
                         results.append({"handle": handle, "ok": False, "status": seat_status, "error": err_text, "text": "", "outcome_unknown": is_unknown_outcome})
                 finally:
+                    with serial_lock:
+                        unstarted_seats.discard(handle)
+                        pending_guidance.pop(handle, None)
                     try:
                         with control_lock:
                             heartbeat_stop.set()
@@ -2221,27 +2374,49 @@ class OrchestratorTurnMixin:
                             with serial_lock:
                                 pre_cancelled = handle in serial_cancelled_seats
                                 pending_serial_seats.discard(handle)
+                                if pre_cancelled:
+                                    unstarted_seats.discard(handle)
+                                seat_queued_notes = list(pending_guidance.pop(handle, ()))
+                                if not pre_cancelled:
+                                    inflight_entry["serial_current_seat"] = handle
                             if pre_cancelled:
                                 err_text = t("error.cancelled_queued", run_locale)
                                 self.log.update_run_seat(
-                                    run_id, handle, {"status": "cancelled", "error": err_text, "activity": "", "duration_ms": 0}
+                                    run_id, handle, {"status": "cancelled", "error": err_text, "activity": "", "queued_note_mode": "", "duration_ms": 0}
                                 )
                                 results.append({"handle": handle, "ok": False, "status": "cancelled", "error": err_text, "text": ""})
                                 continue
                             if uncertain_writer and handle in writers:
+                                with serial_lock:
+                                    unstarted_seats.discard(handle)
+                                    pending_guidance.pop(handle, None)
                                 message = t("worktree.writer_unconfirmed", run_locale, seat="@" + uncertain_writer)
-                                self.log.update_run_seat(run_id, handle, {"status": "error", "error": message, "activity": ""})
+                                self.log.update_run_seat(run_id, handle, {"status": "error", "error": message, "activity": "", "queued_note_mode": ""})
                                 results.append({"handle": handle, "ok": False, "status": "error", "error": message, "text": ""})
                                 continue
                             if idx + 1 < len(targets):
                                 wait_msg = t("status.queued_serial_peer", run_locale, seat="@" + handle)
+                                peer_updates: List[tuple] = []
                                 with serial_lock:
                                     for waiting_cfg in targets[idx + 1:]:
                                         w_handle = waiting_cfg["handle"]
                                         if w_handle in pending_serial_seats:
-                                            self.log.update_run_seat(run_id, w_handle, {"activity": wait_msg})
+                                            w_notes = len(pending_guidance.get(w_handle) or ())
+                                            peer_msg = (
+                                                t("status.queued_serial_peer_noted", run_locale, seat="@" + handle, count=w_notes)
+                                                if w_notes > 0
+                                                else wait_msg
+                                            )
+                                            peer_updates.append((w_handle, peer_msg))
+                                for w_handle, peer_msg in peer_updates:
+                                    self.log.update_run_seat(
+                                        run_id,
+                                        w_handle,
+                                        {"activity": peer_msg, "queued_note_mode": "both"},
+                                        only_if_status="queued",
+                                    )
                             try:
-                                _run_seat(cfg)
+                                _run_seat(cfg, queued_notes=seat_queued_notes)
                             except Exception as exc:
                                 # A seat may fail outside its provider handler during lease cleanup.
                                 # Close this round without starting a second writer on an uncertain outcome.

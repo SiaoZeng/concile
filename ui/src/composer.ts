@@ -1,5 +1,5 @@
 import { getLocale, t } from './i18n';
-import { D, getBusySeats, H, S } from './state';
+import { canAttachComposerQueuedNote, D, getBusySeats, H, S } from './state';
 import {
   detectActiveSlash,
   formatBytes,
@@ -172,14 +172,56 @@ export function updateRoutePreview(): void {
     const seatHint = trailingMention ? `@${trailingMention[1]}` : '@seat';
     singleSeatHint = ` · ⚠ ${seatHint} /${activeSlash.cmd} …`;
   }
-  const nextText =
-    busyTargets.length > 0
-      ? `${base}${singleSeatHint}${t('composer.routeBusySuffix', { busy: busyTargets.join(', ') })}`
-      : `${base}${singleSeatHint}`;
-  if (nextText !== S.lastRoutePreviewText) {
-    S.lastRoutePreviewText = nextText;
+  const isGoalControl = isGoal && ['status', 'pause', 'clear', 'budget'].includes(activeSlash?.sub || '');
+  const isGoalResume = isGoal && activeSlash?.sub === 'resume';
+  const writerTargets = targets.filter((cfg) => {
+    const pol = S.effectiveSeatPolicies[cfg.handle];
+    if (pol) return !pol.blocked && !pol.blocks_file_writes;
+    if (cfg.plan_mode) return false;
+    const mode = cfg.access_mode || S.currentRoom?.default_access_mode || 'read-only';
+    return mode !== 'read-only';
+  });
+  let effectiveGoalWriters = writerTargets.length;
+  if (isGoalResume) {
+    const resumeArg = raw.replace(/^.*\/goal\s+resume\b/i, '').trim();
+    if (resumeArg) {
+      effectiveGoalWriters = 1;
+    } else if (S.roomGoals.length > 0) {
+      const openGoalSeats = new Set(
+        S.roomGoals
+          .filter((g) => !['completed', 'cancelled', 'failed'].includes(g.status))
+          .map((g) => g.seat_handle),
+      );
+      effectiveGoalWriters = writerTargets.filter((cfg) => openGoalSeats.has(cfg.handle)).length;
+    }
+  }
+  const isSerialGoalWarn =
+    isGoal && !isGoalControl && !S.currentRoom.worktree_enabled && effectiveGoalWriters > 1;
+  const goalSerialHint = isSerialGoalWarn ? t('composer.routeGoalSerialWarn') : '';
+  const hasDraftAttachments = (S.draftAttachments.get(S.currentRoom.room_id)?.size || 0) > 0;
+  const allTargetsQueued =
+    isMention &&
+    !activeSlash &&
+    !hasDraftAttachments &&
+    targets.length > 0 &&
+    canAttachComposerQueuedNote(targets.map((cfg) => cfg.handle));
+  const statusSuffix = allTargetsQueued
+    ? t('composer.routeQueuedNoteSuffix', { queued: names })
+    : busyTargets.length > 0
+      ? t('composer.routeBusySuffix', { busy: busyTargets.join(', ') })
+      : '';
+  const nextText = `${base}${singleSeatHint}${goalSerialHint}${statusSuffix}`;
+  const tone = isUnmatchedMention || isSerialGoalWarn ? 'warn' : allTargetsQueued ? 'info' : 'normal';
+  const cacheKey = `${tone}|${nextText}`;
+  if (cacheKey !== S.lastRoutePreviewText) {
+    S.lastRoutePreviewText = cacheKey;
     D.elRoutePreview.textContent = nextText;
-    D.elRoutePreview.style.color = isUnmatchedMention ? 'var(--color-text-warning, #9a6700)' : '';
+    D.elRoutePreview.style.color =
+      tone === 'warn'
+        ? 'var(--color-text-warning, #9a6700)'
+        : tone === 'info'
+          ? 'var(--color-text-info, #0969da)'
+          : '';
   }
 }
 

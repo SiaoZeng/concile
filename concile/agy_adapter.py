@@ -68,8 +68,96 @@ def build_agy_read_only_settings() -> Dict[str, Any]:
     }
 
 
+def _unquote_agy_arg(val: Any) -> str:
+    """Best-effort unwrap of JSON-quoted scalar argument values in AGY transcript tool calls."""
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        s = val.strip()
+        if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+            try:
+                decoded = json.loads(s)
+                if isinstance(decoded, str):
+                    return decoded.strip()
+            except ValueError:
+                pass
+        return s
+    return str(val).strip()
+
+
+def _summarize_agy_tool_call(tc: Dict[str, Any]) -> str:
+    """Build a concise, redacted, path-safe summary for one AGY transcript tool call."""
+    name = str(tc.get("name") or "").strip()
+    if not name:
+        return ""
+    args = tc.get("args") if isinstance(tc.get("args"), dict) else (
+        tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
+    )
+    hint = ""
+    if name == "update_focus":
+        hint = _unquote_agy_arg(args.get("focus"))
+        if hint:
+            return truncate_text(redact_text(f"focus: {hint}"), 72)
+    elif name == "update_steps":
+        raw_steps = args.get("steps")
+        steps_list = raw_steps
+        if isinstance(raw_steps, str):
+            try:
+                steps_list = json.loads(raw_steps)
+            except ValueError:
+                steps_list = None
+        if isinstance(steps_list, list):
+            active_step = next(
+                (
+                    str(item.get("title") or "").strip()
+                    for item in steps_list
+                    if isinstance(item, dict) and str(item.get("status") or "") == "in_progress" and item.get("title")
+                ),
+                "",
+            )
+            if active_step:
+                return truncate_text(redact_text(f"step: {active_step}"), 72)
+    elif name == "run_command":
+        hint = _unquote_agy_arg(args.get("toolSummary"))
+    elif name in ("read_file", "edit_file", "write_file"):
+        raw_path = _unquote_agy_arg(args.get("Path") or args.get("path"))
+        if raw_path:
+            hint = os.path.basename(raw_path.replace("\\", "/").rstrip("/"))
+    elif name == "invoke_subagent":
+        hint = _unquote_agy_arg(args.get("Role") or args.get("TypeName"))
+    elif name == "manage_task":
+        act = _unquote_agy_arg(args.get("Action"))
+        tid = _unquote_agy_arg(args.get("TaskId"))
+        hint = f"{act} {tid}".strip()
+    elif name == "search_web":
+        hint = _unquote_agy_arg(args.get("query"))
+    if hint:
+        return truncate_text(redact_text(f"{name} ({hint})"), 72)
+    return redact_text(name)[:48]
+
+
+def _tail_bound_thinking(text: str, limit: int = 16_000) -> str:
+    """Keep the newest thinking tail when multi-hour runs exceed the live thinking cap."""
+    clean = redact_text(text).strip()
+    if len(clean) <= limit:
+        return clean
+    prefix = "… (earlier thinking trimmed)\n\n"
+    keep = max(256, limit - len(prefix))
+    tail = clean[-keep:]
+    # Snap forward to a nearby newline/whitespace boundary so trimmed thinking never begins mid-word.
+    snap_window = tail[:80]
+    nl = snap_window.find("\n")
+    if nl >= 0 and nl < len(tail) - 64:
+        tail = tail[nl + 1:]
+    else:
+        sp = snap_window.find(" ")
+        if sp >= 0 and sp < len(tail) - 64:
+            tail = tail[sp + 1:]
+    return prefix + tail.lstrip()
+
+
 def _extract_step_thinking_and_status(su: Dict[str, Any]) -> Tuple[List[str], str]:
-    """Extract thinking deltas and optional tool/step status label from one AGY `step_update` frame."""
+    """Extract thinking deltas and optional step-indexed tool/step status label from one AGY `step_update` frame."""
     thoughts = [
         str(su[tk])
         for tk in ("thought_delta", "thinking_delta", "reasoning_delta")
@@ -81,7 +169,9 @@ def _extract_step_thinking_and_status(su: Dict[str, Any]) -> Tuple[List[str], st
         tname = str(su.get("tool_name") or "").strip()
         label = f"{step_type}: {tname}" if tname else step_type
         st_val = str(su.get("state") or "").strip()
-        status_msg = f"{label} ({st_val})" if st_val else label
+        base = f"{label} ({st_val})" if st_val else label
+        step_idx = su.get("step_index")
+        status_msg = f"#{step_idx} · {base}" if isinstance(step_idx, int) and step_idx >= 0 else base
     return thoughts, status_msg
 
 
@@ -177,6 +267,7 @@ class _AgyBrainMonitor:
         self._task_snaps: Dict[str, Tuple[int, int]] = {}
         self._subagent_cids: Set[str] = set()
         self._subagent_snaps: Dict[str, Tuple[int, int]] = {}
+        self._poll_lock = threading.Lock()
         if self._initial_cid:
             self._init_cid(self._initial_cid, from_end=True)
 
@@ -282,20 +373,28 @@ class _AgyBrainMonitor:
             self._snapshot_tasks(sysgen / "tasks", self._task_snaps)
 
     def poll(self, cid: str) -> Dict[str, Any]:
+        with self._poll_lock:
+            return self._poll_locked(cid)
+
+    def _poll_locked(self, cid: str) -> Dict[str, Any]:
         cid_clean = (cid or "").strip()
         if not cid_clean:
-            return {"active": False, "texts": [], "status": ""}
+            return {"active": False, "texts": [], "thinking": [], "status": "", "status_step": -1, "status_is_tool": False, "truncated": False}
         if cid_clean != self._active_cid:
             # Brand-new conversation (no resume_id): read from offset 0 so all steps are seen.
             self._init_cid(cid_clean, from_end=(cid_clean == self._initial_cid and bool(self._initial_cid)))
 
         sysgen = self._sysgen_dir(cid_clean)
         if not sysgen.is_dir():
-            return {"active": False, "texts": [], "status": ""}
+            return {"active": False, "texts": [], "thinking": [], "status": "", "status_step": -1, "status_is_tool": False, "truncated": False}
 
         active = False
         texts: List[Tuple[int, str]] = []
+        thinking: List[Tuple[int, str]] = []
         status = ""
+        status_step = -1
+        status_is_tool = False
+        truncated = False
 
         # 1. Tail `logs/transcript.jsonl` incrementally by byte offset.
         tp = sysgen / "logs" / "transcript.jsonl"
@@ -305,11 +404,12 @@ class _AgyBrainMonitor:
                 if st.st_size < self._transcript_offset:
                     self._transcript_offset = 0
                     self._transcript_partial = b""
+                    truncated = True
                 if st.st_size > self._transcript_offset:
                     with tp.open("rb") as fh:
                         fh.seek(self._transcript_offset)
                         chunk = fh.read(st.st_size - self._transcript_offset)
-                    self._transcript_offset = st.st_size
+                    self._transcript_offset += len(chunk)
                     if chunk:
                         active = True
                         buf = self._transcript_partial + chunk
@@ -332,6 +432,12 @@ class _AgyBrainMonitor:
                                 continue
                             stype = str(obj.get("type") or "")
                             step_idx = obj.get("step_index")
+                            if (
+                                isinstance(step_idx, int)
+                                and self._prior_max_step_index >= 0
+                                and step_idx <= self._prior_max_step_index
+                            ):
+                                continue
                             content = str(obj.get("content") or "")
                             for scid in _SUBAGENT_CID_RE.findall(content):
                                 if scid != cid_clean and scid not in self._subagent_cids:
@@ -342,17 +448,35 @@ class _AgyBrainMonitor:
                                 trimmed = content.strip()
                                 if trimmed and isinstance(step_idx, int):
                                     texts.append((step_idx, trimmed))
+                                raw_think = str(obj.get("thinking") or "").strip()
+                                if raw_think and isinstance(step_idx, int):
+                                    thinking.append((step_idx, redact_text(raw_think)))
                                 tcs = obj.get("tool_calls")
                                 if isinstance(tcs, list) and tcs:
-                                    names = [str(t.get("name")) for t in tcs if isinstance(t, dict) and t.get("name")]
-                                    if names:
-                                        status = f"agy: {', '.join(names[:3])}"
+                                    summaries = [
+                                        s for s in (_summarize_agy_tool_call(tc) for tc in tcs if isinstance(tc, dict))
+                                        if s
+                                    ]
+                                    if summaries:
+                                        prefix = f"Step #{step_idx} · " if isinstance(step_idx, int) and step_idx >= 0 else "agy: "
+                                        extra_cnt = f" (+{len(summaries) - 2})" if len(summaries) > 2 else ""
+                                        status = f"{prefix}{', '.join(summaries[:2])}{extra_cnt}"
+                                        status_step = step_idx if isinstance(step_idx, int) else -1
+                                        status_is_tool = True
+                                elif raw_think and isinstance(step_idx, int) and step_idx >= 0:
+                                    status = f"Step #{step_idx} · thinking"
+                                    status_step = step_idx
+                                    status_is_tool = False
                             elif stype == "GENERIC" and str(obj.get("status") or "") == "RUNNING":
                                 m_task = _TASK_ID_RE.search(content)
                                 if m_task:
                                     status = t("agy.bg_task_active", self._locale, task=m_task.group(1))
+                                    status_step = -1
+                                    status_is_tool = False
                             elif stype == "SYSTEM_MESSAGE" and "Task id" in content:
                                 status = t("agy.bg_task_done", self._locale)
+                                status_step = -1
+                                status_is_tool = False
         except OSError:
             pass
 
@@ -376,6 +500,8 @@ class _AgyBrainMonitor:
                         if not status:
                             kb = st.st_size / 1024.0
                             status = t("agy.bg_task_active_kb", self._locale, task=entry.stem, kb=kb)
+                            status_step = -1
+                            status_is_tool = False
             except OSError:
                 pass
 
@@ -405,8 +531,18 @@ class _AgyBrainMonitor:
                     active = True
                     if not status:
                         status = t("agy.subagent_working", self._locale, sid=scid[:8])
+                        status_step = -1
+                        status_is_tool = False
 
-        return {"active": active, "texts": texts, "status": status}
+        return {
+            "active": active,
+            "texts": texts,
+            "thinking": thinking,
+            "status": status,
+            "status_step": status_step,
+            "status_is_tool": status_is_tool,
+            "truncated": truncated,
+        }
 
 _FALLBACK_MODELS: List[Dict[str, Any]] = [
     {
@@ -901,14 +1037,80 @@ class AgyAdapter:
                     self._cancelled_keys.discard(run_key)
             chunks: List[str] = []
             thought_parts: List[str] = []
+            stdout_think_steps: Set[int] = set()
+            transcript_thinking: Dict[int, str] = {}
             pending_deltas: List[str] = []
             pending_thinking: List[str] = []
             last_delta_cb = 0.0
             last_think_cb = 0.0
+            last_brain_poll = 0.0
+            last_status_text = ""
+            rich_status_step = -1
             last_text_step: Optional[int] = None
             delivered_emitted = False
             prior_max_step_idx = int(slot.get("max_step_idx", -1))
             expected_prompt_stripped = redact_text(prompt).strip()
+            brain_monitor = _AgyBrainMonitor(
+                self._resolve_brain_root(),
+                initial_cid=str(slot.get("cid") or expected_cid or ""),
+                locale=current_locale(),
+            )
+
+            def _build_warm_thinking() -> str:
+                base = "".join(thought_parts).strip()
+                extras: List[str] = []
+                for s_idx in sorted(transcript_thinking):
+                    if s_idx in stdout_think_steps:
+                        continue
+                    snippet = transcript_thinking[s_idx].strip()
+                    if snippet and snippet not in base:
+                        extras.append(snippet)
+                if not extras:
+                    combined = base
+                else:
+                    extra_block = "\n\n".join(extras)
+                    combined = f"{base}\n\n{extra_block}" if base else extra_block
+                return _tail_bound_thinking(combined, 16_000) if combined else ""
+
+            def _emit_warm_status(text: str) -> None:
+                nonlocal last_status_text
+                if on_status and text and text != last_status_text:
+                    last_status_text = text
+                    try:
+                        on_status(text)
+                    except Exception:
+                        pass
+
+            def _poll_warm_brain(force: bool = False) -> None:
+                nonlocal last_brain_poll, last_activity_ts, last_think_cb, rich_status_step
+                cur_cid = str(slot.get("cid") or "").strip()
+                if not cur_cid:
+                    return
+                now_p = time.monotonic()
+                if not force and (now_p - last_brain_poll) < 0.5:
+                    return
+                last_brain_poll = now_p
+                poll_res = brain_monitor.poll(cur_cid)
+                if poll_res["active"]:
+                    last_activity_ts = now_p
+                added_think = ""
+                for s_idx, th_txt in poll_res.get("thinking") or ():
+                    if transcript_thinking.get(s_idx) != th_txt:
+                        transcript_thinking[s_idx] = th_txt
+                        added_think = th_txt
+                if added_think and on_thinking:
+                    last_think_cb = now_p
+                    try:
+                        on_thinking(_build_warm_thinking(), added_think)
+                    except Exception:
+                        pass
+                if poll_res.get("truncated"):
+                    rich_status_step = -1
+                if poll_res.get("status"):
+                    p_step = int(poll_res.get("status_step", -1))
+                    if p_step >= 0 and poll_res.get("status_is_tool"):
+                        rich_status_step = max(rich_status_step, p_step)
+                    _emit_warm_status(poll_res["status"])
 
             def _flush_pending_deltas() -> None:
                 nonlocal last_delta_cb
@@ -925,7 +1127,7 @@ class AgyAdapter:
                     pending_thinking.clear()
                     last_think_cb = time.monotonic()
                     try:
-                        on_thinking("".join(thought_parts), joined_th)
+                        on_thinking(_build_warm_thinking(), joined_th)
                     except Exception:
                         pass
 
@@ -942,14 +1144,14 @@ class AgyAdapter:
                         cancelled_now = bool(run_key and run_key in self._cancelled_keys)
                     if cancelled_now:
                         partial_clean = truncate_text(redact_text("".join(chunks)), 120_000) if chunks else ""
-                        partial_th = truncate_text(redact_text("".join(thought_parts)), 16_000) if thought_parts else ""
+                        partial_th = _build_warm_thinking()
                         raise TurnCancelledError("AGY warm turn stopped", partial_text=partial_clean,
                                                  partial_thinking=partial_th, thread_id=slot["cid"])
                     now_ts = time.monotonic()
                     remaining = min(deadline - now_ts, idle_lim - (now_ts - last_activity_ts))
                     if remaining <= 0:
                         partial_clean = truncate_text(redact_text("".join(chunks)), 120_000) if chunks else ""
-                        partial_th = truncate_text(redact_text("".join(thought_parts)), 16_000) if thought_parts else ""
+                        partial_th = _build_warm_thinking()
                         raise TurnTimeoutError("AGY warm turn exceeded its deadline", partial_text=partial_clean,
                                                partial_thinking=partial_th, thread_id=slot["cid"], outcome_unknown=True)
                     try:
@@ -961,6 +1163,7 @@ class AgyAdapter:
                             _flush_pending_deltas()
                         if pending_thinking and (now_q - last_think_cb) >= 0.2:
                             _flush_pending_thinking()
+                        _poll_warm_brain()
                         reader_t = slot.get("reader")
                         if proc.poll() is not None and (reader_t is None or not reader_t.is_alive()) and slot["lines"].empty():
                             raw = None
@@ -970,10 +1173,11 @@ class AgyAdapter:
                     if raw is None:
                         _flush_pending_deltas()
                         _flush_pending_thinking()
+                        _poll_warm_brain(force=True)
                         with self._procs_lock:
                             cancelled = run_key and run_key in self._cancelled_keys
                         partial_clean = truncate_text(redact_text("".join(chunks)), 120_000) if chunks else ""
-                        partial_th = truncate_text(redact_text("".join(thought_parts)), 16_000) if thought_parts else ""
+                        partial_th = _build_warm_thinking()
                         if cancelled:
                             raise TurnCancelledError("AGY warm turn stopped", partial_text=partial_clean,
                                                      partial_thinking=partial_th, thread_id=slot["cid"])
@@ -1049,14 +1253,14 @@ class AgyAdapter:
                                 pending_deltas.append(delta)
                         thoughts, status_msg = _extract_step_thinking_and_status(su)
                         for th in thoughts:
+                            if isinstance(step_idx, int):
+                                stdout_think_steps.add(step_idx)
                             thought_parts.append(th)
                             if on_thinking:
                                 pending_thinking.append(th)
-                        if on_status and status_msg:
-                            try:
-                                on_status(status_msg)
-                            except Exception:
-                                pass
+                        _poll_warm_brain()
+                        if status_msg and not (isinstance(step_idx, int) and step_idx <= rich_status_step):
+                            _emit_warm_status(status_msg)
                     now_ev = time.monotonic()
                     if pending_deltas and (now_ev - last_delta_cb) >= 0.15:
                         _flush_pending_deltas()
@@ -1066,9 +1270,9 @@ class AgyAdapter:
                         continue
                     _flush_pending_deltas()
                     _flush_pending_thinking()
+                    _poll_warm_brain(force=True)
                     response = str(result.get("response") or "".join(chunks))
-                    combined_thinking = "".join(thought_parts).strip()
-                    redacted_thinking = truncate_text(redact_text(combined_thinking), 16_000) if combined_thinking else ""
+                    redacted_thinking = _build_warm_thinking()
                     if (result.get("error") or result.get("is_error") or
                         str(result.get("status") or "").upper() in ("ERROR", "FAILED", "CANCELLED", "INTERRUPTED")):
                         err_msg = redact_text(str(result.get("error") or "AGY warm turn failed"))
@@ -1341,6 +1545,9 @@ class AgyAdapter:
             stdout_text_steps: Set[int] = set()
             transcript_texts: Dict[int, str] = {}
             thought_parts: List[str] = []
+            stdout_think_steps: Set[int] = set()
+            transcript_thinking: Dict[int, str] = {}
+            rich_status_step = [-1]
             last_text_step: Optional[int] = None
             final_text = ""
             result_error = ""
@@ -1368,7 +1575,6 @@ class AgyAdapter:
             start_ts = time.monotonic()
             deadline = start_ts + float(eff_timeout)
             last_activity = [start_ts]
-            last_stdout_activity = [start_ts]
             timeout_reason = [""]
             stop_watchdog = threading.Event()
 
@@ -1390,6 +1596,32 @@ class AgyAdapter:
                     return extra_block
                 sep = "\n" if base.endswith("\n") else "\n\n"
                 return f"{base}{sep}{extra_block}"
+
+            def _snapshot_thinking_locked() -> Tuple[str, List[str]]:
+                """Fast in-lock snapshot (bounded in memory) so redaction & formatting happen lock-free."""
+                if len(thought_parts) > 128:
+                    joined = "".join(thought_parts)
+                    if len(joined) > 32_000:
+                        thought_parts[:] = [joined[-32_000:]]
+                    else:
+                        thought_parts[:] = [joined]
+                base = "".join(thought_parts).strip()
+                extras = [
+                    transcript_thinking[step_idx].strip()
+                    for step_idx in sorted(transcript_thinking)
+                    if step_idx not in stdout_think_steps and transcript_thinking[step_idx].strip()
+                ]
+                return base, extras
+
+            def _format_thinking_snapshot(base: str, extras: List[str]) -> str:
+                red_base = redact_text(base).strip() if base else ""
+                dedup_extras = [s for s in extras if s not in red_base]
+                if not dedup_extras:
+                    combined = red_base
+                else:
+                    extra_block = "\n\n".join(dedup_extras)
+                    combined = f"{red_base}\n\n{extra_block}" if red_base else extra_block
+                return _tail_bound_thinking(combined, 16_000) if combined else ""
 
             def _emit_status(text: str) -> None:
                 if on_status is None or not text:
@@ -1423,10 +1655,13 @@ class AgyAdapter:
                         cur_cid = detected_cid_box[0]
                     poll_res = brain_monitor.poll(cur_cid)
                     live_delta_payload: Optional[Tuple[str, str]] = None
+                    live_think_snap: Optional[Tuple[str, List[str], str]] = None
                     status_to_emit = ""
                     with state_lock:
                         if poll_res["active"]:
                             last_activity[0] = now
+                        if poll_res.get("truncated"):
+                            rich_status_step[0] = -1
                         if poll_res["texts"]:
                             added_chunk = ""
                             for s_idx, txt in poll_res["texts"]:
@@ -1436,7 +1671,20 @@ class AgyAdapter:
                             if added_chunk and on_delta is not None:
                                 last_delta_cb[0] = now
                                 live_delta_payload = (_build_live_text_locked(), added_chunk)
-                        if poll_res["status"] and (now - last_stdout_activity[0] >= 1.5):
+                        if poll_res.get("thinking"):
+                            added_think = ""
+                            for s_idx, th_txt in poll_res["thinking"]:
+                                if transcript_thinking.get(s_idx) != th_txt:
+                                    transcript_thinking[s_idx] = th_txt
+                                    added_think = th_txt
+                            if added_think and on_thinking is not None:
+                                last_think_cb[0] = now
+                                b_th, ex_th = _snapshot_thinking_locked()
+                                live_think_snap = (b_th, ex_th, added_think)
+                        if poll_res["status"]:
+                            p_step = int(poll_res.get("status_step", -1))
+                            if p_step >= 0 and poll_res.get("status_is_tool"):
+                                rich_status_step[0] = max(rich_status_step[0], p_step)
                             status_to_emit = poll_res["status"]
                         idle_for = now - last_activity[0]
 
@@ -1445,6 +1693,13 @@ class AgyAdapter:
                             on_delta(live_delta_payload[0], live_delta_payload[1])
                         except Exception:
                             pass
+                    if live_think_snap is not None and on_thinking is not None:
+                        formatted_think = _format_thinking_snapshot(live_think_snap[0], live_think_snap[1])
+                        if formatted_think:
+                            try:
+                                on_thinking(formatted_think, live_think_snap[2])
+                            except Exception:
+                                pass
                     if status_to_emit:
                         _emit_status(status_to_emit)
 
@@ -1472,7 +1727,6 @@ class AgyAdapter:
                     now_out = time.monotonic()
                     with state_lock:
                         last_activity[0] = now_out
-                        last_stdout_activity[0] = now_out
                     if timeout_reason[0]:
                         break
                     line = raw_line.strip()
@@ -1557,16 +1811,27 @@ class AgyAdapter:
                                     pass
                         thoughts, status_msg = _extract_step_thinking_and_status(su)
                         for th in thoughts:
-                            thought_parts.append(th)
-                            now = time.monotonic()
-                            if on_thinking is not None and (now - last_think_cb[0] >= 0.2):
-                                last_think_cb[0] = now
-                                try:
-                                    on_thinking("".join(thought_parts), th)
-                                except Exception:
-                                    pass
+                            think_snap: Optional[Tuple[str, List[str]]] = None
+                            with state_lock:
+                                if isinstance(step_idx, int):
+                                    stdout_think_steps.add(step_idx)
+                                thought_parts.append(th)
+                                now = time.monotonic()
+                                if on_thinking is not None and (now - last_think_cb[0] >= 0.2):
+                                    last_think_cb[0] = now
+                                    think_snap = _snapshot_thinking_locked()
+                            if think_snap is not None and on_thinking is not None:
+                                formatted_th = _format_thinking_snapshot(think_snap[0], think_snap[1])
+                                if formatted_th:
+                                    try:
+                                        on_thinking(formatted_th, th)
+                                    except Exception:
+                                        pass
                         if status_msg:
-                            _emit_status(status_msg)
+                            with state_lock:
+                                superseded = isinstance(step_idx, int) and step_idx <= rich_status_step[0]
+                            if not superseded:
+                                _emit_status(status_msg)
                     elif ev_type == "result":
                         res_obj = obj.get("result") if isinstance(obj.get("result"), dict) else {}
                         if res_obj.get("conversation_id"):
@@ -1600,22 +1865,34 @@ class AgyAdapter:
                 wd_thread.join(timeout=1.0)
 
             with state_lock:
+                final_cid_for_poll = detected_cid_box[0]
+            if final_cid_for_poll:
+                final_poll = brain_monitor.poll(final_cid_for_poll)
+                with state_lock:
+                    for s_idx, txt in final_poll.get("texts") or ():
+                        if transcript_texts.get(s_idx) != txt:
+                            transcript_texts[s_idx] = txt
+                    for s_idx, th_txt in final_poll.get("thinking") or ():
+                        if transcript_thinking.get(s_idx) != th_txt:
+                            transcript_thinking[s_idx] = th_txt
+
+            with state_lock:
                 detected_cid = detected_cid_box[0]
                 fallback_transcript = "\n\n".join(
                     transcript_texts[k] for k in sorted(transcript_texts) if transcript_texts[k].strip()
                 ).strip()
                 combined_text = (final_text or "".join(text_parts).strip() or fallback_transcript).strip()
-            combined_thinking = "".join(thought_parts).strip()
+                final_think_base, final_think_extras = _snapshot_thinking_locked()
+            redacted_thinking = _format_thinking_snapshot(final_think_base, final_think_extras)
             redacted_partial = truncate_text(redact_text(combined_text), 120_000) if combined_text else ""
-            redacted_thinking = truncate_text(redact_text(combined_thinking), 16_000) if combined_thinking else ""
             if on_delta is not None and combined_text:
                 try:
                     on_delta(combined_text, "")
                 except Exception:
                     pass
-            if on_thinking is not None and combined_thinking:
+            if on_thinking is not None and redacted_thinking:
                 try:
-                    on_thinking(combined_thinking, "")
+                    on_thinking(redacted_thinking, "")
                 except Exception:
                     pass
 

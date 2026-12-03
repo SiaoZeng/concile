@@ -25,6 +25,9 @@ else
       *) echo "Unknown option: $arg" >&2; exit 2 ;;
     esac
   done
+  if [[ "$DO_AGY" -eq 0 && "$DO_CODEX" -eq 0 && "$DO_CLAUDE" -eq 0 && "$DO_HERMES" -eq 0 ]]; then
+    DO_AGY=1; DO_CODEX=1; DO_CLAUDE=1; DO_HERMES=1
+  fi
 fi
 
 if [[ "$DO_BUILD" -eq 1 && -d "$REPO_ROOT/ui/node_modules" ]]; then

@@ -2,7 +2,7 @@
 
 > 🌐 Languages: [English README](../README.md) · [Deutsch](../README.de.md) · [繁體中文（台灣）](../README.zh-TW.md)
 
-Concile runs on pure **Python 3.9+ standard library** (zero external Python runtime dependencies) and ships with a pre-built, single-file, CSP-safe UI bundle (`ui/dist/concile.html`, `393.3 KiB`).  
+Concile runs on pure **Python 3.9+ standard library** (zero external Python runtime dependencies) and ships with a pre-built, single-file, CSP-safe UI bundle (`ui/dist/concile.html`, `398.6 KiB`).  
 **Node.js is only required if you modify TypeScript/CSS sources under `ui/src/`** and want to rebuild the UI bundle.
 
 ---
@@ -132,7 +132,7 @@ CONCILE_CODEX_MCP_ALLOWLIST="github,postgres" \
 npm --prefix ui install
 npm --prefix ui run build
 
-# 3. Run the complete 371-test suite (CI verifies Python 3.9 via uv, 3.12 & 3.13)
+# 3. Run the complete 381-test suite (CI verifies Python 3.9 via uv, 3.12 & 3.13)
 uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
 ```
 

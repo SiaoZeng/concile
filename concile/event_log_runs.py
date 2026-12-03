@@ -386,12 +386,20 @@ class EventLogRunsMixin:
             "flush_lock": threading.Lock(),
         }
 
-    def update_run_seat(self, run_id: str, seat_handle: str, patch: Dict[str, Any]) -> None:
+    def update_run_seat(
+        self,
+        run_id: str,
+        seat_handle: str,
+        patch: Dict[str, Any],
+        *,
+        only_if_status: Optional[str] = None,
+    ) -> None:
         """Merge a seat patch. Streaming partials coalesce in memory; transitions flush immediately."""
         handle = normalize_seat_handle(seat_handle)
         clean_patch = dict(patch or {})
         clean_patch["updated_at"] = time.time()
         coalesce = _is_streaming_patch(patch or {})
+        req_status = str(only_if_status or "").strip().lower()
 
         with self._live_lock:
             entry = self._live_runs.get(run_id)
@@ -416,6 +424,8 @@ class EventLogRunsMixin:
             # overwrite a terminal seat state (`completed`/`error`/`interrupted`/`cancelled`)
             # back to `streaming` / `running` / `queued`.
             cur_status = str(cur.get("status") or "").strip().lower()
+            if req_status and cur_status != req_status:
+                return
             patch_status = str(clean_patch.get("status") or "").strip().lower()
             if cur_status in ("completed", "error", "interrupted", "cancelled") and (
                 coalesce or patch_status in ("streaming", "running", "queued")
