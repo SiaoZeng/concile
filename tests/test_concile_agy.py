@@ -292,12 +292,27 @@ def test_agy_workspace_edit_removes_bypass_and_read_only_enforces_sandbox(tmp_pa
     with pytest.raises(PermissionError):
         adapter.run_turn("edit task", workspace_path=str(ws), access_mode="workspace-edit")
 
-    # 1b. With P1 approval bridge enabled, workspace-edit MUST NOT pass --dangerously-skip-permissions!
+    # 1b. `read-only` is verified via `--sandbox --settings <deny>` (never `--dangerously-skip-permissions` or `--mode plan`),
+    #     while `workspace-edit` stays honestly blocked even when approval_bridge_enabled=True (no AGY stdio approval bridge).
     bridged = AgyAdapter(agy_bin=str(fake_bin), brain_root=tmp_path / "empty_brain", approval_bridge_enabled=True)
-    for mode in ("read-only", "workspace-edit"):
-        with pytest.raises(PermissionError):
-            bridged.run_turn("inspect task", workspace_path=str(ws), access_mode=mode)
-        assert bridged.resolve_access_policy(mode)["effective_access_mode"] == "unavailable"
+    ro_pol = bridged.resolve_access_policy("read-only")
+    assert ro_pol["effective_access_mode"] == "read-only"
+    assert ro_pol["blocked"] is False
+    assert ro_pol["enforceable"] is True
+    assert ro_pol["blocks_file_writes"] is True
+    assert ro_pol["blocks_shell"] is True
+    assert ro_pol["blocks_mcp_mutations"] is True
+    ro_out = bridged.run_turn("inspect task", workspace_path=str(ws), access_mode="read-only")
+    assert "Args:" in ro_out["response"]
+    assert "--sandbox" in ro_out["response"]
+    assert "--settings" in ro_out["response"]
+    assert "--dangerously-skip-permissions" not in ro_out["response"]
+    assert "--mode " not in ro_out["response"]
+    assert sentinel.read_text(encoding="utf-8") == "immutable"
+
+    with pytest.raises(PermissionError):
+        bridged.run_turn("edit task", workspace_path=str(ws), access_mode="workspace-edit")
+    assert bridged.resolve_access_policy("workspace-edit")["effective_access_mode"] == "unavailable"
 
 
 def test_agy_early_session_bind_fires_before_crash_or_first_delta(tmp_path):

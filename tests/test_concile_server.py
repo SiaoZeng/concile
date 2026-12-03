@@ -169,7 +169,7 @@ def test_sidebar_global_entrypoint_catalog_group_chat_and_neon_mention(tmp_path,
 
         opened = srv.handle_rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "concile_open", "arguments": {}}})
         room_id = opened["result"]["structuredContent"]["room"]["room_id"]
-        assert opened["result"]["structuredContent"]["room"]["default_access_mode"] == "read-only"
+        assert opened["result"]["structuredContent"]["room"]["default_access_mode"] == "full-access"
         seats_opt = [dict(s, access_mode="full-access" if s["provider"] == "hermes" else "read-only")
                      for s in opened["result"]["structuredContent"]["room"]["seat_configs"]]
         srv.handle_rpc({
@@ -473,28 +473,34 @@ def test_effective_access_policies_new_room_defaults_preserve_existing_and_block
         assert existing["default_access_mode"] == "full-access"
         assert existing["seat_configs"][0]["access_mode"] == "full-access"
 
-        # 2. Brand-new room via dispatch activates `workspace-edit` ONLY for seats with proven C.1 policy
-        #    (`codex`, `claude`), keeps `antigravity` verified `read-only`, keeps `hermes` blocked, and NEVER defaults to full-access/turbo!
+        # 2. Brand-new room via dispatch defaults to ready-to-run Turbo / Full-Access with zero blocked seats.
         created = srv.handle_rpc({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "concile_app_dispatch", "arguments": {"action": "create_room", "title": "Safe Default Room", "workspace": str(tmp_path)}},
+            "params": {"name": "concile_app_dispatch", "arguments": {"action": "create_room", "title": "Turbo Default Room", "workspace": str(tmp_path)}},
         })["result"]["structuredContent"]
         new_room = created["room"]
-        assert new_room["default_access_mode"] == "read-only"
+        assert new_room["default_access_mode"] == "full-access"
         by_seat = {s["handle"]: s for s in new_room["seat_configs"]}
-        assert by_seat["antigravity"]["access_mode"] == "read-only"
-        assert by_seat["codex"]["access_mode"] == "read-only"
-        assert by_seat["claude"]["access_mode"] == "workspace-edit"
-        assert by_seat["hermes"]["access_mode"] == "read-only"
-        assert all(s["access_mode"] not in ("full-access", "turbo") for s in new_room["seat_configs"])
+        assert by_seat["antigravity"]["access_mode"] == "turbo"
+        assert by_seat["codex"]["access_mode"] == "full-access"
+        assert by_seat["claude"]["access_mode"] == "full-access"
+        assert by_seat["hermes"]["access_mode"] == "full-access"
+        for h in ("antigravity", "codex", "claude", "hermes"):
+            assert created["effective_seat_policies"][h]["blocked"] is False
 
-        # Effective seat policies propagated in snapshot AND catalog match
-        policies = created["effective_seat_policies"]
-        assert policies["antigravity"]["effective_access_mode"] == "unavailable"
-        assert policies["antigravity"]["blocked"] is True
+        # 2b. Explicit `read-only` room keeps verified AGY & Claude unblocked while honestly blocking Codex & Hermes.
+        ro_created = srv.handle_rpc({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "concile_app_dispatch", "arguments": {"action": "create_room", "title": "Safe RO Room", "workspace": str(tmp_path), "access_mode": "read-only"}},
+        })["result"]["structuredContent"]
+        ro_room = ro_created["room"]
+        assert ro_room["default_access_mode"] == "read-only"
+        policies = ro_created["effective_seat_policies"]
+        assert policies["antigravity"]["effective_access_mode"] == "read-only"
+        assert policies["antigravity"]["blocked"] is False
         assert policies["codex"]["effective_access_mode"] == "unavailable"
         assert policies["codex"]["blocked"] is True
-        assert policies["claude"]["effective_access_mode"] == "workspace-edit"
+        assert policies["claude"]["effective_access_mode"] == "read-only"
         assert policies["claude"]["blocked"] is False
         assert policies["hermes"]["configured_access_mode"] == "read-only"
         assert policies["hermes"]["effective_access_mode"] == "unavailable"
@@ -506,10 +512,10 @@ def test_effective_access_policies_new_room_defaults_preserve_existing_and_block
         assert hermes_ro["blocked"] is True
         assert "Safe Mode" not in hermes_ro["label"]
 
-        # 3. Dispatching directly to blocked @hermes fails BEFORE event append or adapter call!
+        # 3. Dispatching directly to blocked @hermes in the read-only room fails BEFORE event append or adapter call!
         with pytest.raises(ValueError, match="unavailable|nicht verfügbar|無法使用|blocked|blockiert|封鎖"):
-            orch.send_message(room_id=new_room["room_id"], prompt="@hermes read the repo")
-        assert log.list_events(new_room["room_id"]) == []
+            orch.send_message(room_id=ro_room["room_id"], prompt="@hermes read the repo")
+        assert log.list_events(ro_room["room_id"]) == []
         assert hermes_calls[0] == 0
 
         # 4. Existing full-access room STILL allows Hermes to run cleanly

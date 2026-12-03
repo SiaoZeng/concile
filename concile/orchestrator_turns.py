@@ -18,6 +18,7 @@ from concile.autopilot import (
     build_autopilot_instruction,
     clamp_auto_max_rounds,
     evaluate_autopilot_round,
+    is_usage_limit_error,
     normalize_auto_mode,
     parse_seat_signal,
     preserve_compact_baseline,
@@ -688,13 +689,34 @@ class OrchestratorTurnMixin:
             )
         verifier_handle = workflow_verifier if workflow_id else ""
         if parsed_slash and parsed_slash.name in WORKFLOW_KINDS and len(targets) > 1:
-            ro_candidates = [
+            def _leaves_unblocked_worker(cand_handle: str) -> bool:
+                return any(
+                    o["handle"] != cand_handle and not target_policies[o["handle"]].get("blocked")
+                    for o in targets
+                )
+
+            explicit_ro = [
                 c["handle"]
                 for c in targets
-                if not self.resolve_seat_access_policy(c.get("provider", ""), "read-only", locale=run_locale).get("blocked")
+                if seat_scopes[c["handle"]][1] == "read-only"
+                and not self.resolve_seat_access_policy(c.get("provider", ""), "read-only", locale=run_locale).get("blocked")
+                and _leaves_unblocked_worker(c["handle"])
             ]
-            # Use an independent strict read-only verifier when available (e.g. @claude / @pi);
-            # otherwise run all targeted seats collaboratively step-by-step for multi-seat consensus.
+            # Prefer schema-enforced `@claude` when multiple seats are explicitly read-only.
+            explicit_ro.sort(
+                key=lambda h: 1 if next((c.get("provider") for c in targets if c["handle"] == h), "") == "claude" else 0
+            )
+            schema_ro = [
+                c["handle"]
+                for c in targets
+                if str(c.get("provider") or "").strip().lower() == "claude"
+                and not self.resolve_seat_access_policy("claude", "read-only", locale=run_locale).get("blocked")
+                and _leaves_unblocked_worker(c["handle"])
+            ]
+            ro_candidates = explicit_ro or schema_ro
+            # Use an independent strict read-only verifier when a seat is explicitly configured
+            # read-only (or supports native schema-enforced read-only verification like @claude)
+            # AND at least one unblocked worker seat remains; otherwise run writer seats collaboratively.
             if ro_candidates:
                 verifier_handle = ro_candidates[-1]
         writers = [handle for handle, policy in target_policies.items()
@@ -768,7 +790,11 @@ class OrchestratorTurnMixin:
                 and parsed_slash.name in ("teamwork", "swarm", "learn")
             )
             default_obj = "uncommitted" if native_review else ("Capture key lessons from this conversation" if parsed_slash.name == "learn" else "")
-            workers = [c["handle"] for c in targets if c["handle"] != verifier_handle] or [targets[0]["handle"]]
+            workers = [
+                c["handle"]
+                for c in targets
+                if c["handle"] != verifier_handle and not target_policies[c["handle"]].get("blocked")
+            ] or [targets[0]["handle"]]
             single_native_steps = (
                 [{"name": parsed_slash.name, "title": clean_prompt, "seat": workers[0]}]
                 if (native_review and len(workers) == 1) or native_agy_wf
@@ -1046,11 +1072,13 @@ class OrchestratorTurnMixin:
                     seat_max_timeout = seat_timeout_clamped
 
                 def _finish_unstarted(cancelled):
+                    nonlocal seat_attempt_id
                     if seat_attempt_id:
                         self.ledger.finish_unstarted_attempt(
                             seat_attempt_id, run_id=run_id, cancelled=cancelled,
                             resume=bool(parsed_slash and parsed_slash.action == "resume"),
                         )
+                        seat_attempt_id = ""
 
                 if seat_policy.get("blocked"):
                     _finish_unstarted(False)
@@ -1174,23 +1202,36 @@ class OrchestratorTurnMixin:
                         writer_key = "workspace:" + hashlib.sha256(os.fsencode(root)).hexdigest()
                         if parallel_shared_writers:
                             # Peers in the same parallel chat/discuss run share the workspace,
-                            # but still respect an active exclusive workspace fence held by another run.
+                            # but still respect an active exclusive fence or an unrecovered expired fence.
                             active_ws_lease = self.ledger.get_lease(writer_key)
-                            if (
-                                active_ws_lease is not None
-                                and float(active_ws_lease.get("expires_at") or 0) > time.time()
-                                and str(active_ws_lease.get("run_id") or "") != run_id
-                            ):
-                                _finish_unstarted(False)
-                                raise LeaseConflictError(
-                                    f"Workspace {root!r} is currently locked by another active run."
-                                )
+                            if active_ws_lease is not None and str(active_ws_lease.get("run_id") or "") != run_id:
+                                ws_att_id = str(active_ws_lease.get("attempt_id") or "")
+                                ws_att = self.ledger.get_attempt(ws_att_id) if ws_att_id else None
+                                if ws_att is not None and str(ws_att.get("status") or "") == "outcome_unknown":
+                                    _finish_unstarted(False)
+                                    raise LeaseExpiredNeedsRecoveryError(
+                                        self.ledger.describe_expired_lease_recovery(writer_key, active_ws_lease)
+                                    )
+                                if float(active_ws_lease.get("expires_at") or 0) > time.time():
+                                    _finish_unstarted(False)
+                                    raise LeaseConflictError(
+                                        f"Workspace {root!r} is currently locked by another active run."
+                                    )
+                                if not self._can_safely_reclaim_expired_lease(writer_key):
+                                    _finish_unstarted(False)
+                                    raise LeaseExpiredNeedsRecoveryError(
+                                        self.ledger.describe_expired_lease_recovery(writer_key, active_ws_lease)
+                                    )
                         else:
-                            writer_lease = self.ledger.acquire_workspace_lease(
-                                writer_key, room_id=room_id, seat_handle=handle, owner_id=self._owner_id,
-                                owner_pid=os.getpid(), run_id=run_id, attempt_id=seat_attempt_id,
-                                reclaim_expired=(lambda _cur, k=writer_key: self._can_safely_reclaim_expired_lease(k)),
-                            )
+                            try:
+                                writer_lease = self.ledger.acquire_workspace_lease(
+                                    writer_key, room_id=room_id, seat_handle=handle, owner_id=self._owner_id,
+                                    owner_pid=os.getpid(), run_id=run_id, attempt_id=seat_attempt_id,
+                                    reclaim_expired=(lambda _cur, k=writer_key: self._can_safely_reclaim_expired_lease(k)),
+                                )
+                            except (LeaseConflictError, LeaseExpiredNeedsRecoveryError):
+                                _finish_unstarted(False)
+                                raise
                             writer_fence = (writer_key, self._owner_id, writer_lease["generation"])
                     session_fence_box: List[Optional[tuple]] = [None]
 
@@ -1915,7 +1956,15 @@ class OrchestratorTurnMixin:
                         seat_patch["usage"] = redact_nested(exc_usage)
                     self.log.update_run_seat(run_id, handle, seat_patch)
                     if seat_goal_id and seat_attempt_id and seat_lease is not None:
-                        hold_for_recovery = bool(is_unknown_outcome or mutating_sent_flag[0])
+                        # A deterministic provider usage/rate-limit failure (`TurnExecutionError` with
+                        # `outcome_unknown=False`) ended cleanly on the provider side: mark the goal
+                        # `usage_limited` and release workspace/seat leases instead of trapping peers.
+                        terminal_usage_limit = bool(
+                            isinstance(exc, TurnExecutionError)
+                            and seat_status == "error"
+                            and not is_unknown_outcome
+                            and is_usage_limit_error(err_text)
+                        )
                         try:
                             cur_g = self.ledger.get_goal(seat_goal_id)
                             after_anchor = capture_workspace_anchor(seat_ws, prior_anchor=seat_before_anchor)
@@ -1933,13 +1982,17 @@ class OrchestratorTurnMixin:
                             }
                             diff_info = compare_anchors(seat_before_anchor, after_anchor, external_effects=effects_rec)
                             att_stat = (
-                                "outcome_unknown"
-                                if (
-                                    is_unknown_outcome
-                                    or mutating_sent_flag[0]
-                                    or (diff_info["changed"] and seat_status != "completed")
+                                "failed"
+                                if terminal_usage_limit
+                                else (
+                                    "outcome_unknown"
+                                    if (
+                                        is_unknown_outcome
+                                        or mutating_sent_flag[0]
+                                        or (diff_info["changed"] and seat_status != "completed")
+                                    )
+                                    else ("cancelled" if seat_status == "cancelled" else ("interrupted" if seat_status == "interrupted" else "failed"))
                                 )
-                                else ("cancelled" if seat_status == "cancelled" else ("interrupted" if seat_status == "interrupted" else "failed"))
                             )
                             hold_for_recovery = att_stat == "outcome_unknown"
                             is_unknown_outcome = is_unknown_outcome or hold_for_recovery
@@ -1960,7 +2013,11 @@ class OrchestratorTurnMixin:
                                 next_g_stat = (
                                     "needs_reconcile"
                                     if att_stat == "outcome_unknown"
-                                    else ("interrupted" if seat_status in ("cancelled", "interrupted") else "failed")
+                                    else (
+                                        "usage_limited"
+                                        if terminal_usage_limit
+                                        else ("interrupted" if seat_status in ("cancelled", "interrupted") else "failed")
+                                    )
                                 )
                                 updated_g = self.ledger.transition_goal(
                                     seat_goal_id,

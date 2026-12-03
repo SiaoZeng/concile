@@ -20,6 +20,7 @@ export function updateBanners(): void {
     !S.statusError &&
     !latestDissent?.detected &&
     S.pendingInteractions.length === 0 &&
+    S.workspaceRecoveryInteractions.length === 0 &&
     S.roomWorkflows.length === 0 &&
     S.roomWorktrees.length === 0 &&
     !hasActivePreview
@@ -30,7 +31,12 @@ export function updateBanners(): void {
     }
     return;
   }
-  const recoveryItems = S.pendingInteractions.filter((it) => it.kind === 'reconcile_confirm' && it.status === 'pending');
+  const seenRec = new Set<string>();
+  const recoveryItems = [...S.pendingInteractions, ...S.workspaceRecoveryInteractions].filter((it) => {
+    if (it.kind !== 'reconcile_confirm' || it.status !== 'pending' || seenRec.has(it.interaction_id)) return false;
+    seenRec.add(it.interaction_id);
+    return true;
+  });
   const interactiveItems = S.pendingInteractions.filter(
     (it) => (it.kind === 'approval' || it.kind === 'user_input') && it.status === 'pending',
   );
@@ -49,7 +55,13 @@ export function updateBanners(): void {
     httpAuthRequired: S.httpAuthRequired,
     httpAuthError: S.httpAuthError,
     latestDissent,
-    recoveryItems: recoveryItems.map((it) => [it.interaction_id, it.scope?.goal_revision, it.scope?.workspace_anchor_hash]),
+    recoveryItems: recoveryItems.map((it) => [
+      it.interaction_id,
+      it.room_id,
+      it.payload?.source_room_title || '',
+      it.scope?.goal_revision,
+      it.scope?.workspace_anchor_hash,
+    ]),
     interactiveItems: interactiveItems.map((it) => [it.interaction_id, it.kind, it.scope?.policy_hash]),
     rewindItems: rewindItems.map((it) => [
       it.interaction_id,
@@ -704,8 +716,10 @@ export function updateBanners(): void {
     card.className = 'banner recovery';
     const p = inter.payload || {};
     const sc = inter.scope || {};
+    const isCrossRoom = Boolean(S.currentRoom && inter.room_id && inter.room_id !== S.currentRoom.room_id);
+    const srcTag = isCrossRoom ? ` (${escapeHtml(String(p.source_room_title || inter.room_id))})` : '';
     const title = document.createElement('div');
-    title.innerHTML = `<strong>${escapeHtml(t('recovery.title', { seat: inter.seat_handle || 'codex' }))}</strong> · ${escapeHtml(String(p.objective || inter.goal_id || ''))}`;
+    title.innerHTML = `<strong>${escapeHtml(t('recovery.title', { seat: inter.seat_handle || 'codex' }))}${srcTag}</strong> · ${escapeHtml(String(p.objective || inter.goal_id || ''))}`;
     const meta = document.createElement('div');
     meta.className = 'recovery-meta';
     const changedFiles = Array.isArray(p.changed_files) ? p.changed_files : [];
@@ -724,10 +738,11 @@ export function updateBanners(): void {
       btn.textContent = label;
       btn.onclick = () => {
         if (!S.currentRoom) return;
+        const curRoomId = S.currentRoom.room_id;
         btn.disabled = true;
         void H.dispatch({
           action: 'resolve_interaction',
-          room_id: S.currentRoom.room_id,
+          room_id: inter.room_id || curRoomId,
           interaction_id: inter.interaction_id,
           decision,
           resume_now: decision === 'resume_from_checkpoint',
@@ -735,7 +750,10 @@ export function updateBanners(): void {
           expected_attempt_id: sc.attempt_id,
           expected_workspace_anchor_hash: sc.workspace_anchor_hash,
         })
-          .then(() => showToast(t('recovery.resolvedToast')))
+          .then(() => {
+            showToast(t('recovery.resolvedToast'));
+            if (isCrossRoom) void H.fetchState(S.desiredRoomId || S.currentRoom?.room_id || curRoomId, true);
+          })
           .catch((err) => {
             btn.disabled = false;
             H.handleActionError(err);

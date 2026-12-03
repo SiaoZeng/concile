@@ -963,12 +963,14 @@ def test_policy_drift_access_mode_and_workspace_change_forces_recheck_and_denies
 
 
 def test_default_room_per_seat_workspace_edit_activation_d3_c1(tmp_path):
-    """D3 / C.1: Brand-new room activates workspace-edit only for proven bridged seats; never full-access/turbo."""
+    """D3 / C.1: Brand-new room defaults to ready-to-run Turbo/Full-Access, while explicit read-only / workspace-edit
+    still enforce exact per-seat C.1 policy honesty."""
     log = EventLog(db_path=tmp_path / "concile.db")
     orch = ConcileOrchestrator(event_log=log, interactive_approvals_enabled=True)
     srv = concile_server.ConcileServer(orch)
 
     try:
+        # 1. Default brand-new room starts in Turbo / Full-Access with zero blocked seats.
         created = _rpc_tool(
             srv,
             "concile_app_dispatch",
@@ -980,32 +982,43 @@ def test_default_room_per_seat_workspace_edit_activation_d3_c1(tmp_path):
         seats = {cfg["handle"]: cfg for cfg in room["seat_configs"]}
         policies = snap["effective_seat_policies"]
 
-        assert room["default_access_mode"] == "read-only"
+        assert room["default_access_mode"] == "full-access"
+        assert seats["antigravity"]["access_mode"] == "turbo"
+        assert seats["codex"]["access_mode"] == "full-access"
+        assert seats["claude"]["access_mode"] == "full-access"
+        assert seats["hermes"]["access_mode"] == "full-access"
+        for handle in ("antigravity", "codex", "claude", "hermes"):
+            assert policies[handle]["blocked"] is False, handle
 
-        assert seats["codex"]["access_mode"] == "read-only"
-        assert policies["codex"]["effective_access_mode"] == "unavailable"
-        assert policies["codex"]["blocked"] is True
+        # 2. Explicit `workspace-edit` room activates bridged Claude workspace-edit while blocking unbridged AGY/Hermes.
+        ws_edit = _rpc_tool(
+            srv,
+            "concile_app_dispatch",
+            {"action": "create_room", "title": "WS Edit Room", "workspace": str(tmp_path), "access_mode": "workspace-edit"},
+        )["structuredContent"]
+        ws_pols = ws_edit["effective_seat_policies"]
+        assert ws_pols["claude"]["effective_access_mode"] == "workspace-edit"
+        assert ws_pols["claude"]["enforceable"] is True
+        assert ws_pols["claude"]["blocked"] is False
+        assert ws_pols["claude"]["enforcement"] == "claude_restricted_edits_bridged"
+        assert ws_pols["antigravity"]["blocked"] is True
+        assert ws_pols["hermes"]["blocked"] is True
 
-        # Claude: workspace-edit (proven enforceable with C.1 stdio permission bridge)
-        assert seats["claude"]["access_mode"] == "workspace-edit"
-        assert policies["claude"]["effective_access_mode"] == "workspace-edit"
-        assert policies["claude"]["enforceable"] is True
-        assert policies["claude"]["blocked"] is False
-        assert policies["claude"]["enforcement"] == "claude_restricted_edits_bridged"
-
-        assert seats["antigravity"]["access_mode"] == "read-only"
-        assert policies["antigravity"]["blocked"] is True
-
-        # Hermes: read-only configured -> honestly unavailable & blocked
-        assert seats["hermes"]["access_mode"] == "read-only"
-        assert policies["hermes"]["effective_access_mode"] == "unavailable"
-        assert policies["hermes"]["enforceable"] is False
-        assert policies["hermes"]["blocked"] is True
-
-        # Security invariant: NO seat defaults to full-access or turbo
-        for handle, cfg in seats.items():
-            assert cfg["access_mode"] not in ("full-access", "turbo", "danger-full-access"), handle
-            assert policies[handle]["effective_access_mode"] not in ("full-access", "turbo", "danger-full-access"), handle
+        # 3. Explicit `read-only` room enables verified AGY + Claude read-only while blocking Codex + Hermes.
+        ro = _rpc_tool(
+            srv,
+            "concile_app_dispatch",
+            {"action": "create_room", "title": "RO Room", "workspace": str(tmp_path), "access_mode": "read-only"},
+        )["structuredContent"]
+        ro_pols = ro["effective_seat_policies"]
+        assert ro_pols["antigravity"]["effective_access_mode"] == "read-only"
+        assert ro_pols["antigravity"]["blocked"] is False
+        assert ro_pols["claude"]["effective_access_mode"] == "read-only"
+        assert ro_pols["claude"]["blocked"] is False
+        assert ro_pols["codex"]["effective_access_mode"] == "unavailable"
+        assert ro_pols["codex"]["blocked"] is True
+        assert ro_pols["hermes"]["effective_access_mode"] == "unavailable"
+        assert ro_pols["hermes"]["blocked"] is True
     finally:
         orch.close()
         log.close()
@@ -1141,7 +1154,7 @@ def test_fail_closed_rollback_cancels_open_interactions_wakes_waiters_and_blocks
         assert post_claude_pol["enforceable"] is False
 
         snap_after = orch.get_snapshot(rid)
-        assert snap_after["effective_seat_policies"]["claude"]["effective_access_mode"] == "read-only"
+        assert snap_after["effective_seat_policies"]["claude"]["effective_access_mode"] == "full-access"
         assert snap_after["effective_seat_policies"]["claude"]["blocked"] is False
         assert snap_after["effective_seat_policies"]["codex"]["approval_bridged"] is False
 

@@ -8,8 +8,6 @@
 
 export type Locale = 'en' | 'zh-TW' | 'de';
 
-export const SUPPORTED_LOCALES: readonly Locale[] = ['en', 'zh-TW', 'de'] as const;
-
 export const LOCALE_OPTIONS: ReadonlyArray<{ id: Locale; shortLabel: string; label: string }> = [
   { id: 'en', shortLabel: 'EN', label: 'English' },
   { id: 'zh-TW', shortLabel: '繁中', label: '繁體中文（台灣）' },
@@ -157,6 +155,7 @@ const EN = {
   'access.fullAccessYolo': 'Full Access (Yolo)',
   'access.unavailable': 'Unavailable',
   'policy.blockedHint': 'Blocked: {reason}',
+  'policy.switchModeBtn': 'Switch to {mode}',
 
   // Context Menu (8-item)
   'menu.rename': 'Rename',
@@ -274,7 +273,6 @@ const EN = {
   'interaction.denyBtn': 'Deny',
   'interaction.submitBtn': 'Submit',
   'interaction.cancelBtn': 'Cancel',
-  'interaction.inputPlaceholder': 'Type your response…',
   'interaction.resolvedToast': 'Interaction decision sent',
   'interaction.rewindTitle': 'Rewind confirmation · seq #{seq}',
   'interaction.rewindScope': 'Scope: {scope}',
@@ -427,6 +425,7 @@ const ZH_TW: Record<MessageKey, string> = {
   'access.fullAccessYolo': '完整權限（Yolo）',
   'access.unavailable': '無法使用',
   'policy.blockedHint': '已封鎖：{reason}',
+  'policy.switchModeBtn': '切換至 {mode}',
 
   // Context Menu (8-item)
   'menu.rename': '重新命名',
@@ -544,7 +543,6 @@ const ZH_TW: Record<MessageKey, string> = {
   'interaction.denyBtn': '拒絕',
   'interaction.submitBtn': '送出',
   'interaction.cancelBtn': '取消',
-  'interaction.inputPlaceholder': '請輸入回覆…',
   'interaction.resolvedToast': '已傳送互動決定',
   'interaction.rewindTitle': '回溯確認 · 序號 #{seq}',
   'interaction.rewindScope': '範圍：{scope}',
@@ -695,6 +693,7 @@ const DE: Record<MessageKey, string> = {
   'access.fullAccessYolo': 'Full Access (Yolo)',
   'access.unavailable': 'Nicht verfügbar',
   'policy.blockedHint': 'Blockiert: {reason}',
+  'policy.switchModeBtn': 'Auf {mode} wechseln',
 
   // Context Menu (8-item)
   'menu.rename': 'Umbenennen',
@@ -812,7 +811,6 @@ const DE: Record<MessageKey, string> = {
   'interaction.denyBtn': 'Ablehnen',
   'interaction.submitBtn': 'Absenden',
   'interaction.cancelBtn': 'Abbrechen',
-  'interaction.inputPlaceholder': 'Antwort eingeben…',
   'interaction.resolvedToast': 'Entscheidung übermittelt',
   'interaction.rewindTitle': 'Rückspul-Bestätigung · Seq #{seq}',
   'interaction.rewindScope': 'Umfang: {scope}',

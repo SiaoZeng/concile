@@ -227,6 +227,7 @@ export interface Snapshot {
   active_runs?: ConcileRun[];
   effective_seat_policies?: Record<string, EffectiveSeatPolicy>;
   pending_interactions?: PendingInteraction[];
+  workspace_recovery_interactions?: PendingInteraction[];
   attachments?: AttachmentRecord[];
   schedules?: ScheduleRecord[];
   workflows?: WorkflowRecord[];

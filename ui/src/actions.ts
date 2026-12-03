@@ -216,6 +216,9 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
   }
   S.effectiveSeatPolicies = snap.effective_seat_policies || {};
   S.pendingInteractions = Array.isArray(snap.pending_interactions) ? snap.pending_interactions : [];
+  S.workspaceRecoveryInteractions = Array.isArray(snap.workspace_recovery_interactions)
+    ? snap.workspace_recovery_interactions
+    : [];
   if (Array.isArray(snap.attachments)) S.roomAttachments = snap.attachments;
   else if (roomChanged) S.roomAttachments = [];
   if (Array.isArray(snap.workflows)) S.roomWorkflows = snap.workflows;
@@ -501,7 +504,9 @@ export async function dispatch(args: Record<string, any>): Promise<any> {
     H.updateBanners();
   }
   const isBgRoomAction =
-    ['set_room_flags', 'update_room', 'stop_run', 'delete_room', 'copy_room'].includes(String(args.action || '')) &&
+    ['set_room_flags', 'update_room', 'stop_run', 'delete_room', 'copy_room', 'resolve_interaction'].includes(
+      String(args.action || ''),
+    ) &&
     Boolean(S.currentRoom && args.room_id && args.room_id !== S.currentRoom.room_id && args.room_id !== S.desiredRoomId);
   if (isBgRoomAction) {
     if (Array.isArray(sc.rooms)) {

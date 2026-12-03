@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import time
-import uuid
 from typing import Any, Dict, List, Optional, Sequence
 
 from concile.ledger_common import (
     Fence,
     LeaseConflictError,
-    LeaseError,
     LeaseExpiredNeedsRecoveryError,
     StaleInteractionError,
     StaleLeaseOwnerError,
@@ -25,7 +22,6 @@ from concile.redaction import (
     normalize_seat_handle,
     redact_nested,
     redact_text,
-    truncate_text,
     validate_id,
     validate_lease_key,
     validate_request_id,
@@ -55,6 +51,90 @@ class LedgerLeaseMixin:
             "heartbeat_at": row["heartbeat_at"],
             "expires_at": row["expires_at"],
         }
+
+    @staticmethod
+    def _format_expired_lease_recovery_locked(
+        conn: sqlite3.Connection,
+        key: str,
+        cur: Any,
+        *,
+        attempt_status: str = "",
+        held_for_recovery: bool = False,
+    ) -> str:
+        cur_owner = str(cur["owner_id"] or "")
+        cur_gen = int(cur["generation"] or 0)
+        cur_rid = str(cur["room_id"] or "")
+        cur_seat = str(cur["seat_handle"] or "")
+        cur_att_id = str(cur["attempt_id"] or "")
+        room_title = ""
+        if cur_rid:
+            r_row = conn.execute("SELECT title FROM rooms WHERE room_id = ?", (cur_rid,)).fetchone()
+            if r_row is not None:
+                room_title = redact_text(str(r_row["title"] or "").strip())[:80]
+        goal_id = ""
+        att_stat = str(attempt_status or "")
+        if cur_att_id:
+            a_row = conn.execute(
+                "SELECT goal_id, status FROM goal_attempts WHERE attempt_id = ?",
+                (cur_att_id,),
+            ).fetchone()
+            if a_row is not None:
+                goal_id = str(a_row["goal_id"] or "")
+                att_stat = att_stat or str(a_row["status"] or "")
+        if not goal_id and cur_rid:
+            if cur_seat:
+                g_row = conn.execute(
+                    "SELECT goal_id FROM goals WHERE room_id = ? AND seat_handle = ? AND status = 'needs_reconcile' ORDER BY updated_at DESC LIMIT 1",
+                    (cur_rid, cur_seat),
+                ).fetchone()
+            else:
+                g_row = conn.execute(
+                    "SELECT goal_id FROM goals WHERE room_id = ? AND status = 'needs_reconcile' ORDER BY updated_at DESC LIMIT 1",
+                    (cur_rid,),
+                ).fetchone()
+            if g_row is not None:
+                goal_id = str(g_row["goal_id"] or "")
+        if held_for_recovery:
+            base = (
+                f"Lease {key!r} held by {cur_owner!r} (gen={cur_gen}) is awaiting "
+                "recovery before new dispatch."
+            )
+        elif attempt_status and cur_att_id:
+            base = (
+                f"Lease {key!r} expired while attempt {cur_att_id!r} is still {attempt_status!r}; "
+                "recovery required."
+            )
+        else:
+            base = (
+                f"Lease {key!r} held by {cur_owner!r} (gen={cur_gen}) expired and requires "
+                "recovery before new dispatch."
+            )
+        details: List[str] = []
+        if cur_rid:
+            room_desc = f"{room_title!r} ({cur_rid})" if room_title else cur_rid
+            details.append(f"blocking room {room_desc}")
+        if cur_seat:
+            details.append(f"seat @{cur_seat}")
+        if goal_id:
+            details.append(f"goal {goal_id}" + (f" ({att_stat})" if att_stat else ""))
+        if details:
+            if goal_id or att_stat == "outcome_unknown":
+                return f"{base} [{', '.join(details)} — resolve the pending Recovery banner (Resume or Discard) to unlock.]"
+            return f"{base} [{', '.join(details)}]"
+        return base
+
+    def describe_expired_lease_recovery(self, lease_key: str, cur: Optional[Dict[str, Any]] = None) -> str:
+        """Build an actionable recovery error message for an expired or recovery-held lease."""
+        key = validate_lease_key(lease_key)
+        with self.log._read() as conn:
+            row = cur
+            if row is None:
+                db_row = conn.execute("SELECT * FROM seat_leases WHERE lease_key = ?", (key,)).fetchone()
+                if db_row is None:
+                    return f"Lease {key!r} expired and requires recovery before new dispatch."
+                row = self._row_to_lease(db_row)
+            held = float(row.get("expires_at") or 0) > time.time()
+            return self._format_expired_lease_recovery_locked(conn, key, row, held_for_recovery=held)
 
     @staticmethod
     def _assert_fence_locked(conn: sqlite3.Connection, fence: Optional[Fence]) -> None:
@@ -159,6 +239,17 @@ class LedgerLeaseMixin:
                         )
                         row = conn.execute("SELECT * FROM seat_leases WHERE lease_key = ?", (key,)).fetchone()
                         return self._row_to_lease(row)
+                    if cur_att:
+                        att_row = conn.execute(
+                            "SELECT status FROM goal_attempts WHERE attempt_id = ?",
+                            (cur_att,),
+                        ).fetchone()
+                        if att_row is not None and str(att_row["status"]) == "outcome_unknown":
+                            raise LeaseExpiredNeedsRecoveryError(
+                                self._format_expired_lease_recovery_locked(
+                                    conn, key, cur, attempt_status="outcome_unknown", held_for_recovery=True
+                                )
+                            )
                     raise LeaseConflictError(
                         f"Lease {key!r} is currently held by owner {cur_owner!r} "
                         f"(room={cur['room_id']}, run={cur_run}, pid={cur['owner_pid']}, gen={cur_gen})."
@@ -167,7 +258,7 @@ class LedgerLeaseMixin:
                     allow_reclaim = reclaim_expired(self._row_to_lease(cur)) if callable(reclaim_expired) else bool(reclaim_expired)
                     if not allow_reclaim:
                         raise LeaseExpiredNeedsRecoveryError(
-                            f"Lease {key!r} held by {cur_owner!r} (gen={cur_gen}) expired and requires recovery before new dispatch."
+                            self._format_expired_lease_recovery_locked(conn, key, cur)
                         )
                 # I6: Even with `reclaim_expired=True`, never reclaim while prior attempt is still open!
                 cur_att_id = str(cur["attempt_id"] or "")
@@ -178,7 +269,9 @@ class LedgerLeaseMixin:
                     ).fetchone()
                     if att_row is not None and str(att_row["status"]) in ("reserved", "running", "outcome_unknown"):
                         raise LeaseExpiredNeedsRecoveryError(
-                            f"Lease {key!r} expired while attempt {cur_att_id!r} is still {att_row['status']!r}; recovery required."
+                            self._format_expired_lease_recovery_locked(
+                                conn, key, cur, attempt_status=str(att_row["status"])
+                            )
                         )
                 next_gen = cur_gen + 1
                 conn.execute(

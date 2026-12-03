@@ -653,6 +653,10 @@ html, body {
 }
 
 .seat-policy-warn {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
   font-size: 11px;
   line-height: 1.35;
   padding: 4px 7px;

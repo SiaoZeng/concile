@@ -104,8 +104,25 @@ def build_agy_mcp_settings(mcp_profile: str = "lean") -> Dict[str, Any]:
 
 
 def resolve_agy_access_policy(access_mode: str, *, approval_bridge_enabled: bool = False) -> Dict[str, Any]:
-    """Only advertise modes whose enforcement also covers provider-side tools."""
+    """Only advertise modes whose enforcement is empirically verified across provider tools.
+
+    `approval_bridge_enabled` is accepted for uniform adapter resolver parity; headless `agy --print`
+    has no stdio approval bridge, so `workspace-edit` remains blocked regardless of that flag.
+    """
+    _ = approval_bridge_enabled
     norm = (access_mode or "read-only").strip().lower()
+    if norm == "read-only":
+        return {
+            "configured_access_mode": norm,
+            "effective_access_mode": "read-only",
+            "enforceable": True,
+            "blocked": False,
+            "enforcement": "agy_sandbox_settings_deny",
+            "blocks_file_writes": True,
+            "blocks_shell": True,
+            "blocks_mcp_mutations": True,
+            "reason_key": "",
+        }
     if norm in ("turbo", "full-access", "danger-full-access"):
         return {
             "configured_access_mode": norm,
@@ -728,16 +745,17 @@ class AgyAdapter:
         binary = self._agy_bin or find_agy_bin()
         if not binary:
             raise RuntimeError("Antigravity CLI unavailable.")
-        policy = self.resolve_access_policy(access_mode)
+        mode_norm = (access_mode or "read-only").strip().lower()
+        policy = self.resolve_access_policy(mode_norm)
         if policy.get("blocked"):
             raise PermissionError(t(policy["reason_key"], current_locale()))
         # Only this unrestricted mode has a verified stream transport contract.
-        if access_mode not in ("turbo", "full-access", "danger-full-access") or allow_slash_commands:
+        if mode_norm not in ("turbo", "full-access", "danger-full-access") or allow_slash_commands:
             raise ValueError("Unsupported AGY warm transport policy.")
         cwd = str(Path(workspace_path).resolve()) if workspace_path and Path(workspace_path).is_dir() else None
         model_id = self.resolve_model_id(model, effort)
         norm_mcp = "full" if str(mcp_profile or "lean").strip().lower() == "full" else "lean"
-        identity = (cwd, model_id, effort, access_mode, norm_mcp)
+        identity = (cwd, model_id, effort, mode_norm, norm_mcp)
         with self._warm_lock:
             slot = self._warm_procs.get(session_key)
             if slot is None:
@@ -1229,6 +1247,11 @@ class AgyAdapter:
         if not binary:
             raise RuntimeError("Antigravity CLI (`agy`) not found on PATH.")
 
+        mode_norm = (access_mode or "read-only").strip().lower()
+        policy = self.resolve_access_policy(mode_norm)
+        if policy.get("blocked"):
+            raise PermissionError(t(policy.get("reason_key") or "policy.unverified_tool_boundary", turn_locale))
+
         # A one-shot command may append to the same conversation outside the
         # warm process. Its next follow-up must reload that updated conversation.
         if run_key:
@@ -1236,8 +1259,16 @@ class AgyAdapter:
                 warm = self._warm_procs.pop(run_key, None)
             if warm:
                 with warm["lock"]:
-                    if warm["proc"] is not None:
-                        terminate_tree(warm["proc"], grace=0.5, wait=True)
+                    proc = warm.get("proc")
+                    warm["proc"] = None
+                    if proc is not None:
+                        terminate_tree(proc, grace=0.5, wait=True)
+                        for stream in (proc.stdin, proc.stdout, proc.stderr):
+                            if stream is not None:
+                                try:
+                                    stream.close()
+                                except Exception:
+                                    pass
 
         clean_prompt = redact_text(prompt)
         resolved_model = self.resolve_model_id(model, effort)
@@ -1246,10 +1277,6 @@ class AgyAdapter:
             clean_effort = ""
 
         cwd = workspace_path if workspace_path and Path(workspace_path).is_dir() else None
-        mode_norm = (access_mode or "read-only").strip().lower()
-        policy = self.resolve_access_policy(mode_norm)
-        if policy.get("blocked"):
-            raise PermissionError(t(policy.get("reason_key") or "policy.agy_workspace_edit_unavailable", turn_locale))
         eff_timeout = max(1, int(timeout))
         eff_idle = max(1, min(int(idle_timeout), eff_timeout))
 
@@ -1280,25 +1307,7 @@ class AgyAdapter:
                     "--settings", json.dumps(build_agy_mcp_settings(mcp_profile), separators=(",", ":")),
                 ])
             else:
-                # P0-A3 / D3: Never pass --dangerously-skip-permissions in workspace-edit!
-                ws_edit_settings = {
-                    "agentMode": "accept-edits",
-                    "toolPermission": "request-review",
-                    "enableTerminalSandbox": True,
-                    "allowNonWorkspaceAccess": False,
-                    "permissions": {
-                        "allow": [],
-                        "ask": [],
-                        "deny": ["command(*)", "mcp(*)", "execute_url(*)", "download_url(*)"],
-                    },
-                }
-                cmd.extend([
-                    "--mode",
-                    "accept-edits",
-                    "--sandbox",
-                    "--settings",
-                    json.dumps(ws_edit_settings, separators=(",", ":")),
-                ])
+                raise PermissionError(t("policy.unverified_tool_boundary", turn_locale))
 
             # I8 / D4: Disable AGY's unanchored slash-command body scanner unless an explicitly
             # authorized native AGY slash command is being executed without raw peer history.

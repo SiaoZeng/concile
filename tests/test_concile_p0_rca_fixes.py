@@ -837,10 +837,18 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "agy_i11_co
     assert (ws / "written_by_fixture.txt").exists()
     (ws / "written_by_fixture.txt").unlink()
 
-    before = spawn_counter.read_text()
-    with pytest.raises(PermissionError):
-        adapter.run_turn("read-only turn", workspace_path=str(ws), access_mode="read-only")
-    assert spawn_counter.read_text() == before
+    # 2. AGY `read-only` overrides the permissive profile via `--sandbox --settings <deny>` with NO `--mode plan`
+    #    and NO `--dangerously-skip-permissions`, blocking file writes, shell commands, and MCP mutations!
+    out_ro = adapter.run_turn("read-only turn", workspace_path=str(ws), access_mode="read-only")
+    data_ro = json.loads(out_ro["response"])
+    assert data_ro["write_allowed"] is False
+    assert data_ro["shell_allowed"] is False
+    assert data_ro["mcp_allowed"] is False
+    assert "--sandbox" in data_ro["argv"]
+    assert "--settings" in data_ro["argv"]
+    assert "--disable-slash-commands" in data_ro["argv"]
+    assert "--dangerously-skip-permissions" not in data_ro["argv"]
+    assert "--mode" not in data_ro["argv"]
     assert not (ws / "written_by_fixture.txt").exists()
 
     # 3. AGY `workspace-edit` without P1 ACP bridge MUST be blocked BEFORE spawning `agy` and reported `unavailable` in UI state!
@@ -904,10 +912,20 @@ def test_i11_all_adapters_mcp_and_shell_policy_claims_match_actual_transports(tm
     assert claude_ro["blocks_mcp_mutations"] is True
     assert resolve_claude_access_policy("workspace-edit")["blocked"] is True
 
-    for mode in ("read-only", "workspace-edit"):
-        policy = resolve_agy_access_policy(mode)
-        assert policy["blocked"]
-        assert policy["effective_access_mode"] == "unavailable"
+    # Antigravity read-only: empirically verified `--sandbox --settings <deny>` blocks writes, shell, and MCP;
+    # Antigravity workspace-edit: stays honestly unavailable & blocked (no stdio approval bridge on `agy --print`).
+    agy_ro = resolve_agy_access_policy("read-only")
+    assert agy_ro["effective_access_mode"] == "read-only"
+    assert agy_ro["blocked"] is False
+    assert agy_ro["enforceable"] is True
+    assert agy_ro["blocks_file_writes"] is True
+    assert agy_ro["blocks_shell"] is True
+    assert agy_ro["blocks_mcp_mutations"] is True
+    assert agy_ro["enforcement"] == "agy_sandbox_settings_deny"
+
+    agy_ws = resolve_agy_access_policy("workspace-edit")
+    assert agy_ws["blocked"] is True
+    assert agy_ws["effective_access_mode"] == "unavailable"
 
     # Hermes read-only & workspace-edit: honestly unavailable and blocked
     for mode in ("read-only", "workspace-edit"):
@@ -937,8 +955,11 @@ def test_i11_all_adapters_mcp_and_shell_policy_claims_match_actual_transports(tm
         assert pols["codex"]["blocks_shell"] is False
         assert pols["codex"]["blocks_mcp_mutations"] is False
         assert pols["codex"]["reason"]  # Transparent localized caveat surfaced to UI!
-        assert pols["antigravity"]["blocked"] is True
-        assert pols["antigravity"]["effective_access_mode"] == "unavailable"
+        assert pols["antigravity"]["blocked"] is False
+        assert pols["antigravity"]["effective_access_mode"] == "read-only"
+        assert pols["antigravity"]["blocks_file_writes"] is True
+        assert pols["antigravity"]["blocks_shell"] is True
+        assert pols["antigravity"]["blocks_mcp_mutations"] is True
     finally:
         orch.close()
         log.close()

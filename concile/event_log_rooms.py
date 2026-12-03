@@ -498,7 +498,18 @@ class EventLogRoomsMixin:
             new_rid = rid or f"room_{uuid.uuid4().hex[:8]}"
             final_ws = ws or ""
             final_title = clean_title or (Path(final_ws).name if final_ws else t("room.default_title", self._get_meta_conn(conn, "ui_locale") or None))
-            final_cfgs = clean_cfgs or default_seat_configs()
+            final_access = clean_access or "full-access"
+            if clean_cfgs is not None:
+                final_cfgs = clean_cfgs
+            else:
+                final_cfgs = []
+                for base in default_seat_configs():
+                    cfg = dict(base)
+                    if final_access in ("full-access", "turbo"):
+                        cfg["access_mode"] = "turbo" if cfg["provider"] == "antigravity" else "full-access"
+                    else:
+                        cfg["access_mode"] = final_access
+                    final_cfgs.append(cfg)
             final_active = [c["handle"] for c in final_cfgs if c.get("enabled")]
             conn.execute(
                 """
@@ -516,7 +527,7 @@ class EventLogRoomsMixin:
                     json.dumps(final_active),
                     json.dumps(final_cfgs, ensure_ascii=False),
                     clean_layout or "stream",
-                    clean_access or "read-only",
+                    final_access,
                     1 if bool(serial_writers) else 0,
                     clean_mcp or "lean",
                     clean_auto_mode or "off",
@@ -536,7 +547,7 @@ class EventLogRoomsMixin:
         workspace_path: Optional[str] = None,
         seat_configs: Optional[Sequence[Dict[str, Any]]] = None,
         layout: str = "stream",
-        default_access_mode: str = "read-only",
+        default_access_mode: str = "full-access",
         serial_writers: bool = False,
         mcp_profile: str = "lean",
         auto_mode: str = "off",
@@ -548,7 +559,7 @@ class EventLogRoomsMixin:
             room_id=new_rid,
             title=title or t("room.default_title", self.get_locale() or None),
             workspace_path=workspace_path or "",
-            seat_configs=seat_configs or default_seat_configs(),
+            seat_configs=seat_configs,
             layout=layout,
             default_access_mode=default_access_mode,
             serial_writers=serial_writers,

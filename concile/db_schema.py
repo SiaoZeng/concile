@@ -65,8 +65,10 @@ VALID_AUTO_MODES = frozenset({"off", "consensus", "complete"})
 
 
 def default_seat_configs() -> List[Dict[str, Any]]:
-    """Default seats for brand-new rooms (D3 & C.1: `workspace-edit` ONLY for seats with proven
-    enforceable policy + approval bridge; otherwise verified `read-only` or honestly blocked).
+    """Default seats for brand-new rooms: ready-to-run Turbo / Full-Access by default.
+
+    Users can switch individual seats or the entire room to verified `read-only` (e.g. Antigravity
+    via `--sandbox --settings` deny rules, Claude via `--restricted`) or `workspace-edit` at any time.
     """
     return [
         {
@@ -75,7 +77,7 @@ def default_seat_configs() -> List[Dict[str, Any]]:
             "provider": "antigravity",
             "model": "gemini-4-neon",
             "effort": "medium",
-            "access_mode": "read-only",
+            "access_mode": "turbo",
             "profile": "",
             "enabled": True,
         },
@@ -85,7 +87,7 @@ def default_seat_configs() -> List[Dict[str, Any]]:
             "provider": "codex",
             "model": "gpt-6.2-sol",
             "effort": "medium",
-            "access_mode": "read-only",
+            "access_mode": "full-access",
             "profile": "",
             "enabled": True,
         },
@@ -95,7 +97,7 @@ def default_seat_configs() -> List[Dict[str, Any]]:
             "provider": "claude",
             "model": "opus",
             "effort": "medium",
-            "access_mode": "read-only",
+            "access_mode": "full-access",
             "profile": "",
             "enabled": False,
         },
@@ -105,7 +107,7 @@ def default_seat_configs() -> List[Dict[str, Any]]:
             "provider": "hermes",
             "model": "",
             "effort": "medium",
-            "access_mode": "read-only",
+            "access_mode": "full-access",
             "profile": "default",
             "enabled": True,
         },

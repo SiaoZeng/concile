@@ -161,6 +161,7 @@ export async function buildUi({ write = true, metafile = false } = {}) {
     entryPoints: [path.join(__dirname, 'src', 'main.ts')],
     bundle: true,
     minify: true,
+    charset: 'utf8',
     format: 'iife',
     target: ['es2022'],
     plugins: [createKatexMathmlOnlyPlugin()],
@@ -170,7 +171,7 @@ export async function buildUi({ write = true, metafile = false } = {}) {
 
   const jsCode = jsResult.outputFiles[0].text.replace(/<\/script/gi, '<\\/script');
   const rawCss = fs.readFileSync(path.join(__dirname, 'src', 'styles.css'), 'utf8');
-  const cssResult = await esbuild.transform(rawCss, { loader: 'css', minify: true });
+  const cssResult = await esbuild.transform(rawCss, { loader: 'css', minify: true, charset: 'utf8' });
   const cssCode = cssResult.code.replace(/<\/style/gi, '<\\/style');
 
   const html = `<!doctype html>

@@ -71,7 +71,9 @@ _STATUS_ALIASES = {
 
 _USAGE_LIMIT_RE = re.compile(
     r"(?:usage\s+limit|rate\s+limit|quota\s+exceeded|too\s+many\s+requests|"
-    r"try\s+again\s+at|credit\s+balance\s+is\s+too\s+low|hit\s+your\s+.*limit|429\b)",
+    r"try\s+again\s+at|credit\s+balance\s+is\s+too\s+low|"
+    r"hit\s+your\s+(?:usage|rate|quota|plan|weekly|daily|token|message|spend)\s+limit|"
+    r"\b(?:http|status|code|error)\s*[:=]?\s*429\b|\b429\s+too\s+many)",
     re.IGNORECASE,
 )
 

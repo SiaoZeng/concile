@@ -408,7 +408,10 @@ class ConcileServer(ServerDispatchMixin):
                     ).hexdigest()[:16]
                     expiries = [
                         float(it["expires_at"])
-                        for it in (structured.get("pending_interactions") or [])
+                        for it in (
+                            (structured.get("pending_interactions") or [])
+                            + (structured.get("workspace_recovery_interactions") or [])
+                        )
                         if isinstance(it, dict) and isinstance(it.get("expires_at"), (int, float))
                     ]
                     earliest_expiry = min(expiries) if expiries else None

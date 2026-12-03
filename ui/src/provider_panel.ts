@@ -29,6 +29,23 @@ export function updateProviderPanel(): void {
   if (key === S.lastProviderKey) return;
   S.lastProviderKey = key;
 
+  const defaultMode = (p: ProviderId) => (p === 'antigravity' ? 'turbo' : 'full-access');
+  const safeModeFor = (p: ProviderId, want: string) => {
+    const full = defaultMode(p);
+    const m = want === 'turbo' || want === 'full-access' ? full : want;
+    const list = S.catalog?.providers?.[p]?.accessModes || [];
+    if (list.length > 0) {
+      return list.find((a) => a.id === m)?.blocked
+        ? list.find((a) => a.id === full && !a.blocked)?.id || list.find((a) => !a.blocked)?.id || full
+        : m;
+    }
+    const staticBlocked =
+      (p === 'hermes' && m !== 'full-access') ||
+      (p === 'codex' && m === 'read-only') ||
+      (p === 'antigravity' && m === 'workspace-edit');
+    return staticBlocked ? full : m;
+  };
+
   D.elProviderSlot.innerHTML = '';
 
   const runtimeBar = document.createElement('div');
@@ -187,6 +204,7 @@ export function updateProviderPanel(): void {
               provider: newProv,
               model: firstModel?.id || '',
               effort: firstModel?.defaultEffort || 'high',
+              access_mode: safeModeFor(newProv, s.access_mode),
               profile: newProv === 'hermes' ? 'default' : '',
             }
           : s,
@@ -314,9 +332,31 @@ export function updateProviderPanel(): void {
     if (seatPol && seatPol.blocked) {
       const warn = document.createElement('div');
       warn.className = 'seat-policy-warn';
-      warn.textContent = t('policy.blockedHint', {
+      const msg = document.createElement('span');
+      msg.textContent = t('policy.blockedHint', {
         reason: seatPol.reason || t('access.unavailable'),
       });
+      warn.appendChild(msg);
+      const canModeSwitch = !cfg.plan_mode && !(room.worktree_enabled && !room.primary_writer);
+      const fix = canModeSwitch
+        ? accChoices.find((a) => a.id === defaultMode(cfg.provider) && !(a as any).blocked) ||
+          accChoices.find((a) => !(a as any).blocked)
+        : undefined;
+      if (
+        fix &&
+        fix.id !== cfg.access_mode &&
+        !(fix.id === 'turbo' && cfg.access_mode === 'full-access') &&
+        !(fix.id === 'full-access' && cfg.access_mode === 'turbo')
+      ) {
+        const fixBtn = document.createElement('button');
+        fixBtn.type = 'button';
+        fixBtn.className = 'btn btn-xs';
+        fixBtn.textContent = t('policy.switchModeBtn', {
+          mode: localizedAccessModeOption(cfg.provider, fix.id, fix.label),
+        });
+        fixBtn.onclick = () => void H.saveSeats(room.seat_configs.map((s, i) => (i === idx ? { ...s, access_mode: fix.id } : s)));
+        warn.appendChild(fixBtn);
+      }
       card.appendChild(warn);
     } else if (seatPol && seatPol.reason) {
       const note = document.createElement('div');
@@ -341,20 +381,17 @@ export function updateProviderPanel(): void {
     }
     const claudeModel =
       S.catalog?.providers?.antigravity?.models?.find((m) => m.id.includes('claude'))?.id || 'claude-opus-5-5';
+    const isClaude = handle === 'claude' && Boolean(S.catalog?.providers?.claude?.available);
+    const addProv: ProviderId = isClaude ? 'claude' : 'antigravity';
     const next: SeatConfig[] = [
       ...room.seat_configs,
       {
         handle,
         label: handle === 'claude' ? 'Claude Code' : handle,
-        provider: handle === 'claude' && S.catalog?.providers?.claude?.available ? 'claude' : 'antigravity',
-        model: handle === 'claude' && S.catalog?.providers?.claude?.available ? 'opus' : claudeModel,
+        provider: addProv,
+        model: isClaude ? 'opus' : claudeModel,
         effort: 'medium',
-        access_mode:
-          room.default_access_mode === 'full-access' || room.default_access_mode === 'turbo'
-            ? handle === 'claude' && S.catalog?.providers?.claude?.available
-              ? 'full-access'
-              : 'turbo'
-            : 'read-only',
+        access_mode: safeModeFor(addProv, room.default_access_mode || 'full-access'),
         profile: '',
         enabled: true,
       },

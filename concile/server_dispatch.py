@@ -5,12 +5,11 @@ from __future__ import annotations
 import base64
 import time
 import uuid
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from concile.event_log import VALID_ACCESS_MODES, default_seat_configs
+from concile.event_log import VALID_ACCESS_MODES
 from concile.i18n import normalize_locale, t
-from concile.redaction import normalize_seat_handle, normalize_workspace_path, redact_text
+from concile.redaction import normalize_seat_handle, redact_text
 from concile.slash_commands import parse_slash_command
 
 _MAX_WORKFLOW_WAIT_SECONDS = 1810
@@ -205,21 +204,16 @@ class ServerDispatchMixin:
         if action == "create_room":
             get_loc = getattr(self.orch.log, "get_locale", None)
             default_title = t("room.default_title", (get_loc() if callable(get_loc) else "") or None)
+            req_access = str(args.get("access_mode") or "full-access").strip().lower()
+            if req_access not in VALID_ACCESS_MODES:
+                req_access = "full-access"
             configs = args.get("seat_configs")
-            if not isinstance(configs, list):
-                configs = default_seat_configs()
-                norm_ws = normalize_workspace_path(str(args.get("workspace") or ""))
-                if norm_ws and Path(norm_ws).is_dir():
-                    for cfg in configs:
-                        policy = self.orch.resolve_seat_access_policy(cfg["provider"], "workspace-edit")
-                        if policy.get("enforceable") and not policy.get("blocked"):
-                            cfg["access_mode"] = "workspace-edit"
             room = self.orch.log.create_room(
                 title=args.get("title") or default_title,
                 workspace_path=args.get("workspace") or "",
-                seat_configs=configs,
+                seat_configs=configs if isinstance(configs, list) else None,
                 layout=str(args.get("layout") or "stream"),
-                default_access_mode=str(args.get("access_mode") or "read-only"),
+                default_access_mode=req_access,
                 serial_writers=bool(args.get("serial_writers", False)),
                 mcp_profile=str(args.get("mcp_profile") or "lean"),
                 auto_mode=str(args.get("auto_mode") or "off"),

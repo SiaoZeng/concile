@@ -25,6 +25,7 @@ from concile.orchestrator_common import (
 from concile.pi_adapter import resolve_pi_access_policy
 from concile.redaction import normalize_workspace_path
 from concile.slash_commands import build_capability_catalog
+from concile.workspace_evidence import detect_git_root
 
 class OrchestratorCatalogMixin:
     """Provider catalog discovery, seat access policy resolution, and snapshot assembly."""
@@ -490,6 +491,54 @@ class OrchestratorCatalogMixin:
                 raise RuntimeError(t("dispatch.app.draining", self._effective_locale()))
             return self.log.ensure_room(room_id=room_id, workspace_path=workspace)
 
+    def _workspace_recovery_interactions(
+        self,
+        room: Dict[str, Any],
+        rooms: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Return pending `reconcile_confirm` interactions from other rooms sharing this workspace root."""
+        cur_ws = normalize_workspace_path(str(room.get("workspace_path") or "")) if room.get("workspace_path") else ""
+        if not cur_ws:
+            return []
+        candidates = self.ledger.list_pending_recovery_interactions(exclude_room_id=room["room_id"])
+        if not candidates:
+            return []
+        cur_git = detect_git_root(cur_ws)
+        target_root = str(cur_git) if cur_git is not None else cur_ws
+        room_map = {r["room_id"]: r for r in rooms if isinstance(r, dict) and r.get("room_id")}
+        root_cache: Dict[tuple[str, str], str] = {}
+        matched: List[Dict[str, Any]] = []
+        for inter in candidates:
+            other_rid = str(inter.get("room_id") or "")
+            if not other_rid:
+                continue
+            other_room = room_map.get(other_rid)
+            if other_room is None:
+                other_room = self.log.get_room(other_rid)
+                if other_room is not None:
+                    room_map[other_rid] = other_room
+            if not other_room or not other_room.get("workspace_path"):
+                continue
+            other_seat = str(inter.get("seat_handle") or "")
+            cache_k = (other_rid, other_seat if (other_room.get("worktree_enabled") and not other_room.get("primary_writer")) else "")
+            if cache_k not in root_cache:
+                raw_ws = str(other_room["workspace_path"])
+                if cache_k[1]:
+                    wt_ws = self.log.worktree_binding(other_rid, cache_k[1])
+                    if wt_ws:
+                        raw_ws = wt_ws
+                other_ws = normalize_workspace_path(raw_ws)
+                other_git = detect_git_root(other_ws) if other_ws else None
+                root_cache[cache_k] = str(other_git) if other_git is not None else other_ws
+            if root_cache[cache_k] != target_root:
+                continue
+            item = dict(inter)
+            payload = dict(inter.get("payload") or {})
+            payload["source_room_title"] = str(other_room.get("title") or other_rid)
+            item["payload"] = payload
+            matched.append(item)
+        return matched
+
     def get_snapshot(
         self,
         room_id: Optional[str] = None,
@@ -532,6 +581,7 @@ class OrchestratorCatalogMixin:
             "acp_command_revision": hashlib.sha256(repr(self._acp_commands(rid, room["seat_configs"], sessions)).encode()).hexdigest()[:16],
             "goals": self.ledger.list_goals(rid, include_all_open=True),
             "pending_interactions": self.ledger.list_pending_interactions(rid),
+            "workspace_recovery_interactions": self._workspace_recovery_interactions(room, rooms),
             "workflows": self.workflows.list_workflows(rid, limit=20),
             "worktrees": self.worktrees.list_worktrees(rid, lightweight=True),
             "attachments": self.attachments.list_attachments(rid),

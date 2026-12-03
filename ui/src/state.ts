@@ -38,6 +38,7 @@ export const S = {
   seatSessions: [] as SeatSessionRecord[],
   effectiveSeatPolicies: {} as Record<string, EffectiveSeatPolicy>,
   pendingInteractions: [] as PendingInteraction[],
+  workspaceRecoveryInteractions: [] as PendingInteraction[],
   roomAttachments: [] as AttachmentRecord[],
   draftAttachments: new Map<string, Set<string>>(),
   roomWorkflows: [] as WorkflowRecord[],

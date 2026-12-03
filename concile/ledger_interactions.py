@@ -413,6 +413,28 @@ class LedgerInteractionMixin:
             ).fetchall()
         return [self._row_to_interaction(r) for r in rows]
 
+    def list_pending_recovery_interactions(
+        self,
+        *,
+        exclude_room_id: str = "",
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """List pending `reconcile_confirm` interactions outside `exclude_room_id` (fast path: 0 rows -> instant)."""
+        self.expire_pending_interactions()
+        clauses = ["status = 'pending'", "kind = 'reconcile_confirm'"]
+        params: List[Any] = []
+        excl = validate_id(exclude_room_id, "room_id") if exclude_room_id else ""
+        if excl:
+            clauses.append("room_id != ?")
+            params.append(excl)
+        params.append(max(1, min(int(limit), 200)))
+        with self.log._read() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM pending_interactions WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [self._row_to_interaction(r) for r in rows]
+
     def expire_pending_interactions(self, *, now: Optional[float] = None) -> int:
         ts = time.time() if now is None else float(now)
         # Fast read-only check so read polls never bump EventLog's write/change_token version when idle.
