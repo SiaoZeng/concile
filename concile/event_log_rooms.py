@@ -1016,6 +1016,7 @@ class EventLogRoomsMixin:
         external_thread_id: Optional[str] = None,
         transport: Optional[str] = None,
         last_usage: Optional[Dict[str, Any]] = None,
+        floor_seq: int = 0,
     ) -> Dict[str, Any]:
         """Record ONLY confirmed delivered event seqs for `seat_handle` without skipping parallel peer events (I7).
 
@@ -1041,6 +1042,8 @@ class EventLogRoomsMixin:
             old_tid = str(cur["external_thread_id"]) if cur else ""
             old_tr = str(cur["transport"]) if cur else ""
             old_watermark = int(cur["last_projected_seq"]) if cur else 0
+            if old_watermark == 0 and int(floor_seq or 0) > 0:
+                old_watermark = int(floor_seq)
             try:
                 old_delivered = {
                     int(x)
@@ -1051,15 +1054,20 @@ class EventLogRoomsMixin:
                 old_delivered = set()
 
             merged = {s for s in (old_delivered | ack_set) if s > old_watermark}
-            # Compact contiguous watermark forward ONLY across room events already confirmed delivered (or decisions).
+            # Compact contiguous watermark forward ONLY across room events already confirmed delivered,
+            # decisions, or internal housekeeping system_notes that are never projected into chat prompts.
             rows = conn.execute(
-                "SELECT seq, kind FROM events WHERE room_id = ? AND seq > ? ORDER BY seq ASC",
+                "SELECT seq, kind, metadata_json FROM events WHERE room_id = ? AND seq > ? ORDER BY seq ASC",
                 (rid, old_watermark),
             ).fetchall()
             new_watermark = old_watermark
             for erow in rows:
                 s = int(erow["seq"])
-                if erow["kind"] == "decision" or s in merged:
+                if (
+                    erow["kind"] == "decision"
+                    or s in merged
+                    or self._is_housekeeping_system_note(str(erow["kind"] or ""), erow["metadata_json"])
+                ):
                     new_watermark = s
                 else:
                     break

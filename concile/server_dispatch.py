@@ -336,7 +336,7 @@ class ServerDispatchMixin:
                     run_id=str(args.get("run_id") or ""),
                     expected_turn_id=str(args.get("expected_turn_id") or ""),
                 )
-            except ValueError as exc:
+            except (ValueError, RuntimeError) as exc:
                 if reserved_request:
                     self.orch.ledger.update_request(
                         reserved_request[0],

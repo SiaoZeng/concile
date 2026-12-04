@@ -492,6 +492,12 @@ def evaluate_autopilot_round(
             for tgt in s.get("to") or []:
                 if tgt not in handoff_targets:
                     handoff_targets.append(tgt)
+        elif s["status"] == "done" and s.get("explicit"):
+            # If a seat explicitly emits `status=done to=@peer` addressing an enabled peer who has
+            # not yet completed, treat that target as a handoff instead of silently dropping `to=`.
+            for tgt in s.get("to") or []:
+                if tgt in mention_universe and tgt not in updated_done and tgt not in handoff_targets:
+                    handoff_targets.append(tgt)
     continue_seats = [h for h, s in signals.items() if s["status"] == "continue"]
 
     # If discussion/dissent/handoff was raised, wake handed-off / all participating peers out of `done`.
@@ -658,7 +664,7 @@ def evaluate_autopilot_round(
         workspace_changed
         or artifact_changed
         or newly_done
-        or (phase != next_mode)
+        or ((phase != next_mode) and not is_repeated_sig)
     )
     if hard_progress:
         next_streak = 0
@@ -811,9 +817,11 @@ def with_compact_baseline(
         merged["cache_read_tokens"] = int(eff_cache)
 
     ctx_win = _safe_num(merged.get("modelContextWindow") or merged.get("context_window"))
-    new_last = nxt.get("last") if isinstance(nxt.get("last"), dict) else None
-    new_last_tok = _safe_num((new_last.get("totalTokens") or new_last.get("inputTokens")) if new_last else 0)
-    if ctx_win > 0 and new_last_tok <= 0:
+    # Clear pre-compaction per-turn fields reported by the `/compact` summarization turn itself
+    # (e.g. `agy acp /compact` emits `usage_update` with the pre-compaction prompt size!).
+    for stale_k in ("used", "totalTokens", "inputTokens", "outputTokens", "cachedReadTokens", "thoughtTokens"):
+        merged.pop(stale_k, None)
+    if ctx_win > 0:
         merged["last"] = {"totalTokens": 0, "inputTokens": 0, "compacted": True}
 
     merged["compact_baseline"] = {

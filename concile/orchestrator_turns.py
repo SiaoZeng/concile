@@ -38,6 +38,7 @@ from concile.execution_ledger import (
     session_lease_key,
 )
 from concile.i18n import t, use_locale
+from concile.orchestrator_cancel import _strip_leading_target_mentions
 from concile.orchestrator_common import (
     _ACP_PROVIDERS,
     _DURABLE_GOAL_PROVIDERS,
@@ -69,6 +70,7 @@ from concile.workspace_evidence import (
     capture_workspace_anchor,
     compare_anchors,
     detect_artifact_progress,
+    detect_external_artifact_dirs,
     detect_git_root,
 )
 
@@ -156,6 +158,7 @@ class OrchestratorTurnMixin:
                         run_key=run_key,
                         workspace_path=seat_ws,
                         conversation_id=ext_tid,
+                        strict_resume=True,
                         model=model,
                         effort=effort,
                         access_mode=access_mode,
@@ -165,6 +168,9 @@ class OrchestratorTurnMixin:
                         allow_slash_commands=True,
                         **agy_extra,
                     )
+                    comp_tid = str((comp_out or {}).get("thread_id") or "").strip() if isinstance(comp_out, dict) else ""
+                    if comp_tid and comp_tid != ext_tid:
+                        raise SessionResumeError(f"AGY auto-compact returned unexpected session {comp_tid!r} != {ext_tid!r}")
                 else:
                     reset_warm = getattr(self.agy, "reset_warm_session", None)
                     if callable(reset_warm):
@@ -220,6 +226,11 @@ class OrchestratorTurnMixin:
                     target_seats=[handle],
                     metadata={"auto_compact": False, "seat_handle": handle, "error": redact_text(str(exc))[:200]},
                 )
+            except Exception:
+                pass
+        finally:
+            try:
+                self.log.update_run_seat(run_id, handle, {"activity": ""})
             except Exception:
                 pass
 
@@ -411,6 +422,63 @@ class OrchestratorTurnMixin:
                     "queued_guidance": True,
                     "run": self.log.get_run(queued_res["run_id"]),
                 }
+            # Targeted follow-up addressed to a SINGLE already-running seat with native mid-turn
+            # steering routes cleanly to `steer_seat()` instead of starting a colliding concurrent run.
+            if len(targets) == 1 and _autopilot_round == 1:
+                tgt_cfg = targets[0]
+                tgt_h = tgt_cfg["handle"]
+                tgt_prov = str(tgt_cfg.get("provider") or "")
+                active_key = f"{room_id}:{tgt_h}"
+                with self._run_lock:
+                    active_info = dict(self._active_seats.get(active_key) or {})
+                if active_info.get("run_id"):
+                    adapter = self._adapter_for(tgt_prov)
+                    can_live_steer = tgt_prov in ("codex", "pi", "opencode") or (
+                        tgt_prov in ("antigravity", "acp", "hermes_acp")
+                        and adapter is not None
+                        and bool(
+                            getattr(adapter, "supports_mid_turn_steering", False)
+                            or (callable(getattr(adapter, "capabilities", None))
+                                and (adapter.capabilities() or {}).get("supports_mid_turn_steering"))
+                        )
+                    )
+                    if can_live_steer:
+                        steer_text = _strip_leading_target_mentions(clean_prompt, [tgt_h]) or clean_prompt
+                        try:
+                            steer_res = self.steer_seat(
+                                room_id,
+                                steer_text,
+                                seat_handle=tgt_h,
+                                run_id=str(active_info.get("run_id") or ""),
+                            )
+                            s_req, s_scope = reserved_request or (dedup_req_id, room_id)
+                            if s_req:
+                                self.ledger.update_request(
+                                    s_req,
+                                    scope_room_id=s_scope,
+                                    status="completed",
+                                    run_id=str(steer_res.get("run_id") or active_info.get("run_id") or ""),
+                                    result={
+                                        "room_id": room_id,
+                                        "live_steered": True,
+                                        "steer": steer_res,
+                                        "event_id": str(steer_res.get("event_id") or ""),
+                                        "targets": [tgt_h],
+                                    },
+                                )
+                            return {
+                                "run_id": str(steer_res.get("run_id") or active_info.get("run_id") or ""),
+                                "round_id": "",
+                                "room_id": room_id,
+                                "targets": [tgt_h],
+                                "question_event_id": str(steer_res.get("event_id") or ""),
+                                "live_steered": True,
+                                "steer": steer_res,
+                                "run": self.log.get_run(str(steer_res.get("run_id") or active_info.get("run_id") or "")),
+                            }
+                        except (RuntimeError, ValueError):
+                            # Turn ended or not yet steerable (e.g., pre-turn_id Codex window): fall through cleanly.
+                            pass
 
         attachment_inputs = []
         if attachment_ids:
@@ -931,11 +999,39 @@ class OrchestratorTurnMixin:
         if _autopilot_session is not None:
             ap_session: Optional[Dict[str, Any]] = _autopilot_session
             ap_cancel_ev: Optional[threading.Event] = _autopilot_session["cancel_ev"]
+            ap_superseded_ev: Optional[threading.Event] = _autopilot_session.get("superseded_ev")
         elif autopilot_active and _autopilot_round == 1:
-            ap_cancel_ev = threading.Event()
-            ap_session = {"cancel_ev": ap_cancel_ev, "run_id": ""}
+            # Never spawn a competing 1-seat Autopilot session while a multi-seat Autopilot is
+            # actively running sibling seats in the same room (prevents split-brain `quorum_done`).
+            with self._run_lock:
+                tgt_set = {c["handle"] for c in targets}
+                sibling_multi_ap = any(
+                    len(prev.get("participants") or ()) > 1
+                    and not prev["cancel_ev"].is_set()
+                    and not (prev.get("superseded_ev") is not None and prev["superseded_ev"].is_set())
+                    and any(
+                        info.get("room_id") == room_id and info.get("seat_handle") not in tgt_set
+                        for info in self._active_seats.values()
+                    )
+                    for prev in self._autopilot_sessions.get(room_id, ())
+                )
+            if len(targets) == 1 and sibling_multi_ap:
+                autopilot_active = False
+                ap_cancel_ev = None
+                ap_superseded_ev = None
+                ap_session = None
+            else:
+                ap_cancel_ev = threading.Event()
+                ap_superseded_ev = threading.Event()
+                ap_session = {
+                    "cancel_ev": ap_cancel_ev,
+                    "superseded_ev": ap_superseded_ev,
+                    "run_id": "",
+                    "participants": [c["handle"] for c in targets],
+                }
         else:
             ap_cancel_ev = None
+            ap_superseded_ev = None
             ap_session = None
         ap_summary: Dict[str, Any] = {
             "mode": effective_auto_mode,
@@ -1064,8 +1160,14 @@ class OrchestratorTurnMixin:
             self._room_cancel_events.setdefault(room_id, []).append(cancel_ev)
             if ap_session is not None:
                 if _autopilot_round == 1:
+                    # Mark prior autopilot sessions as superseded (never `cancel_ev`!) so active
+                    # turns finish cleanly without spurious `turn/interrupt` or false `user_stop`.
                     for prev_ap in self._autopilot_sessions.get(room_id, ()):
-                        prev_ap["cancel_ev"].set()
+                        sup_ev = prev_ap.get("superseded_ev")
+                        if sup_ev is not None:
+                            sup_ev.set()
+                        else:
+                            prev_ap["cancel_ev"].set()
                     ap_session["run_id"] = run_id
                     self._autopilot_sessions.setdefault(room_id, []).append(ap_session)
                 else:
@@ -1371,7 +1473,21 @@ class OrchestratorTurnMixin:
                             cwd = seat_ws or os.getcwd()
                             root = str(detect_git_root(cwd) or Path(cwd).resolve())
                             writer_key = "workspace:" + hashlib.sha256(os.fsencode(root)).hexdigest()
-                            if parallel_shared_writers:
+                            with self._run_lock:
+                                sibling_peer_active = any(
+                                    info.get("room_id") == room_id and info.get("seat_handle") != handle
+                                    for info in self._active_seats.values()
+                                )
+                            share_workspace_with_room_peers = parallel_shared_writers or (
+                                sibling_peer_active
+                                and not serial_chat
+                                and not is_goal_slash
+                                and not workflow_id
+                                and mode in ("chat", "discuss")
+                                and not room.get("worktree_enabled")
+                                and self.ledger.get_lease(writer_key) is None
+                            )
+                            if share_workspace_with_room_peers:
                                 # Peers in the same parallel chat/discuss run share the workspace,
                                 # but still respect an active exclusive fence or an unrecovered expired fence.
                                 active_ws_lease = self.ledger.get_lease(writer_key)
@@ -1690,7 +1806,13 @@ class OrchestratorTurnMixin:
                             context_delivered_flag[0] = True
                             return
                         if turn_projected_seqs:
-                            self.log.acknowledge_delivered_events(room_id, handle, turn_projected_seqs, guard=_assert_active_fences)
+                            self.log.acknowledge_delivered_events(
+                                room_id,
+                                handle,
+                                turn_projected_seqs,
+                                floor_seq=int(proj.get("cold_start_floor_seq") or 0),
+                                guard=_assert_active_fences,
+                            )
                         else:
                             _assert_active_fences()
                         context_delivered_flag[0] = True
@@ -2217,6 +2339,7 @@ class OrchestratorTurnMixin:
                             external_thread_id=new_tid,
                             transport=transport,
                             last_usage=persisted_usage,
+                            floor_seq=int(proj.get("cold_start_floor_seq") or 0),
                         )
                     if seat_goal_id and seat_attempt_id:
                         tok_delta = tot_toks
@@ -2322,6 +2445,12 @@ class OrchestratorTurnMixin:
                     if isinstance(exc_usage, dict) and exc_usage:
                         seat_patch["usage"] = redact_nested(exc_usage)
                     self.log.update_run_seat(run_id, handle, seat_patch)
+                    try:
+                        # Persist this failed/interrupted seat's checkpoint immediately at failure time
+                        # instead of waiting for slow sibling peers in `finish_run()`.
+                        self.log.persist_seat_partial_checkpoint(run_id, handle)
+                    except Exception:
+                        pass
                     if seat_goal_id and seat_attempt_id and seat_lease is not None:
                         # A deterministic provider usage/rate-limit failure (`TurnExecutionError` with
                         # `outcome_unknown=False`) ended cleanly on the provider side: mark the goal
@@ -2713,6 +2842,7 @@ class OrchestratorTurnMixin:
                     stance_key = ""
                     progress_sig = ""
                     seen_progress_sigs: Set[str] = set()
+                    external_hint_emitted = False
                     final_run_id = run_id
 
                     while True:
@@ -2776,6 +2906,34 @@ class OrchestratorTurnMixin:
                                     ):
                                         artifact_changed = True
                                     ap_artifact_fps.update(cur_art_fps)
+                                    if not ws_changed and not artifact_changed and not external_hint_emitted:
+                                        ext_dirs = detect_external_artifact_dirs(
+                                            round_refs,
+                                            workspace_root=workspace,
+                                            allowed_roots=allowed_roots,
+                                        )
+                                        if ext_dirs:
+                                            external_hint_emitted = True
+                                            try:
+                                                self.log.append_event(
+                                                    room_id,
+                                                    author_seat="user",
+                                                    kind="system_note",
+                                                    content=t(
+                                                        "autopilot.hint.external_artifacts",
+                                                        run_locale,
+                                                        dirs=", ".join(ext_dirs),
+                                                        first=ext_dirs[0],
+                                                    ),
+                                                    metadata={
+                                                        "external_artifacts_hint": True,
+                                                        "external_dirs": ext_dirs,
+                                                        "auto_mode": effective_auto_mode,
+                                                        "round": cur_round,
+                                                    },
+                                                )
+                                            except Exception:
+                                                pass
                                 except Exception:
                                     pass
 
@@ -2789,6 +2947,15 @@ class OrchestratorTurnMixin:
                             or self._closed
                             or is_draining
                         )
+                        if (
+                            not user_stopped
+                            and ap_superseded_ev is not None
+                            and ap_superseded_ev.is_set()
+                        ):
+                            ap_summary["rounds"] = cur_round
+                            ap_summary["stop_reason"] = "superseded"
+                            ap_summary["final_run_id"] = final_run_id
+                            break
                         if live_room is not None:
                             live_enabled_now = [c["handle"] for c in live_room["seat_configs"] if c.get("enabled")]
                             if live_enabled_now:
@@ -2856,6 +3023,11 @@ class OrchestratorTurnMixin:
                             getattr(getattr(self, "scheduler", None), "admission", None)
                             and self.scheduler.admission.is_draining()
                         )
+                        if ap_superseded_ev is not None and ap_superseded_ev.is_set():
+                            ap_summary["rounds"] = cur_round
+                            ap_summary["stop_reason"] = "superseded"
+                            ap_summary["final_run_id"] = final_run_id
+                            break
                         if (
                             live_room is None
                             or self._closed
@@ -2878,6 +3050,8 @@ class OrchestratorTurnMixin:
                             break
 
                         ap_participants = list(dict.fromkeys(ap_participants + next_targets))
+                        if ap_session is not None:
+                            ap_session["participants"] = list(ap_participants)
                         if effective_auto_mode == "complete":
                             live_seat_map = {c["handle"]: c for c in live_room["seat_configs"]}
                             for h in next_targets:

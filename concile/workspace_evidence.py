@@ -784,3 +784,64 @@ def detect_artifact_progress(
         elif min_fresh_ns > 0 and min_fresh_ns <= cur_meta[1] <= max_fresh_ns:
             return True
     return False
+
+
+def detect_external_artifact_dirs(
+    paths: Sequence[str],
+    *,
+    workspace_root: str = "",
+    allowed_roots: Optional[Sequence[str]] = None,
+    max_dirs: int = 3,
+) -> List[str]:
+    """Return unique existing parent directories for referenced artifacts outside `allowed_roots`."""
+    roots: List[Path] = []
+    ws_base: Optional[Path] = None
+    for idx, raw_root in enumerate((workspace_root, *(allowed_roots or ()))):
+        norm_r = normalize_workspace_path(str(raw_root or ""))
+        if not norm_r:
+            continue
+        try:
+            res_r = Path(norm_r).resolve()
+        except OSError:
+            continue
+        if idx == 0:
+            ws_base = res_r
+        roots.append(res_r)
+    if not roots:
+        return []
+    if ws_base is None:
+        ws_base = roots[0]
+
+    found: List[str] = []
+    seen_dirs: Set[str] = set()
+    for raw in (paths or ())[:64]:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        p = Path(s).expanduser()
+        if not p.is_absolute():
+            p = ws_base / p
+        try:
+            resolved = p.resolve(strict=True)
+        except OSError:
+            continue
+        if _is_within_allowed_roots(resolved, roots):
+            continue
+        try:
+            st = os.lstat(resolved)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if any(part in (".git", ".concile") for part in resolved.parts):
+            continue
+        parent = resolved.parent
+        # Suggest the parent directory (or 1 level up when inside per-run subdirs like `runs/<run>/file.md`).
+        cand = parent.parent if parent.parent.name in ("runs", "outputs", "artifacts") else parent
+        cand_str = str(cand)
+        if cand_str and cand_str not in seen_dirs:
+            seen_dirs.add(cand_str)
+            found.append(cand_str)
+            if len(found) >= max(1, int(max_dirs)):
+                break
+    return found

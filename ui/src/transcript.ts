@@ -180,7 +180,8 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
         contBtn.textContent = t('autopilot.continueBtn');
         contBtn.onclick = () => {
           if (!S.currentRoom || S.currentRoom.room_id !== eventRoomId || S.dispatching || hasRunningRun()) return;
-          const modeForPrompt = pauseAutoMode || S.currentRoom.auto_mode || 'complete';
+          const curMode = S.currentRoom.auto_mode && S.currentRoom.auto_mode !== 'off' ? S.currentRoom.auto_mode : '';
+          const modeForPrompt = curMode || pauseAutoMode || 'complete';
           const prompt =
             modeForPrompt === 'consensus'
               ? t('autopilot.continueConsensusPrompt')
