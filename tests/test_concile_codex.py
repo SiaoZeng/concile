@@ -868,7 +868,7 @@ def test_codex_timeout_env_defaults_and_monotonic_terminal_status_guard(tmp_path
         assert len(notes) == 1
         assert notes[0]["metadata"]["terminal_status"] == "error"
 
-        # 2. Orchestrator default & env-configurable turn timeouts pass `timeout=3600`, `idle_timeout=900`, `max_timeout=0` (unlimited while active)
+        # 2. Orchestrator default & env-configurable turn timeouts pass `timeout=3600`, `idle_timeout=0`, `max_timeout=0` (fully unlimited by default)
         captured = []
 
         class _SpyProgressCodex:
@@ -889,20 +889,24 @@ def test_codex_timeout_env_defaults_and_monotonic_terminal_status_guard(tmp_path
             res_def = orch.send_message(room_id=rid, prompt="@codex deep research", wait_seconds=5)
             assert res_def["run"]["status"] == "completed"
             assert captured[-1]["timeout"] == 3600
-            assert captured[-1]["idle_timeout"] == 900
+            assert captured[-1]["idle_timeout"] == 0
             assert captured[-1]["max_timeout"] == 0
 
-            # Optional positive env cap still imposes a finite ceiling
+            # Optional positive env caps still impose finite idle & total ceilings
             monkeypatch.setenv("CONCILE_TURN_MAX_TIMEOUT", "7200")
+            monkeypatch.setenv("CONCILE_IDLE_TIMEOUT", "900")
             res_cap = orch.send_message(room_id=rid, prompt="@codex capped run", wait_seconds=5)
             assert res_cap["run"]["status"] == "completed"
+            assert captured[-1]["idle_timeout"] == 900
             assert captured[-1]["max_timeout"] == 7200
             monkeypatch.delenv("CONCILE_TURN_MAX_TIMEOUT", raising=False)
+            monkeypatch.delenv("CONCILE_IDLE_TIMEOUT", raising=False)
 
             # Explicit short timeout MUST NOT silently auto-extend!
             res_exp = orch.send_message(room_id=rid, prompt="@codex quick check", timeout=45, wait_seconds=5)
             assert res_exp["run"]["status"] == "completed"
             assert captured[-1]["timeout"] == 45
+            assert captured[-1]["idle_timeout"] == 45
             assert "max_timeout" not in captured[-1]
         finally:
             orch.close()

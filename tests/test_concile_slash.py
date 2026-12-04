@@ -224,7 +224,7 @@ def test_orchestrator_passes_native_goal_to_agy_and_codex_with_extended_timeout(
         assert captured["agy"]["prompt"] == "/goal Verifiziere alle Tests und optimiere den Router"
         assert captured["agy"]["allow_slash_commands"] is True
         assert captured["agy"]["timeout"] == 28800
-        assert captured["agy"]["idle_timeout"] == 1800
+        assert captured["agy"]["idle_timeout"] == 0
 
         res_cdx = orch.send_message(
             room_id=room["room_id"],
@@ -237,7 +237,7 @@ def test_orchestrator_passes_native_goal_to_agy_and_codex_with_extended_timeout(
         assert captured["codex"]["slash_command"]["arg"] == "Verifiziere alle Tests und optimiere den Router"
         assert captured["codex"]["slash_command"]["subcommand"] == ""
         assert captured["codex"]["timeout"] == 28800
-        assert captured["codex"]["idle_timeout"] == 1800
+        assert captured["codex"]["idle_timeout"] == 0
 
         # `/stop` returns cleanly without adding a chat message
         stop_res = orch.send_message(room_id=room["room_id"], prompt="/stop")

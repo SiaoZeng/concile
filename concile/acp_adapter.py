@@ -457,6 +457,13 @@ class _AcpTurnTracker:
     def touch(self) -> None:
         self.last_activity = time.monotonic()
 
+    def has_active_tools(self) -> bool:
+        terminal = ("completed", "done", "failed", "error", "cancelled", "canceled", "rejected", "denied")
+        return any(
+            str(tc.get("status") or "").strip().lower() not in terminal
+            for tc in list(self.tool_calls)
+        )
+
     def mark_delivered(self) -> None:
         if self.delivered_emitted:
             return
@@ -1616,7 +1623,7 @@ class AcpClient:
 
             while not resp_ev.wait(timeout=0.1):
                 now = time.monotonic()
-                t_kind, t_lim, ext_info = pd.check(now, tracker.last_activity)
+                t_kind, t_lim, ext_info = pd.check(now, tracker.last_activity, active_work=tracker.has_active_tools())
                 if ext_info is not None and on_status is not None:
                     try:
                         on_status(ProgressDeadline.format_extension(f"ACP ({self._provider_id})", ext_info))

@@ -731,7 +731,7 @@ class HermesAdapter:
             raise PermissionError(t(policy.get("reason_key") or "policy.hermes_read_only_unavailable", turn_locale))
         ws = workspace_path if workspace_path and Path(workspace_path).is_dir() else ""
         eff_timeout = max(1, int(timeout))
-        eff_idle = max(1, min(int(idle_timeout), eff_timeout))
+        eff_idle = 0 if (idle_timeout is not None and int(idle_timeout) <= 0) else max(1, min(int(idle_timeout), eff_timeout))
 
         cmd: List[str] = [cli]
         if clean_profile:

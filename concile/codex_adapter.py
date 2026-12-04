@@ -1324,7 +1324,8 @@ class CodexAppServerClient:
                         thread_id=tid,
                         outcome_unknown=True,
                     ) from exc
-                compact_wait = float(max(1, min(int(timeout), int(idle_timeout), 120)))
+                compact_idle = int(idle_timeout) if int(idle_timeout) > 0 else int(timeout)
+                compact_wait = float(max(1, min(int(timeout), compact_idle, 120)))
                 comp_deadline = time.monotonic() + compact_wait
                 comp_stop_started: Optional[float] = None
                 comp_last_int = 0.0
@@ -1514,7 +1515,8 @@ class CodexAppServerClient:
                 set_prior_mode(restore_turn=turn_id)
 
             eff_timeout = max(1, int(timeout))
-            eff_idle = max(1, min(int(idle_timeout), eff_timeout))
+            unlimited_idle = idle_timeout is not None and int(idle_timeout) <= 0
+            eff_idle = 0 if unlimited_idle else max(1, min(int(idle_timeout), eff_timeout))
             unlimited_timeout = max_timeout is not None and int(max_timeout) == 0
             eff_max_timeout = 0 if unlimited_timeout else (max(eff_timeout, int(max_timeout)) if max_timeout is not None else eff_timeout)
             start_wait_ts = time.monotonic()
@@ -1564,9 +1566,13 @@ class CodexAppServerClient:
                             usage=tracker.usage_snapshot(),
                         )
                 active_idle_limit = (
-                    min(1800.0, float(eff_idle) * 2.0)
-                    if ((unlimited_timeout or eff_max_timeout > eff_timeout) and tracker.active_commands > 0)
-                    else float(eff_idle)
+                    float("inf")
+                    if unlimited_idle
+                    else (
+                        min(1800.0, float(eff_idle) * 2.0)
+                        if ((unlimited_timeout or eff_max_timeout > eff_timeout) and tracker.active_commands > 0)
+                        else float(eff_idle)
+                    )
                 )
                 if now > soft_deadline and (unlimited_timeout or soft_deadline < hard_deadline):
                     if (now - tracker.last_activity) <= active_idle_limit:
