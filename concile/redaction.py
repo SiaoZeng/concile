@@ -170,8 +170,8 @@ class ProgressDeadline:
     ) -> Optional[Tuple[int, int]]:
         if now <= self.soft_deadline or (not self.unlimited and self.soft_deadline >= self.hard_deadline):
             return None
-        recent_window = min(120.0, max(1.0, float(self.eff_idle)))
-        if active_work or (now - last_activity) <= recent_window:
+        idle_lim = self.active_idle_limit(active_work=active_work)
+        if (now - last_activity) <= idle_lim:
             step_ext = min(1800.0, max(float(self.eff_timeout) * 0.5, 1.0))
             self.soft_deadline = (now + step_ext) if self.unlimited else min(self.hard_deadline, now + step_ext)
             elapsed_m = max(1, int(round((now - self.start_ts) / 60.0)))
@@ -193,8 +193,10 @@ class ProgressDeadline:
         active_work: bool = False,
     ) -> Tuple[str, int, Optional[Tuple[int, int]]]:
         """Return `(kind, limit_s, ext_info)` where `kind` is `""`, `"total"`, or `"idle"`."""
-        ext = self.maybe_extend(now, last_activity, active_work=active_work)
         idle_lim = self.active_idle_limit(active_work=active_work)
+        ext = self.maybe_extend(now, last_activity, active_work=active_work)
+        if (now - last_activity) > idle_lim and (self.unlimited or now <= self.hard_deadline):
+            return "idle", int(round(idle_lim)), ext
         if now > self.soft_deadline:
             return "total", int(round(max(self.eff_timeout, now - self.start_ts))), ext
         if (now - last_activity) > idle_lim:

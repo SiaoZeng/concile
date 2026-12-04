@@ -36,6 +36,9 @@ _EFFORT_SUFFIX_RE = re.compile(r"^(.*?)-(low|medium|high|xhigh|max)$")
 _DISPLAY_EFFORT_RE = re.compile(r"\s*\((Low|Medium|High|XHigh|Max)\)\s*$", re.IGNORECASE)
 _SUBAGENT_CID_RE = re.compile(r'"conversationId"\s*:\s*"([0-9a-fA-F-]{8,64})"')
 _TASK_ID_RE = re.compile(r"task id:\s*[A-Za-z0-9_-]+/(task-\d+)")
+_TASK_DONE_RE = re.compile(
+    r"(?i)task\s+id[:\s\"']+[A-Za-z0-9_-]+/(task-\d+)[\"']?\s+(?:finished|completed|exited|cancelled|canceled|killed|failed)"
+)
 
 
 AGY_READ_ONLY_DENY_RULES = (
@@ -266,11 +269,17 @@ class _AgyBrainMonitor:
         self._transcript_partial = b""
         self._prior_max_step_index = -1
         self._task_snaps: Dict[str, Tuple[int, int]] = {}
+        self._running_tasks: Set[str] = set()
         self._subagent_cids: Set[str] = set()
         self._subagent_snaps: Dict[str, Tuple[int, int]] = {}
         self._poll_lock = threading.Lock()
         if self._initial_cid:
             self._init_cid(self._initial_cid, from_end=True)
+
+    @property
+    def has_running_work(self) -> bool:
+        with self._poll_lock:
+            return bool(self._running_tasks)
 
     def prior_max_step_index(self) -> int:
         return self._prior_max_step_index
@@ -337,6 +346,7 @@ class _AgyBrainMonitor:
         self._transcript_partial = b""
         self._prior_max_step_index = -1
         self._task_snaps.clear()
+        self._running_tasks.clear()
         sysgen = self._sysgen_dir(cid)
         if from_end:
             tp = sysgen / "logs" / "transcript.jsonl"
@@ -380,14 +390,14 @@ class _AgyBrainMonitor:
     def _poll_locked(self, cid: str) -> Dict[str, Any]:
         cid_clean = (cid or "").strip()
         if not cid_clean:
-            return {"active": False, "texts": [], "thinking": [], "status": "", "status_step": -1, "status_is_tool": False, "truncated": False}
+            return {"active": False, "texts": [], "thinking": [], "status": "", "status_step": -1, "status_is_tool": False, "truncated": False, "has_running_tasks": False}
         if cid_clean != self._active_cid:
             # Brand-new conversation (no resume_id): read from offset 0 so all steps are seen.
             self._init_cid(cid_clean, from_end=(cid_clean == self._initial_cid and bool(self._initial_cid)))
 
         sysgen = self._sysgen_dir(cid_clean)
         if not sysgen.is_dir():
-            return {"active": False, "texts": [], "thinking": [], "status": "", "status_step": -1, "status_is_tool": False, "truncated": False}
+            return {"active": False, "texts": [], "thinking": [], "status": "", "status_step": -1, "status_is_tool": False, "truncated": False, "has_running_tasks": bool(self._running_tasks)}
 
         active = False
         texts: List[Tuple[int, str]] = []
@@ -405,6 +415,7 @@ class _AgyBrainMonitor:
                 if st.st_size < self._transcript_offset:
                     self._transcript_offset = 0
                     self._transcript_partial = b""
+                    self._running_tasks.clear()
                     truncated = True
                 if st.st_size > self._transcript_offset:
                     with tp.open("rb") as fh:
@@ -468,16 +479,27 @@ class _AgyBrainMonitor:
                                     status = f"Step #{step_idx} · thinking"
                                     status_step = step_idx
                                     status_is_tool = False
-                            elif stype == "GENERIC" and str(obj.get("status") or "") == "RUNNING":
+                            elif stype == "GENERIC":
+                                st_upper = str(obj.get("status") or "").upper()
                                 m_task = _TASK_ID_RE.search(content)
-                                if m_task:
+                                if st_upper == "RUNNING" and m_task:
+                                    self._running_tasks.add(m_task.group(1))
                                     status = t("agy.bg_task_active", self._locale, task=m_task.group(1))
                                     status_step = -1
                                     status_is_tool = False
-                            elif stype == "SYSTEM_MESSAGE" and "Task id" in content:
-                                status = t("agy.bg_task_done", self._locale)
-                                status_step = -1
-                                status_is_tool = False
+                                elif st_upper in ("DONE", "ERROR", "CANCELLED", "CANCELED") and m_task:
+                                    self._running_tasks.discard(m_task.group(1))
+                            elif stype == "SYSTEM_MESSAGE":
+                                m_done = _TASK_DONE_RE.search(content)
+                                if m_done:
+                                    self._running_tasks.discard(m_done.group(1))
+                                    status = t("agy.bg_task_done", self._locale)
+                                    status_step = -1
+                                    status_is_tool = False
+                                elif "Task id" in content:
+                                    status = t("agy.bg_task_done", self._locale)
+                                    status_step = -1
+                                    status_is_tool = False
         except OSError:
             pass
 
@@ -543,6 +565,7 @@ class _AgyBrainMonitor:
             "status_step": status_step,
             "status_is_tool": status_is_tool,
             "truncated": truncated,
+            "has_running_tasks": bool(self._running_tasks),
         }
 
 _FALLBACK_MODELS: List[Dict[str, Any]] = [
@@ -1156,7 +1179,8 @@ class AgyAdapter:
                     if now_ts >= pd.soft_deadline - 2.0:
                         _poll_warm_brain(force=True)
                         now_ts = time.monotonic()
-                    t_kind, t_lim, ext_info = pd.check(now_ts, last_activity_ts)
+                    has_active_work = brain_monitor.has_running_work
+                    t_kind, t_lim, ext_info = pd.check(now_ts, last_activity_ts, active_work=has_active_work)
                     if ext_info is not None:
                         _emit_warm_status(ProgressDeadline.format_extension("agy", ext_info))
                     if t_kind:
@@ -1171,7 +1195,7 @@ class AgyAdapter:
                             thread_id=slot["cid"],
                             outcome_unknown=True,
                         )
-                    remaining = pd.remaining(now_ts, last_activity_ts)
+                    remaining = pd.remaining(now_ts, last_activity_ts, active_work=has_active_work)
                     try:
                         raw = slot["lines"].get(timeout=max(0.05, min(remaining, 0.2 if (pending_deltas or pending_thinking) else 0.5)))
                     except queue.Empty:
@@ -1724,7 +1748,11 @@ class AgyAdapter:
 
                     with state_lock:
                         last_act_snap = last_activity[0]
-                    t_kind, t_lim, ext_info = pd.check(now, last_act_snap, active_work=bool(poll_res.get("active")))
+                    t_kind, t_lim, ext_info = pd.check(
+                        now,
+                        last_act_snap,
+                        active_work=bool(poll_res.get("active") or poll_res.get("has_running_tasks")),
+                    )
                     if ext_info is not None:
                         _emit_status(ProgressDeadline.format_extension("agy", ext_info))
                     if t_kind == "total":
