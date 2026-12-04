@@ -618,6 +618,10 @@ def test_targeted_stop_cancels_only_selected_seat_including_queue_and_cross_proc
                 raise TurnCancelledError("codex stopped")
             return super().run_turn(prompt, **kw)
 
+        def steer_room(self, room_id, text):
+            # Simulate pre-turn_id/non-steerable window so follow-up queues as a 2nd run.
+            raise ValueError("No steerable turn_id active")
+
         def cancel(self, key):
             if key.endswith(":codex"):
                 self.cancelled.set()

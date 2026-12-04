@@ -209,13 +209,27 @@ export function updateRoutePreview(): void {
     !hasDraftAttachments &&
     targets.length > 0 &&
     canAttachComposerQueuedNote(targets.map((cfg) => cfg.handle));
+  const willLiveSteer =
+    isMention &&
+    !activeSlash &&
+    !hasDraftAttachments &&
+    !allTargetsQueued &&
+    targets.length === 1 &&
+    ['codex', 'antigravity', 'pi', 'opencode', 'acp', 'hermes_acp'].includes(targets[0].provider || '') &&
+    S.activeRuns.some((r) => {
+      const st = r.seat_states?.[targets[0].handle]?.status;
+      return st === 'running' || st === 'streaming';
+    });
+  const skipBusy = Boolean(activeSlash && (activeSlash.cmd === 'steer' || activeSlash.cmd === 'stop' || activeSlash.cmd === 'btw'));
   const statusSuffix = allTargetsQueued
     ? t('composer.routeQueuedNoteSuffix', { queued: names })
-    : busyTargets.length > 0
-      ? t('composer.routeBusySuffix', { busy: busyTargets.join(', ') })
-      : '';
+    : willLiveSteer
+      ? t('composer.routeLiveSteerSuffix', { seat: names })
+      : !skipBusy && busyTargets.length > 0
+        ? t('composer.routeBusySuffix', { busy: busyTargets.join(', ') })
+        : '';
   const nextText = `${base}${singleSeatHint}${goalSerialHint}${statusSuffix}`;
-  const tone = isUnmatchedMention || isSerialGoalWarn ? 'warn' : allTargetsQueued ? 'info' : 'normal';
+  const tone = isUnmatchedMention || isSerialGoalWarn ? 'warn' : allTargetsQueued || willLiveSteer ? 'info' : 'normal';
   const cacheKey = `${tone}|${nextText}`;
   if (cacheKey !== S.lastRoutePreviewText) {
     S.lastRoutePreviewText = cacheKey;

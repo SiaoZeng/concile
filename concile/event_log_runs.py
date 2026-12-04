@@ -183,6 +183,81 @@ class EventLogRunsMixin:
             changed = True
         return changed
 
+    @staticmethod
+    def _is_housekeeping_system_note(kind: str, metadata: Any) -> bool:
+        """Return True for internal Concile status notes (Autopilot/Auto-Compact/hints) that must not pollute prompts."""
+        if kind != "system_note":
+            return False
+        if isinstance(metadata, str):
+            try:
+                meta = json.loads(metadata or "{}")
+            except (TypeError, ValueError):
+                meta = {}
+        elif isinstance(metadata, dict):
+            meta = metadata
+        else:
+            meta = {}
+        if meta.get("partial_checkpoint") is True or meta.get("terminal_notice") is True:
+            return False
+        if meta.get("queued_guidance") or meta.get("steer"):
+            return False
+        return bool(
+            meta.get("autopilot") is True
+            or "auto_compact" in meta
+            or meta.get("external_artifacts_hint") is True
+        )
+
+    def persist_seat_partial_checkpoint(self, run_id: str, seat_handle: str) -> Optional[str]:
+        """Persist one failed/interrupted seat's `partial_checkpoint` immediately at failure time (not after peer join)."""
+        rid = validate_id(run_id, "run_id")
+        if not rid or not seat_handle:
+            return None
+        try:
+            norm_h = normalize_seat_handle(seat_handle)
+        except ValueError:
+            return None
+        now = time.time()
+        with self._write() as conn:
+            row = conn.execute(
+                "SELECT room_id, round_id, seat_states_json FROM runs WHERE run_id = ?",
+                (rid,),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                states = json.loads(row["seat_states_json"] or "{}")
+            except (TypeError, ValueError):
+                states = {}
+            if not isinstance(states, dict):
+                return None
+            with self._live_lock:
+                live = self._live_runs.get(rid)
+                live_st = dict(live["states"].get(norm_h) or {}) if live and isinstance(live.get("states"), dict) else None
+            st = live_st if live_st else states.get(norm_h)
+            if not isinstance(st, dict):
+                return None
+            single = {norm_h: dict(st)}
+            changed = self._persist_partial_checkpoints_locked(
+                conn,
+                room_id=str(row["room_id"] or ""),
+                round_id=str(row["round_id"] or ""),
+                run_id=rid,
+                states=single,
+                now=now,
+            )
+            if changed:
+                states[norm_h] = single[norm_h]
+                conn.execute(
+                    "UPDATE runs SET seat_states_json = ? WHERE run_id = ?",
+                    (json.dumps(redact_nested(states), ensure_ascii=False), rid),
+                )
+                with self._live_lock:
+                    live = self._live_runs.get(rid)
+                    if live and isinstance(live.get("states"), dict) and norm_h in live["states"]:
+                        live["states"][norm_h]["partial_event_id"] = single[norm_h].get("partial_event_id", "")
+                        live["states"][norm_h]["checkpoint_seq"] = single[norm_h].get("checkpoint_seq", 1)
+            return str(single[norm_h].get("partial_event_id") or "") or None
+
     def list_active_runs(self, *, room_id: Optional[str] = None, limit: Optional[int] = 100) -> List[Dict[str, Any]]:
         """Select current runs before applying an optional display limit."""
         query = "SELECT * FROM runs WHERE status='running'"
@@ -743,6 +818,7 @@ class EventLogRunsMixin:
         last_seq = session["last_projected_seq"] if session else 0
         delivered_above = set(session.get("delivered_seqs") or []) if session else set()
 
+        cold_start_floor_seq = 0
         if has_warm_thread and clean_mode not in ("discuss", "critique"):
             # Warm-thread fast path: avoid loading 250 full historical events when only catch-up
             # rows + last 6 decisions + current round question are needed.
@@ -763,7 +839,7 @@ class EventLogRunsMixin:
                     filters.append("round_id != ?")
                     args.append(current_round_id)
                 rows = conn.execute(
-                    "SELECT * FROM events WHERE " + " AND ".join(filters) + " ORDER BY seq ASC LIMIT 12",
+                    "SELECT * FROM events WHERE " + " AND ".join(filters) + " ORDER BY seq ASC LIMIT 48",
                     args,
                 ).fetchall()
                 current: List[Dict[str, Any]] = []
@@ -774,7 +850,11 @@ class EventLogRunsMixin:
                     ).fetchone()
                     if cur_row is not None:
                         current = [self._row_to_event(cur_row)]
-            relevant = [self._row_to_event(row) for row in rows[: 12 - len(current)]] + current
+            filtered_rows = [
+                ev for ev in (self._row_to_event(row) for row in rows)
+                if not self._is_housekeeping_system_note(ev["kind"], ev.get("metadata"))
+            ]
+            relevant = filtered_rows[: max(0, 12 - len(current))] + current
         else:
             events = self.list_events(room_id, limit=250)
             max_seq = events[-1]["seq"] if events else 0
@@ -792,10 +872,12 @@ class EventLogRunsMixin:
                     )
                 ][-12:]
             else:
-                # Exclude peer answers from the SAME concurrent round so responses stay independent.
+                # Exclude peer answers from the SAME concurrent round so responses stay independent,
+                # and exclude internal Concile housekeeping notes (Autopilot/Auto-Compact banners).
                 eligible = [
                     e for e in events
                     if e["kind"] != "decision"
+                    and not self._is_housekeeping_system_note(e["kind"], e.get("metadata"))
                     and not (
                         current_round_id
                         and e["round_id"] == current_round_id
@@ -803,6 +885,8 @@ class EventLogRunsMixin:
                         and e["author_seat"] != seat
                     )
                 ]
+                if not has_warm_thread and last_seq == 0 and len(eligible) > 12:
+                    cold_start_floor_seq = int(eligible[-13]["seq"])
                 relevant = eligible[-12:]
 
         peers = [f"@{c['handle']} ({c['provider']}/{c['model'] or 'default'})" for c in room["seat_configs"] if c.get("enabled")]
@@ -847,7 +931,9 @@ class EventLogRunsMixin:
                 meta = event.get("metadata") or {}
                 if author == "user":
                     recips = ", ".join("@" + h for h in event.get("target_seats", []))
-                    who = "User" + (" -> " + recips if recips else "")
+                    is_sys_note = event.get("kind") == "system_note" and not (meta.get("queued_guidance") or meta.get("steer"))
+                    speaker = "System" if is_sys_note else "User"
+                    who = speaker + (" -> " + recips if recips else "")
                 elif meta.get("partial_checkpoint") or meta.get("terminal_notice"):
                     who = f"@{author} (interrupted partial checkpoint)" if meta.get("partial_checkpoint") else f"@{author} (terminal notice)"
                 else:
@@ -872,6 +958,7 @@ class EventLogRunsMixin:
             "text": projected_text,
             "max_seq": max_seq,
             "projected_seqs": projected_seqs,
+            "cold_start_floor_seq": cold_start_floor_seq,
             "included_events": len(projected_seqs) + len(decisions),
             "session": session,
         }

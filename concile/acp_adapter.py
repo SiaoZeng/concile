@@ -1869,9 +1869,10 @@ class AcpClient:
                     last_box = dict(tracker.usage.get("last") or {}) if isinstance(tracker.usage.get("last"), dict) else {}
                     if "input_tokens" in tracker.usage and "inputTokens" not in last_box:
                         last_box["inputTokens"] = int(tracker.usage["input_tokens"])
-                    if "totalTokens" not in last_box and "total_tokens" in tracker.usage:
-                        last_box["totalTokens"] = int(tracker.usage["total_tokens"])
-                    tracker.usage["last"] = last_box
+                    # Never substitute cumulative multi-step `total_tokens` for active context size `last.totalTokens`;
+                    # active occupancy comes solely from `usage_update.used`.
+                    if last_box:
+                        tracker.usage["last"] = last_box
 
             if tracker.cancelled or stop_reason in ("cancelled", "canceled"):
                 raise TurnCancelledError(

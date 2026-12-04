@@ -371,6 +371,7 @@ export function reconcileLiveZone(room: Room): void {
         }
         const awaitingCodexTurn = !isQueued && prov === 'codex' && !refs.lastTurnId;
         refs.steerBtn.disabled = Boolean(refs.steerBusy) || awaitingCodexTurn;
+        refs.steerBtn.title = awaitingCodexTurn ? '…' : '';
       }
     }
   }
