@@ -126,8 +126,11 @@ class TurnTimeoutError(TimeoutError):
 class ProgressDeadline:
     """Progress-aware soft/hard deadline tracker shared across all provider harnesses.
 
-    Starts with `timeout` as the initial soft deadline and extends in bounded steps up to
-    `max_timeout` whenever recent activity is observed, while strictly enforcing `idle_timeout`.
+    Starts with `timeout` as the initial soft deadline and extends in bounded steps while
+    recent activity is observed, strictly enforcing `idle_timeout`:
+    - `max_timeout is None`: no auto-extension (strict `timeout` cap).
+    - `max_timeout == 0`: unlimited total duration while actively progressing (`hard_deadline = inf`).
+    - `max_timeout > 0`: extends up to `max(timeout, max_timeout)`.
     """
 
     def __init__(
@@ -141,18 +144,20 @@ class ProgressDeadline:
         self.eff_timeout = max(1, int(timeout))
         raw_idle = self.eff_timeout if idle_timeout is None else int(idle_timeout)
         self.eff_idle = max(1, min(raw_idle, self.eff_timeout))
-        self.eff_max_timeout = (
-            max(self.eff_timeout, int(max_timeout))
-            if max_timeout is not None
-            else self.eff_timeout
-        )
+        self.unlimited = max_timeout is not None and int(max_timeout) == 0
+        if self.unlimited:
+            self.eff_max_timeout = 0
+        elif max_timeout is not None:
+            self.eff_max_timeout = max(self.eff_timeout, int(max_timeout))
+        else:
+            self.eff_max_timeout = self.eff_timeout
         ts = time.monotonic() if now is None else float(now)
         self.start_ts = ts
         self.soft_deadline = ts + float(self.eff_timeout)
-        self.hard_deadline = ts + float(self.eff_max_timeout)
+        self.hard_deadline = float("inf") if self.unlimited else ts + float(self.eff_max_timeout)
 
     def active_idle_limit(self, *, active_work: bool = False) -> float:
-        if self.eff_max_timeout > self.eff_timeout and active_work:
+        if (self.unlimited or self.eff_max_timeout > self.eff_timeout) and active_work:
             return min(1800.0, float(self.eff_idle) * 2.0)
         return float(self.eff_idle)
 
@@ -163,16 +168,22 @@ class ProgressDeadline:
         *,
         active_work: bool = False,
     ) -> Optional[Tuple[int, int]]:
-        if now <= self.soft_deadline or self.soft_deadline >= self.hard_deadline:
+        if now <= self.soft_deadline or (not self.unlimited and self.soft_deadline >= self.hard_deadline):
             return None
         recent_window = min(120.0, max(1.0, float(self.eff_idle)))
         if active_work or (now - last_activity) <= recent_window:
             step_ext = min(1800.0, max(float(self.eff_timeout) * 0.5, 1.0))
-            self.soft_deadline = min(self.hard_deadline, now + step_ext)
+            self.soft_deadline = (now + step_ext) if self.unlimited else min(self.hard_deadline, now + step_ext)
             elapsed_m = max(1, int(round((now - self.start_ts) / 60.0)))
-            max_m = max(1, int(round(self.eff_max_timeout / 60.0)))
+            max_m = 0 if self.unlimited else max(1, int(round(self.eff_max_timeout / 60.0)))
             return elapsed_m, max_m
         return None
+
+    @staticmethod
+    def format_extension(label: str, ext_info: Tuple[int, int]) -> str:
+        elapsed_m, max_m = ext_info
+        cap = "unlimited" if max_m <= 0 else f"max {max_m}m"
+        return f"{label}: active · timeout extended ({elapsed_m}m / {cap})"
 
     def check(
         self,

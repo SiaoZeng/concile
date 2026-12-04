@@ -1515,10 +1515,11 @@ class CodexAppServerClient:
 
             eff_timeout = max(1, int(timeout))
             eff_idle = max(1, min(int(idle_timeout), eff_timeout))
-            eff_max_timeout = max(eff_timeout, int(max_timeout)) if max_timeout is not None else eff_timeout
+            unlimited_timeout = max_timeout is not None and int(max_timeout) == 0
+            eff_max_timeout = 0 if unlimited_timeout else (max(eff_timeout, int(max_timeout)) if max_timeout is not None else eff_timeout)
             start_wait_ts = time.monotonic()
             soft_deadline = start_wait_ts + float(eff_timeout)
-            hard_deadline = start_wait_ts + float(eff_max_timeout)
+            hard_deadline = float("inf") if unlimited_timeout else start_wait_ts + float(eff_max_timeout)
             last_loop_ts = start_wait_ts
             tracker.touch()
             stop_grace_started: Optional[float] = None
@@ -1531,7 +1532,8 @@ class CodexAppServerClient:
                 if tracker.awaiting_user_input > 0:
                     # Waiting on user approval / `/grill-me` input MUST NOT consume turn deadline or idle budget.
                     soft_deadline += dt
-                    hard_deadline += dt
+                    if not unlimited_timeout:
+                        hard_deadline += dt
                     tracker.touch()
                     continue
                 stop_now = bool((cancellation_requested is not None and cancellation_requested()) or tracker.stop_requested_turn)
@@ -1561,23 +1563,23 @@ class CodexAppServerClient:
                             outcome_unknown=True,
                             usage=tracker.usage_snapshot(),
                         )
-                if now > soft_deadline and soft_deadline < hard_deadline:
+                if now > soft_deadline and (unlimited_timeout or soft_deadline < hard_deadline):
                     recent_window = min(120.0, max(1.0, float(eff_idle)))
                     if (now - tracker.last_activity) <= recent_window or tracker.active_commands > 0:
                         step_ext = min(1800.0, max(float(eff_timeout) * 0.5, 1.0))
-                        soft_deadline = min(hard_deadline, now + step_ext)
+                        soft_deadline = (now + step_ext) if unlimited_timeout else min(hard_deadline, now + step_ext)
                         with tracker._cb_lock:
                             st_cb = None if tracker._callbacks_detached else tracker.on_status
                         if st_cb is not None:
                             try:
                                 elapsed_m = max(1, int(round((now - start_wait_ts) / 60.0)))
-                                max_m = max(1, int(round(eff_max_timeout / 60.0)))
-                                st_cb(f"Codex: active · timeout extended ({elapsed_m}m / max {max_m}m)")
+                                cap_txt = "unlimited" if unlimited_timeout else f"max {max(1, int(round(eff_max_timeout / 60.0)))}m"
+                                st_cb(f"Codex: active · timeout extended ({elapsed_m}m / {cap_txt})")
                             except Exception:
                                 pass
                 active_idle_limit = (
                     min(1800.0, float(eff_idle) * 2.0)
-                    if (eff_max_timeout > eff_timeout and tracker.active_commands > 0)
+                    if ((unlimited_timeout or eff_max_timeout > eff_timeout) and tracker.active_commands > 0)
                     else float(eff_idle)
                 )
                 timed_out_total = now > soft_deadline

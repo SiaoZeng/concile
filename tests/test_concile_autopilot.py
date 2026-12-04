@@ -1386,10 +1386,11 @@ def test_btw_skips_workspace_write_lease_and_enforces_readonly_where_supported(
         log.close()
 
 
-def test_all_six_harnesses_support_6h_progress_timeout_and_agy_warm_extends(
+def test_all_six_harnesses_support_unlimited_progress_timeout_and_agy_warm_extends(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """All 6 provider harnesses expose supports_progress_timeout and receive 6h (21600s) max_timeout by default."""
+    """All 6 provider harnesses expose supports_progress_timeout and receive unlimited (max_timeout=0) by default."""
+    import math
     import stat
     import sys
     from concile.acp_adapter import AcpAdapter
@@ -1404,24 +1405,35 @@ def test_all_six_harnesses_support_6h_progress_timeout_and_agy_warm_extends(
     for cls in (AgyAdapter, CodexAdapter, ClaudeCodeAdapter, HermesAdapter, AcpAdapter, PiAdapter):
         assert getattr(cls, "supports_progress_timeout", False) is True, f"{cls.__name__} missing supports_progress_timeout"
 
-    # 2. ProgressDeadline unit checks: active work extends up to 21600s; frozen turn trips idle; hard cap stops.
-    pd = ProgressDeadline(3600, 900, 21600, now=1000.0)
+    # 2. ProgressDeadline unit checks: unlimited mode extends indefinitely while active; idle still trips; finite cap stops.
+    pd = ProgressDeadline(3600, 900, 0, now=1000.0)
+    assert pd.unlimited is True and math.isinf(pd.hard_deadline)
     # Active stream at t=4601s (past 1h soft cap, recent activity 5s ago) -> extends cleanly!
     kind, lim, ext = pd.check(4601.0, 4596.0)
-    assert kind == "" and lim == 0 and ext == (60, 360)
+    assert kind == "" and lim == 0 and ext == (60, 0)
+    assert ProgressDeadline.format_extension("agy", ext) == "agy: active · timeout extended (60m / unlimited)"
     assert pd.soft_deadline == 6401.0
-    # Frozen stream (idle > 900s) -> fails fast with idle timeout!
-    kind_idle, lim_idle, _ = pd.check(5600.0, 4596.0)
+    # Keeps extending well past 6h/10h while active (t=40_000s, activity 5s ago)
+    kind_long, lim_long, ext_long = pd.check(40_000.0, 39_995.0)
+    assert kind_long == "" and lim_long == 0 and ext_long == (650, 0)
+    assert pd.soft_deadline == 41_800.0
+    # Frozen stream (idle > 900s) -> STILL fails fast with idle timeout!
+    kind_idle, lim_idle, _ = pd.check(41_000.0, 39_995.0)
     assert kind_idle == "idle" and lim_idle == 900
-    # Active stream past 6h hard cap (t=22605s) -> stops cleanly with total timeout!
-    pd_hard = ProgressDeadline(3600, 900, 21600, now=1000.0)
+    # Optional finite cap (e.g. CONCILE_TURN_MAX_TIMEOUT=7200) stops cleanly at hard cap!
+    pd_hard = ProgressDeadline(3600, 900, 7200, now=1000.0)
+    assert pd_hard.unlimited is False
+    kind_f, lim_f, ext_f = pd_hard.check(4601.0, 4596.0)
+    assert kind_f == "" and ext_f == (60, 120)
+    assert ProgressDeadline.format_extension("agy", ext_f) == "agy: active · timeout extended (60m / max 120m)"
     pd_hard.soft_deadline = pd_hard.hard_deadline
-    kind_hard, lim_hard, ext_hard = pd_hard.check(22605.0, 22604.0)
-    assert kind_hard == "total" and lim_hard >= 21600 and ext_hard is None
+    kind_hard, lim_hard, ext_hard = pd_hard.check(8205.0, 8204.0)
+    assert kind_hard == "total" and lim_hard >= 7200 and ext_hard is None
 
-    # 3. Orchestrator wires default `max_timeout=21600` (6h) across ALL 6 provider paths.
+    # 3. Orchestrator wires default `max_timeout=0` (unlimited) across ALL 6 provider paths & `/goal`.
     monkeypatch.delenv("CONCILE_TURN_TIMEOUT", raising=False)
     monkeypatch.delenv("CONCILE_TURN_MAX_TIMEOUT", raising=False)
+    monkeypatch.delenv("CONCILE_GOAL_TIMEOUT", raising=False)
     monkeypatch.delenv("CONCILE_IDLE_TIMEOUT", raising=False)
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
@@ -1445,7 +1457,7 @@ def test_all_six_harnesses_support_6h_progress_timeout_and_agy_warm_extends(
         monkeypatch.setattr(orch.pi, "run_turn", _make_spy("pi"))
 
         room = log.create_room(
-            title="SixHarness6h",
+            title="SixHarnessUnlimited",
             workspace_path=str(tmp_path),
             seat_configs=[
                 {"handle": "agy_s", "provider": "antigravity", "label": "AGY", "model": "gemini-4-neon", "effort": "medium", "access_mode": "turbo", "enabled": True},
@@ -1467,19 +1479,25 @@ def test_all_six_harnesses_support_6h_progress_timeout_and_agy_warm_extends(
             ("oc_s", "opencode"),
             ("pi_s", "pi"),
         ):
-            orch.send_message(room_id=rid, prompt=f"@{handle} run 6h check", wait_seconds=10)
+            orch.send_message(room_id=rid, prompt=f"@{handle} run unlimited check", wait_seconds=10)
             assert captured[prov][-1]["timeout"] == 3600
             assert captured[prov][-1]["idle_timeout"] == 900
-            assert captured[prov][-1]["max_timeout"] == 21600
+            assert captured[prov][-1]["max_timeout"] == 0
             # Explicit short timeout must NOT auto-extend
             orch.send_message(room_id=rid, prompt=f"@{handle} quick check", timeout=30, wait_seconds=10)
             assert captured[prov][-1]["timeout"] == 30
             assert "max_timeout" not in captured[prov][-1]
+
+        # `/goal` without explicit budget also runs unlimited while active (`timeout=28800, idle_timeout=1800, max_timeout=0`).
+        orch.send_message(room_id=rid, prompt="@agy_s /goal keep iterating until verified", wait_seconds=10)
+        assert captured["antigravity"][-1]["timeout"] == 28800
+        assert captured["antigravity"][-1]["idle_timeout"] == 1800
+        assert captured["antigravity"][-1]["max_timeout"] == 0
     finally:
         orch.close()
         log.close()
 
-    # 4. Real AgyAdapter.run_warm_turn extends past soft timeout=1s up to max_timeout=5s while streaming!
+    # 4. Real AgyAdapter.run_warm_turn extends past soft timeout=1s with unlimited max_timeout=0 while streaming!
     fake_agy_bin = tmp_path / "fake_agy.py"
     fake_agy_bin.write_text(
         f"#!{sys.executable}\n"
@@ -1504,11 +1522,11 @@ def test_all_six_harnesses_support_6h_progress_timeout_and_agy_warm_extends(
             access_mode="turbo",
             timeout=1,
             idle_timeout=1,
-            max_timeout=5,
+            max_timeout=0,
             on_status=statuses.append,
         )
         assert "Extended turn completed cleanly" in out["response"]
-        assert any("timeout extended" in s for s in statuses), f"Expected extension status, got: {statuses}"
+        assert any("timeout extended" in s and "/ unlimited)" in s for s in statuses), f"Expected unlimited extension status, got: {statuses}"
     finally:
         adapter.close()
 
