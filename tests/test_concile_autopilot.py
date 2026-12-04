@@ -1390,6 +1390,7 @@ def test_all_six_harnesses_support_unlimited_progress_timeout_and_agy_warm_exten
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """All 6 provider harnesses expose supports_progress_timeout and receive unlimited (max_timeout=0) by default."""
+    import json
     import math
     import stat
     import sys
@@ -1408,22 +1409,50 @@ def test_all_six_harnesses_support_unlimited_progress_timeout_and_agy_warm_exten
     # 2. ProgressDeadline unit checks: unlimited mode extends indefinitely while active; idle still trips; finite cap stops.
     pd = ProgressDeadline(3600, 900, 0, now=1000.0)
     assert pd.unlimited is True and math.isinf(pd.hard_deadline)
-    # Active stream at t=4601s (past 1h soft cap, recent activity 5s ago) -> extends cleanly!
-    kind, lim, ext = pd.check(4601.0, 4596.0)
+    # Incident counterfactual: at t=3601s with last activity 758s ago (>120s, <900s idle_timeout) -> MUST extend, NEVER hit total(3600s)!
+    kind, lim, ext = pd.check(4601.0, 3843.0)
     assert kind == "" and lim == 0 and ext == (60, 0)
     assert ProgressDeadline.format_extension("agy", ext) == "agy: active · timeout extended (60m / unlimited)"
     assert pd.soft_deadline == 6401.0
-    # Keeps extending well past 6h/10h while active (t=40_000s, activity 5s ago)
-    kind_long, lim_long, ext_long = pd.check(40_000.0, 39_995.0)
+    # Keeps extending well past 6h/10h while within idle window (t=40_000s, activity 400s ago)
+    kind_long, lim_long, ext_long = pd.check(40_000.0, 39_600.0)
     assert kind_long == "" and lim_long == 0 and ext_long == (650, 0)
     assert pd.soft_deadline == 41_800.0
-    # Frozen stream (idle > 900s) -> STILL fails fast with idle timeout!
-    kind_idle, lim_idle, _ = pd.check(41_000.0, 39_995.0)
-    assert kind_idle == "idle" and lim_idle == 900
-    # Optional finite cap (e.g. CONCILE_TURN_MAX_TIMEOUT=7200) stops cleanly at hard cap!
+    # Frozen stream crossing soft_deadline (> 900s silent) -> fails with `idle` (NEVER `total` and NO spurious extension)!
+    pd_frozen = ProgressDeadline(3600, 900, 0, now=1000.0)
+    kind_idle, lim_idle, ext_idle = pd_frozen.check(4601.0, 3650.0)
+    assert kind_idle == "idle" and lim_idle == 900 and ext_idle is None
+    # Active background task (e.g. AGY remote GPU task-990) boosts idle window to 1800s without tripping at 905s!
+    from concile.agy_adapter import _AgyBrainMonitor
+    brain_root = tmp_path / "agy_brain_bg"
+    cid_bg = "805c315e-664f-4633-aa8b-12c0ff2dd057"
+    tpath = brain_root / cid_bg / ".system_generated" / "logs" / "transcript.jsonl"
+    tpath.parent.mkdir(parents=True, exist_ok=True)
+    mon = _AgyBrainMonitor(brain_root, initial_cid="")
+    tpath.write_text(
+        json.dumps({"step_index": 990, "type": "GENERIC", "status": "RUNNING", "content": f"Tool is running as a background task with task id: {cid_bg}/task-990"}) + "\n",
+        encoding="utf-8",
+    )
+    p1 = mon.poll(cid_bg)
+    assert p1["active"] is True and p1["has_running_tasks"] is True and mon.has_running_work is True
+    # 905s silent while task-990 runs on remote GPU -> still alive under active_work=True (1800s window)!
+    kind_bg, lim_bg, ext_bg = pd.check(42_705.0, 41_800.0, active_work=mon.has_running_work)
+    assert kind_bg == "" and lim_bg == 0 and ext_bg is not None
+    # 900s "still running" SYSTEM_MESSAGE keeps task-990 tracked as running!
+    with tpath.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"step_index": 992, "type": "SYSTEM_MESSAGE", "status": "DONE", "content": f"sender={cid_bg}/task-990 content=Background command is still running after 900s: ssh"}) + "\n")
+    p2 = mon.poll(cid_bg)
+    assert p2["active"] is True and p2["has_running_tasks"] is True and mon.has_running_work is True
+    # Finished SYSTEM_MESSAGE clears task-990 so idle limit returns cleanly to 900s!
+    with tpath.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"step_index": 996, "type": "SYSTEM_MESSAGE", "status": "DONE", "content": f'content=Task id "{cid_bg}/task-990" finished with result:'}) + "\n")
+    p3 = mon.poll(cid_bg)
+    assert p3["active"] is True and p3["has_running_tasks"] is False and mon.has_running_work is False
+    assert pd.active_idle_limit(active_work=mon.has_running_work) == 900.0
+    # Optional finite cap (e.g. CONCILE_TURN_MAX_TIMEOUT=7200) extends with 758s gap, then stops cleanly at hard cap!
     pd_hard = ProgressDeadline(3600, 900, 7200, now=1000.0)
     assert pd_hard.unlimited is False
-    kind_f, lim_f, ext_f = pd_hard.check(4601.0, 4596.0)
+    kind_f, lim_f, ext_f = pd_hard.check(4601.0, 3843.0)
     assert kind_f == "" and ext_f == (60, 120)
     assert ProgressDeadline.format_extension("agy", ext_f) == "agy: active · timeout extended (60m / max 120m)"
     pd_hard.soft_deadline = pd_hard.hard_deadline

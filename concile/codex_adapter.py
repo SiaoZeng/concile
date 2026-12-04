@@ -1563,9 +1563,13 @@ class CodexAppServerClient:
                             outcome_unknown=True,
                             usage=tracker.usage_snapshot(),
                         )
+                active_idle_limit = (
+                    min(1800.0, float(eff_idle) * 2.0)
+                    if ((unlimited_timeout or eff_max_timeout > eff_timeout) and tracker.active_commands > 0)
+                    else float(eff_idle)
+                )
                 if now > soft_deadline and (unlimited_timeout or soft_deadline < hard_deadline):
-                    recent_window = min(120.0, max(1.0, float(eff_idle)))
-                    if (now - tracker.last_activity) <= recent_window or tracker.active_commands > 0:
+                    if (now - tracker.last_activity) <= active_idle_limit:
                         step_ext = min(1800.0, max(float(eff_timeout) * 0.5, 1.0))
                         soft_deadline = (now + step_ext) if unlimited_timeout else min(hard_deadline, now + step_ext)
                         with tracker._cb_lock:
@@ -1577,13 +1581,8 @@ class CodexAppServerClient:
                                 st_cb(f"Codex: active · timeout extended ({elapsed_m}m / {cap_txt})")
                             except Exception:
                                 pass
-                active_idle_limit = (
-                    min(1800.0, float(eff_idle) * 2.0)
-                    if ((unlimited_timeout or eff_max_timeout > eff_timeout) and tracker.active_commands > 0)
-                    else float(eff_idle)
-                )
-                timed_out_total = now > soft_deadline
                 timed_out_idle = (now - tracker.last_activity) > active_idle_limit
+                timed_out_total = (now > soft_deadline) and not (timed_out_idle and (unlimited_timeout or now <= hard_deadline))
                 if timed_out_total or timed_out_idle:
                     tracker.detach_callbacks()
                     effective_limit_s = int(round(max(eff_timeout, now - start_wait_ts))) if timed_out_total else int(round(active_idle_limit))
