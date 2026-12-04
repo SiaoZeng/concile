@@ -264,12 +264,12 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": True,
         "required_access": "any",
-        "provider_modes": {"codex": "native", "pi": "native", "opencode": "native", "acp": "native", "hermes_acp": "native"},
+        "provider_modes": {"codex": "native", "antigravity": "native", "pi": "native", "opencode": "native", "acp": "native", "hermes_acp": "native"},
         "insert": "/steer ",
         "i18n": {
-            "en": {"usage": "/steer <guidance>", "description": "Mid-turn live steering for running Codex, Pi, or OpenCode turns.", "badges": ["Codex native", "Pi native"]},
-            "zh-TW": {"usage": "/steer <引導>", "description": "即時引導執行中的 Codex、Pi 或 OpenCode 回合。", "badges": ["Codex 原生", "Pi 原生"]},
-            "de": {"usage": "/steer <Hinweis>", "description": "Live-Steering für laufende Codex-, Pi- oder OpenCode-Turns.", "badges": ["Codex nativ", "Pi nativ"]},
+            "en": {"usage": "/steer <guidance>", "description": "Mid-turn live steering for running Codex, Antigravity, Pi, or OpenCode turns.", "badges": ["Codex native", "AGY native", "Pi native"]},
+            "zh-TW": {"usage": "/steer <引導>", "description": "即時引導執行中的 Codex、Antigravity、Pi 或 OpenCode 回合。", "badges": ["Codex 原生", "AGY 原生", "Pi 原生"]},
+            "de": {"usage": "/steer <Hinweis>", "description": "Live-Steering für laufende Codex-, Antigravity-, Pi- oder OpenCode-Turns.", "badges": ["Codex nativ", "AGY nativ", "Pi nativ"]},
         },
     },
     {

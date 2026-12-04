@@ -119,7 +119,7 @@ while True:
                     "promptCapabilities": {"image": True},
                     "sessionCapabilities": {"resume": {}, "load": {}, "list": {}},
                 },
-                "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.19"},
+                "agentInfo": {"name": "Antigravity ACP Server", "version": "1.4.9"},
                 "authMethods": [{"id": "oauth-personal", "name": "Google"}],
             }
         send({"jsonrpc": "2.0", "id": mid, "result": result})
@@ -717,7 +717,7 @@ def test_acp_error_cancel_timeout_preserve_partial_text(tmp_path):
 @pytest.mark.parametrize(
     "provider_id,expected_steering",
     [
-        ("agy_acp", False),
+        ("agy_acp", None),
         ("opencode", True),
     ],
 )
@@ -725,6 +725,7 @@ def test_acp_live_protocol_conformance_handshake(provider_id, expected_steering,
     """Isolated 0-LLM-token live ACP v1 initialize handshake conformance check."""
     if not find_acp_command(provider_id):
         pytest.skip(f"Local binary for ACP provider `{provider_id}` is not installed")
+    from concile.agy_profile import agy_version_supports_prompt_steering
     client = AcpClient(provider_id=provider_id)
     try:
         caps = client.connect(access_mode="read-only", cwd=str(tmp_path), timeout=15.0)
@@ -732,7 +733,8 @@ def test_acp_live_protocol_conformance_handshake(provider_id, expected_steering,
         assert isinstance(caps["agent_info"], dict) and caps["agent_info"].get("name")
         assert isinstance(caps["agent_capabilities"], dict)
         assert caps["supports_warm_followup"] is True
-        assert caps["supports_mid_turn_steering"] is expected_steering
+        exp = agy_version_supports_prompt_steering(caps["agent_info"]) if expected_steering is None else expected_steering
+        assert caps["supports_mid_turn_steering"] is exp
     finally:
         client.close()
 

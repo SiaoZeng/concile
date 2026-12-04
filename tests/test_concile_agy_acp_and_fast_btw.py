@@ -1,0 +1,829 @@
+"""Tests for all 6 t3code-parity Antigravity (`agy`) upgrades:
+1. Native `agy acp` transport + Warm-mode `poll_res['texts']` live-text parity + pre-prompt fallback.
+2. Native mid-turn steering (`steersWithPrompt` for `agy >= 1.5.0`, zero `session/cancel`) + `/steer`.
+3. Zero-MCP private lean `GEMINI_HOME` isolation (`concile/agy_profile.py`).
+4. Non-blocking fast `/btw` sidecar (busy seat) + instant `fork_session` (idle seat) + `effort='medium'`.
+5. `session/resume`-first session continuity + live `default`-mode permission checks without `--sandbox` restarts.
+6. In-session `model`/`thought_level` switching + `usage_update` normalization + 200k active-context auto-compact.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import pytest
+
+from concile.agy_adapter import AgyAdapter, find_agy_bin
+from concile.agy_profile import (
+    agy_version_supports_prompt_steering,
+    parse_agy_semver,
+    prepare_agy_lean_gemini_dir,
+    split_agy_model_effort,
+)
+from concile.autopilot import (
+    DEFAULT_COMPACT_ACTIVE_TOKENS,
+    should_auto_compact,
+    with_compact_baseline,
+)
+from concile.event_log import EventLog
+from concile.orchestrator import ConcileOrchestrator
+
+
+def _write_exec(path: Path, body: str) -> str:
+    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return str(path)
+
+
+FAKE_AGY_ACP_SCRIPT = r'''
+import json, os, sys, threading, time
+from pathlib import Path
+
+log_file = os.environ.get("FAKE_AGY_LOG", "")
+
+def log_evt(obj):
+    if not log_file:
+        return
+    with open(log_file, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj) + "\n")
+
+args = sys.argv[1:]
+log_evt({
+    "event": "spawn",
+    "argv": args,
+    "gemini_home": os.environ.get("GEMINI_HOME", ""),
+    "disable_auto_update": os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE", ""),
+    "has_ssh_conn": "SSH_CONNECTION" in os.environ,
+})
+
+if not args or args[0] != "acp":
+    # Fallback stream-json mode for pre-prompt fallback tests
+    for raw in sys.stdin:
+        ln = raw.strip()
+        if not ln:
+            continue
+        frame = json.loads(ln)
+        if frame.get("event") == "user":
+            print(json.dumps({"event": "init", "conversation_id": "conv_fallback_1"}), flush=True)
+            print(json.dumps({"event": "result", "result": {"conversation_id": "conv_fallback_1", "status": "SUCCESS", "response": "FALLBACK_OK"}}), flush=True)
+    sys.exit(0)
+
+if os.environ.get("FAKE_AGY_FAIL_ACP") == "1":
+    sys.stderr.write("unknown subcommand: acp\n")
+    sys.exit(2)
+
+write_lock = threading.Lock()
+state_lock = threading.Lock()
+current_model = "gemini-4-neon"
+current_thought = "high"
+next_req_id = 9000
+pending_perm = {}
+active_prompt = {}  # sid -> {"req_id": ..., "steered": threading.Event, "text": ...}
+sess_counter = 0
+
+def send(obj):
+    with write_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def config_options():
+    return [
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": current_model,
+            "options": [
+                {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+            ],
+        },
+        {
+            "id": "thought_level",
+            "category": "thought_level",
+            "currentValue": current_thought,
+            "options": [
+                {"value": "low", "name": "Low"},
+                {"value": "medium", "name": "Medium"},
+                {"value": "high", "name": "High"},
+                {"value": "xhigh", "name": "XHigh"},
+            ],
+        },
+    ]
+
+def ask_permission(sid, tool_call):
+    global next_req_id
+    with state_lock:
+        rid = next_req_id
+        next_req_id += 1
+        ev = threading.Event()
+        box = {}
+        pending_perm[rid] = (ev, box)
+    send({
+        "jsonrpc": "2.0",
+        "id": rid,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": sid,
+            "toolCall": tool_call,
+            "options": [
+                {"optionId": "allow_once", "kind": "allow_once", "name": "Allow"},
+                {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"},
+            ],
+        },
+    })
+    ev.wait(timeout=5.0)
+    return box.get("result")
+
+def handle_prompt_async(rid, sid, text):
+    # Check if this is a mid-turn steer (`steersWithPrompt`) while another prompt is running!
+    with state_lock:
+        prev = active_prompt.get(sid)
+    if prev is not None and not prev["done"].is_set():
+        log_evt({"event": "steer_received", "sid": sid, "text": text, "prev_req_id": prev["req_id"]})
+        prev["steered"].set()
+        # Settle original prompt cleanly (`end_turn`) without cancellation!
+        send({"jsonrpc": "2.0", "id": prev["req_id"], "result": {"stopReason": "end_turn"}})
+        # Stream steered reply and settle new prompt
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f" | STEERED:{text}"}},
+            },
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "usage_update", "used": 215000, "size": 1048576},
+            },
+        })
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 215000,
+                    "outputTokens": 120,
+                    "cachedReadTokens": 180000,
+                    "thoughtTokens": 50,
+                    "totalTokens": 215170,
+                },
+            },
+        })
+        with state_lock:
+            active_prompt.pop(sid, None)
+        return
+
+    steered_ev = threading.Event()
+    done_ev = threading.Event()
+    with state_lock:
+        active_prompt[sid] = {"req_id": rid, "steered": steered_ev, "done": done_ev}
+
+    if "WAIT_FOR_STEER" in text:
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "INITIAL_WORKING"}},
+            },
+        })
+        # Wait up to 8s to be steered without cancelling
+        if steered_ev.wait(timeout=8.0):
+            done_ev.set()
+            return
+        done_ev.set()
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        return
+
+    if "TEST_PERM_WRITE" in text:
+        outcome = ask_permission(sid, {"kind": "write", "title": "write_file /tmp/x.txt", "locations": [{"path": "x.txt"}]})
+        log_evt({"event": "perm_outcome", "kind": "write", "outcome": outcome})
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"PERM_WRITE:{json.dumps(outcome)}"}},
+            },
+        })
+    elif "TEST_PERM_CONCILE" in text:
+        outcome = ask_permission(sid, {"kind": "other", "title": "concile_open"})
+        log_evt({"event": "perm_outcome", "kind": "concile", "outcome": outcome})
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"PERM_CONCILE:{json.dumps(outcome)}"}},
+            },
+        })
+    else:
+        reply = f"ACP_OK model={current_model} thought={current_thought} sid={sid} prompt={text[:60]}"
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}},
+            },
+        })
+
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "usage_update", "used": 42000, "size": 1048576},
+        },
+    })
+    done_ev.set()
+    with state_lock:
+        active_prompt.pop(sid, None)
+    send({
+        "jsonrpc": "2.0",
+        "id": rid,
+        "result": {
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 42000,
+                "outputTokens": 80,
+                "cachedReadTokens": 30000,
+                "thoughtTokens": 40,
+                "totalTokens": 42120,
+            },
+        },
+    })
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    # Response to our permission request
+    if "id" in msg and "method" not in msg:
+        rid = msg["id"]
+        with state_lock:
+            pair = pending_perm.pop(rid, None)
+        if pair is not None:
+            pair[1]["result"] = msg.get("result")
+            pair[0].set()
+        continue
+
+    method = msg.get("method", "")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    log_evt({"event": "rpc", "method": method, "params": params})
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.24"},
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {"resume": {}, "fork": {}, "list": {}},
+                },
+            },
+        })
+    elif method == "session/new":
+        sess_counter += 1
+        sid = f"agy_sess_{sess_counter}"
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid, "configOptions": config_options()}})
+    elif method == "session/resume":
+        sid = params.get("sessionId") or "agy_resumed"
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid, "configOptions": config_options()}})
+    elif method == "session/fork":
+        sid = f"fork_of_{params.get('sessionId', 'none')}"
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid, "configOptions": config_options()}})
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "model" and val:
+            current_model = str(val)
+        elif cid == "thought_level" and val:
+            current_thought = str(val)
+        send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": config_options()}})
+    elif method == "session/prompt":
+        sid = str(params.get("sessionId") or "")
+        blocks = params.get("prompt") or []
+        txt = "".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        threading.Thread(target=handle_prompt_async, args=(rid, sid, txt), daemon=True).start()
+    elif method == "session/cancel":
+        log_evt({"event": "cancel_received", "params": params})
+'''
+
+
+def test_agy_profile_lean_gemini_dir_zero_mcp_isolation(tmp_path):
+    """Point 3: lean GEMINI_HOME writes empty mcp_config.json & plugins/, symlinks only safe skills/cli state."""
+    real_gem = tmp_path / "real_gemini"
+    (real_gem / "config" / "plugins" / "heavy-plugin").mkdir(parents=True)
+    (real_gem / "config" / "mcp_config.json").write_text('{"mcpServers":{"rea":{"command":"rea"}}}', encoding="utf-8")
+    (real_gem / "config" / "hooks.json").write_text('{"hooks":[]}', encoding="utf-8")
+    (real_gem / "config" / "skills.json").write_text('{"skills":[]}', encoding="utf-8")
+    (real_gem / "skills").mkdir()
+    (real_gem / "AGENTS.md").write_text("# User agents\n", encoding="utf-8")
+    (real_gem / "GEMINI.md").write_text("# User rules\n", encoding="utf-8")
+    (real_gem / "antigravity-cli" / "brain").mkdir(parents=True)
+
+    data_dir = tmp_path / "concile_data"
+    lean_dir, env = prepare_agy_lean_gemini_dir(data_dir, real_gemini_dir=real_gem, link_cli_sessions=True)
+
+    assert lean_dir == data_dir / "agy-lean-gemini"
+    assert env["GEMINI_HOME"] == str(lean_dir)
+    assert env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
+    assert "SSH_CONNECTION" not in env
+
+    # Empty MCP config & empty plugins dir, zero hooks.json
+    assert json.loads((lean_dir / "config" / "mcp_config.json").read_text(encoding="utf-8")) == {"mcpServers": {}}
+    assert not (lean_dir / "config" / "mcp_config.json").is_symlink()
+    assert list((lean_dir / "config" / "plugins").iterdir()) == []
+    assert not (lean_dir / "config" / "hooks.json").exists()
+
+    # Allowed items ARE symlinked
+    for rel in ("skills", "AGENTS.md", "GEMINI.md", "config/skills.json", "antigravity-cli"):
+        link = lean_dir / rel
+        assert link.is_symlink()
+        assert link.resolve() == (real_gem / rel).resolve()
+
+    # Sidecar isolation mode (`link_cli_sessions=False`) on a fresh data_dir does NOT link antigravity-cli
+    iso_dir, _ = prepare_agy_lean_gemini_dir(tmp_path / "sidecar_data", real_gemini_dir=real_gem, link_cli_sessions=False)
+    assert not (iso_dir / "antigravity-cli").exists()
+    assert (iso_dir / "skills").is_symlink()
+
+    # Version & model/effort helpers
+    assert parse_agy_semver("1.5.24") == (1, 5, 24)
+    assert parse_agy_semver("v1.5.0-beta") == (1, 5, 0)
+    assert agy_version_supports_prompt_steering({"name": "Antigravity ACP Server", "version": "1.5.24"}) is True
+    assert agy_version_supports_prompt_steering({"name": "Antigravity ACP Server", "version": "1.4.9"}) is False
+    assert agy_version_supports_prompt_steering({"name": "OpenCode", "version": "2.0.0"}) is False
+    assert split_agy_model_effort("gemini-4-neon-xhigh") == ("gemini-4-neon", "xhigh")
+    assert split_agy_model_effort("gemini-4-neon", "max") == ("gemini-4-neon", "xhigh")
+
+
+def test_agy_acp_native_transport_steering_permissions_model_switch_and_usage(tmp_path, monkeypatch):
+    """Points 1, 2, 3, 5, 6: lean ACP spawn, session/resume-first, model+thought switch, steersWithPrompt, live perms."""
+    log_path = tmp_path / "fake_agy_acp.jsonl"
+    monkeypatch.setenv("FAKE_AGY_LOG", str(log_path))
+    fake_bin = _write_exec(tmp_path / "fake_agy", FAKE_AGY_ACP_SCRIPT)
+
+    data_dir = tmp_path / "concile_data"
+    adapter = AgyAdapter(agy_bin=fake_bin, prefer_acp=True, data_dir=data_dir)
+    try:
+        assert adapter.supports_acp_transport is True
+        assert adapter.supports_mid_turn_steering is True
+        assert adapter.capabilities()["supports_mid_turn_steering"] is True
+
+        # 1. Initial turn switches model + thought_level in-session and uses lean GEMINI_HOME
+        res1 = adapter.run_acp_turn(
+            "Hello ACP",
+            run_key="room1:neon",
+            workspace_path=str(tmp_path),
+            model="gemini-4-carbon-medium",
+            access_mode="turbo",
+            mcp_profile="lean",
+            timeout=15,
+        )
+        assert res1["transport"] == "agy_acp_stdio"
+        assert res1["thread_id"] == "agy_sess_1"
+        assert "model=gemini-4-carbon" in res1["response"]
+        assert "thought=medium" in res1["response"]
+        # Usage normalization (Point 6)
+        assert res1["usage"]["modelContextWindow"] == 1048576
+        assert res1["usage"]["last"]["totalTokens"] == 42000
+        assert res1["usage"]["input_tokens"] == 42000
+        assert res1["usage"]["cache_read_tokens"] == 30000
+
+        # 2. Live permissions in default mode (Point 5) WITHOUT restarting process!
+        res_ro = adapter.run_acp_turn(
+            "TEST_PERM_WRITE",
+            run_key="room1:neon",
+            workspace_path=str(tmp_path),
+            conversation_id="agy_sess_1",
+            access_mode="read-only",
+            timeout=15,
+        )
+        assert '"optionId": "reject_once"' in res_ro["response"]
+
+        res_turbo = adapter.run_acp_turn(
+            "TEST_PERM_WRITE",
+            run_key="room1:neon",
+            workspace_path=str(tmp_path),
+            conversation_id="agy_sess_1",
+            access_mode="turbo",
+            timeout=15,
+        )
+        assert '"optionId": "allow_once"' in res_turbo["response"]
+
+        # Recursive concile_* MCP denied even in turbo!
+        res_rec = adapter.run_acp_turn(
+            "TEST_PERM_CONCILE",
+            run_key="room1:neon",
+            workspace_path=str(tmp_path),
+            conversation_id="agy_sess_1",
+            access_mode="turbo",
+            timeout=15,
+        )
+        assert '"optionId": "reject_once"' in res_rec["response"]
+
+        # 3. Native `steersWithPrompt` mid-turn steering (Point 2) — ZERO `session/cancel`!
+        started_ev = threading.Event()
+        turn_box: Dict[str, Any] = {}
+
+        def _on_delta(full: str, _chunk: str) -> None:
+            if "INITIAL_WORKING" in full:
+                started_ev.set()
+
+        def _run_steered() -> None:
+            turn_box["res"] = adapter.run_acp_turn(
+                "WAIT_FOR_STEER",
+                run_key="room1:neon",
+                workspace_path=str(tmp_path),
+                conversation_id="agy_sess_1",
+                access_mode="turbo",
+                timeout=15,
+                on_delta=_on_delta,
+            )
+
+        t_worker = threading.Thread(target=_run_steered, daemon=True)
+        t_worker.start()
+        assert started_ev.wait(timeout=5.0), "Expected initial chunk before steering"
+        steer_res = adapter.steer_turn("focus on tests", run_key="room1:neon", session_id="agy_sess_1")
+        assert steer_res.get("ok") is True and steer_res.get("steered") is True
+        t_worker.join(timeout=8.0)
+        assert not t_worker.is_alive()
+        steered_out = turn_box["res"]
+        assert "INITIAL_WORKING" in steered_out["response"]
+        assert "STEERED:focus on tests" in steered_out["response"]
+        assert steered_out["usage"]["last"]["totalTokens"] == 215000
+
+        # 4. Verify fresh client prioritizes `session/resume` (NOT `session/load`) & single spawn!
+        adapter.reset_warm_session("room1:neon")
+        res_resume = adapter.run_acp_turn(
+            "After restart",
+            run_key="room1:neon",
+            workspace_path=str(tmp_path),
+            conversation_id="agy_sess_1",
+            access_mode="turbo",
+            timeout=15,
+        )
+        assert res_resume["thread_id"] == "agy_sess_1"
+
+        events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        spawns = [e for e in events if e.get("event") == "spawn"]
+        # Exactly 2 spawns: 1 for turns 1-5 (ZERO restarts across model/mode switches!) + 1 after reset_warm_session
+        assert len(spawns) == 2
+        assert "--gemini-dir" in spawns[0]["argv"]
+        assert str(data_dir / "agy-lean-gemini") in spawns[0]["gemini_home"]
+        assert spawns[0]["disable_auto_update"] == "true"
+        assert "--sandbox" not in spawns[0]["argv"]
+        rpcs = [e["method"] for e in events if e.get("event") == "rpc"]
+        assert "session/resume" in rpcs
+        assert "session/load" not in rpcs
+        assert not any(e.get("event") == "cancel_received" for e in events)
+    finally:
+        adapter.close()
+
+
+def test_agy_acp_pre_prompt_connect_failure_falls_back_to_stream_json(tmp_path, monkeypatch):
+    """Point 1 resilience: older `agy` without `acp` falls back cleanly to stream-json before prompt send."""
+    monkeypatch.setenv("FAKE_AGY_FAIL_ACP", "1")
+    fake_bin = _write_exec(tmp_path / "fake_agy_no_acp", FAKE_AGY_ACP_SCRIPT)
+    adapter = AgyAdapter(agy_bin=fake_bin, prefer_acp=True, data_dir=tmp_path / "data")
+    try:
+        res = adapter.run_acp_turn(
+            "Fallback test",
+            run_key="room1:neon",
+            workspace_path=str(tmp_path),
+            access_mode="turbo",
+            timeout=10,
+        )
+        assert res["transport"] == "agy_warm_stream_json"
+        assert res["response"] == "FALLBACK_OK"
+        assert res["thread_id"] == "conv_fallback_1"
+    finally:
+        adapter.close()
+
+
+def test_agy_warm_mode_streams_transcript_texts_while_stdout_hol_blocked(tmp_path):
+    """Point 1 fallback parity: warm-mode `_poll_warm_brain` emits `poll_res['texts']` live via `on_delta`."""
+    brain_root = tmp_path / "brain"
+    conv_id = "conv_hol_1"
+    tp_path = brain_root / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+
+    fake_warm = f'''
+import json, sys, time
+from pathlib import Path
+
+tp = Path({str(tp_path)!r})
+tp.parent.mkdir(parents=True, exist_ok=True)
+for raw in sys.stdin:
+    ln = raw.strip()
+    if not ln:
+        continue
+    frame = json.loads(ln)
+    if frame.get("event") == "user":
+        print(json.dumps({{"event": "init", "conversation_id": {conv_id!r}}}), flush=True)
+        # Write intermediate PLANNER_RESPONSE to transcript.jsonl while stdout stays silent (HOL blocked!)
+        time.sleep(0.15)
+        with tp.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "step_index": 5, "content": "Interim GPU progress 60%"}}) + "\\n")
+        time.sleep(0.85)
+        print(json.dumps({{"event": "result", "result": {{"conversation_id": {conv_id!r}, "status": "SUCCESS", "response": "Final GPU done"}}}}), flush=True)
+'''
+    fake_bin = _write_exec(tmp_path / "fake_warm_agy", fake_warm)
+    adapter = AgyAdapter(agy_bin=fake_bin, brain_root=brain_root, prefer_acp=False)
+    live_deltas: List[str] = []
+    try:
+        out = adapter.run_warm_turn(
+            "Run long GPU eval",
+            session_key="room1:neon",
+            run_key="room1:neon",
+            workspace_path=str(tmp_path),
+            access_mode="turbo",
+            timeout=15,
+            on_delta=lambda full, _chunk: live_deltas.append(full),
+        )
+        assert out["response"] == "Final GPU done"
+        assert any("Interim GPU progress 60%" in d for d in live_deltas), f"Expected live transcript delta, got: {live_deltas}"
+    finally:
+        adapter.close()
+
+
+def test_orchestrator_non_blocking_fast_btw_sidecar_and_idle_fork_and_auto_compact(tmp_path):
+    """Points 2, 4, 6: busy `/btw` returns immediately via sidecar; idle AGY ACP `/btw` forks; auto-compact via ACP."""
+    log = EventLog(tmp_path / "concile.db")
+    main_started = threading.Event()
+    release_main = threading.Event()
+
+    class _FakeAcpAgy:
+        supports_acp_transport = True
+        supports_warm_followup = True
+        supports_mid_turn_steering = True
+        supports_progress_timeout = True
+        supports_mcp_profile = True
+
+        def __init__(self) -> None:
+            self.acp_calls: List[Dict[str, Any]] = []
+            self.sidecar_calls: List[Dict[str, Any]] = []
+            self.steer_calls: List[Dict[str, Any]] = []
+
+        def is_available(self) -> bool:
+            return True
+
+        def capabilities(self) -> Dict[str, Any]:
+            return {
+                "provider": "antigravity",
+                "supports_acp_transport": True,
+                "supports_warm_followup": True,
+                "supports_mid_turn_steering": True,
+                "supports_native_goal": True,
+            }
+
+        def resolve_access_policy(self, mode: str) -> Dict[str, Any]:
+            norm = (mode or "read-only").strip().lower()
+            if norm in ("read-only", "turbo", "full-access", "danger-full-access"):
+                return {
+                    "configured_access_mode": norm,
+                    "effective_access_mode": "read-only" if norm == "read-only" else "turbo",
+                    "enforceable": True,
+                    "blocked": False,
+                    "blocks_file_writes": norm == "read-only",
+                    "blocks_shell": norm == "read-only",
+                    "blocks_mcp_mutations": norm == "read-only",
+                }
+            return {"configured_access_mode": norm, "effective_access_mode": "unavailable", "enforceable": False, "blocked": True, "reason_key": "policy.unverified_tool_boundary"}
+
+        def list_models(self, **kwargs) -> List[Dict[str, Any]]:
+            return [{"id": "gemini-4-neon", "displayName": "Gemini 4 Neon", "defaultEffort": "high", "efforts": ["low", "medium", "high", "xhigh"]}]
+
+        def run_acp_turn(self, prompt: str, **kwargs) -> Dict[str, Any]:
+            self.acp_calls.append({"prompt": prompt, **kwargs})
+            on_bound = kwargs.get("on_session_bound")
+            on_delta = kwargs.get("on_delta")
+            on_status = kwargs.get("on_status")
+            if kwargs.get("fork_session"):
+                if on_bound:
+                    on_bound("conv_fork_tmp", "agy_acp_stdio")
+                return {
+                    "transport": "agy_acp_stdio",
+                    "thread_id": "conv_fork_tmp",
+                    "model": "gemini-4-neon",
+                    "effort": kwargs.get("effort") or "",
+                    "thinking": "",
+                    "response": "IDLE_FORK_BTW_OK",
+                    "usage": {"input_tokens": 500, "output_tokens": 20, "total_tokens": 520},
+                }
+            if prompt.strip() == "/compact":
+                return {
+                    "transport": "agy_acp_stdio",
+                    "thread_id": kwargs.get("conversation_id") or "conv_main_1",
+                    "model": "gemini-4-neon",
+                    "effort": kwargs.get("effort") or "",
+                    "thinking": "",
+                    "response": "COMPACTED_OK",
+                    "usage": {"modelContextWindow": 1048576, "last": {"totalTokens": 25000}, "total_tokens": 25000},
+                }
+            if on_bound:
+                on_bound("conv_main_1", "agy_acp_stdio")
+            if "LONG_GPU_RUN" in prompt:
+                if on_status:
+                    on_status("Step #42 · training epoch 3/10")
+                if on_delta:
+                    on_delta("GPU epoch 3 loss=0.142", "GPU epoch 3 loss=0.142")
+                main_started.set()
+                release_main.wait(timeout=10.0)
+            return {
+                "transport": "agy_acp_stdio",
+                "thread_id": "conv_main_1",
+                "model": "gemini-4-neon",
+                "effort": kwargs.get("effort") or "",
+                "thinking": "",
+                "response": "MAIN_TURN_DONE",
+                "usage": {
+                    "modelContextWindow": 1048576,
+                    "last": {"totalTokens": 225000},
+                    "input_tokens": 225000,
+                    "output_tokens": 100,
+                    "total_tokens": 225100,
+                },
+            }
+
+        def run_acp_stateless_sidecar(self, prompt: str, **kwargs) -> Dict[str, Any]:
+            self.sidecar_calls.append({"prompt": prompt, **kwargs})
+            return {
+                "transport": "agy_acp_sidecar",
+                "thread_id": "",
+                "model": "gemini-4-neon",
+                "effort": kwargs.get("effort") or "medium",
+                "thinking": "",
+                "response": "FAST_SIDECAR_BTW_OK",
+                "usage": {"input_tokens": 1200, "output_tokens": 40, "total_tokens": 1240},
+                "prompt_delivered": False,
+            }
+
+        def steer_turn(self, text: str, **kwargs) -> Dict[str, Any]:
+            self.steer_calls.append({"text": text, **kwargs})
+            return {"ok": True, "steered": True, "session_id": kwargs.get("session_id") or "conv_main_1"}
+
+        def close(self) -> None:
+            pass
+
+    fake_agy = _FakeAcpAgy()
+    orch = ConcileOrchestrator(event_log=log, agy=fake_agy)
+    try:
+        room = log.create_room(
+            title="AGY Fast BTW",
+            workspace_path=str(tmp_path),
+            seat_configs=[{
+                "handle": "neon",
+                "provider": "antigravity",
+                "model": "gemini-4-neon",
+                "effort": "xhigh",
+                "access_mode": "turbo",
+                "enabled": True,
+            }],
+        )
+        rid = room["room_id"]
+
+        # 1. Start a long-running main turn holding `seat_lock`
+        main_out: Dict[str, Any] = {}
+        t_main: Optional[threading.Thread] = None
+        t_main = threading.Thread(
+            target=lambda: main_out.update(
+                orch.send_message(room_id=rid, prompt="@neon LONG_GPU_RUN", wait_seconds=15)
+            ),
+            daemon=True,
+        )
+        t_main.start()
+        assert main_started.wait(timeout=5.0), "Main turn did not enter active execution"
+
+        # 2. Live-steer `@neon` via `/steer` while main turn is running!
+        steer_res = orch.send_message(room_id=rid, prompt="@neon /steer also log val accuracy", wait_seconds=5)
+        assert (steer_res.get("steer") or {}).get("ok") is True
+        assert fake_agy.steer_calls and fake_agy.steer_calls[0]["text"] == "also log val accuracy"
+
+        # 3. Send `/btw` WHILE `@neon` IS STILL BUSY -> MUST finish immediately via stateless sidecar!
+        t0 = time.monotonic()
+        btw_busy = orch.send_message(room_id=rid, prompt="@neon /btw What is the current loss?", wait_seconds=5)
+        btw_elapsed = time.monotonic() - t0
+        assert btw_elapsed < 3.0
+        assert not release_main.is_set(), "Sidecar /btw MUST complete before main turn releases!"
+        assert (btw_busy.get("run") or {}).get("status") == "completed"
+        assert len(fake_agy.sidecar_calls) == 1
+        sc = fake_agy.sidecar_calls[0]
+        assert sc["effort"] == "medium"
+        assert "training epoch 3/10" in sc["prompt"]
+        assert "GPU epoch 3 loss=0.142" in sc["prompt"]
+        assert "What is the current loss?" in sc["prompt"]
+
+        # Verify `/btw` reply event carries `slash="btw"` + `btw_sidecar=True` and did NOT corrupt `seat_sessions`
+        evs = log.list_events(rid)
+        sc_ev = next(e for e in evs if e.get("content") == "FAST_SIDECAR_BTW_OK")
+        assert sc_ev["metadata"]["slash"] == "btw"
+        assert sc_ev["metadata"]["btw_sidecar"] is True
+        assert log.get_seat_session(rid, "neon")["external_thread_id"] == "conv_main_1"
+
+        # Release the main turn (returns 225,000 active tokens on 1M window!)
+        release_main.set()
+        t_main.join(timeout=8.0)
+        assert not t_main.is_alive()
+        assert log.get_seat_session(rid, "neon")["external_thread_id"] == "conv_main_1"
+
+        # 4. Now `@neon` is IDLE with `conv_main_1` -> `/btw` MUST use `fork_session=True`, `effort='medium'`,
+        #    `read-only`, and MUST NOT overwrite `conv_main_1`!
+        btw_idle = orch.send_message(room_id=rid, prompt="@neon /btw Summarize in 1 sentence", wait_seconds=5)
+        assert (btw_idle.get("run") or {}).get("status") == "completed"
+        fork_call = next(c for c in fake_agy.acp_calls if c.get("fork_session"))
+        assert fork_call["conversation_id"] == "conv_main_1"
+        assert fork_call["effort"] == "medium"
+        assert fork_call["access_mode"] == "read-only"
+        assert log.get_seat_session(rid, "neon")["external_thread_id"] == "conv_main_1"
+
+        # 5. Next normal turn sees 225k active tokens (>= 200k AGY cap) -> triggers in-session ACP `/compact`!
+        next_turn = orch.send_message(room_id=rid, prompt="@neon Continue next step", wait_seconds=5)
+        assert (next_turn.get("run") or {}).get("status") == "completed"
+        compact_calls = [c for c in fake_agy.acp_calls if c["prompt"].strip() == "/compact"]
+        assert len(compact_calls) == 1
+        assert compact_calls[0]["conversation_id"] == "conv_main_1"
+    finally:
+        release_main.set()
+        if "t_main" in locals() and t_main is not None:
+            t_main.join(timeout=5.0)
+        orch.close()
+        log.close()
+
+
+def test_should_auto_compact_agy_200k_active_context_cap():
+    """Point 6: AGY compacts at 200k active context tokens (ACP 1M window & legacy per-turn delta)."""
+    assert DEFAULT_COMPACT_ACTIVE_TOKENS == 200_000
+
+    # ACP `usage_update` (1M context window): 150k -> False, 210k -> True
+    u_under = {"modelContextWindow": 1_048_576, "last": {"totalTokens": 150_000}, "total_tokens": 150_000}
+    ok_u, _ = should_auto_compact(provider="antigravity", last_usage=u_under, last_projected_seq=10)
+    assert ok_u is False
+
+    u_over = {"modelContextWindow": 1_048_576, "last": {"totalTokens": 210_000}, "total_tokens": 210_000}
+    ok_o, reason_o = should_auto_compact(provider="antigravity", last_usage=u_over, last_projected_seq=10)
+    assert ok_o is True and "210k" in reason_o
+
+    # Codex on 1M window at 210k (20%) still obeys 75% rule -> False!
+    ok_codex, _ = should_auto_compact(provider="codex", last_usage=u_over, last_projected_seq=10)
+    assert ok_codex is False
+
+    # Legacy `stream-json` fallback: `last_turn_input_tokens >= 200k` -> True; cleared by `with_compact_baseline`
+    u_legacy = {"input_tokens": 900_000, "last_turn_input_tokens": 230_000, "total_tokens": 910_000}
+    ok_leg, reason_leg = should_auto_compact(provider="antigravity", last_usage=u_legacy, last_projected_seq=10)
+    assert ok_leg is True and "230k" in reason_leg
+    reset_u = with_compact_baseline(u_legacy, None, seq=11)
+    assert "last_turn_input_tokens" not in reset_u
+
+
+def test_live_agy_acp_lean_profile_spawns_zero_child_mcp_servers(tmp_path):
+    """Point 3 live 0-token smoke check: real `agy acp` with lean GEMINI_HOME spawns 0 child MCP servers."""
+    binary = find_agy_bin()
+    if not binary:
+        pytest.skip("Local `agy` CLI is not installed")
+    adapter = AgyAdapter(data_dir=tmp_path / "concile_data", prefer_acp=True)
+    client = adapter._build_acp_client(binary, "lean", isolated_app_data=True)
+    try:
+        caps = client.connect(access_mode="read-only", cwd=str(tmp_path), timeout=20.0)
+        assert caps["protocol_version"] == 1
+        assert caps["supports_mid_turn_steering"] == agy_version_supports_prompt_steering(caps["agent_info"])
+        pid = client._proc.pid if client._proc is not None else None
+        assert pid is not None
+        time.sleep(0.4)
+        # Inspect direct child processes of `agy acp`: must have ZERO MCP server children!
+        ps_out = subprocess.run(
+            ["ps", "-eo", "pid,ppid,command"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout
+        children = []
+        for line in ps_out.splitlines()[1:]:
+            parts = line.strip().split(None, 2)
+            if len(parts) == 3 and parts[1].isdigit() and int(parts[1]) == pid:
+                children.append(parts[2])
+        mcp_children = [
+            c for c in children
+            if any(tok in c.lower() for tok in ("mcp", "playwright", "peekaboo", "concile_server", "rea"))
+        ]
+        assert mcp_children == [], f"Lean `agy acp` spawned unexpected MCP children: {mcp_children}"
+    finally:
+        client.close()
+        adapter.close()

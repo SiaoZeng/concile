@@ -241,7 +241,11 @@ class OrchestratorCancelMixin:
         sess = self.log.get_seat_session(room_id, norm_h) or {} if norm_h else {}
         ext_tid = str(sess.get("external_thread_id") or "")
         run_key = f"{room_id}:{norm_h}" if norm_h else ""
-        if provider == "pi":
+        if provider == "antigravity":
+            if not getattr(self.agy, "supports_mid_turn_steering", False):
+                raise ValueError("Provider `antigravity` does not support native mid-turn steering.")
+            res = self.agy.steer_turn(clean, run_key=run_key, session_id=ext_tid)
+        elif provider == "pi":
             res = self.pi.steer_turn(clean, run_key=run_key, session_id=ext_tid)
         elif provider == "opencode":
             res = self.opencode.steer_turn(clean, run_key=run_key, session_id=ext_tid)

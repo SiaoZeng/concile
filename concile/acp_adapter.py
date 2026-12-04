@@ -29,6 +29,10 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
+from concile.agy_profile import (
+    agy_version_supports_prompt_steering,
+    split_agy_model_effort,
+)
 from concile.proc_utils import child_seat_env, popen_group_kwargs, terminate_tree
 from concile.redaction import (
     ProgressDeadline,
@@ -253,7 +257,7 @@ def _cap_enabled(mapping: Any, *keys: str) -> bool:
 
 
 def _parse_steering_supported(init_result: Dict[str, Any], agent_caps: Dict[str, Any]) -> bool:
-    """Return True ONLY when `_meta.steering.supported` is explicitly True."""
+    """Return True when `_meta.steering.supported` is True OR Antigravity ACP >= 1.5.0 (`steersWithPrompt`)."""
     for container in (init_result, agent_caps):
         if not isinstance(container, dict):
             continue
@@ -263,7 +267,10 @@ def _parse_steering_supported(init_result: Dict[str, Any], agent_caps: Dict[str,
         steering = meta.get("steering")
         if isinstance(steering, dict) and steering.get("supported") is True:
             return True
-    return False
+    agent_info = init_result.get("agentInfo") if isinstance(init_result, dict) else None
+    if not isinstance(agent_info, dict) and isinstance(init_result, dict):
+        agent_info = init_result.get("agent_info")
+    return agy_version_supports_prompt_steering(agent_info if isinstance(agent_info, dict) else None)
 
 
 def _extract_content_text(content: Any) -> str:
@@ -412,6 +419,19 @@ def _select_allow_option_id(options: List[Any], explicit_option_id: str = "") ->
     return None
 
 
+def _pick_option_id(options: List[Any], *kinds: str) -> Optional[str]:
+    """Select the first ACP permission optionId matching one of the preferred option kinds."""
+    for kind in kinds:
+        for option in options:
+            if not isinstance(option, dict):
+                continue
+            if str(option.get("kind") or "") == kind:
+                opt_id = option.get("optionId") or option.get("option_id")
+                if opt_id:
+                    return str(opt_id)
+    return None
+
+
 class _AcpTurnTracker:
     def __init__(
         self,
@@ -453,6 +473,20 @@ class _AcpTurnTracker:
         self._last_emitted_text: str = ""
         self._last_emitted_thinking: str = ""
         self.last_activity: float = time.monotonic()
+        self.prompt_lock = threading.Lock()
+        self.prompt_req_id: Optional[int] = None
+        self.prompt_ev: Optional[threading.Event] = None
+        self.prompt_box: Optional[Dict[str, Any]] = None
+
+    def set_active_prompt(self, req_id: int, ev: threading.Event, box: Dict[str, Any]) -> None:
+        with self.prompt_lock:
+            self.prompt_req_id = req_id
+            self.prompt_ev = ev
+            self.prompt_box = box
+
+    def get_active_prompt(self) -> Tuple[Optional[int], Optional[threading.Event], Optional[Dict[str, Any]]]:
+        with self.prompt_lock:
+            return self.prompt_req_id, self.prompt_ev, self.prompt_box
 
     def touch(self) -> None:
         self.last_activity = time.monotonic()
@@ -535,6 +569,7 @@ class AcpClient:
         env: Optional[Dict[str, str]] = None,
         approval_bridge_enabled: bool = True,
         permission_timeout: float = 300.0,
+        use_live_permissions: bool = False,
         on_commands_updated: Optional[CommandsCallback] = None,
         on_models_updated: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
     ) -> None:
@@ -543,6 +578,7 @@ class AcpClient:
         self._env = dict(env) if env else None
         self._approval_bridge_enabled = bool(approval_bridge_enabled)
         self._permission_timeout = max(0.05, float(permission_timeout))
+        self._use_live_permissions = bool(use_live_permissions)
         self._on_commands_updated = on_commands_updated
         self._on_models_updated = on_models_updated
 
@@ -569,6 +605,7 @@ class AcpClient:
         self._supports_resume_session: bool = False
         self._supports_fork_session: bool = False
         self._supports_mid_turn_steering: bool = False
+        self._steers_with_prompt: bool = False
         self._available_commands: List[Dict[str, Any]] = []
         self._commands_by_session: Dict[str, List[Dict[str, Any]]] = {}
         self._session_settings: Dict[str, Dict[str, Any]] = {}
@@ -628,7 +665,11 @@ class AcpClient:
             raise RuntimeError(f"ACP command for provider `{self._provider_id}` not found on PATH.")
         preset = ACP_PROVIDER_PRESETS.get(self._provider_id) or {}
         norm = (access_mode or "read-only").strip().lower()
-        wants_sandbox = bool(preset.get("supports_sandbox") and norm in ("read-only", "workspace-edit"))
+        wants_sandbox = (
+            False
+            if self._use_live_permissions
+            else bool(preset.get("supports_sandbox") and norm in ("read-only", "workspace-edit"))
+        )
         sandbox_flag = str(preset.get("sandbox_flag") or "--sandbox")
         cmd = list(resolved)
         if wants_sandbox and sandbox_flag and sandbox_flag not in cmd:
@@ -818,6 +859,7 @@ class AcpClient:
         supports_resume = _cap_enabled(session_caps, "resume")
         supports_fork = _cap_enabled(session_caps, "fork")
         supports_steering = _parse_steering_supported(res, agent_caps)
+        steers_with_prompt = agy_version_supports_prompt_steering(agent_info)
 
         with self._state_lock:
             self._protocol_version = proto_ver
@@ -830,6 +872,7 @@ class AcpClient:
             self._supports_resume_session = bool(supports_resume)
             self._supports_fork_session = bool(supports_fork)
             self._supports_mid_turn_steering = bool(supports_steering)
+            self._steers_with_prompt = bool(steers_with_prompt)
             self._available_commands = []
             self._commands_by_session.clear()
 
@@ -1076,6 +1119,14 @@ class AcpClient:
             usage_obj = update.get("usage") if isinstance(update.get("usage"), dict) else update
             if isinstance(usage_obj, dict):
                 tracker.usage.update(usage_obj)
+                used_val = usage_obj.get("used")
+                size_val = usage_obj.get("size")
+                if isinstance(size_val, (int, float)) and int(size_val) > 0:
+                    tracker.usage["modelContextWindow"] = int(size_val)
+                if isinstance(used_val, (int, float)) and int(used_val) > 0:
+                    last_box = dict(tracker.usage.get("last") or {}) if isinstance(tracker.usage.get("last"), dict) else {}
+                    last_box["totalTokens"] = int(used_val)
+                    tracker.usage["last"] = last_box
 
     def _send_permission_outcome(self, req_id: Any, outcome: Dict[str, Any], *, source_proc=None) -> None:
         try:
@@ -1120,10 +1171,29 @@ class AcpClient:
                     }
                 )
 
+        # 0. Live-permission auto-approve for full-access/turbo (e.g. `agy acp` in default mode without restart),
+        # while always rejecting recursive Concile MCP tool calls (`concile_*`) fail-closed.
+        if self._use_live_permissions and access_mode in ("full-access", "turbo", "danger-full-access"):
+            tc_hint = f"{tool_call.get('title') or ''} {tool_call.get('name') or ''} {tool_call.get('toolName') or ''}".lower()
+            if "concile_open" in tc_hint or "concile_concile" in tc_hint or "mcp_concile_" in tc_hint:
+                _record("auto_denied", "recursive_concile_mcp")
+                opt_rej = _pick_option_id(options, "reject_once", "reject_always")
+                respond({"outcome": "selected", "optionId": opt_rej} if opt_rej else {"outcome": "cancelled"})
+                return
+            opt_id = _pick_option_id(options, "allow_once", "allow_always")
+            if opt_id:
+                _record("auto_approved", "live_full_access", opt_id)
+                respond({"outcome": "selected", "optionId": opt_id})
+                return
+
         # 1. Read-only mode: auto-reject any non-read-only (write/execute/MCP) request fail-closed!
         if access_mode == "read-only" and not _is_read_only_safe_permission(params):
             _record("auto_denied", "read_only_policy")
-            respond({"outcome": "cancelled"})
+            opt_rej = _pick_option_id(options, "reject_once", "reject_always") if self._use_live_permissions else None
+            if opt_rej:
+                respond({"outcome": "selected", "optionId": opt_rej})
+            else:
+                respond({"outcome": "cancelled"})
             return
 
         # 2. Workspace boundary check (mandatory in workspace-edit, also protects read-only paths)
@@ -1145,6 +1215,13 @@ class AcpClient:
                     _record("auto_denied", "outside_workspace")
                     respond({"outcome": "cancelled"})
                     return
+
+        if self._use_live_permissions and access_mode == "read-only":
+            opt_ro = _pick_option_id(options, "allow_once", "allow_always")
+            if opt_ro:
+                _record("auto_approved", "read_only_safe", opt_ro)
+                respond({"outcome": "selected", "optionId": opt_ro})
+                return
 
         # 3. Approval bridge disabled or no callback -> fail-closed!
         cb = tracker.on_permission_request if tracker is not None else None
@@ -1289,10 +1366,17 @@ class AcpClient:
                     )
 
             methods_to_try: List[str] = []
-            if can_load:
-                methods_to_try.append("session/load")
-            if can_resume:
-                methods_to_try.append("session/resume")
+            # On Antigravity ACP, `session/resume` avoids replaying hundreds of historical tool calls.
+            if self._provider_id == "agy_acp" or self._use_live_permissions:
+                if can_resume:
+                    methods_to_try.append("session/resume")
+                if can_load:
+                    methods_to_try.append("session/load")
+            else:
+                if can_load:
+                    methods_to_try.append("session/load")
+                if can_resume:
+                    methods_to_try.append("session/resume")
 
             if not methods_to_try:
                 if strict_resume:
@@ -1430,34 +1514,89 @@ class AcpClient:
             return "", str(models.get("currentModelId") or models.get("current_model_id") or "")
         return "", ""
 
-    def _select_model(self, sid: str, settings: Dict[str, Any], requested: Optional[str]) -> str:
+    @staticmethod
+    def _thought_level_option(settings: Dict[str, Any]) -> Tuple[str, str, List[str]]:
+        options = settings.get("configOptions") or settings.get("config_options") or []
+        for option in options:
+            if isinstance(option, dict) and option.get("id") and (
+                option.get("category") == "thought_level" or option["id"] == "thought_level"
+            ):
+                allowed: List[str] = []
+                for entry in option.get("options") or ():
+                    if isinstance(entry, dict) and entry.get("value"):
+                        allowed.append(str(entry["value"]).strip().lower())
+                return (
+                    str(option["id"]),
+                    str(option.get("currentValue") or option.get("current_value") or "").strip().lower(),
+                    allowed,
+                )
+        return "", "", []
+
+    def _select_model(
+        self,
+        sid: str,
+        settings: Dict[str, Any],
+        requested: Optional[str],
+        *,
+        effort: Optional[str] = None,
+    ) -> str:
         option_id, current = self._model_option(settings)
-        desired = (requested or "").strip()
+        raw_desired = (requested or "").strip()
+        desired = raw_desired
+        eff_req = str(effort or "").strip().lower()
+        if eff_req == "max":
+            eff_req = "xhigh"
+        # Antigravity ACP separates `model` family (`gemini-4-neon`) from `thought_level` (`xhigh`).
+        tl_id, tl_cur, tl_allowed = self._thought_level_option(settings)
+        if tl_id and desired:
+            base_m, inferred_e = split_agy_model_effort(desired, eff_req or None)
+            if base_m:
+                desired = base_m
+            if inferred_e and not eff_req:
+                eff_req = inferred_e
+
+        selected_model = current
         # The provider ID in the catalog is the existing default-model selector.
-        if not desired or desired in (current, self._provider_id, "acp"):
-            return current
-        if option_id:
-            updated = self._request(
-                "session/set_config_option", {"sessionId": sid, "configId": option_id, "value": desired}, timeout=30.0,
-            )
-            _, selected = self._model_option(updated)
-            if selected != desired:
-                raise RuntimeError("ACP provider did not confirm the selected model.")
-            if isinstance(updated, dict):
+        if desired and desired not in (current, self._provider_id, "acp"):
+            if option_id:
+                updated = self._request(
+                    "session/set_config_option", {"sessionId": sid, "configId": option_id, "value": desired}, timeout=30.0,
+                )
+                _, selected = self._model_option(updated)
+                if selected != desired and split_agy_model_effort(raw_desired)[0] != selected:
+                    raise RuntimeError("ACP provider did not confirm the selected model.")
+                selected_model = selected or desired
+                if isinstance(updated, dict):
+                    with self._state_lock:
+                        merged = dict(self._session_settings.get(sid) or settings)
+                        merged.update(updated)
+                        self._session_settings[sid] = merged
+                    settings = merged
+                    tl_id, tl_cur, tl_allowed = self._thought_level_option(settings)
+            else:
+                # Older ACP servers acknowledge session/set_model with an empty result.
+                self._request("session/set_model", {"sessionId": sid, "modelId": desired}, timeout=30.0)
+                selected_model = desired
                 with self._state_lock:
                     merged = dict(self._session_settings.get(sid) or settings)
-                    merged.update(updated)
+                    models_obj = dict(merged.get("models") or {}) if isinstance(merged.get("models"), dict) else {}
+                    models_obj["currentModelId"] = desired
+                    merged["models"] = models_obj
                     self._session_settings[sid] = merged
-        else:
-            # Older ACP servers acknowledge session/set_model with an empty result.
-            self._request("session/set_model", {"sessionId": sid, "modelId": desired}, timeout=30.0)
-            with self._state_lock:
-                merged = dict(self._session_settings.get(sid) or settings)
-                models_obj = dict(merged.get("models") or {}) if isinstance(merged.get("models"), dict) else {}
-                models_obj["currentModelId"] = desired
-                merged["models"] = models_obj
-                self._session_settings[sid] = merged
-        return desired
+
+        if tl_id and eff_req and eff_req != tl_cur and (not tl_allowed or eff_req in tl_allowed):
+            try:
+                updated_tl = self._request(
+                    "session/set_config_option", {"sessionId": sid, "configId": tl_id, "value": eff_req}, timeout=20.0,
+                )
+                if isinstance(updated_tl, dict):
+                    with self._state_lock:
+                        merged = dict(self._session_settings.get(sid) or settings)
+                        merged.update(updated_tl)
+                        self._session_settings[sid] = merged
+            except Exception:
+                pass
+        return selected_model or desired
 
     def cancel_session(self, session_id: str, *, terminate_grace: float = 1.5) -> bool:
         """Send `session/cancel` notification for `session_id`; terminate hung process if needed."""
@@ -1499,9 +1638,11 @@ class AcpClient:
         return True
 
     def steer_session(self, session_id: str, text: str) -> Dict[str, Any]:
-        """Send a mid-turn steering prompt ONLY when the server advertised `_meta.steering.supported`."""
+        """Send a mid-turn steering prompt when `_meta.steering.supported` or Antigravity >= 1.5.0 (`steersWithPrompt`)."""
         with self._state_lock:
             supported = self._supports_mid_turn_steering
+            steers_with_prompt = self._steers_with_prompt
+            tracker = self._turns_by_session.get(str(session_id or "").strip())
         if not supported:
             raise RuntimeError(
                 f"ACP provider `{self._provider_id}` does not support mid-turn steering (`_meta.steering.supported` is False)."
@@ -1511,6 +1652,20 @@ class AcpClient:
         clean_sid = str(session_id or "").strip()
         if not clean_sid:
             raise ValueError("session_id is required for ACP steering.")
+        if steers_with_prompt and tracker is not None:
+            # `agy acp` 1.5+ steers with a fresh `session/prompt`: the running prompt settles
+            # immediately (`end_turn`) while the agent carries on under the new prompt without
+            # killing running background commands or subagents.
+            new_req_id, new_ev, new_box = self._start_request(
+                "session/prompt",
+                {
+                    "sessionId": clean_sid,
+                    "prompt": [{"type": "text", "text": redact_text(text)}],
+                },
+            )
+            tracker.set_active_prompt(new_req_id, new_ev, new_box)
+            tracker.touch()
+            return {"ok": True, "session_id": clean_sid, "steered": True}
         res = self._request(
             "session/prompt",
             {
@@ -1531,6 +1686,7 @@ class AcpClient:
         strict_resume: bool = False,
         fork_session: bool = False,
         model: Optional[str] = None,
+        effort: Optional[str] = None,
         access_mode: str = "read-only",
         timeout: int = 1800,
         idle_timeout: int = 600,
@@ -1548,15 +1704,16 @@ class AcpClient:
         mode_norm = (access_mode or "read-only").strip().lower()
         with self._state_lock:
             bridge_enabled = self._approval_bridge_enabled
-        policy = resolve_acp_access_policy(
-            self._provider_id,
-            mode_norm,
-            approval_bridge_enabled=bridge_enabled,
-        )
-        if policy.get("blocked"):
-            raise PermissionError(
-                f"ACP `{self._provider_id}` mode `{mode_norm}` is blocked ({policy.get('reason_key') or 'unavailable'})."
+        if not self._use_live_permissions:
+            policy = resolve_acp_access_policy(
+                self._provider_id,
+                mode_norm,
+                approval_bridge_enabled=bridge_enabled,
             )
+            if policy.get("blocked"):
+                raise PermissionError(
+                    f"ACP `{self._provider_id}` mode `{mode_norm}` is blocked ({policy.get('reason_key') or 'unavailable'})."
+                )
 
         norm_ws = normalize_workspace_path(workspace_path)
         effective_cwd = norm_ws or (workspace_path if workspace_path and Path(workspace_path).is_dir() else os.getcwd())
@@ -1593,7 +1750,7 @@ class AcpClient:
             on_session_bound(sid, transport)
 
         self._record_discovered_models(settings)
-        resolved_model = self._select_model(sid, settings, model)
+        resolved_model = self._select_model(sid, settings, model, effort=effort)
 
         eff_perm_timeout = self._permission_timeout if permission_timeout is None else max(0.05, float(permission_timeout))
         tracker = _AcpTurnTracker(
@@ -1617,11 +1774,22 @@ class AcpClient:
                 "prompt": [{"type": "text", "text": redact_text(prompt)}],
             }
             req_id, resp_ev, resp_box = self._start_request("session/prompt", prompt_params)
+            tracker.set_active_prompt(req_id, resp_ev, resp_box)
 
             pd = ProgressDeadline(timeout, idle_timeout, max_timeout)
             tracker.touch()
 
-            while not resp_ev.wait(timeout=0.1):
+            while True:
+                cur_req_id, cur_ev, cur_box = tracker.get_active_prompt()
+                assert cur_ev is not None and cur_box is not None and cur_req_id is not None
+                if cur_ev.wait(timeout=0.1):
+                    # If a mid-turn `steersWithPrompt` swapped in a newer prompt before this one settled,
+                    # continue waiting seamlessly on the steered prompt!
+                    _, latest_ev, _ = tracker.get_active_prompt()
+                    if latest_ev is not None and latest_ev is not cur_ev:
+                        continue
+                    req_id, resp_ev, resp_box = cur_req_id, cur_ev, cur_box
+                    break
                 now = time.monotonic()
                 t_kind, t_lim, ext_info = pd.check(now, tracker.last_activity, active_work=tracker.has_active_tools())
                 if ext_info is not None and on_status is not None:
@@ -1631,7 +1799,7 @@ class AcpClient:
                         pass
                 if t_kind:
                     with self._state_lock:
-                        self._pending.pop(req_id, None)
+                        self._pending.pop(cur_req_id, None)
                     tracker.cancel_event.set()
                     try:
                         self._send_notification("session/cancel", {"sessionId": sid})
@@ -1685,7 +1853,25 @@ class AcpClient:
             stop_reason = str(res.get("stopReason") or res.get("stop_reason") or "").strip().lower()
             tracker.stop_reason = stop_reason
             if isinstance(res.get("usage"), dict):
-                tracker.usage.update(res["usage"])
+                raw_u = res["usage"]
+                tracker.usage.update(raw_u)
+                # Normalize ACP camelCase usage fields into Concile's canonical snake_case keys.
+                for src_k, dst_k in (
+                    ("inputTokens", "input_tokens"),
+                    ("outputTokens", "output_tokens"),
+                    ("thoughtTokens", "thinking_tokens"),
+                    ("cachedReadTokens", "cache_read_tokens"),
+                    ("totalTokens", "total_tokens"),
+                ):
+                    if src_k in raw_u and isinstance(raw_u[src_k], (int, float)):
+                        tracker.usage[dst_k] = int(raw_u[src_k])
+                if tracker.usage.get("modelContextWindow"):
+                    last_box = dict(tracker.usage.get("last") or {}) if isinstance(tracker.usage.get("last"), dict) else {}
+                    if "input_tokens" in tracker.usage and "inputTokens" not in last_box:
+                        last_box["inputTokens"] = int(tracker.usage["input_tokens"])
+                    if "totalTokens" not in last_box and "total_tokens" in tracker.usage:
+                        last_box["totalTokens"] = int(tracker.usage["total_tokens"])
+                    tracker.usage["last"] = last_box
 
             if tracker.cancelled or stop_reason in ("cancelled", "canceled"):
                 raise TurnCancelledError(

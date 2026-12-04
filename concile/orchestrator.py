@@ -88,11 +88,11 @@ class ConcileOrchestrator(
         self._goal_lifecycle_enabled = bool(goal_lifecycle_enabled)
         self._interactive_approvals_enabled = bool(interactive_approvals_enabled)
         self._interaction_ttl_seconds = max(0.05, float(interaction_ttl_seconds))
-        self.agy = agy or AgyAdapter()
+        data_dir = self.log.db_path.parent
+        self.agy = agy or AgyAdapter(data_dir=data_dir)
         self.codex = codex or CodexAdapter(approval_bridge_enabled=self._interactive_approvals_enabled)
         self.claude = claude or ClaudeCodeAdapter(approval_bridge_enabled=self._interactive_approvals_enabled)
         self.hermes = hermes or HermesAdapter()
-        data_dir = self.log.db_path.parent
         notify_commands = lambda _commands: self.log._notify_change()
         notify_models = lambda _models: self.log._notify_change()
         self.opencode = opencode or AcpAdapter(
