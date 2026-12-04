@@ -10,7 +10,7 @@ für **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop** und
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20nur%20Stdlib-3776AB)](#)
 [![Protokoll](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
 [![UI-Bundle](https://img.shields.io/badge/UI--Bundle-399.4%20KiB%20CSP--sicher-orange)](docs/RELEASE_v1.0.0.md)
-[![Tests](https://img.shields.io/badge/Tests-389%20bestanden-brightgreen)](#tests--entwicklung)
+[![Tests](https://img.shields.io/badge/Tests-391%20bestanden-brightgreen)](#tests--entwicklung)
 
 <p>
   <a href="README.md">English</a> ·
@@ -129,7 +129,7 @@ Ausführlicher Bericht inkl. der unabhängigen Gate-Audits: **[docs/RELEASE_v1.0
 # Python 3.9+ Syntax- & Bytecode-Prüfung
 /usr/bin/python3 -m compileall -q concile concile_server.py
 
-# Vollständige Testsuite ausführen (389 Tests — CI prüft Python 3.9 via uv, 3.12 & 3.13)
+# Vollständige Testsuite ausführen (391 Tests — CI prüft Python 3.9 via uv, 3.12 & 3.13)
 uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
 
 # Single-File-UI nach Änderungen in ui/src/* neu bauen

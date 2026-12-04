@@ -21,6 +21,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 from concile.i18n import current_locale, t
 from concile.proc_utils import child_seat_env, popen_group_kwargs, reap_after_stream, terminate_tree
 from concile.redaction import (
+    ProgressDeadline,
     SessionResumeError,
     TurnCancelledError,
     TurnExecutionError,
@@ -402,6 +403,7 @@ class HermesAdapter:
 
     supports_warm_followup: bool = False
     supports_mid_turn_steering: bool = False
+    supports_progress_timeout: bool = True
 
     def __init__(self, hermes_bin: Optional[str] = None) -> None:
         self._hermes_bin = hermes_bin
@@ -703,6 +705,7 @@ class HermesAdapter:
         session_id: Optional[str] = None,
         timeout: int = 1800,
         idle_timeout: int = 600,
+        max_timeout: Optional[int] = None,
         on_delta: Optional[DeltaCallback] = None,
         on_thinking: Optional[DeltaCallback] = None,
         on_status: Optional[StatusCallback] = None,
@@ -767,7 +770,7 @@ class HermesAdapter:
 
         stderr_chunks: Deque[str] = collections.deque(maxlen=80)
         start_ts = time.monotonic()
-        deadline = start_ts + float(eff_timeout)
+        pd = ProgressDeadline(eff_timeout, eff_idle, max_timeout, now=start_ts)
         last_activity = [start_ts]
         timeout_reason = [""]
         stop_watchdog = threading.Event()
@@ -787,12 +790,18 @@ class HermesAdapter:
                 if proc.poll() is not None:
                     return
                 now = time.monotonic()
-                if now > deadline:
-                    timeout_reason[0] = t("hermes.timeout_total", turn_locale, timeout=eff_timeout)
+                t_kind, t_lim, ext_info = pd.check(now, last_activity[0])
+                if ext_info is not None and on_status is not None:
+                    try:
+                        on_status(f"Hermes: active · timeout extended ({ext_info[0]}m / max {ext_info[1]}m)")
+                    except Exception:
+                        pass
+                if t_kind == "total":
+                    timeout_reason[0] = t("hermes.timeout_total", turn_locale, timeout=t_lim)
                     terminate_tree(proc)
                     return
-                if now - last_activity[0] > float(eff_idle):
-                    timeout_reason[0] = t("hermes.timeout_idle", turn_locale, idle=eff_idle)
+                if t_kind == "idle":
+                    timeout_reason[0] = t("hermes.timeout_idle", turn_locale, idle=t_lim)
                     terminate_tree(proc)
                     return
 

@@ -868,7 +868,7 @@ def test_codex_timeout_env_defaults_and_monotonic_terminal_status_guard(tmp_path
         assert len(notes) == 1
         assert notes[0]["metadata"]["terminal_status"] == "error"
 
-        # 2. Orchestrator default & env-configurable turn timeouts pass `timeout=3600`, `idle_timeout=900`, `max_timeout=14400`
+        # 2. Orchestrator default & env-configurable turn timeouts pass `timeout=3600`, `idle_timeout=900`, `max_timeout=21600` (6h)
         captured = []
 
         class _SpyProgressCodex:
@@ -890,7 +890,7 @@ def test_codex_timeout_env_defaults_and_monotonic_terminal_status_guard(tmp_path
             assert res_def["run"]["status"] == "completed"
             assert captured[-1]["timeout"] == 3600
             assert captured[-1]["idle_timeout"] == 900
-            assert captured[-1]["max_timeout"] == 14400
+            assert captured[-1]["max_timeout"] == 21600
 
             # Explicit short timeout MUST NOT silently auto-extend!
             res_exp = orch.send_message(room_id=rid, prompt="@codex quick check", timeout=45, wait_seconds=5)

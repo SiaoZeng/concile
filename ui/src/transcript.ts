@@ -172,7 +172,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
         };
         note.appendChild(replyBtn);
       } else if (ev.metadata?.resumable !== false) {
-        const isPrimary = reasonCode === 'stagnation' || reasonCode === 'max_rounds';
+        const isPrimary = reasonCode === 'stagnation' || reasonCode === 'max_rounds' || reasonCode === 'seat_timeout';
         const contBtn = document.createElement('button');
         contBtn.type = 'button';
         contBtn.className = `btn${isPrimary ? ' btn-primary' : ''} autopilot-pause-btn`;
