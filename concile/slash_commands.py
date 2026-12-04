@@ -127,17 +127,17 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "i18n": {
             "en": {
                 "usage": "/goal <objective>",
-                "description": "Autonomous long-running mode with durable ledger & budget (Codex/AGY/Claude native · up to 8h).",
+                "description": "Autonomous long-running mode with durable ledger & budget (Codex/AGY/Claude native · unlimited while active).",
                 "badges": ["AGY native", "Codex native", "Claude native"],
             },
             "zh-TW": {
                 "usage": "/goal <目標>",
-                "description": "自主長時執行模式，具持久帳本與預算控制（Codex / AGY / Claude 原生 · 最長 8 小時）。",
+                "description": "自主長時執行模式，具持久帳本與預算控制（Codex / AGY / Claude 原生 · 執行中不限時）。",
                 "badges": ["AGY 原生", "Codex 原生", "Claude 原生"],
             },
             "de": {
                 "usage": "/goal <Ziel>",
-                "description": "Autonomer Langläufer mit dauerhaftem Ledger & Budget (Codex/AGY/Claude nativ · bis 8 h).",
+                "description": "Autonomer Langläufer mit dauerhaftem Ledger & Budget (Codex/AGY/Claude nativ · unbegrenzt solange aktiv).",
                 "badges": ["AGY nativ", "Codex nativ", "Claude nativ"],
             },
         },

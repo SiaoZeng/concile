@@ -1619,7 +1619,7 @@ class AcpClient:
                 t_kind, t_lim, ext_info = pd.check(now, tracker.last_activity)
                 if ext_info is not None and on_status is not None:
                     try:
-                        on_status(f"ACP ({self._provider_id}): active · timeout extended ({ext_info[0]}m / max {ext_info[1]}m)")
+                        on_status(ProgressDeadline.format_extension(f"ACP ({self._provider_id})", ext_info))
                     except Exception:
                         pass
                 if t_kind:

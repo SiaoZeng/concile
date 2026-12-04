@@ -793,7 +793,7 @@ class HermesAdapter:
                 t_kind, t_lim, ext_info = pd.check(now, last_activity[0])
                 if ext_info is not None and on_status is not None:
                     try:
-                        on_status(f"Hermes: active · timeout extended ({ext_info[0]}m / max {ext_info[1]}m)")
+                        on_status(ProgressDeadline.format_extension("Hermes", ext_info))
                     except Exception:
                         pass
                 if t_kind == "total":

@@ -1158,7 +1158,7 @@ class AgyAdapter:
                         now_ts = time.monotonic()
                     t_kind, t_lim, ext_info = pd.check(now_ts, last_activity_ts)
                     if ext_info is not None:
-                        _emit_warm_status(f"agy: active · timeout extended ({ext_info[0]}m / max {ext_info[1]}m)")
+                        _emit_warm_status(ProgressDeadline.format_extension("agy", ext_info))
                     if t_kind:
                         partial_clean = truncate_text(redact_text("".join(chunks)), 120_000) if chunks else ""
                         partial_th = _build_warm_thinking()
@@ -1726,7 +1726,7 @@ class AgyAdapter:
                         last_act_snap = last_activity[0]
                     t_kind, t_lim, ext_info = pd.check(now, last_act_snap, active_work=bool(poll_res.get("active")))
                     if ext_info is not None:
-                        _emit_status(f"agy: active · timeout extended ({ext_info[0]}m / max {ext_info[1]}m)")
+                        _emit_status(ProgressDeadline.format_extension("agy", ext_info))
                     if t_kind == "total":
                         timeout_reason[0] = t("agy.timeout_total", turn_locale, timeout=t_lim)
                         terminate_tree(proc)

@@ -1080,46 +1080,63 @@ class OrchestratorTurnMixin:
 
         effective_parallel = 1 if serial_chat else max(1, len(writers))
         is_long_horizon = bool(parsed_slash and parsed_slash.name in LONG_HORIZON_SLASH and parsed_slash.subcommand != "clear")
-        try:
-            goal_max_timeout = max(3600, int(os.environ.get("CONCILE_GOAL_TIMEOUT") or 28800))
-        except ValueError:
-            goal_max_timeout = 28800
+        raw_goal_env = str(os.environ.get("CONCILE_GOAL_TIMEOUT") or "").strip().lower()
+        goal_unlimited = raw_goal_env in ("", "0", "inf", "unlimited", "none")
+        if goal_unlimited:
+            goal_base_timeout = 28800
+        else:
+            try:
+                goal_base_timeout = max(3600, int(raw_goal_env))
+            except ValueError:
+                goal_base_timeout = 28800
+                goal_unlimited = True
         try:
             turn_default_timeout = max(60, int(os.environ.get("CONCILE_TURN_TIMEOUT") or 3600))
         except ValueError:
             turn_default_timeout = 3600
-        try:
-            turn_max_timeout = max(turn_default_timeout, int(os.environ.get("CONCILE_TURN_MAX_TIMEOUT") or 21600))
-        except ValueError:
-            turn_max_timeout = max(turn_default_timeout, 21600)
+        raw_max_env = str(os.environ.get("CONCILE_TURN_MAX_TIMEOUT") or "").strip().lower()
+        if raw_max_env in ("", "0", "inf", "unlimited", "none"):
+            turn_max_timeout = 0  # unlimited while actively progressing (idle_timeout still guards hangs)
+        else:
+            try:
+                parsed_max = int(raw_max_env)
+                turn_max_timeout = 0 if parsed_max <= 0 else max(turn_default_timeout, parsed_max)
+            except ValueError:
+                turn_max_timeout = 0
         try:
             turn_default_idle = max(30, int(os.environ.get("CONCILE_IDLE_TIMEOUT") or 900))
         except ValueError:
             turn_default_idle = 900
         explicit_timeout_passed = timeout is not None
         eff_req_timeout = int(timeout) if explicit_timeout_passed else turn_default_timeout
+        allow_auto_extend = (not explicit_timeout_passed) and (not scheduled_limits) and (not active_workflow_id)
         if is_long_horizon:
-            timeout_clamped = max(15, min(max(eff_req_timeout, goal_max_timeout), goal_max_timeout))
+            timeout_clamped = max(15, min(max(eff_req_timeout, goal_base_timeout), goal_base_timeout))
             idle_clamped = min(1800, timeout_clamped)
-            turn_auto_max_timeout = timeout_clamped
+            turn_auto_max_timeout: Optional[int] = 0 if (goal_unlimited and allow_auto_extend) else None
         else:
-            ceiling = max(3600, turn_max_timeout) if explicit_timeout_passed else max(3600, turn_default_timeout)
+            if explicit_timeout_passed:
+                ceiling = max(3600, eff_req_timeout) if turn_max_timeout == 0 else max(3600, turn_max_timeout)
+            else:
+                ceiling = max(3600, turn_default_timeout)
             timeout_clamped = max(15, min(eff_req_timeout, ceiling))
             idle_clamped = min(turn_default_idle, timeout_clamped)
-            allow_auto_extend = (not explicit_timeout_passed) and (not scheduled_limits) and (not active_workflow_id)
-            turn_auto_max_timeout = max(timeout_clamped, turn_max_timeout) if allow_auto_extend else timeout_clamped
+            if allow_auto_extend:
+                turn_auto_max_timeout = 0 if turn_max_timeout == 0 else max(timeout_clamped, turn_max_timeout)
+            else:
+                turn_auto_max_timeout = None
         # RCA Addendum #4: Bound long-running goal timeout strictly by remaining durable `budget_seconds`!
         if active_goal is not None and active_goal.get("budget_seconds") is not None:
             rem_secs = max(1, int(active_goal["budget_seconds"]) - int(active_goal.get("used_seconds") or 0))
             timeout_clamped = min(timeout_clamped, rem_secs)
             idle_clamped = min(idle_clamped, timeout_clamped)
-            turn_auto_max_timeout = min(turn_auto_max_timeout, timeout_clamped)
+            turn_auto_max_timeout = None
         deadline_timer = None
         if scheduled_limits and "seconds" in scheduled_limits:
             seconds = scheduled_limits["seconds"]
             timeout_clamped = min(timeout_clamped, max(1, int(seconds)))
             idle_clamped = min(idle_clamped, timeout_clamped)
-            turn_auto_max_timeout = timeout_clamped
+            turn_auto_max_timeout = None
             deadline_timer = threading.Timer(seconds, self.stop_room_run, args=(room_id,), kwargs={"run_id": run_id})
             deadline_timer.daemon = True
             deadline_timer.start()
@@ -1162,8 +1179,8 @@ class OrchestratorTurnMixin:
                 seat_before_anchor = seat_before_anchors.get(handle)
                 seat_timeout_clamped = timeout_clamped
                 seat_idle_clamped = idle_clamped
-                seat_max_timeout = (
-                    seat_timeout_clamped
+                seat_max_timeout: Optional[int] = (
+                    None
                     if (workflow_prompt is not None or verifier or scheduled_limits)
                     else turn_auto_max_timeout
                 )
@@ -1171,7 +1188,11 @@ class OrchestratorTurnMixin:
                     rem_secs_seat = max(1, int(seat_goal["budget_seconds"]) - int(seat_goal.get("used_seconds") or 0))
                     seat_timeout_clamped = min(seat_timeout_clamped, rem_secs_seat)
                     seat_idle_clamped = min(seat_idle_clamped, seat_timeout_clamped)
-                    seat_max_timeout = seat_timeout_clamped
+                    seat_max_timeout = None
+                use_progress_timeout = (
+                    seat_max_timeout is not None
+                    and (seat_max_timeout == 0 or seat_max_timeout > seat_timeout_clamped)
+                )
 
                 def _finish_unstarted(cancelled):
                     nonlocal seat_attempt_id
@@ -1673,7 +1694,7 @@ class OrchestratorTurnMixin:
                             agy_extra: Dict[str, Any] = {}
                             if getattr(self.agy, "supports_mcp_profile", False):
                                 agy_extra["mcp_profile"] = room_mcp_profile
-                            if seat_max_timeout > seat_timeout_clamped and getattr(self.agy, "supports_progress_timeout", False):
+                            if use_progress_timeout and getattr(self.agy, "supports_progress_timeout", False):
                                 agy_extra["max_timeout"] = seat_max_timeout
                             if (not parsed_slash and not seat_goal_id and workflow_prompt is None and
                                     access_mode in ("turbo", "full-access", "danger-full-access") and
@@ -1741,7 +1762,7 @@ class OrchestratorTurnMixin:
                                 access_mode=access_mode,
                                 timeout=seat_timeout_clamped,
                                 idle_timeout=seat_idle_clamped,
-                                **({"max_timeout": seat_max_timeout} if seat_max_timeout > seat_timeout_clamped and getattr(self.codex, "supports_progress_timeout", False) else {}),
+                                **({"max_timeout": seat_max_timeout} if use_progress_timeout and getattr(self.codex, "supports_progress_timeout", False) else {}),
                                 slash_command=eff_slash,
                                 **({"output_schema": workflow_schema} if workflow_schema else {}),
                                 goal_mode=bool(seat_goal_id),
@@ -1780,7 +1801,7 @@ class OrchestratorTurnMixin:
                                 access_mode=access_mode,
                                 timeout=seat_timeout_clamped,
                                 idle_timeout=seat_idle_clamped,
-                                **({"max_timeout": seat_max_timeout} if seat_max_timeout > seat_timeout_clamped and getattr(self.claude, "supports_progress_timeout", False) else {}),
+                                **({"max_timeout": seat_max_timeout} if use_progress_timeout and getattr(self.claude, "supports_progress_timeout", False) else {}),
                                 on_delta=_on_delta,
                                 on_thinking=_on_thinking,
                                 on_status=_on_status,
@@ -1805,7 +1826,7 @@ class OrchestratorTurnMixin:
                                 session_id=tid,
                                 timeout=seat_timeout_clamped,
                                 idle_timeout=seat_idle_clamped,
-                                **({"max_timeout": seat_max_timeout} if seat_max_timeout > seat_timeout_clamped and getattr(self.hermes, "supports_progress_timeout", False) else {}),
+                                **({"max_timeout": seat_max_timeout} if use_progress_timeout and getattr(self.hermes, "supports_progress_timeout", False) else {}),
                                 on_delta=_on_delta,
                                 on_thinking=_on_thinking,
                                 on_status=_on_status,
@@ -1823,7 +1844,7 @@ class OrchestratorTurnMixin:
                                 access_mode=access_mode,
                                 timeout=seat_timeout_clamped,
                                 idle_timeout=seat_idle_clamped,
-                                **({"max_timeout": seat_max_timeout} if seat_max_timeout > seat_timeout_clamped and getattr(acp_adapter, "supports_progress_timeout", False) else {}),
+                                **({"max_timeout": seat_max_timeout} if use_progress_timeout and getattr(acp_adapter, "supports_progress_timeout", False) else {}),
                                 on_delta=_on_delta,
                                 on_thinking=_on_thinking,
                                 on_status=_on_status,
@@ -1844,7 +1865,7 @@ class OrchestratorTurnMixin:
                                 access_mode=access_mode,
                                 timeout=seat_timeout_clamped,
                                 idle_timeout=seat_idle_clamped,
-                                **({"max_timeout": seat_max_timeout} if seat_max_timeout > seat_timeout_clamped and getattr(self.pi, "supports_progress_timeout", False) else {}),
+                                **({"max_timeout": seat_max_timeout} if use_progress_timeout and getattr(self.pi, "supports_progress_timeout", False) else {}),
                                 on_delta=_on_delta,
                                 on_thinking=_on_thinking,
                                 on_status=_on_status,
