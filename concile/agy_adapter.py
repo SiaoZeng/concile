@@ -14,6 +14,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
+from concile.acp_adapter import AcpClient
+from concile.agy_profile import prepare_agy_lean_gemini_dir, split_agy_model_effort
 from concile.i18n import current_locale, t
 from concile.proc_utils import child_seat_env, popen_group_kwargs, reap_after_stream, terminate_tree
 from concile.redaction import (
@@ -698,9 +700,9 @@ class AgyAdapter:
     """Drives Google Antigravity CLI (`agy`) as a first-class streaming chat participant."""
 
     # P1-C4 explicit capability flags: warm follow-ups via `--input-format stream-json` strictly
-    # after `result` are distinct from true mid-turn steering (which `agy --print` does not offer).
+    # after `result` are distinct from true mid-turn steering; native `agy acp` (>= 1.5.0) adds
+    # non-blocking `steersWithPrompt` mid-turn steering and Zero-MCP lean isolation.
     supports_warm_followup: bool = True
-    supports_mid_turn_steering: bool = False
     supports_progress_timeout: bool = True
     supports_mcp_profile: bool = True
 
@@ -710,10 +712,24 @@ class AgyAdapter:
         brain_root: Optional[Path] = None,
         *,
         approval_bridge_enabled: bool = False,
+        prefer_acp: Optional[bool] = None,
+        data_dir: Optional[Path] = None,
     ) -> None:
         self._agy_bin = agy_bin
         self._brain_root = Path(brain_root) if brain_root is not None else None
         self._approval_bridge_enabled = bool(approval_bridge_enabled)
+        self._data_dir = Path(data_dir).expanduser() if data_dir is not None else None
+        env_transport = (os.environ.get("CONCILE_AGY_TRANSPORT") or "").strip().lower()
+        if prefer_acp is not None:
+            self._prefer_acp = bool(prefer_acp)
+        elif env_transport in ("stream-json", "stream_json", "legacy", "print"):
+            self._prefer_acp = False
+        elif env_transport == "acp":
+            self._prefer_acp = True
+        else:
+            # Prefer native `agy acp` for real Antigravity CLI installs; keep explicit
+            # fake `agy_bin` harnesses on `stream-json` unless they opt into `prefer_acp=True`.
+            self._prefer_acp = agy_bin is None
         self._models_cache: Optional[Tuple[float, List[Dict[str, Any]]]] = None
         self._models_cache_ok = False
         self._cache_lock = threading.Lock()
@@ -726,6 +742,26 @@ class AgyAdapter:
         self._warm_procs: "collections.OrderedDict[str, Dict[str, Any]]" = collections.OrderedDict()
         self._max_warm_procs = 16
         self._warm_idle_ttl_s = 600.0
+        self._acp_lock = threading.Lock()
+        self._acp_clients: "collections.OrderedDict[str, Tuple[AcpClient, str]]" = collections.OrderedDict()
+        self._acp_active_sessions: Dict[str, str] = {}
+        self._acp_sidecar_clients: Dict[str, AcpClient] = {}
+        self._max_acp_clients = 16
+
+    @property
+    def supports_acp_transport(self) -> bool:
+        if not self._prefer_acp:
+            return False
+        # Respect explicit instance-level overrides of `run_turn` / `run_warm_turn` (e.g. test mocks)
+        # when `run_acp_turn` was not overridden alongside them.
+        inst = self.__dict__
+        if ("run_turn" in inst or "run_warm_turn" in inst) and "run_acp_turn" not in inst:
+            return False
+        return True
+
+    @property
+    def supports_mid_turn_steering(self) -> bool:
+        return self.supports_acp_transport
 
     def _evict_warm_procs(self, *, exclude_key: str = "") -> None:
         """Terminate idle or excess warm `agy` stream-json subprocesses outside `_warm_lock`."""
@@ -764,15 +800,311 @@ class AgyAdapter:
 
     def set_approval_bridge_enabled(self, enabled: bool) -> None:
         self._approval_bridge_enabled = bool(enabled)
+        with self._acp_lock:
+            acp_clients = [pair[0] for pair in self._acp_clients.values()]
+        for client in acp_clients:
+            client.set_approval_bridge_enabled(self._approval_bridge_enabled)
 
     def capabilities(self) -> Dict[str, Any]:
         return {
             "provider": "antigravity",
+            "supports_acp_transport": self.supports_acp_transport,
             "supports_warm_followup": self.supports_warm_followup,
             "supports_mid_turn_steering": self.supports_mid_turn_steering,
             "supports_native_goal": True,
             "supports_cli_internal_print": ["model", "usage"],
         }
+
+    def _lean_gemini_env(
+        self,
+        mcp_profile: str,
+        *,
+        isolated_app_data: bool = False,
+    ) -> Tuple[Optional[Path], Dict[str, str]]:
+        """Prepare a private Zero-MCP lean `GEMINI_HOME` when `mcp_profile == 'lean'`."""
+        norm = "full" if str(mcp_profile or "lean").strip().lower() == "full" else "lean"
+        if norm == "lean" and (self._agy_bin is None or self._data_dir is not None):
+            return prepare_agy_lean_gemini_dir(self._data_dir, link_cli_sessions=not isolated_app_data)
+        return None, {}
+
+    def _build_acp_client(
+        self,
+        binary: str,
+        mcp_profile: str,
+        *,
+        isolated_app_data: bool = False,
+    ) -> AcpClient:
+        norm_mcp = "full" if str(mcp_profile or "lean").strip().lower() == "full" else "lean"
+        lean_dir, env_overrides = self._lean_gemini_env(norm_mcp, isolated_app_data=isolated_app_data)
+        cmd = [binary, "acp"]
+        if lean_dir is not None:
+            app_data = "antigravity-sidecar" if isolated_app_data else "antigravity-cli"
+            cmd.extend(["--gemini-dir", str(lean_dir), "--app-data-dir", app_data])
+        else:
+            cmd.append("--stdio")
+        return AcpClient(
+            provider_id="agy_acp",
+            command=cmd,
+            env=env_overrides or None,
+            approval_bridge_enabled=self._approval_bridge_enabled,
+            use_live_permissions=True,
+        )
+
+    def run_acp_turn(
+        self,
+        prompt: str,
+        *,
+        run_key: str = "",
+        workspace_path: str = "",
+        conversation_id: Optional[str] = None,
+        fork_session: bool = False,
+        model: Optional[str] = None,
+        effort: Optional[str] = None,
+        access_mode: str = "turbo",
+        timeout: int = 1800,
+        idle_timeout: int = 0,
+        max_timeout: Optional[int] = None,
+        mcp_profile: str = "lean",
+        allow_slash_commands: bool = False,
+        on_delta: Optional[DeltaCallback] = None,
+        on_thinking: Optional[DeltaCallback] = None,
+        on_status: Optional[StatusCallback] = None,
+        on_session_bound: Optional[Callable[[str, str], None]] = None,
+        on_context_delivered: Optional[Callable[[], None]] = None,
+        on_permission_request: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Run an Antigravity turn over native `agy acp` stdio with Zero-MCP lean isolation."""
+        turn_locale = current_locale()
+        binary = self._agy_bin or find_agy_bin()
+        if not binary:
+            raise RuntimeError("Antigravity CLI (`agy`) not found on PATH.")
+        mode_norm = (access_mode or "read-only").strip().lower()
+        policy = self.resolve_access_policy(mode_norm)
+        if policy.get("blocked"):
+            raise PermissionError(t(policy.get("reason_key") or "policy.unverified_tool_boundary", turn_locale))
+
+        norm_mcp = "full" if str(mcp_profile or "lean").strip().lower() == "full" else "lean"
+        clean_key = str(run_key or "").strip() or f"ephemeral:{time.monotonic_ns()}"
+        ephemeral = not bool(str(run_key or "").strip())
+        cwd = str(Path(workspace_path).resolve()) if workspace_path and Path(workspace_path).is_dir() else None
+
+        evicted: List[AcpClient] = []
+        with self._acp_lock:
+            existing = self._acp_clients.get(clean_key) if not ephemeral else None
+            if existing is not None and existing[1] != norm_mcp:
+                self._acp_clients.pop(clean_key, None)
+                evicted.append(existing[0])
+                existing = None
+            if existing is not None:
+                client = existing[0]
+                self._acp_clients.move_to_end(clean_key)
+            else:
+                if not ephemeral and len(self._acp_clients) >= self._max_acp_clients:
+                    idle_key = next((k for k in self._acp_clients if k not in self._acp_active_sessions), None)
+                    if idle_key is not None:
+                        evicted.append(self._acp_clients.pop(idle_key)[0])
+                client = self._build_acp_client(binary, norm_mcp, isolated_app_data=False)
+                if not ephemeral:
+                    self._acp_clients[clean_key] = (client, norm_mcp)
+            with client._state_lock:
+                client._startup_cancelled = False
+            self._acp_active_sessions[clean_key] = ""
+        for old_client in evicted:
+            try:
+                old_client.close()
+            except Exception:
+                pass
+
+        # Pre-flight connect so older `agy` binaries lacking `acp` fall back cleanly before prompt send.
+        try:
+            client.connect(access_mode=mode_norm, cwd=cwd, timeout=min(30.0, float(max(5, int(timeout)))))
+        except Exception as connect_exc:
+            with self._acp_lock:
+                self._acp_active_sessions.pop(clean_key, None)
+                if not ephemeral and self._acp_clients.get(clean_key, (None, ""))[0] is client:
+                    self._acp_clients.pop(clean_key, None)
+            was_startup_cancel = bool(getattr(client, "_startup_cancelled", False))
+            try:
+                client.close()
+            except Exception:
+                pass
+            if was_startup_cancel or isinstance(connect_exc, TurnCancelledError):
+                raise TurnCancelledError(t("agy.cancelled", turn_locale)) from connect_exc
+            if fork_session:
+                raise
+            # Graceful pre-prompt fallback to legacy stream-json if `agy acp` fails to start.
+            if mode_norm in ("turbo", "full-access", "danger-full-access") and not allow_slash_commands:
+                return self.run_warm_turn(
+                    prompt,
+                    session_key=clean_key,
+                    run_key=run_key,
+                    workspace_path=workspace_path,
+                    model=model,
+                    effort=effort,
+                    access_mode=mode_norm,
+                    timeout=timeout,
+                    idle_timeout=idle_timeout,
+                    max_timeout=max_timeout,
+                    conversation_id=conversation_id,
+                    fresh_session=(not conversation_id),
+                    mcp_profile=norm_mcp,
+                    on_delta=on_delta,
+                    on_thinking=on_thinking,
+                    on_status=on_status,
+                    on_session_bound=on_session_bound,
+                    on_context_delivered=on_context_delivered,
+                )
+            return self.run_turn(
+                prompt,
+                run_key=run_key,
+                workspace_path=workspace_path,
+                conversation_id=conversation_id,
+                model=model,
+                effort=effort,
+                access_mode=mode_norm,
+                timeout=timeout,
+                idle_timeout=idle_timeout,
+                max_timeout=max_timeout,
+                on_delta=on_delta,
+                on_thinking=on_thinking,
+                on_status=on_status,
+                on_session_bound=on_session_bound,
+                on_context_delivered=on_context_delivered,
+                allow_slash_commands=allow_slash_commands,
+                mcp_profile=norm_mcp,
+            )
+
+        base_model, norm_effort = split_agy_model_effort(model, effort)
+
+        def _bound(sid: str, _transport: str) -> None:
+            if sid:
+                with self._acp_lock:
+                    if clean_key in self._acp_active_sessions:
+                        self._acp_active_sessions[clean_key] = sid
+            if on_session_bound is not None:
+                on_session_bound(sid, "agy_acp_stdio")
+
+        try:
+            res = client.run_turn(
+                prompt,
+                workspace_path=workspace_path,
+                session_id=conversation_id,
+                fork_session=fork_session,
+                model=base_model or model,
+                effort=norm_effort or effort,
+                access_mode=mode_norm,
+                timeout=timeout,
+                idle_timeout=idle_timeout,
+                max_timeout=max_timeout,
+                on_delta=on_delta,
+                on_thinking=on_thinking,
+                on_status=on_status,
+                on_session_bound=_bound,
+                on_context_delivered=on_context_delivered,
+                on_permission_request=on_permission_request,
+            )
+            return {
+                "transport": "agy_acp_stdio",
+                "thread_id": str(res.get("thread_id") or res.get("session_id") or conversation_id or ""),
+                "model": str(res.get("model") or base_model or model or ""),
+                "effort": norm_effort or str(effort or ""),
+                "thinking": str(res.get("thinking") or ""),
+                "response": str(res.get("response") or ""),
+                "usage": dict(res.get("usage") or {}),
+                "tool_calls": list(res.get("tool_calls") or []),
+                "plan": res.get("plan"),
+                "prompt_delivered": bool(res.get("prompt_delivered", True)),
+            }
+        finally:
+            with self._acp_lock:
+                self._acp_active_sessions.pop(clean_key, None)
+            if ephemeral:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+    def run_acp_stateless_sidecar(
+        self,
+        prompt: str,
+        *,
+        run_key: str = "",
+        workspace_path: str = "",
+        model: Optional[str] = None,
+        effort: Optional[str] = "medium",
+        timeout: int = 300,
+        idle_timeout: int = 0,
+        max_timeout: Optional[int] = None,
+        on_delta: Optional[DeltaCallback] = None,
+        on_thinking: Optional[DeltaCallback] = None,
+        on_status: Optional[StatusCallback] = None,
+    ) -> Dict[str, Any]:
+        """Run an isolated, Zero-MCP read-only `agy acp` sidecar for non-blocking `/btw` while a seat is busy."""
+        binary = self._agy_bin or find_agy_bin()
+        if not binary:
+            raise RuntimeError("Antigravity CLI (`agy`) not found on PATH.")
+        clean_key = str(run_key or "").strip() or f"sidecar:{time.monotonic_ns()}"
+        client = self._build_acp_client(binary, "lean", isolated_app_data=True)
+        base_model, norm_effort = split_agy_model_effort(model, effort or "medium")
+        with self._acp_lock:
+            self._acp_sidecar_clients[clean_key] = client
+        try:
+            res = client.run_turn(
+                prompt,
+                workspace_path=workspace_path,
+                session_id=None,
+                model=base_model or model,
+                effort=norm_effort or "medium",
+                access_mode="read-only",
+                timeout=timeout,
+                idle_timeout=idle_timeout,
+                max_timeout=max_timeout,
+                on_delta=on_delta,
+                on_thinking=on_thinking,
+                on_status=on_status,
+            )
+            return {
+                "transport": "agy_acp_sidecar",
+                "thread_id": "",
+                "model": str(res.get("model") or base_model or model or ""),
+                "effort": norm_effort or "medium",
+                "thinking": str(res.get("thinking") or ""),
+                "response": str(res.get("response") or ""),
+                "usage": dict(res.get("usage") or {}),
+                "prompt_delivered": False,
+            }
+        finally:
+            with self._acp_lock:
+                self._acp_sidecar_clients.pop(clean_key, None)
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def steer_turn(self, text: str, *, run_key: str = "", session_id: str = "") -> Dict[str, Any]:
+        """Mid-turn steering for an active Antigravity ACP turn (`steersWithPrompt`, zero `session/cancel`)."""
+        if not self._prefer_acp:
+            raise RuntimeError("Antigravity mid-turn steering requires native ACP transport.")
+        clean_key = str(run_key or "").strip()
+        clean_sid = str(session_id or "").strip()
+        client: Optional[AcpClient] = None
+        target_sid = ""
+        with self._acp_lock:
+            if clean_key:
+                pair = self._acp_clients.get(clean_key)
+                active_sid = self._acp_active_sessions.get(clean_key, "")
+                if pair is not None and active_sid:
+                    client = pair[0]
+                    target_sid = active_sid
+            elif clean_sid:
+                for k, active_sid in self._acp_active_sessions.items():
+                    if active_sid == clean_sid and k in self._acp_clients:
+                        client = self._acp_clients[k][0]
+                        target_sid = active_sid
+                        break
+        if client is None or not target_sid or (clean_sid and clean_sid != target_sid):
+            raise RuntimeError("No active Antigravity ACP turn matching target to steer.")
+        return client.steer_session(target_sid, text)
 
     def list_agents(self) -> List[Dict[str, Any]]:
         """Discover available Antigravity agents via `agy agents` (P1-C2)."""
@@ -862,9 +1194,17 @@ class AgyAdapter:
         return {"command": cmd_norm, "transport": "agy_cli_internal_print", "response": redact_text(out_text)}
 
     def reset_warm_session(self, session_key: str) -> None:
-        """Terminate and remove a cached warm `agy` subprocess (e.g. on `/clear` or session reset)."""
+        """Terminate and remove cached warm/ACP `agy` subprocesses (e.g. on `/clear` or session reset)."""
         if not session_key:
             return
+        with self._acp_lock:
+            acp_pair = self._acp_clients.pop(session_key, None)
+            self._acp_active_sessions.pop(session_key, None)
+        if acp_pair is not None:
+            try:
+                acp_pair[0].close()
+            except Exception:
+                pass
         with self._warm_lock:
             slot = self._warm_procs.pop(session_key, None)
         if slot is not None:
@@ -1029,9 +1369,10 @@ class AgyAdapter:
                     cmd.extend(["--effort", effort])
                 if conversation_id:
                     cmd.extend(["--resume", conversation_id])
+                _, lean_env = self._lean_gemini_env(mcp_profile)
                 proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
-                                        bufsize=1, env=child_seat_env(), **popen_group_kwargs())
+                                        bufsize=1, env=child_seat_env(lean_env or None), **popen_group_kwargs())
                 lines = queue.Queue()
                 stderr_tail: Deque[str] = collections.deque(maxlen=40)
                 def read_lines(stream, dest):
@@ -1064,6 +1405,8 @@ class AgyAdapter:
                     self._active_procs[run_key] = proc
                     self._cancelled_keys.discard(run_key)
             chunks: List[str] = []
+            stdout_text_steps: Set[int] = set()
+            transcript_texts: Dict[int, str] = {}
             thought_parts: List[str] = []
             stdout_think_steps: Set[int] = set()
             transcript_thinking: Dict[int, str] = {}
@@ -1083,6 +1426,23 @@ class AgyAdapter:
                 initial_cid=str(slot.get("cid") or expected_cid or ""),
                 locale=current_locale(),
             )
+
+            def _build_warm_text() -> str:
+                base = "".join(chunks)
+                extras: List[str] = []
+                for s_idx in sorted(transcript_texts):
+                    if s_idx in stdout_text_steps:
+                        continue
+                    snippet = transcript_texts[s_idx].strip()
+                    if snippet and snippet not in base:
+                        extras.append(snippet)
+                if not extras:
+                    return base
+                extra_block = "\n\n".join(extras)
+                if not base.strip():
+                    return extra_block
+                sep = "\n" if base.endswith("\n") else "\n\n"
+                return f"{base}{sep}{extra_block}"
 
             def _build_warm_thinking() -> str:
                 base = "".join(thought_parts).strip()
@@ -1110,7 +1470,7 @@ class AgyAdapter:
                         pass
 
             def _poll_warm_brain(force: bool = False) -> None:
-                nonlocal last_brain_poll, last_activity_ts, last_think_cb, rich_status_step
+                nonlocal last_brain_poll, last_activity_ts, last_delta_cb, last_think_cb, rich_status_step
                 cur_cid = str(slot.get("cid") or "").strip()
                 if not cur_cid:
                     return
@@ -1121,6 +1481,17 @@ class AgyAdapter:
                 poll_res = brain_monitor.poll(cur_cid)
                 if poll_res["active"]:
                     last_activity_ts = now_p
+                added_text = ""
+                for s_idx, txt in poll_res.get("texts") or ():
+                    if transcript_texts.get(s_idx) != txt:
+                        transcript_texts[s_idx] = txt
+                        added_text = txt
+                if added_text and on_delta:
+                    last_delta_cb = now_p
+                    try:
+                        on_delta(_build_warm_text(), added_text)
+                    except Exception:
+                        pass
                 added_think = ""
                 for s_idx, th_txt in poll_res.get("thinking") or ():
                     if transcript_thinking.get(s_idx) != th_txt:
@@ -1146,7 +1517,7 @@ class AgyAdapter:
                     joined_delta = "".join(pending_deltas)
                     pending_deltas.clear()
                     last_delta_cb = time.monotonic()
-                    on_delta("".join(chunks), joined_delta)
+                    on_delta(_build_warm_text(), joined_delta)
 
             def _flush_pending_thinking() -> None:
                 nonlocal last_think_cb
@@ -1171,7 +1542,8 @@ class AgyAdapter:
                     with self._procs_lock:
                         cancelled_now = bool(run_key and run_key in self._cancelled_keys)
                     if cancelled_now:
-                        partial_clean = truncate_text(redact_text("".join(chunks)), 120_000) if chunks else ""
+                        live_txt = _build_warm_text()
+                        partial_clean = truncate_text(redact_text(live_txt), 120_000) if live_txt else ""
                         partial_th = _build_warm_thinking()
                         raise TurnCancelledError("AGY warm turn stopped", partial_text=partial_clean,
                                                  partial_thinking=partial_th, thread_id=slot["cid"])
@@ -1184,7 +1556,8 @@ class AgyAdapter:
                     if ext_info is not None:
                         _emit_warm_status(ProgressDeadline.format_extension("agy", ext_info))
                     if t_kind:
-                        partial_clean = truncate_text(redact_text("".join(chunks)), 120_000) if chunks else ""
+                        live_txt = _build_warm_text()
+                        partial_clean = truncate_text(redact_text(live_txt), 120_000) if live_txt else ""
                         partial_th = _build_warm_thinking()
                         msg_key = "agy.timeout_total" if t_kind == "total" else "agy.timeout_idle"
                         msg_kw = {"timeout": t_lim} if t_kind == "total" else {"idle": t_lim}
@@ -1218,7 +1591,8 @@ class AgyAdapter:
                         _poll_warm_brain(force=True)
                         with self._procs_lock:
                             cancelled = run_key and run_key in self._cancelled_keys
-                        partial_clean = truncate_text(redact_text("".join(chunks)), 120_000) if chunks else ""
+                        live_txt = _build_warm_text()
+                        partial_clean = truncate_text(redact_text(live_txt), 120_000) if live_txt else ""
                         partial_th = _build_warm_thinking()
                         if cancelled:
                             raise TurnCancelledError("AGY warm turn stopped", partial_text=partial_clean,
@@ -1290,6 +1664,7 @@ class AgyAdapter:
                                         pending_deltas.append(sep)
                             if isinstance(step_idx, int):
                                 last_text_step = step_idx
+                                stdout_text_steps.add(step_idx)
                             chunks.append(delta)
                             if on_delta:
                                 pending_deltas.append(delta)
@@ -1313,7 +1688,8 @@ class AgyAdapter:
                     _flush_pending_deltas()
                     _flush_pending_thinking()
                     _poll_warm_brain(force=True)
-                    response = str(result.get("response") or "".join(chunks))
+                    live_warm_text = _build_warm_text().strip()
+                    response = str(result.get("response") or live_warm_text)
                     redacted_thinking = _build_warm_thinking()
                     if (result.get("error") or result.get("is_error") or
                         str(result.get("status") or "").upper() in ("ERROR", "FAILED", "CANCELLED", "INTERRUPTED")):
@@ -1443,15 +1819,50 @@ class AgyAdapter:
         return raw_model
 
     def cancel(self, key: str) -> bool:
+        outcomes: List[bool] = []
+        if key:
+            acp_matches: List[Tuple[AcpClient, str]] = []
+            sidecar_matches: List[AcpClient] = []
+            with self._acp_lock:
+                for k, sid in list(self._acp_active_sessions.items()):
+                    if k in self._acp_clients and (k == key or k.startswith(key + ":")):
+                        acp_matches.append((self._acp_clients[k][0], sid))
+                for k, client in list(self._acp_sidecar_clients.items()):
+                    if k == key or k.startswith(key + ":"):
+                        sidecar_matches.append(client)
+            for client, sid in acp_matches:
+                try:
+                    outcomes.append(client.cancel_session(sid) if sid else client.abort_connect())
+                except Exception:
+                    pass
+            for client in sidecar_matches:
+                try:
+                    outcomes.append(client.abort_connect())
+                except Exception:
+                    pass
         with self._procs_lock:
             proc = self._active_procs.get(key)
-            if proc is None or proc.poll() is not None:
-                return False
-            self._cancelled_keys.add(key)
-        return terminate_tree(proc, grace=1.5)
+            if proc is not None and proc.poll() is None:
+                self._cancelled_keys.add(key)
+            else:
+                proc = None
+        if proc is not None:
+            outcomes.append(terminate_tree(proc, grace=1.5))
+        return any(outcomes)
 
     def close(self) -> None:
-        """Terminate every in-flight `agy` process tree (server shutdown)."""
+        """Terminate every in-flight `agy` process tree and ACP client (server shutdown)."""
+        with self._acp_lock:
+            self._acp_active_sessions.clear()
+            acp_clients = [pair[0] for pair in self._acp_clients.values()]
+            self._acp_clients.clear()
+            sidecars = list(self._acp_sidecar_clients.values())
+            self._acp_sidecar_clients.clear()
+        for client in (*acp_clients, *sidecars):
+            try:
+                client.close()
+            except Exception:
+                pass
         with self._procs_lock:
             procs = list(self._active_procs.items())
             for key, _proc in procs:
@@ -1565,6 +1976,7 @@ class AgyAdapter:
 
             brain_monitor = _AgyBrainMonitor(self._resolve_brain_root(), initial_cid=resume_id or "", locale=turn_locale)
 
+            _, lean_env = self._lean_gemini_env(mcp_profile)
             proc = subprocess.Popen(
                 cmd,
                 cwd=cwd,
@@ -1575,7 +1987,7 @@ class AgyAdapter:
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
-                env=child_seat_env(),
+                env=child_seat_env(lean_env or None),
                 **popen_group_kwargs(),
             )
             if run_key:

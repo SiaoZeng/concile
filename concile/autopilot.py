@@ -26,6 +26,7 @@ AUTO_COMPACT_NATIVE_PROVIDERS = frozenset({"codex", "antigravity"})
 DEFAULT_COMPACT_WINDOW_PCT = 75.0
 DEFAULT_COMPACT_EMERGENCY_PCT = 90.0
 DEFAULT_COMPACT_EMERGENCY_COOLDOWN_S = 60.0
+DEFAULT_COMPACT_ACTIVE_TOKENS = 200_000
 DEFAULT_COMPACT_TOTAL_DELTA = 3_500_000
 DEFAULT_COMPACT_CACHE_DELTA = 45_000_000
 DEFAULT_COMPACT_COOLDOWN_S = 300.0
@@ -716,13 +717,15 @@ def should_auto_compact(
     *,
     last_projected_seq: int = 0,
     window_pct_threshold: float = DEFAULT_COMPACT_WINDOW_PCT,
+    active_tokens_threshold: int = DEFAULT_COMPACT_ACTIVE_TOKENS,
     total_delta_threshold: int = DEFAULT_COMPACT_TOTAL_DELTA,
     cache_delta_threshold: int = DEFAULT_COMPACT_CACHE_DELTA,
     cooldown_seconds: float = DEFAULT_COMPACT_COOLDOWN_S,
     now: Optional[float] = None,
 ) -> Tuple[bool, str]:
     """Decide whether a native-compaction seat should auto-compact pre-turn (with anti-loop cooldown)."""
-    if str(provider or "").strip().lower() not in AUTO_COMPACT_NATIVE_PROVIDERS:
+    prov = str(provider or "").strip().lower()
+    if prov not in AUTO_COMPACT_NATIVE_PROVIDERS:
         return False, ""
     if not isinstance(last_usage, dict) or not last_usage:
         return False, ""
@@ -751,15 +754,22 @@ def should_auto_compact(
             if not is_window_emergency:
                 return False, ""
 
-    # 1. Exact context window providers (e.g., Codex app-server): never fall through to cumulative counters (P2-11).
+    # 1. Exact context window providers (Codex app-server & Antigravity ACP `usage_update`): never fall through to cumulative counters (P2-11).
     if ctx_win > 0:
         if last_tok > 0:
             pct = (last_tok / ctx_win) * 100.0
             if pct >= float(window_pct_threshold):
                 return True, f"{round(pct)}% ({round(last_tok / 1000)}k/{round(ctx_win / 1000)}k)"
+            # Large 1M+ context windows (e.g. Antigravity ACP) degrade latency well before 75%;
+            # cap active context by token count so Carbon/Neon stay fast.
+            if prov == "antigravity" and active_tokens_threshold > 0 and last_tok >= float(active_tokens_threshold):
+                return True, f"{round(last_tok / 1000)}k ctx"
         return False, ""
 
-    # 2. Cumulative session token providers (e.g., Antigravity warm stream)
+    # 2. Cumulative session token providers (e.g., legacy Antigravity stream-json)
+    last_turn_in = _safe_num(last_usage.get("last_turn_input_tokens"))
+    if prov == "antigravity" and active_tokens_threshold > 0 and last_turn_in >= float(active_tokens_threshold):
+        return True, f"{round(last_turn_in / 1000)}k/turn"
     total_tok = _safe_num(last_usage.get("total_tokens") or last_usage.get("totalTokens"))
     cache_tok = _safe_num(last_usage.get("cache_read_tokens"))
     base_total = _safe_num(baseline.get("total_tokens")) if baseline else 0.0
@@ -787,6 +797,7 @@ def with_compact_baseline(
 
     merged: Dict[str, Any] = {**prev, **nxt}
     merged.pop("compact_failed_at", None)
+    merged.pop("last_turn_input_tokens", None)
     prev_total = _safe_num(prev.get("total_tokens") or prev.get("totalTokens"))
     new_total = _safe_num(nxt.get("total_tokens") or nxt.get("totalTokens"))
     eff_total = max(prev_total, new_total)

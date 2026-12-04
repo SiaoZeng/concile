@@ -151,7 +151,7 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
     }
   });
 
-  const supportsLiveSteer = ['codex', 'pi', 'opencode', 'acp', 'hermes_acp'].includes(prov);
+  const supportsLiveSteer = ['codex', 'antigravity', 'pi', 'opencode', 'acp', 'hermes_acp'].includes(prov);
   const steerRow = document.createElement('div');
   steerRow.className = 'steer-row';
   const inp = document.createElement('input');

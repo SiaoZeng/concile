@@ -537,7 +537,7 @@ class OrchestratorCatalogMixin:
             restricted = self.resolve_seat_access_policy(cfg["provider"], "read-only", locale=locale)
             if restricted["blocked"]:
                 plan_on["seat_capabilities"][cfg["handle"]].update(available=False, reason=restricted["reason"])
-            if steer_entry is not None and cfg["provider"] in ("acp", "hermes_acp"):
+            if steer_entry is not None and cfg["provider"] in ("acp", "hermes_acp", "antigravity"):
                 adapter = self._adapter_for(cfg["provider"])
                 caps = self._safe_call(getattr(adapter, "capabilities", None), {}) if adapter is not None else {}
                 if not isinstance(caps, dict) or not caps.get("supports_mid_turn_steering"):
