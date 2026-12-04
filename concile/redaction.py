@@ -127,10 +127,13 @@ class ProgressDeadline:
     """Progress-aware soft/hard deadline tracker shared across all provider harnesses.
 
     Starts with `timeout` as the initial soft deadline and extends in bounded steps while
-    recent activity is observed, strictly enforcing `idle_timeout`:
+    within the idle budget:
     - `max_timeout is None`: no auto-extension (strict `timeout` cap).
-    - `max_timeout == 0`: unlimited total duration while actively progressing (`hard_deadline = inf`).
+    - `max_timeout == 0`: unlimited total duration (`hard_deadline = inf`).
     - `max_timeout > 0`: extends up to `max(timeout, max_timeout)`.
+    - `idle_timeout is None`: defaults to `timeout`.
+    - `idle_timeout == 0`: idle freeze-guard disabled (`active_idle_limit = inf`) for multi-day silent jobs.
+    - `idle_timeout > 0`: enforces idle timeout (boosted 2x up to `1800 s` when `active_work=True`).
     """
 
     def __init__(
@@ -142,8 +145,12 @@ class ProgressDeadline:
         now: Optional[float] = None,
     ) -> None:
         self.eff_timeout = max(1, int(timeout))
-        raw_idle = self.eff_timeout if idle_timeout is None else int(idle_timeout)
-        self.eff_idle = max(1, min(raw_idle, self.eff_timeout))
+        self.idle_unlimited = idle_timeout is not None and int(idle_timeout) <= 0
+        if self.idle_unlimited:
+            self.eff_idle = 0
+        else:
+            raw_idle = self.eff_timeout if idle_timeout is None else int(idle_timeout)
+            self.eff_idle = max(1, min(raw_idle, self.eff_timeout))
         self.unlimited = max_timeout is not None and int(max_timeout) == 0
         if self.unlimited:
             self.eff_max_timeout = 0
@@ -157,6 +164,8 @@ class ProgressDeadline:
         self.hard_deadline = float("inf") if self.unlimited else ts + float(self.eff_max_timeout)
 
     def active_idle_limit(self, *, active_work: bool = False) -> float:
+        if self.idle_unlimited:
+            return float("inf")
         if (self.unlimited or self.eff_max_timeout > self.eff_timeout) and active_work:
             return min(1800.0, float(self.eff_idle) * 2.0)
         return float(self.eff_idle)

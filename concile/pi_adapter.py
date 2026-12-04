@@ -249,6 +249,12 @@ class _PiTurnTracker:
     def touch(self) -> None:
         self.last_activity = time.monotonic()
 
+    def has_active_tools(self) -> bool:
+        return any(
+            str(tc.get("status") or "").strip().lower() == "running"
+            for tc in list(self.tool_calls)
+        )
+
     def current_text(self) -> str:
         if self.text_blocks:
             ordered = ["".join(self.text_blocks[idx]) for idx in sorted(self.text_blocks)]
@@ -921,7 +927,7 @@ class PiRpcClient:
                     if tracker.agent_end_ts is not None and (now - tracker.agent_end_ts) >= 0.08:
                         tracker.settled.set()
                         break
-                    t_kind, t_lim, ext_info = pd.check(now, tracker.last_activity)
+                    t_kind, t_lim, ext_info = pd.check(now, tracker.last_activity, active_work=tracker.has_active_tools())
                     if ext_info is not None and on_status is not None:
                         try:
                             on_status(ProgressDeadline.format_extension("Pi", ext_info))

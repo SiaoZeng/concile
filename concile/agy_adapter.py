@@ -1525,7 +1525,7 @@ class AgyAdapter:
 
         cwd = workspace_path if workspace_path and Path(workspace_path).is_dir() else None
         eff_timeout = max(1, int(timeout))
-        eff_idle = max(1, min(int(idle_timeout), eff_timeout))
+        eff_idle = 0 if (idle_timeout is not None and int(idle_timeout) <= 0) else max(1, min(int(idle_timeout), eff_timeout))
 
         def _invoke(resume_id: Optional[str]) -> Dict[str, Any]:
             cmd = [binary, "--output-format", "stream-json"]

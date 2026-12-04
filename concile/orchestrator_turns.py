@@ -1103,39 +1103,53 @@ class OrchestratorTurnMixin:
                 turn_max_timeout = 0 if parsed_max <= 0 else max(turn_default_timeout, parsed_max)
             except ValueError:
                 turn_max_timeout = 0
-        try:
-            turn_default_idle = max(30, int(os.environ.get("CONCILE_IDLE_TIMEOUT") or 900))
-        except ValueError:
-            turn_default_idle = 900
+        raw_idle_env = str(os.environ.get("CONCILE_IDLE_TIMEOUT") or "").strip().lower()
+        if raw_idle_env in ("", "0", "off", "none", "inf", "unlimited", "false"):
+            turn_default_idle = 0  # idle freeze-guard disabled by default (multi-day silent training/GPU runs)
+        else:
+            try:
+                parsed_idle = int(raw_idle_env)
+                turn_default_idle = 0 if parsed_idle <= 0 else max(30, parsed_idle)
+            except ValueError:
+                turn_default_idle = 0
         explicit_timeout_passed = timeout is not None
         eff_req_timeout = int(timeout) if explicit_timeout_passed else turn_default_timeout
         allow_auto_extend = (not explicit_timeout_passed) and (not scheduled_limits) and (not active_workflow_id)
         if is_long_horizon:
             timeout_clamped = max(15, min(max(eff_req_timeout, goal_base_timeout), goal_base_timeout))
-            idle_clamped = min(1800, timeout_clamped)
-            turn_auto_max_timeout: Optional[int] = 0 if (goal_unlimited and allow_auto_extend) else None
+            if allow_auto_extend and goal_unlimited:
+                idle_clamped = 0 if turn_default_idle == 0 else min(turn_default_idle, timeout_clamped)
+                turn_auto_max_timeout: Optional[int] = 0
+            else:
+                idle_clamped = (
+                    min(1800, timeout_clamped)
+                    if turn_default_idle == 0
+                    else min(turn_default_idle, timeout_clamped)
+                )
+                turn_auto_max_timeout = None
         else:
             if explicit_timeout_passed:
                 ceiling = max(3600, eff_req_timeout) if turn_max_timeout == 0 else max(3600, turn_max_timeout)
             else:
                 ceiling = max(3600, turn_default_timeout)
             timeout_clamped = max(15, min(eff_req_timeout, ceiling))
-            idle_clamped = min(turn_default_idle, timeout_clamped)
             if allow_auto_extend:
+                idle_clamped = 0 if turn_default_idle == 0 else min(turn_default_idle, timeout_clamped)
                 turn_auto_max_timeout = 0 if turn_max_timeout == 0 else max(timeout_clamped, turn_max_timeout)
             else:
+                idle_clamped = timeout_clamped if turn_default_idle == 0 else min(turn_default_idle, timeout_clamped)
                 turn_auto_max_timeout = None
         # RCA Addendum #4: Bound long-running goal timeout strictly by remaining durable `budget_seconds`!
         if active_goal is not None and active_goal.get("budget_seconds") is not None:
             rem_secs = max(1, int(active_goal["budget_seconds"]) - int(active_goal.get("used_seconds") or 0))
             timeout_clamped = min(timeout_clamped, rem_secs)
-            idle_clamped = min(idle_clamped, timeout_clamped)
+            idle_clamped = timeout_clamped if idle_clamped <= 0 else min(idle_clamped, timeout_clamped)
             turn_auto_max_timeout = None
         deadline_timer = None
         if scheduled_limits and "seconds" in scheduled_limits:
             seconds = scheduled_limits["seconds"]
             timeout_clamped = min(timeout_clamped, max(1, int(seconds)))
-            idle_clamped = min(idle_clamped, timeout_clamped)
+            idle_clamped = timeout_clamped if idle_clamped <= 0 else min(idle_clamped, timeout_clamped)
             turn_auto_max_timeout = None
             deadline_timer = threading.Timer(seconds, self.stop_room_run, args=(room_id,), kwargs={"run_id": run_id})
             deadline_timer.daemon = True
@@ -1187,7 +1201,7 @@ class OrchestratorTurnMixin:
                 if seat_goal is not None and seat_goal.get("budget_seconds") is not None:
                     rem_secs_seat = max(1, int(seat_goal["budget_seconds"]) - int(seat_goal.get("used_seconds") or 0))
                     seat_timeout_clamped = min(seat_timeout_clamped, rem_secs_seat)
-                    seat_idle_clamped = min(seat_idle_clamped, seat_timeout_clamped)
+                    seat_idle_clamped = seat_timeout_clamped if seat_idle_clamped <= 0 else min(seat_idle_clamped, seat_timeout_clamped)
                     seat_max_timeout = None
                 use_progress_timeout = (
                     seat_max_timeout is not None

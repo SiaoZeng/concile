@@ -319,7 +319,7 @@ class ClaudeCodeAdapter:
         if policy.get("blocked"):
             raise PermissionError(t(policy.get("reason_key") or "policy.claude_workspace_edit_unavailable", turn_locale))
         eff_timeout = max(1, int(timeout))
-        eff_idle = max(1, min(int(idle_timeout), eff_timeout))
+        eff_idle = 0 if (idle_timeout is not None and int(idle_timeout) <= 0) else max(1, min(int(idle_timeout), eff_timeout))
         use_bidir_bridge = bool(
             self._approval_bridge_enabled
             and mode_norm not in ("read-only", "turbo", "full-access", "danger-full-access")

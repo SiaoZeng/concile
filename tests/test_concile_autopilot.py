@@ -1406,7 +1406,43 @@ def test_all_six_harnesses_support_unlimited_progress_timeout_and_agy_warm_exten
     for cls in (AgyAdapter, CodexAdapter, ClaudeCodeAdapter, HermesAdapter, AcpAdapter, PiAdapter):
         assert getattr(cls, "supports_progress_timeout", False) is True, f"{cls.__name__} missing supports_progress_timeout"
 
-    # 2. ProgressDeadline unit checks: unlimited mode extends indefinitely while active; idle still trips; finite cap stops.
+    # 2. ProgressDeadline unit checks: fully unlimited (idle=0, max=0) survives multi-day silence; finite idle & caps still work.
+    pd_full = ProgressDeadline(3600, 0, 0, now=1000.0)
+    assert pd_full.unlimited is True and pd_full.idle_unlimited is True
+    assert math.isinf(pd_full.hard_deadline) and math.isinf(pd_full.active_idle_limit())
+    # 3 days (259,200s) of 100% silence (e.g. multi-day GPU training) -> extends cleanly, NEVER hits total OR idle!
+    kind_3d, lim_3d, ext_3d = pd_full.check(260_200.0, 1000.0)
+    assert kind_3d == "" and lim_3d == 0 and ext_3d == (4320, 0)
+    assert not math.isinf(pd_full.remaining(260_200.0, 1000.0))
+
+    # ACP/OpenCode and Pi tracker active_work helpers track in-flight tool_calls cleanly.
+    from concile.acp_adapter import _AcpTurnTracker
+    from concile.pi_adapter import _PiTurnTracker
+    acp_tr = _AcpTurnTracker(
+        session_id="sid-1",
+        access_mode="full-access",
+        workspace_path="",
+        permission_timeout=30,
+        on_delta=None,
+        on_thinking=None,
+        on_status=None,
+        on_context_delivered=None,
+        on_permission_request=None,
+        on_commands_updated=None,
+    )
+    assert acp_tr.has_active_tools() is False
+    acp_tr.tool_calls.append({"tool_call_id": "tc1", "status": "in_progress"})
+    assert acp_tr.has_active_tools() is True
+    acp_tr.tool_calls[0]["status"] = "completed"
+    assert acp_tr.has_active_tools() is False
+
+    pi_tr = _PiTurnTracker(on_delta=None, on_thinking=None, on_status=None)
+    assert pi_tr.has_active_tools() is False
+    pi_tr.tool_calls.append({"tool_call_id": "pt1", "status": "running"})
+    assert pi_tr.has_active_tools() is True
+    pi_tr.tool_calls[0]["status"] = "completed"
+    assert pi_tr.has_active_tools() is False
+
     pd = ProgressDeadline(3600, 900, 0, now=1000.0)
     assert pd.unlimited is True and math.isinf(pd.hard_deadline)
     # Incident counterfactual: at t=3601s with last activity 758s ago (>120s, <900s idle_timeout) -> MUST extend, NEVER hit total(3600s)!
@@ -1510,23 +1546,30 @@ def test_all_six_harnesses_support_unlimited_progress_timeout_and_agy_warm_exten
         ):
             orch.send_message(room_id=rid, prompt=f"@{handle} run unlimited check", wait_seconds=10)
             assert captured[prov][-1]["timeout"] == 3600
-            assert captured[prov][-1]["idle_timeout"] == 900
+            assert captured[prov][-1]["idle_timeout"] == 0
             assert captured[prov][-1]["max_timeout"] == 0
             # Explicit short timeout must NOT auto-extend
             orch.send_message(room_id=rid, prompt=f"@{handle} quick check", timeout=30, wait_seconds=10)
             assert captured[prov][-1]["timeout"] == 30
+            assert captured[prov][-1]["idle_timeout"] == 30
             assert "max_timeout" not in captured[prov][-1]
 
-        # `/goal` without explicit budget also runs unlimited while active (`timeout=28800, idle_timeout=1800, max_timeout=0`).
+        # Positive CONCILE_IDLE_TIMEOUT env override re-enables finite freeze guard cleanly.
+        monkeypatch.setenv("CONCILE_IDLE_TIMEOUT", "900")
+        orch.send_message(room_id=rid, prompt="@codex_s finite idle check", wait_seconds=10)
+        assert captured["codex"][-1]["idle_timeout"] == 900
+        monkeypatch.delenv("CONCILE_IDLE_TIMEOUT", raising=False)
+
+        # `/goal` without explicit budget also runs fully unlimited (`timeout=28800, idle_timeout=0, max_timeout=0`).
         orch.send_message(room_id=rid, prompt="@agy_s /goal keep iterating until verified", wait_seconds=10)
         assert captured["antigravity"][-1]["timeout"] == 28800
-        assert captured["antigravity"][-1]["idle_timeout"] == 1800
+        assert captured["antigravity"][-1]["idle_timeout"] == 0
         assert captured["antigravity"][-1]["max_timeout"] == 0
     finally:
         orch.close()
         log.close()
 
-    # 4. Real AgyAdapter.run_warm_turn extends past soft timeout=1s with unlimited max_timeout=0 while streaming!
+    # 4. Real AgyAdapter.run_warm_turn survives >1s of total silence when idle_timeout=0 and max_timeout=0!
     fake_agy_bin = tmp_path / "fake_agy.py"
     fake_agy_bin.write_text(
         f"#!{sys.executable}\n"
@@ -1534,9 +1577,7 @@ def test_all_six_harnesses_support_unlimited_progress_timeout_and_agy_warm_exten
         "for line in sys.stdin:\n"
         "    if not line.strip(): continue\n"
         "    print(json.dumps({'event': 'init', 'conversation_id': 'cid-ext-1', 'init': {'model': 'gemini-4-neon'}}), flush=True)\n"
-        "    for i in range(6):\n"
-        "        time.sleep(0.25)\n"
-        "        print(json.dumps({'event': 'message', 'conversation_id': 'cid-ext-1', 'message': {'role': 'assistant', 'content': f'chunk{i} '}}), flush=True)\n"
+        "    time.sleep(1.5)\n"
         "    print(json.dumps({'event': 'result', 'conversation_id': 'cid-ext-1', 'result': {'response': 'Extended turn completed cleanly'}}), flush=True)\n",
         encoding="utf-8",
     )
@@ -1545,12 +1586,12 @@ def test_all_six_harnesses_support_unlimited_progress_timeout_and_agy_warm_exten
     statuses: List[str] = []
     try:
         out = adapter.run_warm_turn(
-            "long task",
+            "long silent training",
             session_key="k-ext",
             run_key="k-ext",
             access_mode="turbo",
             timeout=1,
-            idle_timeout=1,
+            idle_timeout=0,
             max_timeout=0,
             on_status=statuses.append,
         )
