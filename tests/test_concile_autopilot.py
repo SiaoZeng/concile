@@ -1384,3 +1384,241 @@ def test_btw_skips_workspace_write_lease_and_enforces_readonly_where_supported(
     finally:
         orch.close()
         log.close()
+
+
+def test_all_six_harnesses_support_6h_progress_timeout_and_agy_warm_extends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """All 6 provider harnesses expose supports_progress_timeout and receive 6h (21600s) max_timeout by default."""
+    import stat
+    import sys
+    from concile.acp_adapter import AcpAdapter
+    from concile.agy_adapter import AgyAdapter
+    from concile.claude_adapter import ClaudeCodeAdapter
+    from concile.codex_adapter import CodexAdapter
+    from concile.hermes_adapter import HermesAdapter
+    from concile.pi_adapter import PiAdapter
+    from concile.redaction import ProgressDeadline
+
+    # 1. All 6 adapter classes declare progress-timeout support.
+    for cls in (AgyAdapter, CodexAdapter, ClaudeCodeAdapter, HermesAdapter, AcpAdapter, PiAdapter):
+        assert getattr(cls, "supports_progress_timeout", False) is True, f"{cls.__name__} missing supports_progress_timeout"
+
+    # 2. ProgressDeadline unit checks: active work extends up to 21600s; frozen turn trips idle; hard cap stops.
+    pd = ProgressDeadline(3600, 900, 21600, now=1000.0)
+    # Active stream at t=4601s (past 1h soft cap, recent activity 5s ago) -> extends cleanly!
+    kind, lim, ext = pd.check(4601.0, 4596.0)
+    assert kind == "" and lim == 0 and ext == (60, 360)
+    assert pd.soft_deadline == 6401.0
+    # Frozen stream (idle > 900s) -> fails fast with idle timeout!
+    kind_idle, lim_idle, _ = pd.check(5600.0, 4596.0)
+    assert kind_idle == "idle" and lim_idle == 900
+    # Active stream past 6h hard cap (t=22605s) -> stops cleanly with total timeout!
+    pd_hard = ProgressDeadline(3600, 900, 21600, now=1000.0)
+    pd_hard.soft_deadline = pd_hard.hard_deadline
+    kind_hard, lim_hard, ext_hard = pd_hard.check(22605.0, 22604.0)
+    assert kind_hard == "total" and lim_hard >= 21600 and ext_hard is None
+
+    # 3. Orchestrator wires default `max_timeout=21600` (6h) across ALL 6 provider paths.
+    monkeypatch.delenv("CONCILE_TURN_TIMEOUT", raising=False)
+    monkeypatch.delenv("CONCILE_TURN_MAX_TIMEOUT", raising=False)
+    monkeypatch.delenv("CONCILE_IDLE_TIMEOUT", raising=False)
+    log = EventLog(tmp_path / "concile.db")
+    orch = ConcileOrchestrator(log)
+    try:
+        captured: Dict[str, List[Dict[str, Any]]] = {
+            k: [] for k in ("antigravity", "codex", "claude", "hermes", "opencode", "pi")
+        }
+
+        def _make_spy(name: str):
+            def _fn(prompt: str, **kw: Any) -> Dict[str, Any]:
+                captured[name].append(dict(kw))
+                return {"response": f"{name} ok", "thread_id": f"{name}-t1", "transport": f"{name}_mock", "model": name}
+            return _fn
+
+        monkeypatch.setattr(orch.agy, "run_warm_turn", _make_spy("antigravity"))
+        monkeypatch.setattr(orch.agy, "run_turn", _make_spy("antigravity"))
+        monkeypatch.setattr(orch.codex, "run_turn", _make_spy("codex"))
+        monkeypatch.setattr(orch.claude, "run_turn", _make_spy("claude"))
+        monkeypatch.setattr(orch.hermes, "run_turn", _make_spy("hermes"))
+        monkeypatch.setattr(orch.opencode, "run_turn", _make_spy("opencode"))
+        monkeypatch.setattr(orch.pi, "run_turn", _make_spy("pi"))
+
+        room = log.create_room(
+            title="SixHarness6h",
+            workspace_path=str(tmp_path),
+            seat_configs=[
+                {"handle": "agy_s", "provider": "antigravity", "label": "AGY", "model": "gemini-4-neon", "effort": "medium", "access_mode": "turbo", "enabled": True},
+                {"handle": "codex_s", "provider": "codex", "label": "Codex", "model": "gpt-6.2-astra", "effort": "medium", "access_mode": "full-access", "enabled": True},
+                {"handle": "claude_s", "provider": "claude", "label": "Claude", "model": "claude-opus-4-6", "effort": "medium", "access_mode": "full-access", "enabled": True},
+                {"handle": "hermes_s", "provider": "hermes", "label": "Hermes", "model": "default", "effort": "medium", "access_mode": "full-access", "enabled": True},
+                {"handle": "oc_s", "provider": "opencode", "label": "OpenCode", "model": "default", "effort": "medium", "access_mode": "full-access", "enabled": True},
+                {"handle": "pi_s", "provider": "pi", "label": "Pi", "model": "default", "effort": "medium", "access_mode": "full-access", "enabled": True},
+            ],
+            default_access_mode="full-access",
+            auto_mode="off",
+        )
+        rid = room["room_id"]
+        for handle, prov in (
+            ("agy_s", "antigravity"),
+            ("codex_s", "codex"),
+            ("claude_s", "claude"),
+            ("hermes_s", "hermes"),
+            ("oc_s", "opencode"),
+            ("pi_s", "pi"),
+        ):
+            orch.send_message(room_id=rid, prompt=f"@{handle} run 6h check", wait_seconds=10)
+            assert captured[prov][-1]["timeout"] == 3600
+            assert captured[prov][-1]["idle_timeout"] == 900
+            assert captured[prov][-1]["max_timeout"] == 21600
+            # Explicit short timeout must NOT auto-extend
+            orch.send_message(room_id=rid, prompt=f"@{handle} quick check", timeout=30, wait_seconds=10)
+            assert captured[prov][-1]["timeout"] == 30
+            assert "max_timeout" not in captured[prov][-1]
+    finally:
+        orch.close()
+        log.close()
+
+    # 4. Real AgyAdapter.run_warm_turn extends past soft timeout=1s up to max_timeout=5s while streaming!
+    fake_agy_bin = tmp_path / "fake_agy.py"
+    fake_agy_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    if not line.strip(): continue\n"
+        "    print(json.dumps({'event': 'init', 'conversation_id': 'cid-ext-1', 'init': {'model': 'gemini-4-neon'}}), flush=True)\n"
+        "    for i in range(6):\n"
+        "        time.sleep(0.25)\n"
+        "        print(json.dumps({'event': 'message', 'conversation_id': 'cid-ext-1', 'message': {'role': 'assistant', 'content': f'chunk{i} '}}), flush=True)\n"
+        "    print(json.dumps({'event': 'result', 'conversation_id': 'cid-ext-1', 'result': {'response': 'Extended turn completed cleanly'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_agy_bin.chmod(fake_agy_bin.stat().st_mode | stat.S_IXUSR)
+    adapter = AgyAdapter(agy_bin=str(fake_agy_bin), brain_root=tmp_path / "brain")
+    statuses: List[str] = []
+    try:
+        out = adapter.run_warm_turn(
+            "long task",
+            session_key="k-ext",
+            run_key="k-ext",
+            access_mode="turbo",
+            timeout=1,
+            idle_timeout=1,
+            max_timeout=5,
+            on_status=statuses.append,
+        )
+        assert "Extended turn completed cleanly" in out["response"]
+        assert any("timeout extended" in s for s in statuses), f"Expected extension status, got: {statuses}"
+    finally:
+        adapter.close()
+
+
+def test_autopilot_distinguishes_seat_timeout_from_user_stop_and_survives_partial_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Timeout (`TurnTimeoutError`) NEVER reports `user_stop`; partial timeout continues to Round 2 cleanly."""
+    from concile.redaction import TurnTimeoutError
+
+    # 1. Unit check: `interrupted` + timeout error -> `timeout`, NOT `cancelled` (`user_stop`).
+    sig_to = parse_seat_signal(
+        "",
+        handle="carbon",
+        enabled_handles=["antigravity", "carbon"],
+        mode="chat",
+        ok=False,
+        error="AGY warm turn exceeded its deadline",
+        seat_status="interrupted",
+        timed_out=True,
+        user_stopped=False,
+    )
+    assert sig_to["status"] == "timeout"
+
+    # True user Stop (even when `seat_status=="interrupted"` due to stop grace) -> `cancelled` (`user_stop`).
+    sig_stop = parse_seat_signal(
+        "",
+        handle="codex",
+        enabled_handles=["antigravity", "codex"],
+        mode="chat",
+        ok=False,
+        error="Stopped",
+        seat_status="interrupted",
+        timed_out=False,
+        user_stopped=True,
+    )
+    assert sig_stop["status"] == "cancelled"
+
+    # 2. Orchestrator Incident #1 (all seats time out) -> stops with `seat_timeout`, NEVER `user_stop`!
+    log = EventLog(tmp_path / "concile.db")
+    orch = ConcileOrchestrator(log)
+    try:
+        room = log.create_room(
+            title="TimeoutRoom",
+            workspace_path=str(tmp_path),
+            seat_configs=_two_seat_configs(),
+            default_access_mode="full-access",
+            auto_mode="complete",
+            auto_max_rounds=5,
+        )
+        rid = room["room_id"]
+
+        def all_timeout(prompt: str, **kw: Any) -> Dict[str, Any]:
+            raise TurnTimeoutError("AGY warm turn exceeded its deadline", partial_text="partial work", outcome_unknown=True)
+
+        monkeypatch.setattr(orch.agy, "run_warm_turn", all_timeout)
+        monkeypatch.setattr(orch.agy, "run_turn", all_timeout)
+        monkeypatch.setattr(orch.codex, "run_turn", all_timeout)
+
+        res1 = orch.send_message(room_id=rid, prompt="Run heavy benchmark", wait_seconds=15)
+        assert res1["autopilot"]["stop_reason"] == "seat_timeout"
+        evs1 = log.list_events(rid, limit=30)
+        stop_notes1 = [e for e in evs1 if e["kind"] == "system_note" and e["metadata"].get("autopilot_event") == "stop_andon"]
+        assert stop_notes1[-1]["metadata"]["reason_code"] == "seat_timeout"
+        assert stop_notes1[-1]["metadata"]["resumable"] is True
+        assert "user" not in stop_notes1[-1]["content"].lower()
+
+        # 3. Orchestrator Incident #2 (partial timeout: @antigravity returns `continue`, @codex times out in R1,
+        # both complete in R2) -> Autopilot MUST NOT emit `user_stop`, carries @codex into R2 -> `quorum_done`!
+        agy_n = [0]
+        codex_n = [0]
+
+        def fake_agy_partial(prompt: str, **kw: Any) -> Dict[str, Any]:
+            agy_n[0] += 1
+            (tmp_path / f"agy_r{agy_n[0]}.txt").write_text("ok\n", encoding="utf-8")
+            if agy_n[0] == 1:
+                return {
+                    "response": 'Step 1 done.\n[CONCILE_STATUS status=continue reason="continuing next benchmark stage cleanly"]',
+                    "thread_id": "agy-pt1",
+                    "transport": "agy_mock",
+                    "model": "gemini-4-neon",
+                }
+            return {
+                "response": 'Step 2 verified.\n[CONCILE_STATUS status=done reason="all complete"]',
+                "thread_id": "agy-pt1",
+                "transport": "agy_mock",
+                "model": "gemini-4-neon",
+            }
+
+        def fake_codex_partial(prompt: str, **kw: Any) -> Dict[str, Any]:
+            codex_n[0] += 1
+            if codex_n[0] == 1:
+                raise TurnTimeoutError("Codex exceeded total timeout (3600s)", partial_text="halfway", outcome_unknown=True)
+            (tmp_path / "codex_r2.txt").write_text("ok\n", encoding="utf-8")
+            return {
+                "response": 'Recovered and finished.\n[CONCILE_STATUS status=done reason="verified"]',
+                "thread_id": "codex-pt1",
+                "transport": "codex_mock",
+                "model": "gpt-6.2-astra",
+            }
+
+        monkeypatch.setattr(orch.agy, "run_warm_turn", fake_agy_partial)
+        monkeypatch.setattr(orch.agy, "run_turn", fake_agy_partial)
+        monkeypatch.setattr(orch.codex, "run_turn", fake_codex_partial)
+
+        res2 = orch.send_message(room_id=rid, prompt="Continue multi-seat job", wait_seconds=15)
+        assert res2["autopilot"]["rounds"] == 2
+        assert res2["autopilot"]["stop_reason"] == "quorum_done"
+        assert agy_n[0] == 2
+        assert codex_n[0] == 2
+    finally:
+        orch.close()
+        log.close()

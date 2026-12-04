@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -120,6 +121,78 @@ class TurnTimeoutError(TimeoutError):
         self.terminal_status = terminal_status
         self.outcome_unknown = bool(outcome_unknown)
         self.usage: Dict[str, Any] = dict(usage) if isinstance(usage, dict) else {}
+
+
+class ProgressDeadline:
+    """Progress-aware soft/hard deadline tracker shared across all provider harnesses.
+
+    Starts with `timeout` as the initial soft deadline and extends in bounded steps up to
+    `max_timeout` whenever recent activity is observed, while strictly enforcing `idle_timeout`.
+    """
+
+    def __init__(
+        self,
+        timeout: int,
+        idle_timeout: Optional[int] = None,
+        max_timeout: Optional[int] = None,
+        *,
+        now: Optional[float] = None,
+    ) -> None:
+        self.eff_timeout = max(1, int(timeout))
+        raw_idle = self.eff_timeout if idle_timeout is None else int(idle_timeout)
+        self.eff_idle = max(1, min(raw_idle, self.eff_timeout))
+        self.eff_max_timeout = (
+            max(self.eff_timeout, int(max_timeout))
+            if max_timeout is not None
+            else self.eff_timeout
+        )
+        ts = time.monotonic() if now is None else float(now)
+        self.start_ts = ts
+        self.soft_deadline = ts + float(self.eff_timeout)
+        self.hard_deadline = ts + float(self.eff_max_timeout)
+
+    def active_idle_limit(self, *, active_work: bool = False) -> float:
+        if self.eff_max_timeout > self.eff_timeout and active_work:
+            return min(1800.0, float(self.eff_idle) * 2.0)
+        return float(self.eff_idle)
+
+    def maybe_extend(
+        self,
+        now: float,
+        last_activity: float,
+        *,
+        active_work: bool = False,
+    ) -> Optional[Tuple[int, int]]:
+        if now <= self.soft_deadline or self.soft_deadline >= self.hard_deadline:
+            return None
+        recent_window = min(120.0, max(1.0, float(self.eff_idle)))
+        if active_work or (now - last_activity) <= recent_window:
+            step_ext = min(1800.0, max(float(self.eff_timeout) * 0.5, 1.0))
+            self.soft_deadline = min(self.hard_deadline, now + step_ext)
+            elapsed_m = max(1, int(round((now - self.start_ts) / 60.0)))
+            max_m = max(1, int(round(self.eff_max_timeout / 60.0)))
+            return elapsed_m, max_m
+        return None
+
+    def check(
+        self,
+        now: float,
+        last_activity: float,
+        *,
+        active_work: bool = False,
+    ) -> Tuple[str, int, Optional[Tuple[int, int]]]:
+        """Return `(kind, limit_s, ext_info)` where `kind` is `""`, `"total"`, or `"idle"`."""
+        ext = self.maybe_extend(now, last_activity, active_work=active_work)
+        idle_lim = self.active_idle_limit(active_work=active_work)
+        if now > self.soft_deadline:
+            return "total", int(round(max(self.eff_timeout, now - self.start_ts))), ext
+        if (now - last_activity) > idle_lim:
+            return "idle", int(round(idle_lim)), ext
+        return "", 0, ext
+
+    def remaining(self, now: float, last_activity: float, *, active_work: bool = False) -> float:
+        idle_lim = self.active_idle_limit(active_work=active_work)
+        return max(0.0, min(self.soft_deadline - now, idle_lim - (now - last_activity)))
 
 
 class TurnExecutionError(RuntimeError):

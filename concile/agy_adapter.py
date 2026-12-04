@@ -17,6 +17,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 from concile.i18n import current_locale, t
 from concile.proc_utils import child_seat_env, popen_group_kwargs, reap_after_stream, terminate_tree
 from concile.redaction import (
+    ProgressDeadline,
     SessionResumeError,
     TurnCancelledError,
     TurnExecutionError,
@@ -677,6 +678,7 @@ class AgyAdapter:
     # after `result` are distinct from true mid-turn steering (which `agy --print` does not offer).
     supports_warm_followup: bool = True
     supports_mid_turn_steering: bool = False
+    supports_progress_timeout: bool = True
     supports_mcp_profile: bool = True
 
     def __init__(
@@ -867,6 +869,7 @@ class AgyAdapter:
         allow_slash_commands: bool = False,
         timeout: int = 300,
         idle_timeout: Optional[int] = None,
+        max_timeout: Optional[int] = None,
         conversation_id: Optional[str] = None,
         fresh_session: bool = False,
         run_key: str = "",
@@ -917,6 +920,7 @@ class AgyAdapter:
                 mcp_profile=norm_mcp,
                 timeout=timeout,
                 idle_timeout=idle_timeout,
+                max_timeout=max_timeout,
                 on_delta=on_delta,
                 on_thinking=on_thinking,
                 on_status=on_status,
@@ -944,6 +948,7 @@ class AgyAdapter:
         mcp_profile: str,
         timeout: int,
         idle_timeout: Optional[int],
+        max_timeout: Optional[int] = None,
         on_delta: Optional[DeltaCallback],
         on_thinking: Optional[DeltaCallback],
         on_status: Optional[StatusCallback],
@@ -1131,14 +1136,14 @@ class AgyAdapter:
                     except Exception:
                         pass
 
-            deadline = time.monotonic() + max(1, timeout)
+            turn_locale = current_locale()
+            pd = ProgressDeadline(timeout, idle_timeout, max_timeout)
             bound = False
             try:
                 frame = {"event": "user", "message": {"role": "user", "content": redact_text(prompt)}}
                 proc.stdin.write(json.dumps(frame, ensure_ascii=False) + "\n")
                 proc.stdin.flush()
                 last_activity_ts = time.monotonic()
-                idle_lim = float(idle_timeout or timeout)
                 while True:
                     with self._procs_lock:
                         cancelled_now = bool(run_key and run_key in self._cancelled_keys)
@@ -1148,14 +1153,27 @@ class AgyAdapter:
                         raise TurnCancelledError("AGY warm turn stopped", partial_text=partial_clean,
                                                  partial_thinking=partial_th, thread_id=slot["cid"])
                     now_ts = time.monotonic()
-                    remaining = min(deadline - now_ts, idle_lim - (now_ts - last_activity_ts))
-                    if remaining <= 0:
+                    if now_ts >= pd.soft_deadline - 2.0:
+                        _poll_warm_brain(force=True)
+                        now_ts = time.monotonic()
+                    t_kind, t_lim, ext_info = pd.check(now_ts, last_activity_ts)
+                    if ext_info is not None:
+                        _emit_warm_status(f"agy: active · timeout extended ({ext_info[0]}m / max {ext_info[1]}m)")
+                    if t_kind:
                         partial_clean = truncate_text(redact_text("".join(chunks)), 120_000) if chunks else ""
                         partial_th = _build_warm_thinking()
-                        raise TurnTimeoutError("AGY warm turn exceeded its deadline", partial_text=partial_clean,
-                                               partial_thinking=partial_th, thread_id=slot["cid"], outcome_unknown=True)
+                        msg_key = "agy.timeout_total" if t_kind == "total" else "agy.timeout_idle"
+                        msg_kw = {"timeout": t_lim} if t_kind == "total" else {"idle": t_lim}
+                        raise TurnTimeoutError(
+                            t(msg_key, turn_locale, **msg_kw),
+                            partial_text=partial_clean,
+                            partial_thinking=partial_th,
+                            thread_id=slot["cid"],
+                            outcome_unknown=True,
+                        )
+                    remaining = pd.remaining(now_ts, last_activity_ts)
                     try:
-                        raw = slot["lines"].get(timeout=min(remaining, 0.2 if (pending_deltas or pending_thinking) else 0.5))
+                        raw = slot["lines"].get(timeout=max(0.05, min(remaining, 0.2 if (pending_deltas or pending_thinking) else 0.5)))
                     except queue.Empty:
                         # Trailing-delta flush: if stream pauses (e.g. during tool execution), deliver buffered tokens.
                         now_q = time.monotonic()
@@ -1437,6 +1455,7 @@ class AgyAdapter:
         access_mode: str = "read-only",
         timeout: int = 1800,
         idle_timeout: int = 600,
+        max_timeout: Optional[int] = None,
         on_delta: Optional[DeltaCallback] = None,
         on_thinking: Optional[DeltaCallback] = None,
         on_status: Optional[StatusCallback] = None,
@@ -1573,7 +1592,7 @@ class AgyAdapter:
             last_think_cb = [0.0]
             last_status_text = [""]
             start_ts = time.monotonic()
-            deadline = start_ts + float(eff_timeout)
+            pd = ProgressDeadline(eff_timeout, eff_idle, max_timeout, now=start_ts)
             last_activity = [start_ts]
             timeout_reason = [""]
             stop_watchdog = threading.Event()
@@ -1703,12 +1722,17 @@ class AgyAdapter:
                     if status_to_emit:
                         _emit_status(status_to_emit)
 
-                    if now > deadline:
-                        timeout_reason[0] = t("agy.timeout_total", turn_locale, timeout=eff_timeout)
+                    with state_lock:
+                        last_act_snap = last_activity[0]
+                    t_kind, t_lim, ext_info = pd.check(now, last_act_snap, active_work=bool(poll_res.get("active")))
+                    if ext_info is not None:
+                        _emit_status(f"agy: active · timeout extended ({ext_info[0]}m / max {ext_info[1]}m)")
+                    if t_kind == "total":
+                        timeout_reason[0] = t("agy.timeout_total", turn_locale, timeout=t_lim)
                         terminate_tree(proc)
                         return
-                    if idle_for > float(eff_idle):
-                        timeout_reason[0] = t("agy.timeout_idle", turn_locale, idle=eff_idle)
+                    if t_kind == "idle":
+                        timeout_reason[0] = t("agy.timeout_idle", turn_locale, idle=t_lim)
                         terminate_tree(proc)
                         return
 

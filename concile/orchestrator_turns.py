@@ -1089,9 +1089,9 @@ class OrchestratorTurnMixin:
         except ValueError:
             turn_default_timeout = 3600
         try:
-            turn_max_timeout = max(turn_default_timeout, int(os.environ.get("CONCILE_TURN_MAX_TIMEOUT") or 14400))
+            turn_max_timeout = max(turn_default_timeout, int(os.environ.get("CONCILE_TURN_MAX_TIMEOUT") or 21600))
         except ValueError:
-            turn_max_timeout = max(turn_default_timeout, 14400)
+            turn_max_timeout = max(turn_default_timeout, 21600)
         try:
             turn_default_idle = max(30, int(os.environ.get("CONCILE_IDLE_TIMEOUT") or 900))
         except ValueError:
@@ -1673,6 +1673,8 @@ class OrchestratorTurnMixin:
                             agy_extra: Dict[str, Any] = {}
                             if getattr(self.agy, "supports_mcp_profile", False):
                                 agy_extra["mcp_profile"] = room_mcp_profile
+                            if seat_max_timeout > seat_timeout_clamped and getattr(self.agy, "supports_progress_timeout", False):
+                                agy_extra["max_timeout"] = seat_max_timeout
                             if (not parsed_slash and not seat_goal_id and workflow_prompt is None and
                                     access_mode in ("turbo", "full-access", "danger-full-access") and
                                     getattr(self.agy, "supports_warm_followup", False)):
@@ -1778,6 +1780,7 @@ class OrchestratorTurnMixin:
                                 access_mode=access_mode,
                                 timeout=seat_timeout_clamped,
                                 idle_timeout=seat_idle_clamped,
+                                **({"max_timeout": seat_max_timeout} if seat_max_timeout > seat_timeout_clamped and getattr(self.claude, "supports_progress_timeout", False) else {}),
                                 on_delta=_on_delta,
                                 on_thinking=_on_thinking,
                                 on_status=_on_status,
@@ -1800,8 +1803,9 @@ class OrchestratorTurnMixin:
                                 effort=effort,
                                 access_mode=access_mode,
                                 session_id=tid,
-                                timeout=timeout_clamped,
-                                idle_timeout=idle_clamped,
+                                timeout=seat_timeout_clamped,
+                                idle_timeout=seat_idle_clamped,
+                                **({"max_timeout": seat_max_timeout} if seat_max_timeout > seat_timeout_clamped and getattr(self.hermes, "supports_progress_timeout", False) else {}),
                                 on_delta=_on_delta,
                                 on_thinking=_on_thinking,
                                 on_status=_on_status,
@@ -1817,8 +1821,9 @@ class OrchestratorTurnMixin:
                                 session_id=tid,
                                 model=model,
                                 access_mode=access_mode,
-                                timeout=timeout_clamped,
-                                idle_timeout=idle_clamped,
+                                timeout=seat_timeout_clamped,
+                                idle_timeout=seat_idle_clamped,
+                                **({"max_timeout": seat_max_timeout} if seat_max_timeout > seat_timeout_clamped and getattr(acp_adapter, "supports_progress_timeout", False) else {}),
                                 on_delta=_on_delta,
                                 on_thinking=_on_thinking,
                                 on_status=_on_status,
@@ -1837,8 +1842,9 @@ class OrchestratorTurnMixin:
                                 model=model,
                                 effort=effort,
                                 access_mode=access_mode,
-                                timeout=timeout_clamped,
-                                idle_timeout=idle_clamped,
+                                timeout=seat_timeout_clamped,
+                                idle_timeout=seat_idle_clamped,
+                                **({"max_timeout": seat_max_timeout} if seat_max_timeout > seat_timeout_clamped and getattr(self.pi, "supports_progress_timeout", False) else {}),
                                 on_delta=_on_delta,
                                 on_thinking=_on_thinking,
                                 on_status=_on_status,
@@ -2218,8 +2224,19 @@ class OrchestratorTurnMixin:
                             self.log.update_run_seat(run_id, handle, {"error": err_text})
                     if is_unknown_outcome:
                         self.log.update_run_seat(run_id, handle, {"outcome_unknown": True})
+                    is_timeout_exc = isinstance(exc, TimeoutError)
+                    is_user_stop_exc = bool(_stop_requested()) and not is_timeout_exc
                     with res_lock:
-                        results.append({"handle": handle, "ok": False, "status": seat_status, "error": err_text, "text": "", "outcome_unknown": is_unknown_outcome})
+                        results.append({
+                            "handle": handle,
+                            "ok": False,
+                            "status": seat_status,
+                            "error": err_text,
+                            "text": "",
+                            "outcome_unknown": is_unknown_outcome,
+                            "timed_out": is_timeout_exc,
+                            "user_stopped": is_user_stop_exc,
+                        })
                 finally:
                     with serial_lock:
                         unstarted_seats.discard(handle)

@@ -31,6 +31,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from concile.proc_utils import child_seat_env, popen_group_kwargs, terminate_tree
 from concile.redaction import (
+    ProgressDeadline,
     SessionResumeError,
     TurnCancelledError,
     TurnExecutionError,
@@ -1526,6 +1527,7 @@ class AcpClient:
         access_mode: str = "read-only",
         timeout: int = 1800,
         idle_timeout: int = 600,
+        max_timeout: Optional[int] = None,
         permission_timeout: Optional[float] = None,
         on_delta: Optional[DeltaCallback] = None,
         on_thinking: Optional[DeltaCallback] = None,
@@ -1609,14 +1611,18 @@ class AcpClient:
             }
             req_id, resp_ev, resp_box = self._start_request("session/prompt", prompt_params)
 
-            eff_timeout = max(1, int(timeout))
-            eff_idle = max(1, min(int(idle_timeout), eff_timeout))
-            deadline = time.monotonic() + float(eff_timeout)
+            pd = ProgressDeadline(timeout, idle_timeout, max_timeout)
             tracker.touch()
 
             while not resp_ev.wait(timeout=0.1):
                 now = time.monotonic()
-                if now > deadline or (now - tracker.last_activity) > float(eff_idle):
+                t_kind, t_lim, ext_info = pd.check(now, tracker.last_activity)
+                if ext_info is not None and on_status is not None:
+                    try:
+                        on_status(f"ACP ({self._provider_id}): active · timeout extended ({ext_info[0]}m / max {ext_info[1]}m)")
+                    except Exception:
+                        pass
+                if t_kind:
                     with self._state_lock:
                         self._pending.pop(req_id, None)
                     tracker.cancel_event.set()
@@ -1629,9 +1635,9 @@ class AcpClient:
                     partial_text = truncate_text(redact_text(tracker.final_text()), 120_000) if tracker.final_text() else ""
                     partial_think = truncate_text(redact_text(tracker.final_thinking()), 16_000) if tracker.final_thinking() else ""
                     reason = (
-                        f"ACP ({self._provider_id}) exceeded total timeout ({eff_timeout}s)"
-                        if now > deadline
-                        else f"ACP ({self._provider_id}) exceeded idle timeout ({eff_idle}s)"
+                        f"ACP ({self._provider_id}) exceeded total timeout ({t_lim}s)"
+                        if t_kind == "total"
+                        else f"ACP ({self._provider_id}) exceeded idle timeout ({t_lim}s)"
                     )
                     raise TurnTimeoutError(
                         reason,
@@ -1719,6 +1725,7 @@ class AcpAdapter:
     """High-level Concile seat adapter backed by `AcpClient` (ACP v1 stdio)."""
 
     supports_daemon_reattach: bool = False
+    supports_progress_timeout: bool = True
 
     def __init__(
         self,
@@ -1911,6 +1918,7 @@ class AcpAdapter:
         access_mode: str = "read-only",
         timeout: int = 1800,
         idle_timeout: int = 600,
+        max_timeout: Optional[int] = None,
         permission_timeout: Optional[float] = None,
         on_delta: Optional[DeltaCallback] = None,
         on_thinking: Optional[DeltaCallback] = None,
@@ -1961,6 +1969,7 @@ class AcpAdapter:
                 access_mode=access_mode,
                 timeout=timeout,
                 idle_timeout=idle_timeout,
+                max_timeout=max_timeout,
                 permission_timeout=permission_timeout,
                 on_delta=on_delta,
                 on_thinking=on_thinking,

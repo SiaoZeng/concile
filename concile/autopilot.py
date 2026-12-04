@@ -77,6 +77,12 @@ _USAGE_LIMIT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_TIMEOUT_ERR_RE = re.compile(
+    r"(?:timed?\s*out|exceeded\s+(?:its\s+deadline|the\s+total\s+time\s+limit|total\s+timeout|idle\s+timeout)|"
+    r"zeitlimit|gesamtlimit|ohne\s+aktivit[äa]t|超過總時間上限|已無活動達)",
+    re.IGNORECASE,
+)
+
 _NEED_HUMAN_RE = re.compile(
     r"(?:\b(?:please\s+confirm|need\s+your\s+(?:input|decision|approval)|which\s+option\s+do\s+you\s+prefer|"
     r"waiting\s+for\s+(?:user|human)|cannot\s+proceed\s+without\s+your)\b|"
@@ -200,11 +206,16 @@ def parse_seat_signal(
     ok: bool = True,
     error: str = "",
     seat_status: str = "",
+    timed_out: bool = False,
+    user_stopped: bool = False,
 ) -> Dict[str, Any]:
     """Parse structured `[CONCILE_STATUS ...]` marker or derive a deterministic fallback signal."""
     if not ok:
-        if str(seat_status or "").strip().lower() in ("cancelled", "interrupted"):
+        low_status = str(seat_status or "").strip().lower()
+        if user_stopped or low_status == "cancelled":
             return {"status": "cancelled", "to": [], "reason": error[:200], "explicit": False}
+        if timed_out or _TIMEOUT_ERR_RE.search(str(error or "")):
+            return {"status": "timeout", "to": [], "reason": error[:200], "explicit": False}
         if is_usage_limit_error(error):
             return {"status": "usage_limit", "to": [], "reason": error[:200], "explicit": False}
         return {"status": "error", "to": [], "reason": error[:200], "explicit": False}
@@ -384,10 +395,12 @@ def evaluate_autopilot_round(
                 ok=bool(item.get("ok", True)),
                 error=str(item.get("error") or ""),
                 seat_status=str(item.get("status") or ""),
+                timed_out=bool(item.get("timed_out", False)),
+                user_stopped=bool(item.get("user_stopped", False)),
             )
         signals[h] = sig
 
-    # Any cancelled/interrupted seat (e.g. per-seat Stop button) halts cleanly instead of resurrecting it.
+    # Only a genuine user Stop (global or per-seat) halts with `user_stop`; timeouts are handled separately.
     if any(s["status"] == "cancelled" for s in signals.values()):
         return {
             "action": "stop_andon",
@@ -415,7 +428,21 @@ def evaluate_autopilot_round(
         }
 
     errored = [h for h, s in signals.items() if s["status"] == "error"]
-    if errored and len(errored) == len(results):
+    timed_out_seats = [h for h, s in signals.items() if s["status"] == "timeout"]
+    failed_seats = errored + timed_out_seats
+    if failed_seats and len(failed_seats) == len(results):
+        if timed_out_seats:
+            seats_str = ", ".join(f"@{h}" for h in timed_out_seats)
+            return {
+                "action": "stop_andon",
+                "next_targets": [],
+                "next_mode": "chat",
+                "reason_code": "seat_timeout",
+                "reason_text": t("autopilot.stop.timeout", locale, seats=seats_str),
+                "done_seats": set(done_seats),
+                "no_progress_streak": no_progress_streak,
+                "stance_key": prev_stance_key,
+            }
         seats_str = ", ".join(f"@{h}" for h in errored)
         return {
             "action": "stop_andon",
@@ -450,13 +477,13 @@ def evaluate_autopilot_round(
         if st in ("done", "handoff"):
             # `handoff` passes the baton to peer(s); sender is done unless woken by peer reply/dissent.
             updated_done.add(h)
-        elif st in ("continue", "discuss", "error"):
+        elif st in ("continue", "discuss", "error", "timeout"):
             updated_done.discard(h)
 
     all_explicit = bool(signals) and all(bool(s.get("explicit")) for s in signals.values())
     raw_dissent = bool((dissent or {}).get("detected"))
     # Explicit structured signals take precedence over heuristic keyword dissent regexes.
-    has_dissent = bool(raw_dissent and not all_explicit and not errored)
+    has_dissent = bool(raw_dissent and not all_explicit and not failed_seats)
     discuss_requesters = [h for h, s in signals.items() if s["status"] == "discuss"]
     handoff_targets: List[str] = []
     for h, s in signals.items():
@@ -507,7 +534,7 @@ def evaluate_autopilot_round(
             and not has_dissent
             and not discuss_requesters
             and not handoff_targets
-            and not errored
+            and not failed_seats
             and all(h in updated_done for h in all_active)
         ):
             return {
@@ -526,7 +553,7 @@ def evaluate_autopilot_round(
             and not discuss_requesters
             and not handoff_targets
             and not continue_seats
-            and not errored
+            and not failed_seats
             and all(h in updated_done for h in all_active)
         ):
             return {
