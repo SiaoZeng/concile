@@ -256,6 +256,7 @@ class EventLogRunsMixin:
                     if live and isinstance(live.get("states"), dict) and norm_h in live["states"]:
                         live["states"][norm_h]["partial_event_id"] = single[norm_h].get("partial_event_id", "")
                         live["states"][norm_h]["checkpoint_seq"] = single[norm_h].get("checkpoint_seq", 1)
+                        live["version"] = int(live.get("version") or 0) + 1
             return str(single[norm_h].get("partial_event_id") or "") or None
 
     def list_active_runs(self, *, room_id: Optional[str] = None, limit: Optional[int] = 100) -> List[Dict[str, Any]]:
