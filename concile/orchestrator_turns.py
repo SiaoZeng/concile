@@ -433,7 +433,15 @@ class OrchestratorTurnMixin:
                     active_info = dict(self._active_seats.get(active_key) or {})
                 if active_info.get("run_id"):
                     adapter = self._adapter_for(tgt_prov)
-                    can_live_steer = tgt_prov in ("codex", "pi", "opencode") or (
+                    oc_caps = (
+                        adapter.capabilities()
+                        if tgt_prov == "opencode" and adapter is not None and callable(getattr(adapter, "capabilities", None))
+                        else None
+                    )
+                    can_live_steer = tgt_prov in ("codex", "pi") or (
+                        tgt_prov == "opencode"
+                        and (not isinstance(oc_caps, dict) or "supports_mid_turn_steering" not in oc_caps or bool(oc_caps.get("supports_mid_turn_steering")))
+                    ) or (
                         tgt_prov in ("antigravity", "acp", "hermes_acp")
                         and adapter is not None
                         and bool(

@@ -363,11 +363,16 @@ function fnv1aHash(str: string): string {
   return `${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
 }
 
-export function renderMarkdownHtml(text: string, isStreaming = false, cacheable = true): string {
+export function renderMarkdownHtml(
+  text: string,
+  isStreaming = false,
+  cacheable = true,
+  structuredOverride?: boolean,
+): string {
   const input = isStreaming ? trimPartialClosingFence(text) : text;
   if (!input.trim()) return '';
   let cacheKey = '';
-  const useCache = !isStreaming && cacheable && input.length <= 250_000;
+  const useCache = !isStreaming && cacheable && structuredOverride === undefined && input.length <= 250_000;
   if (useCache) {
     // Compact fingerprint key avoids retaining duplicate copies of huge raw markdown strings in Map keys.
     cacheKey =
@@ -391,7 +396,8 @@ export function renderMarkdownHtml(text: string, isStreaming = false, cacheable 
     const { text: withMathSlots, slots } = hasMathHint
       ? extractMathPlaceholders(withoutLogs, nonce)
       : { text: withoutLogs, slots: [] as MathSlot[] };
-    const parser = hasStructuredMarkdown(withMathSlots) ? mdDoc : mdChat;
+    const useDoc = structuredOverride !== undefined ? structuredOverride : hasStructuredMarkdown(withMathSlots);
+    const parser = useDoc ? mdDoc : mdChat;
     let html = String(parser.parse(withMathSlots, { async: false }));
     if (slots.length > 0) {
       html = restoreMathPlaceholders(html, slots, nonce);
@@ -431,6 +437,7 @@ export class StreamingMarkdownView {
   private readonly tailEl: HTMLDivElement;
   private cachedFrozen = '';
   private cachedTail = '';
+  private cachedStructured = false;
 
   constructor() {
     this.el = document.createElement('div');
@@ -443,42 +450,47 @@ export class StreamingMarkdownView {
   }
 
   update(fullText: string, streaming = true): void {
+    const structured = hasStructuredMarkdown(fullText);
     if (!streaming) {
-      if (this.cachedFrozen !== fullText || this.cachedTail !== '') {
+      if (this.cachedFrozen !== fullText || this.cachedTail !== '' || this.cachedStructured !== structured) {
         this.cachedFrozen = fullText;
         this.cachedTail = '';
+        this.cachedStructured = structured;
         this.frozenEl.innerHTML = renderMarkdownHtml(fullText, false, true);
         this.tailEl.innerHTML = '';
       }
       return;
     }
-    // Incremental O(delta) split: when `fullText` strictly extends `cachedFrozen`, only scan
-    // the mutable suffix beyond `cachedFrozen` (which is guaranteed to be outside any fence/math block).
+    // Incremental O(delta) split: when `fullText` strictly extends `cachedFrozen` and document mode
+    // has not changed, only scan the mutable suffix beyond `cachedFrozen`.
     let frozen: string;
     let tail: string;
     const prev = this.cachedFrozen;
-    if (prev && fullText.startsWith(prev) && fullText.charAt(prev.length) === '\n') {
+    const modeChanged = structured !== this.cachedStructured;
+    if (prev && !modeChanged && fullText.startsWith(prev) && fullText.charAt(prev.length) === '\n') {
       const suffix = fullText.slice(prev.length + 1);
       const sub = splitStableMarkdownPrefix(suffix);
       if (sub.frozen) {
         const chunk = document.createElement('div');
         chunk.className = 'md-chunk';
         // Do not pollute static LRU cache with transient streaming chunks.
-        chunk.innerHTML = renderMarkdownHtml(sub.frozen, false, false);
+        chunk.innerHTML = renderMarkdownHtml(sub.frozen, false, false, structured);
         this.frozenEl.appendChild(chunk);
         this.cachedFrozen = `${prev}\n${sub.frozen}`;
       }
       tail = sub.tail;
     } else {
       ({ frozen, tail } = splitStableMarkdownPrefix(fullText));
-      if (frozen !== prev) {
-        this.frozenEl.innerHTML = frozen ? renderMarkdownHtml(frozen, false, false) : '';
+      if (frozen !== prev || modeChanged) {
+        this.frozenEl.innerHTML = frozen ? renderMarkdownHtml(frozen, false, false, structured) : '';
         this.cachedFrozen = frozen;
+        this.cachedStructured = structured;
       }
     }
-    if (tail !== this.cachedTail) {
+    if (tail !== this.cachedTail || modeChanged) {
       this.cachedTail = tail;
-      this.tailEl.innerHTML = tail ? renderMarkdownHtml(tail, true, false) : '';
+      this.cachedStructured = structured;
+      this.tailEl.innerHTML = tail ? renderMarkdownHtml(tail, true, false, structured) : '';
     }
   }
 }

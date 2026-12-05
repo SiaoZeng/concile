@@ -89,8 +89,10 @@ export function updateProviderPanel(): void {
     }
     const staticBlocked =
       (p === 'hermes' && m !== 'full-access') ||
-      (p === 'codex' && m === 'read-only') ||
-      (p === 'antigravity' && m === 'workspace-edit');
+      (p === 'codex' && m !== 'full-access') ||
+      (p === 'antigravity' && m === 'workspace-edit') ||
+      (p === 'pi' && m === 'workspace-edit') ||
+      ((p === 'opencode' || p === 'acp' || p === 'hermes_acp') && m !== 'full-access');
     return staticBlocked ? full : m;
   };
 
@@ -311,7 +313,10 @@ export function updateProviderPanel(): void {
           }
         } else {
           void H.saveSeats(nextSeats);
-          queueMicrotask(() => (pbar.children[i]?.querySelector('.seat-handle-btn') as HTMLElement | null)?.focus());
+          queueMicrotask(() => {
+            const liveCard = D.elProviderSlot.querySelectorAll('.seat-cfg-card')[i];
+            (liveCard?.querySelector('.seat-handle-btn') as HTMLElement | null)?.focus();
+          });
         }
       };
       inp.onkeydown = (e) => {

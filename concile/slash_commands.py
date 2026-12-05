@@ -1528,11 +1528,12 @@ def validate_slash_dispatch(
         raise ValueError(f"`/{parsed.name}` is `native_ui_only` and cannot run headless. {hint}")
     if parsed.name == "worktree" and not worktrees_enabled and (parsed.subcommand or "status") not in ("status", "enable", "disable"):
         raise ValueError("`/worktree` is currently disabled / phase-gated.")
+    is_worktree_control = parsed.name == "worktree" and (parsed.subcommand or "status") in ("status", "enable", "disable")
     for cfg in targets:
         handle = cfg["handle"]
         mode = spec["provider_modes"].get(cfg["provider"])
         seat = (spec.get("seat_capabilities") or {}).get(handle, {})
-        if not mode or mode == "native_ui_only" or seat.get("available") is False:
+        if not mode or mode == "native_ui_only" or (seat.get("available") is False and not is_worktree_control):
             raise ValueError(f"`/{parsed.name}` unavailable for @{handle}: {seat.get('reason') or cfg['provider']}")
     if spec.get("is_control"):
         p_modes = spec.get("provider_modes") or {}

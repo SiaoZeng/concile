@@ -60,7 +60,12 @@ export function updateHeader(): void {
     }
   };
   titleInput.onkeydown = (e) => {
-    if (e.key === 'Enter') titleInput.blur();
+    if (e.key === 'Enter') {
+      titleInput.blur();
+    } else if (e.key === 'Escape') {
+      titleInput.value = room.title;
+      titleInput.blur();
+    }
   };
 
   const wsWrap = document.createElement('div');
@@ -68,22 +73,48 @@ export function updateHeader(): void {
   if (S.customWsEditing) {
     const wsInp = document.createElement('input');
     wsInp.placeholder = t('header.wsPlaceholder');
-    wsInp.value = S.customWsDraft || room.workspace_path;
+    wsInp.value = S.customWsDraft;
     wsInp.oninput = () => { S.customWsDraft = wsInp.value; };
+    const commitWs = () => {
+      const nextWs = S.customWsDraft.trim();
+      S.customWsEditing = false;
+      S.customWsDraft = '';
+      updateHeader();
+      void H.dispatch({ action: 'update_room', room_id: room.room_id, workspace: nextWs }).catch(H.handleActionError);
+    };
+    const cancelWs = () => {
+      S.customWsEditing = false;
+      S.customWsDraft = '';
+      updateHeader();
+    };
     wsInp.onkeydown = (e) => {
       if (e.key === 'Enter') {
-        S.customWsEditing = false;
-        void H.dispatch({ action: 'update_room', room_id: room.room_id, workspace: S.customWsDraft.trim() }).catch(H.handleActionError);
+        e.preventDefault();
+        commitWs();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        cancelWs();
       }
     };
     const okBtn = document.createElement('button');
+    okBtn.type = 'button';
     okBtn.className = 'btn';
     okBtn.textContent = t('header.ok');
-    okBtn.onclick = () => {
-      S.customWsEditing = false;
-      void H.dispatch({ action: 'update_room', room_id: room.room_id, workspace: S.customWsDraft.trim() }).catch(H.handleActionError);
-    };
-    wsWrap.append(wsInp, okBtn);
+    okBtn.onclick = commitWs;
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'icon-btn';
+    cancelBtn.textContent = '×';
+    cancelBtn.setAttribute('aria-label', t('interaction.cancelBtn'));
+    cancelBtn.title = t('interaction.cancelBtn');
+    cancelBtn.onclick = cancelWs;
+    wsWrap.append(wsInp, okBtn, cancelBtn);
+    queueMicrotask(() => {
+      if (wsInp.isConnected) {
+        wsInp.focus();
+        wsInp.select();
+      }
+    });
   } else {
     const wsSel = document.createElement('select');
     const noneOpt = document.createElement('option');

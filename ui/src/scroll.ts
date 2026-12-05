@@ -53,7 +53,7 @@ export class ScrollController {
   }
 
   private onWheel = (e: WheelEvent): void => {
-    if (e.deltaY < 0 && this.followingEnd) {
+    if (e.deltaY < 0 && this.followingEnd && this.canvas.scrollHeight > this.canvas.clientHeight + 2) {
       this.followingEnd = false;
       this.programmaticToken = 0;
       this.updateJumpButton();

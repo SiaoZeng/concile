@@ -19,6 +19,7 @@ export function rerenderAllForLocale(): void {
   S.lastSidebarKey = '';
   S.lastHeaderKey = '';
   S.lastProviderKey = '';
+  S.lastAlertKey = '';
   S.lastBannerKey = '';
   S.lastMentionKey = '';
   S.lastAttachmentKey = '';
@@ -82,6 +83,12 @@ export function mountShell(): void {
         S.lastSidebarKey = '';
         H.updateSidebar();
       }
+      if (S.customWsEditing) {
+        S.customWsEditing = false;
+        S.customWsDraft = '';
+        S.lastHeaderKey = '';
+        H.updateHeader();
+      }
     }
   });
 
@@ -97,6 +104,11 @@ export function mountShell(): void {
 
   D.elBannerSlot = document.createElement('div');
   D.elBannerSlot.className = 'banner-slot';
+  D.elAlertSlot = document.createElement('div');
+  D.elAlertSlot.className = 'banner-alert-slot';
+  D.elInteractiveBannerSlot = document.createElement('div');
+  D.elInteractiveBannerSlot.className = 'banner-interactive-slot';
+  D.elBannerSlot.append(D.elAlertSlot, D.elInteractiveBannerSlot);
 
   // 3. Persistent Scroll Canvas (Two-Zone DOM!)
   const canvasWrap = document.createElement('div');
@@ -104,6 +116,7 @@ export function mountShell(): void {
 
   D.elCanvas = document.createElement('div');
   D.elCanvas.className = 'canvas';
+  D.elCanvas.tabIndex = -1;
 
   D.elCanvasContent = document.createElement('div');
   D.elCanvasContent.className = 'canvas-content';
@@ -215,7 +228,7 @@ export function mountShell(): void {
         H.updateSlashSelection(prevIdx);
         return;
       }
-      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.isComposing && (e as any).keyCode !== 229)) {
         e.preventDefault();
         H.applySlashChoice(S.slashMatches[S.slashSelectedIndex]);
         return;

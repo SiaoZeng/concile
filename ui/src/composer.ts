@@ -1,11 +1,13 @@
 import { getLocale, t } from './i18n';
 import { canAttachComposerQueuedNote, D, getBusySeats, H, S } from './state';
 import {
+  decodeHtmlEntities,
   detectActiveSlash,
   formatBytes,
   parseLeadingSlashQuery,
   providerBadgeMeta,
   resolvePreviewTargets,
+  seatSupportsLiveSteer,
   shortModelTag,
   showToast,
 } from './utils';
@@ -95,7 +97,7 @@ export function updateAttachmentBar(): void {
     };
     chip.append(include, nameEl, sizeEl);
 
-    const previewStr = String(att.preview || '').replace(/\s+/g, ' ').trim();
+    const previewStr = decodeHtmlEntities(String(att.preview || '')).replace(/\s+/g, ' ').trim();
     if (previewStr) {
       const prevEl = document.createElement('span');
       prevEl.className = 'attachment-preview';
@@ -202,7 +204,10 @@ export function updateRoutePreview(): void {
   const isSerialGoalWarn =
     isGoal && !isGoalControl && !S.currentRoom.worktree_enabled && effectiveGoalWriters > 1;
   const goalSerialHint = isSerialGoalWarn ? t('composer.routeGoalSerialWarn') : '';
-  const hasDraftAttachments = (S.draftAttachments.get(S.currentRoom.room_id)?.size || 0) > 0;
+  const draftIds = S.draftAttachments.get(S.currentRoom.room_id);
+  const hasDraftAttachments = Boolean(
+    draftIds && draftIds.size > 0 && S.roomAttachments.some((a) => draftIds.has(a.attachment_id)),
+  );
   const allTargetsQueued =
     isMention &&
     !activeSlash &&
@@ -215,7 +220,7 @@ export function updateRoutePreview(): void {
     !hasDraftAttachments &&
     !allTargetsQueued &&
     targets.length === 1 &&
-    ['codex', 'antigravity', 'pi', 'opencode', 'acp', 'hermes_acp'].includes(targets[0].provider || '') &&
+    seatSupportsLiveSteer(targets[0].handle, targets[0].provider) &&
     S.activeRuns.some((r) => {
       const st = r.seat_states?.[targets[0].handle]?.status;
       return st === 'running' || st === 'streaming';
@@ -478,11 +483,11 @@ export function updateComposerActions(): void {
   const isRunning = S.activeRuns.some((r) => r.status === 'running');
   if (!isRunning) S.stoppingRooms.delete(S.currentRoom.room_id);
   const hasEvents = S.allEvents.length > 0;
-  const stopping = S.stopRequestedAt > 0 || S.stoppingRooms.has(S.currentRoom.room_id);
+  const stopping = S.stoppingRooms.has(S.currentRoom.room_id);
   const key = `${getLocale()}:${S.dispatching}:${isRunning}:${hasEvents}:${S.currentRoom.room_id}:${stopping}`;
-  H.syncAutopilotPauseCards?.();
   if (key === S.lastActionKey) return;
   S.lastActionKey = key;
+  H.syncAutopilotPauseCards?.();
 
   const roomId = S.currentRoom.room_id;
   D.elComposerActions.innerHTML = '';
