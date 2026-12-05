@@ -106,7 +106,6 @@ export function setRoomLayout(roomId: string, layout: 'stream' | 'split'): Promi
 }
 
 export function requestStop(roomId: string): Promise<any> {
-  S.stopRequestedAt = Date.now();
   S.stoppingRooms.add(roomId);
   if (S.currentRoom?.room_id === roomId) {
     for (const refs of S.liveCards.values()) {
@@ -124,6 +123,8 @@ export function requestStop(roomId: string): Promise<any> {
         window.setTimeout(() => {
           if (S.currentRoom?.room_id === roomId) void fetchState(roomId);
         }, 350);
+      } else {
+        S.stoppingRooms.delete(roomId);
       }
       return sc;
     })
@@ -133,14 +134,13 @@ export function requestStop(roomId: string): Promise<any> {
         for (const refs of S.liveCards.values()) {
           refs.card.classList.remove('stopping');
           refs.seatStopBtn.disabled = false;
-          if (refs.lastStatus) refs.statusPill.textContent = localizedSeatStatus(refs.lastStatus);
+          if (refs.lastRawStatus) refs.statusPill.textContent = localizedSeatStatus(refs.lastRawStatus);
         }
       }
       handleActionError(err);
     })
     .finally(() => {
-      S.stopRequestedAt = 0;
-      if (S.currentRoom?.room_id !== roomId || !S.activeRuns.some((r) => r.status === 'running')) {
+      if (S.currentRoom?.room_id === roomId && !S.activeRuns.some((r) => r.status === 'running')) {
         S.stoppingRooms.delete(roomId);
       }
       S.lastActionKey = '';
@@ -148,15 +148,19 @@ export function requestStop(roomId: string): Promise<any> {
     });
 }
 
-export function switchRoom(roomId: string): void {
+export function markSwitchingRoom(roomId: string): void {
   if (!roomId) return;
-  if (roomId === S.currentRoom?.room_id && roomId === S.desiredRoomId) return;
   S.desiredRoomId = roomId;
-  // Instant feedback: highlight target row + clear transcript while the snapshot loads.
   for (const el of Array.from(D.elRoomList.querySelectorAll<HTMLElement>('.room-item[data-room-id]'))) {
     el.classList.toggle('active', el.dataset.roomId === roomId);
   }
   D.elCanvas.classList.add('loading');
+}
+
+export function switchRoom(roomId: string): void {
+  if (!roomId) return;
+  if (roomId === S.currentRoom?.room_id && roomId === S.desiredRoomId) return;
+  markSwitchingRoom(roomId);
   void fetchState(roomId, true);
 }
 
@@ -175,6 +179,7 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
       S.lastSidebarKey = '';
       S.lastHeaderKey = '';
       S.lastProviderKey = '';
+      S.lastAlertKey = '';
       S.lastBannerKey = '';
       S.lastMentionKey = '';
       S.lastAttachmentKey = '';
@@ -218,18 +223,33 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
   S.effectiveSeatPolicies = snap.effective_seat_policies || {};
   if (Array.isArray(snap.goals)) S.roomGoals = snap.goals;
   else if (roomChanged) S.roomGoals = [];
-  if (roomChanged) S.editingSeatHandle = null;
+  if (roomChanged) {
+    S.editingSeatHandle = null;
+    S.customWsEditing = false;
+    S.customWsDraft = '';
+    S.worktreePatchPreview = null;
+    H.closeSlashPopup();
+  }
   S.pendingInteractions = Array.isArray(snap.pending_interactions) ? snap.pending_interactions : [];
   S.workspaceRecoveryInteractions = Array.isArray(snap.workspace_recovery_interactions)
     ? snap.workspace_recovery_interactions
     : [];
-  if (Array.isArray(snap.attachments)) S.roomAttachments = snap.attachments;
-  else if (roomChanged) S.roomAttachments = [];
+  if (Array.isArray(snap.attachments)) {
+    S.roomAttachments = snap.attachments;
+    const draftSet = S.draftAttachments.get(room.room_id);
+    if (draftSet && draftSet.size > 0) {
+      const liveIds = new Set(snap.attachments.map((a) => a.attachment_id));
+      for (const id of Array.from(draftSet)) {
+        if (!liveIds.has(id)) draftSet.delete(id);
+      }
+    }
+  } else if (roomChanged) {
+    S.roomAttachments = [];
+  }
   if (Array.isArray(snap.workflows)) S.roomWorkflows = snap.workflows;
   else if (roomChanged) S.roomWorkflows = [];
   if (Array.isArray(snap.worktrees)) S.roomWorktrees = snap.worktrees;
   else if (roomChanged) S.roomWorktrees = [];
-  if (roomChanged) S.worktreePatchPreview = null;
   if (Array.isArray(snap.runs)) S.latestRuns = snap.runs;
   else if (roomChanged) S.latestRuns = [];
   S.activeRun = snap.active_run || null;
@@ -299,7 +319,9 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
   H.reconcileLiveZone(room);
   updateEmptyState();
   H.updateSidebar();
-  H.updateHeader();
+  if (!deferPanelRefreshOnBlur(D.elHeader, () => { S.lastHeaderKey = ''; H.updateHeader(); })) {
+    H.updateHeader();
+  }
   if (!deferPanelRefreshOnBlur(D.elProviderSlot, () => { S.lastProviderKey = ''; H.updateProviderPanel(); })) {
     H.updateProviderPanel();
   }
@@ -516,11 +538,21 @@ export async function dispatch(args: Record<string, any>): Promise<any> {
     S.statusErrorSource = '';
     H.updateBanners();
   }
+  const actName = String(args.action || '');
+  const navSwitchAction =
+    actName === 'create_room' ||
+    actName === 'fork_room' ||
+    (actName === 'send' && Boolean(sc?.forked_room)) ||
+    (actName === 'delete_room' && Boolean(args.room_id && (args.room_id === S.currentRoom?.room_id || args.room_id === S.desiredRoomId))) ||
+    (actName === 'set_room_flags' && args.archived === true && Boolean(args.room_id && (args.room_id === S.currentRoom?.room_id || args.room_id === S.desiredRoomId)));
+  const activeTargetRoom = S.desiredRoomId || S.currentRoom?.room_id || '';
   const isBgRoomAction =
-    ['set_room_flags', 'update_room', 'stop_run', 'delete_room', 'copy_room', 'resolve_interaction'].includes(
-      String(args.action || ''),
-    ) &&
-    Boolean(S.currentRoom && args.room_id && args.room_id !== S.currentRoom.room_id && args.room_id !== S.desiredRoomId);
+    !navSwitchAction &&
+    Boolean(activeTargetRoom) &&
+    Boolean(
+      (sc?.room?.room_id && sc.room.room_id !== activeTargetRoom) ||
+        (args.room_id && args.room_id !== activeTargetRoom),
+    );
   if (isBgRoomAction) {
     if (Array.isArray(sc.rooms)) {
       S.allRooms = sc.rooms;

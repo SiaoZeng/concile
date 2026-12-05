@@ -33,6 +33,12 @@ export function getSlashBlockedMessage(entry: SlashCommandSpec, mode: 'insert' |
   if (entry.execution_kind === 'native_ui_only') {
     return t('slash.nativeUiBlocked', { hint: entry.native_ui_hint || t('slash.exec.native_ui_only') });
   }
+  // `/worktree enable | disable | status` (and bare `/worktree` which defaults to `status`) are
+  // always allowed even before worktrees are globally enabled; evaluate before per-seat `available:false`.
+  if (entry.name === 'worktree') {
+    if (mode === 'insert') return null;
+    if (/\/worktree(?:\s+(?:enable|disable|status)\b|\s*$)/i.test(D.elComposerTa.value || '')) return null;
+  }
   if (entry.seat_capabilities && S.currentRoom) {
     const rawText = D.elComposerTa.value || '';
     const isGoalEntry = entry.name === 'goal' || entry.name.startsWith('goal ');
@@ -64,11 +70,6 @@ export function getSlashBlockedMessage(entry: SlashCommandSpec, mode: 'insert' |
     }
   }
   if (entry.available === false) {
-    // `/worktree enable | disable | status` are always allowed even before worktrees are globally toggled on.
-    if (entry.name === 'worktree' && mode === 'submit') {
-      const subMatch = D.elComposerTa.value.match(/\/worktree\s+(enable|disable|status)\b/i);
-      if (subMatch) return null;
-    }
     return t('slash.unavailableBlocked', { reason: getSlashUnavailableHint(entry) || t('slash.unavailable') });
   }
   return null;

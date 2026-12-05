@@ -2,6 +2,18 @@ import { getLocale, localizedAccessBadge, t } from './i18n';
 import { D, H, S } from './state';
 import type { ModelEntry, ProviderId, SeatConfig } from './types';
 
+export function mk<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  cls?: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text !== undefined) el.textContent = text;
+  if (tag === 'button') (el as HTMLButtonElement).type = 'button';
+  return el;
+}
+
 export function formatTime(ts: number): string {
   if (!ts) return '';
   try {
@@ -255,6 +267,24 @@ export function resolvePreviewTargets(text: string, seats: SeatConfig[]): { targ
 }
 
 
+const HTML_ENTITIES: Record<string, string> = {
+  '&quot;': '"', '&#34;': '"', '&apos;': "'", '&#39;': "'", '&#x27;': "'",
+  '&lt;': '<', '&gt;': '>', '&#x2f;': '/', '&#x2F;': '/', '&amp;': '&',
+};
+
+export function decodeHtmlEntities(raw: string): string {
+  return raw && raw.includes('&')
+    ? raw.replace(/&(?:quot|#34|apos|#39|#x27|amp|lt|gt|#x2[fF]);/g, (e) => HTML_ENTITIES[e] ?? e)
+    : raw;
+}
+
+export function seatSupportsLiveSteer(handle: string, provider?: string): boolean {
+  const steerCmd = (S.catalog?.slashCommands || []).find((c) => c.name === 'steer');
+  const cap = steerCmd?.seat_capabilities?.[handle];
+  if (cap !== undefined) return cap.available !== false;
+  return provider === 'codex' || provider === 'pi';
+}
+
 export function deferPanelRefreshOnBlur(container: HTMLElement | null, refreshFn: () => void): boolean {
   const activeEl = document.activeElement as HTMLElement | null;
   if (
@@ -269,15 +299,15 @@ export function deferPanelRefreshOnBlur(container: HTMLElement | null, refreshFn
         'blur',
         (ev: FocusEvent) => {
           delete activeEl.dataset.concileBlurDeferred;
-          // Delay refresh past mouseup/click settlement (~180ms) and skip if focus moved to
-          // another button/control inside the same panel (e.g. clicking Submit/Cancel in a banner).
+          // Delay refresh past mouseup/click settlement (~180ms) and skip only if focus moved to
+          // another editable control inside the same panel; non-editable buttons must not drop the refresh.
           const related = ev.relatedTarget as Node | null;
           const delayMs = related && container.contains(related) ? 220 : 140;
           window.setTimeout(() => {
             if (!container.contains(document.activeElement)) {
               refreshFn();
-            } else {
-              deferPanelRefreshOnBlur(container, refreshFn);
+            } else if (!deferPanelRefreshOnBlur(container, refreshFn)) {
+              refreshFn();
             }
           }, delayMs);
         },
@@ -352,7 +382,13 @@ export function detectActiveSlash(text: string): { cmd: string; sub: string } | 
   if (!m) return null;
   const cmd = m[1].toLowerCase();
   const rest = (m[2] || '').trim();
-  if (cmd === 'plan' && /^(on|off)$/i.test(rest)) return { cmd, sub: rest.toLowerCase() };
+  if (cmd === 'plan') {
+    const cleanPlanArg = rest
+      .replace(/@[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,63}/g, '')
+      .trim()
+      .toLowerCase();
+    if (cleanPlanArg === 'on' || cleanPlanArg === 'off') return { cmd, sub: cleanPlanArg };
+  }
   if (cmd === 'goal') {
     if (!rest || rest.toLowerCase() === 'status') return { cmd, sub: 'status' };
     const head = rest.split(/\s+/, 1)[0].toLowerCase();

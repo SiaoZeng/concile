@@ -6,18 +6,80 @@ import {
   formatHandoverStep,
   formatRemainingBudget,
   formatTargetPolicy,
+  mk,
   showToast,
 } from './utils';
 
+function mkActionBtn(
+  label: string,
+  cls: string,
+  onRun: () => Promise<unknown>,
+  opts: { disabled?: boolean; title?: string; toastKey?: string; onDone?: () => void } = {},
+): HTMLButtonElement {
+  const btn = mk('button', `btn ${cls}`.trim(), label);
+  btn.disabled = Boolean(opts.disabled);
+  if (opts.title) btn.title = opts.title;
+  btn.onclick = () => {
+    if (!S.currentRoom) return;
+    btn.disabled = true;
+    void onRun()
+      .then(() => {
+        if (opts.toastKey) showToast(t(opts.toastKey));
+        opts.onDone?.();
+      })
+      .catch((err) => {
+        btn.disabled = false;
+        H.handleActionError(err);
+      });
+  };
+  return btn;
+}
+
+function updateAlertBanners(): void {
+  const alertSlot = D.elAlertSlot || D.elBannerSlot;
+  const alertKey = JSON.stringify([getLocale(), S.httpAuthRequired, S.httpAuthError, S.statusError]);
+  if (alertKey === S.lastAlertKey) return;
+  S.lastAlertKey = alertKey;
+  alertSlot.innerHTML = '';
+
+  if (S.httpAuthRequired) {
+    const b = mk('div', 'banner error');
+    b.innerHTML = `<strong>${escapeHtml(t('auth.requiredTitle'))}:</strong> ${escapeHtml(S.httpAuthError || t('auth.requiredBody'))}`;
+    alertSlot.appendChild(b);
+    return;
+  }
+  if (S.statusError) {
+    const b = mk('div', 'banner error');
+    const closeBtn = mk('button', 'banner-close', '×');
+    closeBtn.setAttribute('aria-label', t('worktree.closePreview'));
+    closeBtn.onclick = () => {
+      S.statusError = '';
+      S.statusErrorSource = '';
+      updateBanners();
+    };
+    b.append(mk('span', 'banner-text', S.statusError), closeBtn);
+    alertSlot.appendChild(b);
+  }
+}
+
 export function updateBanners(): void {
+  // Critical auth & error alerts always render immediately into D.elAlertSlot, never suppressed by form focus.
+  updateAlertBanners();
+  const bodySlot = D.elInteractiveBannerSlot || D.elBannerSlot;
+  if (S.httpAuthRequired) {
+    if (S.lastBannerKey !== '__auth__') {
+      S.lastBannerKey = '__auth__';
+      bodySlot.innerHTML = '';
+    }
+    return;
+  }
+
   const latestDissent = S.latestRuns[0]?.dissent;
   const hasActivePreview = Boolean(
     S.worktreePatchPreview && S.currentRoom && S.worktreePatchPreview.room_id === S.currentRoom.room_id,
   );
-  // O(1) fast path for normal rooms with no active errors, interactions, workflows, worktrees, or dissent.
+  // O(1) fast path for normal rooms with no active interactions, workflows, worktrees, or dissent.
   if (
-    !S.httpAuthRequired &&
-    !S.statusError &&
     !latestDissent?.detected &&
     S.pendingInteractions.length === 0 &&
     S.workspaceRecoveryInteractions.length === 0 &&
@@ -27,7 +89,7 @@ export function updateBanners(): void {
   ) {
     if (S.lastBannerKey !== '__empty__') {
       S.lastBannerKey = '__empty__';
-      D.elBannerSlot.innerHTML = '';
+      bodySlot.innerHTML = '';
     }
     return;
   }
@@ -51,9 +113,7 @@ export function updateBanners(): void {
   const key = JSON.stringify({
     loc: getLocale(),
     roomId: S.currentRoom?.room_id || '',
-    statusError: S.statusError,
-    httpAuthRequired: S.httpAuthRequired,
-    httpAuthError: S.httpAuthError,
+    enabledSeats: (S.currentRoom?.seat_configs || []).filter((s) => s.enabled).map((s) => s.handle),
     latestDissent,
     recoveryItems: recoveryItems.map((it) => [
       it.interaction_id,
@@ -81,6 +141,8 @@ export function updateBanners(): void {
       w.kind,
       w.status,
       w.current_step_index,
+      w.builder_seat || '',
+      w.verifier_seat || '',
       S.activeRuns.some((run) => run.run_id === w.driver_run_id && run.status === 'running'),
       Array.isArray(w.steps) ? w.steps.length : 0,
       w.verifier_result?.verdict || '',
@@ -97,65 +159,27 @@ export function updateBanners(): void {
     preview: activePreview ? [activePreview.seat_handle, activePreview.patch_sha256, activePreview.can_apply] : null,
   });
   if (key === S.lastBannerKey) return;
-  if (deferPanelRefreshOnBlur(D.elBannerSlot, () => { S.lastBannerKey = ''; updateBanners(); })) {
+  if (deferPanelRefreshOnBlur(bodySlot, () => { S.lastBannerKey = ''; updateBanners(); })) {
     return;
   }
   S.lastBannerKey = key;
 
-  D.elBannerSlot.innerHTML = '';
-  if (S.httpAuthRequired) {
-    const b = document.createElement('div');
-    b.className = 'banner error';
-    const body = S.httpAuthError || t('auth.requiredBody');
-    b.innerHTML = `<strong>${escapeHtml(t('auth.requiredTitle'))}:</strong> ${escapeHtml(body)}`;
-    D.elBannerSlot.appendChild(b);
-    return;
-  }
-  if (S.statusError) {
-    const b = document.createElement('div');
-    b.className = 'banner error';
-    const msgSpan = document.createElement('span');
-    msgSpan.className = 'banner-text';
-    msgSpan.textContent = S.statusError;
-    const closeBtn = document.createElement('button');
-    closeBtn.type = 'button';
-    closeBtn.className = 'banner-close';
-    closeBtn.textContent = '×';
-    closeBtn.setAttribute('aria-label', t('worktree.closePreview'));
-    closeBtn.onclick = () => {
-      S.statusError = '';
-      S.statusErrorSource = '';
-      updateBanners();
-    };
-    b.append(msgSpan, closeBtn);
-    D.elBannerSlot.appendChild(b);
-  }
+  bodySlot.innerHTML = '';
 
   // Compact Workflow status strip (P2-E2)
   if (visibleWorkflows.length > 0) {
-    const wfStrip = document.createElement('div');
-    wfStrip.className = 'workflow-strip';
+    const wfStrip = mk('div', 'workflow-strip');
     for (const wf of visibleWorkflows) {
-      const pill = document.createElement('div');
-      pill.className = 'workflow-pill';
+      const pill = mk('div', 'workflow-pill');
       if (wf.objective) pill.title = wf.objective;
-
-      const kindEl = document.createElement('span');
-      kindEl.className = 'wf-kind';
-      kindEl.textContent = `${t('workflow.label')}: ${wf.kind || 'workflow'}`;
-
-      const statusEl = document.createElement('span');
       const stNorm = String(wf.status || 'pending').toLowerCase();
-      statusEl.className = `wf-status ${stNorm}`;
-      statusEl.textContent = stNorm;
-
       const totalSteps = Array.isArray(wf.steps) ? wf.steps.length : 0;
       const curStep = Number(wf.current_step_index || 0);
-      const progEl = document.createElement('span');
-      progEl.className = 'wf-progress';
-      progEl.textContent = t('workflow.stepProgress', { current: curStep, total: totalSteps });
-
-      pill.append(kindEl, statusEl, progEl);
+      pill.append(
+        mk('span', 'wf-kind', `${t('workflow.label')}: ${wf.kind || 'workflow'}`),
+        mk('span', `wf-status ${stNorm}`, stNorm),
+        mk('span', 'wf-progress', t('workflow.stepProgress', { current: curStep, total: totalSteps })),
+      );
 
       const vr = wf.verifier_result;
       const rawVerdict =
@@ -163,82 +187,54 @@ export function updateBanners(): void {
           ? String(vr.verdict || (typeof vr.passed === 'boolean' ? (vr.passed ? 'pass' : 'fail') : '')).trim()
           : '';
       if (rawVerdict) {
-        const vBadge = document.createElement('span');
         const vLower = rawVerdict.toLowerCase();
         const isPass = vLower === 'pass' || vLower === 'passed' || vLower === 'approved' || vr?.passed === true;
         const isFail = vLower === 'fail' || vLower === 'failed' || vLower === 'rejected' || vr?.passed === false;
-        vBadge.className = `wf-verdict${isPass ? ' pass' : isFail ? ' fail' : ''}`;
-        vBadge.textContent = t('workflow.verdict', { verdict: rawVerdict });
+        const vBadge = mk('span', `wf-verdict${isPass ? ' pass' : isFail ? ' fail' : ''}`, t('workflow.verdict', { verdict: rawVerdict }));
         if (vr?.summary) vBadge.title = String(vr.summary);
         pill.appendChild(vBadge);
       }
       if (S.currentRoom && ['created', 'paused', 'failed', 'rejected', 'verifying', 'running'].includes(stNorm)) {
         const room = S.currentRoom;
-        const verifier = wf.verifier_seat || room.seat_configs.find((seat) =>
+        const configuredVerifier =
+          wf.verifier_seat && room.seat_configs.some((seat) => seat.enabled && seat.handle === wf.verifier_seat)
+            ? wf.verifier_seat
+            : undefined;
+        const verifier = configuredVerifier || room.seat_configs.find((seat) =>
           seat.enabled && seat.handle !== wf.builder_seat && !wf.steps?.some((step) => step.seat === seat.handle))?.handle;
         const verify = stNorm === 'verifying';
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.className = 'btn';
-        button.textContent = verify && verifier ? `${t('workflow.verify')} · @${verifier}` : t(verify ? 'workflow.verify' : 'workflow.resume');
-        button.disabled = (verify && !verifier) || S.activeRuns.some((r) => r.status === 'running' && r.run_id === wf.driver_run_id);
-        button.onclick = () => {
-          button.disabled = true;
-          void H.dispatch({action: 'workflow_action', subaction: verify ? 'verify' : 'resume', room_id: room.room_id,
-            payload: {workflow_id: wf.workflow_id, verifier_seat: verifier}}).catch((err) => {
-            button.disabled = false;
-            H.handleActionError(err);
-          });
-        };
-        pill.appendChild(button);
+        pill.appendChild(mkActionBtn(
+          verify && verifier ? `${t('workflow.verify')} · @${verifier}` : t(verify ? 'workflow.verify' : 'workflow.resume'),
+          '',
+          () => H.dispatch({
+            action: 'workflow_action', subaction: verify ? 'verify' : 'resume', room_id: room.room_id,
+            payload: { workflow_id: wf.workflow_id, verifier_seat: verifier },
+          }),
+          { disabled: (verify && !verifier) || S.activeRuns.some((r) => r.status === 'running' && r.run_id === wf.driver_run_id) },
+        ));
       }
       wfStrip.appendChild(pill);
     }
-    D.elBannerSlot.appendChild(wfStrip);
+    bodySlot.appendChild(wfStrip);
   }
 
   // Compact Worktree status strip (P2-E2)
   if (S.roomWorktrees.length > 0 && S.currentRoom) {
     const wtRoomId = S.currentRoom.room_id;
-    const wtBar = document.createElement('div');
-    wtBar.className = 'worktree-bar';
-
-    const row = document.createElement('div');
-    row.className = 'worktree-row';
-
-    const label = document.createElement('span');
-    label.className = 'worktree-title';
-    label.textContent = t('worktree.label');
-    row.appendChild(label);
+    const wtBar = mk('div', 'worktree-bar');
+    const row = mk('div', 'worktree-row');
+    row.appendChild(mk('span', 'worktree-title', t('worktree.label')));
 
     for (const wt of S.roomWorktrees) {
-      const item = document.createElement('div');
-      item.className = 'worktree-item';
-
-      const handleEl = document.createElement('strong');
-      handleEl.textContent = `@${wt.seat_handle}`;
-
+      const item = mk('div', 'worktree-item');
       const changedCount = Array.isArray(wt.changed_files) ? wt.changed_files.length : 0;
-      const filesEl = document.createElement('span');
-      filesEl.textContent = t('worktree.filesCount', { count: changedCount });
+      const filesEl = mk('span', undefined, t('worktree.filesCount', { count: changedCount }));
       if (changedCount > 0) filesEl.title = wt.changed_files.slice(0, 12).join('\n');
 
-      const stateBadge = document.createElement('span');
-      stateBadge.className = `wt-badge ${wt.clean ? 'clean' : 'dirty'}`;
-      stateBadge.textContent = wt.clean ? t('worktree.clean') : t('worktree.dirty');
-
-      const previewBtn = document.createElement('button');
-      previewBtn.type = 'button';
-      previewBtn.className = 'btn btn-xs';
-      previewBtn.textContent = t('worktree.previewPatchBtn');
+      const previewBtn = mk('button', 'btn btn-xs', t('worktree.previewPatchBtn'));
       previewBtn.onclick = () => {
         previewBtn.disabled = true;
-        void H.dispatch({
-          action: 'worktree_action',
-          room_id: wtRoomId,
-          subaction: 'preview_patch',
-          seat_handle: wt.seat_handle,
-        })
+        void H.dispatch({ action: 'worktree_action', room_id: wtRoomId, subaction: 'preview_patch', seat_handle: wt.seat_handle })
           .then((sc) => {
             const res = sc?.result || {};
             S.worktreePatchPreview = {
@@ -255,84 +251,60 @@ export function updateBanners(): void {
             updateBanners();
           })
           .catch(H.handleActionError)
-          .finally(() => {
-            previewBtn.disabled = false;
-          });
+          .finally(() => { previewBtn.disabled = false; });
       };
 
-      const tests = document.createElement('span');
       const result = wt.test_status;
       const current = result?.base_commit === wt.base_commit && result?.patch_sha256 === wt.patch_sha256;
-      tests.textContent = result?.recorded_at && current
-        ? t(result.passed ? 'worktree.testPassed' : 'worktree.testFailed')
-        : t('worktree.testUnknown');
+      const tests = mk(
+        'span',
+        undefined,
+        result?.recorded_at && current ? t(result.passed ? 'worktree.testPassed' : 'worktree.testFailed') : t('worktree.testUnknown'),
+      );
       if (result?.recorded_at && current) tests.title = String(result.command || '');
-      item.append(handleEl, filesEl, stateBadge, tests, previewBtn);
+      item.append(
+        mk('strong', undefined, `@${wt.seat_handle}`),
+        filesEl,
+        mk('span', `wt-badge ${wt.clean ? 'clean' : 'dirty'}`, wt.clean ? t('worktree.clean') : t('worktree.dirty')),
+        tests,
+        previewBtn,
+      );
       row.appendChild(item);
     }
 
-    const pruneBtn = document.createElement('button');
-    pruneBtn.type = 'button';
-    pruneBtn.className = 'btn btn-xs';
+    const pruneBtn = mk('button', 'btn btn-xs', t('worktree.pruneCleanBtn'));
     pruneBtn.style.marginLeft = 'auto';
-    pruneBtn.textContent = t('worktree.pruneCleanBtn');
     pruneBtn.onclick = () => {
       pruneBtn.disabled = true;
-      void H.dispatch({
-        action: 'worktree_action',
-        room_id: wtRoomId,
-        subaction: 'prune',
-      })
+      void H.dispatch({ action: 'worktree_action', room_id: wtRoomId, subaction: 'prune' })
         .then((sc) => {
           const res = sc?.result || {};
-          const prunedCount = Array.isArray(res.pruned) ? res.pruned.length : 0;
-          const skippedCount = Array.isArray(res.skipped_dirty) ? res.skipped_dirty.length : 0;
-          showToast(t('worktree.prunedToast', { pruned: prunedCount, skipped: skippedCount }));
+          showToast(t('worktree.prunedToast', {
+            pruned: Array.isArray(res.pruned) ? res.pruned.length : 0,
+            skipped: Array.isArray(res.skipped_dirty) ? res.skipped_dirty.length : 0,
+          }));
         })
         .catch(H.handleActionError)
-        .finally(() => {
-          pruneBtn.disabled = false;
-        });
+        .finally(() => { pruneBtn.disabled = false; });
     };
     row.appendChild(pruneBtn);
     wtBar.appendChild(row);
 
     if (activePreview) {
-      const prevBox = document.createElement('div');
-      prevBox.className = 'worktree-preview';
-
-      const prevHead = document.createElement('div');
-      prevHead.className = 'worktree-preview-head';
-
-      const prevTitle = document.createElement('strong');
-      prevTitle.textContent = t('worktree.previewTitle', { seat: activePreview.seat_handle });
-      prevHead.appendChild(prevTitle);
-
-      if (activePreview.base_commit) {
-        const basePill = document.createElement('span');
-        basePill.className = 'interaction-kv-pill';
-        basePill.textContent = `base ${activePreview.base_commit.slice(0, 10)}`;
-        prevHead.appendChild(basePill);
-      }
-      if (activePreview.patch_sha256) {
-        const shaPill = document.createElement('span');
-        shaPill.className = 'interaction-kv-pill';
-        shaPill.textContent = `sha256 ${activePreview.patch_sha256.slice(0, 10)}`;
-        prevHead.appendChild(shaPill);
-      }
+      const prevBox = mk('div', 'worktree-preview');
+      const prevHead = mk('div', 'worktree-preview-head');
+      prevHead.appendChild(mk('strong', undefined, t('worktree.previewTitle', { seat: activePreview.seat_handle })));
+      if (activePreview.base_commit) prevHead.appendChild(mk('span', 'interaction-kv-pill', `base ${activePreview.base_commit.slice(0, 10)}`));
+      if (activePreview.patch_sha256) prevHead.appendChild(mk('span', 'interaction-kv-pill', `sha256 ${activePreview.patch_sha256.slice(0, 10)}`));
       if (typeof activePreview.can_apply === 'boolean') {
-        const applyPill = document.createElement('span');
-        applyPill.className = `interaction-kv-pill ${activePreview.can_apply ? 'ok' : 'warn'}`;
-        applyPill.textContent = activePreview.can_apply ? t('worktree.canApplyYes') : t('worktree.canApplyNo');
-        prevHead.appendChild(applyPill);
+        prevHead.appendChild(mk(
+          'span',
+          `interaction-kv-pill ${activePreview.can_apply ? 'ok' : 'warn'}`,
+          activePreview.can_apply ? t('worktree.canApplyYes') : t('worktree.canApplyNo'),
+        ));
       }
-
-      if (activePreview.can_apply && activePreview.changed_files?.length &&
-          activePreview.base_commit && activePreview.patch_sha256) {
-        const applyBtn = document.createElement('button');
-        applyBtn.type = 'button';
-        applyBtn.className = 'btn btn-primary btn-xs';
-        applyBtn.textContent = t('worktree.confirmApply');
+      if (activePreview.can_apply && activePreview.changed_files?.length && activePreview.base_commit && activePreview.patch_sha256) {
+        const applyBtn = mk('button', 'btn btn-primary btn-xs', t('worktree.confirmApply'));
         applyBtn.onclick = () => {
           applyBtn.disabled = true;
           void H.dispatch({
@@ -347,86 +319,50 @@ export function updateBanners(): void {
         };
         prevHead.appendChild(applyBtn);
       }
-
-      const closeBtn = document.createElement('button');
-      closeBtn.type = 'button';
-      closeBtn.className = 'btn btn-xs';
+      const closeBtn = mk('button', 'btn btn-xs', t('worktree.closePreview'));
       closeBtn.style.marginLeft = 'auto';
-      closeBtn.textContent = t('worktree.closePreview');
-      closeBtn.onclick = () => {
-        S.worktreePatchPreview = null;
-        S.lastBannerKey = '';
-        updateBanners();
-      };
+      closeBtn.onclick = () => { S.worktreePatchPreview = null; S.lastBannerKey = ''; updateBanners(); };
       prevHead.appendChild(closeBtn);
 
-      const pre = document.createElement('pre');
-      pre.className = 'worktree-preview-code';
-      const bodyText =
-        activePreview.diff_text ||
-        activePreview.diff_stat ||
-        (activePreview.changed_files && activePreview.changed_files.length > 0
-          ? activePreview.changed_files.join('\n')
-          : t('worktree.noChanges'));
-      pre.textContent = bodyText.slice(0, 8000);
-
-      prevBox.append(prevHead, pre);
+      const bodyText = activePreview.diff_text || activePreview.diff_stat ||
+        (activePreview.changed_files?.length ? activePreview.changed_files.join('\n') : t('worktree.noChanges'));
+      prevBox.append(prevHead, mk('pre', 'worktree-preview-code', bodyText.slice(0, 8000)));
       wtBar.appendChild(prevBox);
     }
 
-    D.elBannerSlot.appendChild(wtBar);
+    bodySlot.appendChild(wtBar);
   }
 
   for (const inter of interactiveItems) {
-    const card = document.createElement('div');
-    card.className = `banner interaction ${inter.kind === 'approval' ? 'approval' : 'user-input'}`;
+    const card = mk('div', `banner interaction ${inter.kind === 'approval' ? 'approval' : 'user-input'}`);
     const p = inter.payload || {};
     const sc = inter.scope || {};
-    const title = document.createElement('div');
+    const title = mk('div');
     const titleKey = inter.kind === 'user_input' ? 'interaction.userInputTitle' : 'interaction.approvalTitle';
     const methodLabel = String(p.method || p.params?.tool_name || '');
     title.innerHTML = `<strong>${escapeHtml(t(titleKey, { seat: inter.seat_handle || 'agent' }))}</strong>${methodLabel ? ' · ' + escapeHtml(methodLabel) : ''}`;
-    const meta = document.createElement('div');
-    meta.className = 'recovery-meta';
+    const meta = mk('div', 'recovery-meta');
     const params = p.params || {};
-    const details = document.createElement('pre');
-    details.textContent = JSON.stringify(params, null, 2);
-    meta.appendChild(details);
-    const actions = document.createElement('div');
-    actions.className = 'recovery-actions';
+    meta.appendChild(mk('pre', undefined, JSON.stringify(params, null, 2)));
+    const actions = mk('div', 'recovery-actions');
+    const resolvePayload = (decision: string, extra: Record<string, any> = {}) => ({
+      action: 'resolve_interaction',
+      room_id: S.currentRoom?.room_id,
+      interaction_id: inter.interaction_id,
+      seat_handle: inter.seat_handle,
+      decision,
+      expected_policy_hash: sc.policy_hash,
+      expected_provider_request_id: sc.provider_request_id,
+      ...extra,
+    });
 
     if (inter.kind === 'approval') {
-      const makeBtn = (decision: 'approve' | 'deny', label: string, cls = '') => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = `btn ${cls}`.trim();
-        btn.textContent = label;
-        btn.onclick = () => {
-          if (!S.currentRoom) return;
-          btn.disabled = true;
-          void H.dispatch({
-            action: 'resolve_interaction',
-            room_id: S.currentRoom.room_id,
-            interaction_id: inter.interaction_id,
-            seat_handle: inter.seat_handle,
-            decision,
-            expected_policy_hash: sc.policy_hash,
-            expected_provider_request_id: sc.provider_request_id,
-          })
-            .then(() => showToast(t('interaction.resolvedToast')))
-            .catch((err) => {
-              btn.disabled = false;
-              H.handleActionError(err);
-            });
-        };
-        return btn;
-      };
       actions.append(
-        makeBtn('approve', t('interaction.approveBtn'), 'primary'),
-        makeBtn('deny', t('interaction.denyBtn')),
+        mkActionBtn(t('interaction.approveBtn'), 'primary', () => H.dispatch(resolvePayload('approve')), { toastKey: 'interaction.resolvedToast' }),
+        mkActionBtn(t('interaction.denyBtn'), '', () => H.dispatch(resolvePayload('deny')), { toastKey: 'interaction.resolvedToast' }),
       );
     } else {
-      const form = document.createElement('form');
+      const form = mk('form');
       const answers: Record<string, () => unknown> = Object.create(null);
       const questions = Array.isArray(params.questions) ? params.questions : [];
       const schema = params.requestedSchema || {};
@@ -442,17 +378,15 @@ export function updateBanners(): void {
             unsupported: !['string', 'number', 'integer', 'boolean'].includes(spec.type),
           }));
       for (const f of fields) {
-        const label = document.createElement('label');
-        label.textContent = String(f.title || f.id);
+        const label = mk('label', undefined, String(f.title || f.id));
         const choices: string[] = f.type === 'boolean' ? ['true', 'false'] : (f.choices || []);
-        const control = choices.length && !f.custom ? document.createElement('select') : document.createElement('input');
-        control.className = 'interaction-input';
+        const control = choices.length && !f.custom ? mk('select', 'interaction-input') : mk('input', 'interaction-input');
         control.required = !!f.required;
         if (control instanceof HTMLSelectElement) {
           control.add(new Option('', ''));
           for (const choice of choices) control.add(new Option(String(choice), String(choice)));
         } else if (choices.length) {
-          const options = document.createElement('datalist');
+          const options = mk('datalist');
           options.id = 'choices-' + inter.interaction_id + '-' + form.children.length;
           for (const choice of choices) options.appendChild(new Option(String(choice)));
           control.setAttribute('list', options.id);
@@ -462,8 +396,12 @@ export function updateBanners(): void {
           control.step = f.type === 'integer' ? '1' : 'any';
         }
         control.disabled = !!f.unsupported;
+        if (f.type === 'question' && control instanceof HTMLInputElement) {
+          control.oninput = () => control.setCustomValidity('');
+        }
         answers[f.id] = () => {
-          const value = control.value;
+          const rawValue = control.value;
+          const value = f.type === 'question' ? rawValue.trim() : rawValue;
           if (!value) return undefined;
           if (f.type === 'question') return { answers: [value] };
           if (f.type === 'number' || f.type === 'integer') return Number(value);
@@ -472,60 +410,42 @@ export function updateBanners(): void {
         label.appendChild(control);
         form.appendChild(label);
       }
-      const submitBtn = document.createElement('button');
-      submitBtn.type = 'button';
-      submitBtn.className = 'btn primary';
-      submitBtn.textContent = t('interaction.submitBtn');
+      const submitBtn = mk('button', 'btn primary', t('interaction.submitBtn'));
+      submitBtn.type = 'submit';
       submitBtn.disabled = !fields.length || fields.some((f: any) => f.unsupported || !f.id);
-      submitBtn.onclick = () => {
-        if (!S.currentRoom || !form.reportValidity()) return;
-        const result = Object.fromEntries(Object.entries(answers).map(([id, value]) => [id, value()]).filter(([, value]) => value !== undefined));
+      const cancelBtn = mkActionBtn(t('interaction.cancelBtn'), '', () => H.dispatch(resolvePayload('cancel')), { toastKey: 'interaction.resolvedToast' });
+      form.onsubmit = (ev) => {
+        ev.preventDefault();
+        if (!S.currentRoom || submitBtn.disabled) return;
+        for (const el of Array.from(form.querySelectorAll<HTMLInputElement>('input.interaction-input[required]'))) {
+          el.setCustomValidity(el.value.trim() ? '' : 'Required');
+        }
+        if (!form.reportValidity()) return;
+        const result = Object.fromEntries(
+          Object.entries(answers)
+            .map(([id, value]) => [id, value()])
+            .filter(([, value]) => value !== undefined),
+        );
         submitBtn.disabled = true;
-        void H.dispatch({
-          action: 'resolve_interaction',
-          room_id: S.currentRoom.room_id,
-          interaction_id: inter.interaction_id,
-          seat_handle: inter.seat_handle,
-          decision: 'submit',
-          answers: result,
-          expected_policy_hash: sc.policy_hash,
-          expected_provider_request_id: sc.provider_request_id,
-        })
+        if (document.activeElement instanceof HTMLElement && form.contains(document.activeElement)) {
+          document.activeElement.blur();
+        }
+        void H.dispatch(resolvePayload('submit', { answers: result }))
           .then(() => showToast(t('interaction.resolvedToast')))
           .catch((err) => { submitBtn.disabled = false; H.handleActionError(err); });
       };
-      const cancelBtn = document.createElement('button');
-      cancelBtn.type = 'button';
-      cancelBtn.className = 'btn';
-      cancelBtn.textContent = t('interaction.cancelBtn');
-      cancelBtn.onclick = () => {
-        if (!S.currentRoom) return;
-        cancelBtn.disabled = true;
-        void H.dispatch({
-          action: 'resolve_interaction',
-          room_id: S.currentRoom.room_id,
-          interaction_id: inter.interaction_id,
-          seat_handle: inter.seat_handle,
-          decision: 'cancel',
-          expected_policy_hash: sc.policy_hash,
-        })
-          .then(() => showToast(t('interaction.resolvedToast')))
-          .catch((err) => {
-            cancelBtn.disabled = false;
-            H.handleActionError(err);
-          });
-      };
-      form.onsubmit = (ev) => { ev.preventDefault(); submitBtn.click(); };
-      actions.append(form, submitBtn, cancelBtn);
+      const btnRow = mk('div', 'recovery-actions');
+      btnRow.append(submitBtn, cancelBtn);
+      form.appendChild(btnRow);
+      actions.appendChild(form);
     }
     card.append(title, meta, actions);
-    D.elBannerSlot.appendChild(card);
+    bodySlot.appendChild(card);
   }
 
   // Rewind confirmation cards (`rewind_confirm`)
   for (const inter of rewindItems) {
-    const card = document.createElement('div');
-    card.className = 'banner interaction rewind';
+    const card = mk('div', 'banner interaction rewind');
     const p = inter.payload || {};
     const sc = inter.scope || {};
     const targetSeq = p.target_seq ?? sc.target_seq ?? 0;
@@ -534,246 +454,137 @@ export function updateBanners(): void {
     const baseHead = String(p.base_head || '').slice(0, 10);
     const expectedAnchorHash = sc.workspace_anchor_hash || p.workspace_anchor_hash || undefined;
 
-    const title = document.createElement('div');
-    const strong = document.createElement('strong');
-    strong.textContent = t('interaction.rewindTitle', { seq: targetSeq });
-    title.appendChild(strong);
-
-    const kvRow = document.createElement('div');
-    kvRow.className = 'interaction-kv-row';
-
-    const scopePill = document.createElement('span');
-    scopePill.className = 'interaction-kv-pill';
-    scopePill.textContent = t('interaction.rewindScope', { scope: rewindScope });
-    kvRow.appendChild(scopePill);
-
-    const gitPill = document.createElement('span');
-    gitPill.className = `interaction-kv-pill ${gitVerified ? 'ok' : 'warn'}`;
-    gitPill.textContent = gitVerified
-      ? t('interaction.rewindGitVerified', { head: baseHead || 'HEAD' })
-      : t('interaction.rewindGitUnverified');
-    kvRow.appendChild(gitPill);
-
-    const changedFiles = Array.isArray(p.changed_files)
-      ? p.changed_files
-      : Array.isArray(p.files)
-        ? p.files
-        : [];
-    const meta = document.createElement('div');
-    meta.className = 'recovery-meta';
-    const metaParts: string[] = [];
-    if (p.reason || p.summary) metaParts.push(String(p.reason || p.summary));
-    if (changedFiles.length > 0) {
-      metaParts.push(t('recovery.changedFiles', { files: changedFiles.join(', ') }));
-    }
-    meta.textContent = metaParts.join(' · ');
-
-    const actions = document.createElement('div');
-    actions.className = 'recovery-actions';
-
-    const makeRewindBtn = (
-      decision: 'confirm_chat_only' | 'confirm_chat_and_files' | 'cancel',
-      label: string,
-      opts: { cls?: string; disabled?: boolean; title?: string } = {},
-    ) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `btn ${opts.cls || ''}`.trim();
-      btn.textContent = label;
-      btn.disabled = Boolean(opts.disabled);
-      if (opts.title) btn.title = opts.title;
-      btn.onclick = () => {
-        if (!S.currentRoom) return;
-        btn.disabled = true;
-        const payloadArgs: Record<string, any> = {
-          action: 'resolve_interaction',
-          room_id: S.currentRoom.room_id,
-          interaction_id: inter.interaction_id,
-          decision,
-        };
-        if (expectedAnchorHash) payloadArgs.expected_workspace_anchor_hash = expectedAnchorHash;
-        void H.dispatch(payloadArgs)
-          .then(() => showToast(t('interaction.resolvedToast')))
-          .catch((err) => {
-            btn.disabled = false;
-            H.handleActionError(err);
-          });
-      };
-      return btn;
-    };
-
-    actions.append(
-      makeRewindBtn('confirm_chat_only', t('interaction.rewindChatOnlyBtn'), { cls: 'btn-primary' }),
-      makeRewindBtn('confirm_chat_and_files', t('interaction.rewindChatAndFilesBtn'), {
-        cls: 'btn-danger',
-        disabled: !gitVerified,
-        title: gitVerified ? undefined : t('interaction.rewindGitUnverified'),
-      }),
-      makeRewindBtn('cancel', t('interaction.cancelBtn')),
+    const title = mk('div');
+    title.appendChild(mk('strong', undefined, t('interaction.rewindTitle', { seq: targetSeq })));
+    const kvRow = mk('div', 'interaction-kv-row');
+    kvRow.append(
+      mk('span', 'interaction-kv-pill', t('interaction.rewindScope', { scope: rewindScope })),
+      mk(
+        'span',
+        `interaction-kv-pill ${gitVerified ? 'ok' : 'warn'}`,
+        gitVerified ? t('interaction.rewindGitVerified', { head: baseHead || 'HEAD' }) : t('interaction.rewindGitUnverified'),
+      ),
     );
 
+    const changedFiles = Array.isArray(p.changed_files) ? p.changed_files : Array.isArray(p.files) ? p.files : [];
+    const metaParts: string[] = [];
+    if (p.reason || p.summary) metaParts.push(String(p.reason || p.summary));
+    if (changedFiles.length > 0) metaParts.push(t('recovery.changedFiles', { files: changedFiles.join(', ') }));
+    const meta = mk('div', 'recovery-meta', metaParts.join(' · '));
+
+    const actions = mk('div', 'recovery-actions');
+    const runRewind = (decision: 'confirm_chat_only' | 'confirm_chat_and_files' | 'cancel') => {
+      const payloadArgs: Record<string, any> = {
+        action: 'resolve_interaction',
+        room_id: S.currentRoom?.room_id,
+        interaction_id: inter.interaction_id,
+        decision,
+      };
+      if (expectedAnchorHash) payloadArgs.expected_workspace_anchor_hash = expectedAnchorHash;
+      return H.dispatch(payloadArgs);
+    };
+    actions.append(
+      mkActionBtn(t('interaction.rewindChatOnlyBtn'), 'btn-primary', () => runRewind('confirm_chat_only'), { toastKey: 'interaction.resolvedToast' }),
+      mkActionBtn(t('interaction.rewindChatAndFilesBtn'), 'btn-danger', () => runRewind('confirm_chat_and_files'), {
+        disabled: !gitVerified,
+        title: gitVerified ? undefined : t('interaction.rewindGitUnverified'),
+        toastKey: 'interaction.resolvedToast',
+      }),
+      mkActionBtn(t('interaction.cancelBtn'), '', () => runRewind('cancel'), { toastKey: 'interaction.resolvedToast' }),
+    );
     card.append(title, kvRow);
     if (meta.textContent) card.appendChild(meta);
     card.appendChild(actions);
-    D.elBannerSlot.appendChild(card);
+    bodySlot.appendChild(card);
   }
 
   // Handover confirmation cards (`handover_confirm`)
   for (const inter of handoverItems) {
-    const card = document.createElement('div');
-    card.className = 'banner interaction handover';
+    const card = mk('div', 'banner interaction handover');
     const p = inter.payload || {};
     const sc = inter.scope || {};
-    const sourceSeat = String(p.source_seat || sc.source_seat || 'agent');
-    const targetSeat = String(p.target_seat || sc.target_seat || inter.seat_handle || 'agent');
-    const targetProvider = String(p.target_provider || sc.target_provider || 'provider');
     const expectedGoalRevision = sc.goal_revision ?? p.goal_revision;
     const expectedPolicyHash = sc.policy_hash || p.target_policy?.policy_hash || undefined;
 
-    const title = document.createElement('div');
-    const strong = document.createElement('strong');
-    strong.textContent = t('interaction.handoverTitle', {
-      source: sourceSeat,
-      target: targetSeat,
-      provider: targetProvider,
-    });
-    title.appendChild(strong);
-
-    const objEl = document.createElement('div');
-    objEl.className = 'recovery-meta';
-    objEl.textContent = t('interaction.handoverObjective', {
-      objective: String(p.objective || inter.goal_id || '—'),
-    });
-
-    const kvRow = document.createElement('div');
-    kvRow.className = 'interaction-kv-row';
-
-    const stepPill = document.createElement('span');
-    stepPill.className = 'interaction-kv-pill';
-    stepPill.textContent = t('interaction.handoverStep', { step: formatHandoverStep(p.open_step) });
-
-    const budgetPill = document.createElement('span');
-    budgetPill.className = 'interaction-kv-pill';
-    budgetPill.textContent = t('interaction.handoverBudget', {
-      budget: formatRemainingBudget(p.remaining_budget),
-    });
-
-    const polPill = document.createElement('span');
-    polPill.className = 'interaction-kv-pill';
-    polPill.textContent = t('interaction.handoverPolicy', {
-      policy: formatTargetPolicy(p.target_policy),
-    });
-
-    kvRow.append(stepPill, budgetPill, polPill);
-    const preview = document.createElement('pre');
-    preview.textContent = t('workflow.handoverEvidence', {
-      diff: JSON.stringify(p.diff_ref || {}), tests: JSON.stringify(p.test_evidence || {}),
-    });
-
-    const actions = document.createElement('div');
-    actions.className = 'recovery-actions';
-
-    const makeHandoverBtn = (decision: 'approve' | 'deny', label: string, cls = '') => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `btn ${cls}`.trim();
-      btn.textContent = label;
-      btn.onclick = () => {
-        if (!S.currentRoom) return;
-        btn.disabled = true;
-        const payloadArgs: Record<string, any> = {
-          action: 'resolve_interaction',
-          room_id: S.currentRoom.room_id,
-          interaction_id: inter.interaction_id,
-          seat_handle: inter.seat_handle,
-          decision,
-        };
-        if (expectedGoalRevision !== undefined && expectedGoalRevision !== null) {
-          payloadArgs.expected_goal_revision = Number(expectedGoalRevision);
-        }
-        if (expectedPolicyHash) payloadArgs.expected_policy_hash = String(expectedPolicyHash);
-        void H.dispatch(payloadArgs)
-          .then(() => showToast(t('interaction.resolvedToast')))
-          .catch((err) => {
-            btn.disabled = false;
-            H.handleActionError(err);
-          });
-      };
-      return btn;
-    };
-
-    actions.append(
-      makeHandoverBtn('approve', t('interaction.approveBtn'), 'btn-primary'),
-      makeHandoverBtn('deny', t('interaction.denyBtn'), 'btn-danger'),
+    const title = mk('div');
+    title.appendChild(mk('strong', undefined, t('interaction.handoverTitle', {
+      source: String(p.source_seat || sc.source_seat || 'agent'),
+      target: String(p.target_seat || sc.target_seat || inter.seat_handle || 'agent'),
+      provider: String(p.target_provider || sc.target_provider || 'provider'),
+    })));
+    const objEl = mk('div', 'recovery-meta', t('interaction.handoverObjective', { objective: String(p.objective || inter.goal_id || '—') }));
+    const kvRow = mk('div', 'interaction-kv-row');
+    kvRow.append(
+      mk('span', 'interaction-kv-pill', t('interaction.handoverStep', { step: formatHandoverStep(p.open_step) })),
+      mk('span', 'interaction-kv-pill', t('interaction.handoverBudget', { budget: formatRemainingBudget(p.remaining_budget) })),
+      mk('span', 'interaction-kv-pill', t('interaction.handoverPolicy', { policy: formatTargetPolicy(p.target_policy) })),
     );
-
+    const preview = mk('pre', undefined, t('workflow.handoverEvidence', {
+      diff: JSON.stringify(p.diff_ref || {}), tests: JSON.stringify(p.test_evidence || {}),
+    }));
+    const actions = mk('div', 'recovery-actions');
+    const runHandover = (decision: 'approve' | 'deny') => {
+      const payloadArgs: Record<string, any> = {
+        action: 'resolve_interaction',
+        room_id: S.currentRoom?.room_id,
+        interaction_id: inter.interaction_id,
+        seat_handle: inter.seat_handle,
+        decision,
+      };
+      if (expectedGoalRevision !== undefined && expectedGoalRevision !== null) {
+        payloadArgs.expected_goal_revision = Number(expectedGoalRevision);
+      }
+      if (expectedPolicyHash) payloadArgs.expected_policy_hash = String(expectedPolicyHash);
+      return H.dispatch(payloadArgs);
+    };
+    actions.append(
+      mkActionBtn(t('interaction.approveBtn'), 'btn-primary', () => runHandover('approve'), { toastKey: 'interaction.resolvedToast' }),
+      mkActionBtn(t('interaction.denyBtn'), 'btn-danger', () => runHandover('deny'), { toastKey: 'interaction.resolvedToast' }),
+    );
     card.append(title, objEl, kvRow, preview, actions);
-    D.elBannerSlot.appendChild(card);
+    bodySlot.appendChild(card);
   }
 
   for (const inter of recoveryItems) {
-    const card = document.createElement('div');
-    card.className = 'banner recovery';
+    const card = mk('div', 'banner recovery');
     const p = inter.payload || {};
     const sc = inter.scope || {};
     const isCrossRoom = Boolean(S.currentRoom && inter.room_id && inter.room_id !== S.currentRoom.room_id);
     const srcTag = isCrossRoom ? ` (${escapeHtml(String(p.source_room_title || inter.room_id))})` : '';
-    const title = document.createElement('div');
+    const title = mk('div');
     title.innerHTML = `<strong>${escapeHtml(t('recovery.title', { seat: inter.seat_handle || 'codex' }))}${srcTag}</strong> · ${escapeHtml(String(p.objective || inter.goal_id || ''))}`;
-    const meta = document.createElement('div');
-    meta.className = 'recovery-meta';
     const changedFiles = Array.isArray(p.changed_files) ? p.changed_files : [];
     const recParts: string[] = [];
     if (p.reason) recParts.push(String(p.reason));
     if (p.summary && String(p.summary) !== String(p.reason || '')) recParts.push(String(p.summary));
     if (changedFiles.length > 0) recParts.push(t('recovery.changedFiles', { files: changedFiles.slice(0, 6).join(', ') }));
-    meta.textContent = recParts.join(' · ');
-    const actions = document.createElement('div');
-    actions.className = 'recovery-actions';
-
-    const makeDecisionBtn = (decision: 'resume_from_checkpoint' | 'discard_goal', label: string, extraCls = '') => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `btn ${extraCls}`.trim();
-      btn.textContent = label;
-      btn.onclick = () => {
-        if (!S.currentRoom) return;
-        const curRoomId = S.currentRoom.room_id;
-        btn.disabled = true;
-        void H.dispatch({
-          action: 'resolve_interaction',
-          room_id: inter.room_id || curRoomId,
-          interaction_id: inter.interaction_id,
-          decision,
-          resume_now: decision === 'resume_from_checkpoint',
-          expected_goal_revision: sc.goal_revision,
-          expected_attempt_id: sc.attempt_id,
-          expected_workspace_anchor_hash: sc.workspace_anchor_hash,
-        })
-          .then(() => {
-            showToast(t('recovery.resolvedToast'));
-            if (isCrossRoom) void H.fetchState(S.desiredRoomId || S.currentRoom?.room_id || curRoomId, true);
-          })
-          .catch((err) => {
-            btn.disabled = false;
-            H.handleActionError(err);
-          });
-      };
-      return btn;
-    };
-
+    const meta = mk('div', 'recovery-meta', recParts.join(' · '));
+    const actions = mk('div', 'recovery-actions');
+    const curRoomId = S.currentRoom?.room_id || '';
+    const runRecovery = (decision: 'resume_from_checkpoint' | 'discard_goal') => H.dispatch({
+      action: 'resolve_interaction',
+      room_id: inter.room_id || curRoomId,
+      interaction_id: inter.interaction_id,
+      decision,
+      resume_now: decision === 'resume_from_checkpoint',
+      expected_goal_revision: sc.goal_revision,
+      expected_attempt_id: sc.attempt_id,
+      expected_workspace_anchor_hash: sc.workspace_anchor_hash,
+    });
+    const onDone = isCrossRoom
+      ? () => { void H.fetchState(S.desiredRoomId || S.currentRoom?.room_id || curRoomId, true); }
+      : undefined;
     actions.append(
-      makeDecisionBtn('resume_from_checkpoint', t('recovery.resumeBtn'), 'primary'),
-      makeDecisionBtn('discard_goal', t('recovery.discardBtn')),
+      mkActionBtn(t('recovery.resumeBtn'), 'primary', () => runRecovery('resume_from_checkpoint'), { toastKey: 'recovery.resolvedToast', onDone }),
+      mkActionBtn(t('recovery.discardBtn'), '', () => runRecovery('discard_goal'), { toastKey: 'recovery.resolvedToast', onDone }),
     );
     card.append(title, meta, actions);
-    D.elBannerSlot.appendChild(card);
+    bodySlot.appendChild(card);
   }
   if (latestDissent?.detected && Array.isArray(latestDissent.notes) && latestDissent.notes.length > 0) {
-    const b = document.createElement('div');
-    b.className = 'banner';
+    const b = mk('div', 'banner');
     b.innerHTML = `<strong>${escapeHtml(t('banner.notice'))}</strong> ${escapeHtml(latestDissent.notes.join(' · '))}`;
-    D.elBannerSlot.appendChild(b);
+    bodySlot.appendChild(b);
   }
 }
 

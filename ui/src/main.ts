@@ -50,6 +50,7 @@ import {
   handleActionError,
   handleDiscuss,
   handleSend,
+  markSwitchingRoom,
   optimisticRoomPatch,
   requestStop,
   saveSeats,
@@ -71,8 +72,6 @@ registerUiHooks({
   mountShell,
   updateShellLocale,
   rerenderAllForLocale,
-  applyHostDimensions,
-  maybeAdoptHostLocale,
   closeRoomMenu,
   updateSidebar,
   updateHeader,
@@ -103,10 +102,10 @@ registerUiHooks({
   setRoomFlags,
   setRoomLayout,
   requestStop,
+  markSwitchingRoom,
   switchRoom,
   fetchCatalog,
   fetchState,
-  schedulePoll,
   dispatch,
   saveSeats,
   sendPrompt,
@@ -149,8 +148,8 @@ async function boot(): Promise<void> {
       const ctx = app.getHostContext();
       if (ctx?.theme) applyDocumentTheme(ctx.theme);
       if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-      H.maybeAdoptHostLocale(ctx);
-      H.applyHostDimensions(ctx);
+      maybeAdoptHostLocale(ctx);
+      applyHostDimensions(ctx);
     } catch {
       if (isHttpPage) {
         S.transportMode = 'http';
@@ -183,7 +182,7 @@ async function boot(): Promise<void> {
         S.pollAbort.abort();
         S.pollAbort = null;
       }
-      H.schedulePoll();
+      schedulePoll();
     } else {
       void H.fetchState();
     }

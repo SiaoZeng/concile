@@ -132,22 +132,6 @@ export interface AttachmentRecord {
   deduplicated?: boolean;
 }
 
-export interface ScheduleRecord {
-  schedule_id: string;
-  room_id: string;
-  seat_handle: string;
-  kind: string;
-  expr: string;
-  prompt: string;
-  budget?: Record<string, any>;
-  execution_owner?: string;
-  missed_policy?: string;
-  status: string;
-  next_run_at?: number | null;
-  last_run_id?: string;
-  created_at?: number;
-}
-
 export interface WorkflowStepRecord {
   name?: string;
   title?: string;
@@ -241,7 +225,6 @@ export interface Snapshot {
   pending_interactions?: PendingInteraction[];
   workspace_recovery_interactions?: PendingInteraction[];
   attachments?: AttachmentRecord[];
-  schedules?: ScheduleRecord[];
   workflows?: WorkflowRecord[];
   worktrees?: WorktreeRecord[];
 }
@@ -282,14 +265,10 @@ export interface SlashCommandSpec {
   description: string;
   badges: string[];
   insert: string;
-  family?: string;
   origin?: string;
   execution_kind?: 'native' | 'concile' | 'prompt_template' | 'native_ui_only' | string;
   execution_kind_label?: string;
-  is_control?: boolean;
   requires_single_seat?: boolean;
-  required_access?: string;
-  provider_modes?: Record<string, string>;
   seat_capabilities?: Record<string, SeatCapabilityEntry>;
   available?: boolean;
   unavailable_reason?: string;
@@ -297,10 +276,7 @@ export interface SlashCommandSpec {
   mixed_or_unavailable?: boolean;
   collision?: boolean;
   shadowed_builtin?: string;
-  path?: string;
 }
-
-export type SlashCommandEntry = SlashCommandSpec;
 
 export interface Catalog {
   providers: Partial<Record<ProviderId, ProviderCatalog>>;
@@ -335,6 +311,7 @@ export interface LiveCardRefs {
   lastText: string;
   lastError: string;
   lastStatus: string;
+  lastRawStatus: string;
   lastActivity: string;
   thinkingDirty: boolean;
 }

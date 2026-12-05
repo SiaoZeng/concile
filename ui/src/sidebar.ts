@@ -130,10 +130,26 @@ function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
     }),
   );
 
+  const clampMenuPosition = () => {
+    const menuW = 216;
+    const menuH = menu.offsetHeight || 310;
+    let left = rect.right + 6;
+    if (left + menuW > window.innerWidth - 8) {
+      left = Math.max(8, rect.left - menuW - 6);
+    }
+    let top = rect.top - 4;
+    if (top + menuH > window.innerHeight - 8) {
+      top = Math.max(8, window.innerHeight - menuH - 8);
+    }
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+  };
+
   const toggleSub = (which: 'copy' | 'split') => {
     S.openMenuSub = S.openMenuSub === which ? null : which;
     subCopyWrap.style.display = S.openMenuSub === 'copy' ? 'flex' : 'none';
     subSplitWrap.style.display = S.openMenuSub === 'split' ? 'flex' : 'none';
+    clampMenuPosition();
   };
 
   // Group 1: Rename, Pin, Mark Unread
@@ -198,18 +214,7 @@ function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
   );
 
   document.body.appendChild(menu);
-  const menuW = 216;
-  const menuH = menu.offsetHeight || 310;
-  let left = rect.right + 6;
-  if (left + menuW > window.innerWidth - 8) {
-    left = Math.max(8, rect.left - menuW - 6);
-  }
-  let top = rect.top - 4;
-  if (top + menuH > window.innerHeight - 8) {
-    top = Math.max(8, window.innerHeight - menuH - 8);
-  }
-  menu.style.left = `${left}px`;
-  menu.style.top = `${top}px`;
+  clampMenuPosition();
 }
 
 function buildConversationRow(r: Room): HTMLDivElement {
@@ -222,16 +227,26 @@ function buildConversationRow(r: Room): HTMLDivElement {
     S.openMenuRoomId === r.room_id ? ' menu-open' : ''
   }`;
   item.dataset.roomId = r.room_id;
-  item.onclick = () => {
+  item.tabIndex = 0;
+  item.setAttribute('role', 'button');
+  const activateRow = () => {
     if (S.renamingRoomId === r.room_id) return;
     if (r.unread) {
-      // set_room_flags returns the snapshot of this room -> one round-trip switches + marks read.
-      S.desiredRoomId = r.room_id;
+      // set_room_flags returns the snapshot of this room -> single round-trip switches + marks read.
+      if (!isActive) H.markSwitchingRoom(r.room_id);
+      else S.desiredRoomId = r.room_id;
       void H.setRoomFlags(r.room_id, { unread: false });
-      if (!isActive) H.switchRoom(r.room_id);
       return;
     }
     if (!isActive) H.switchRoom(r.room_id);
+  };
+  item.onclick = activateRow;
+  item.onkeydown = (e) => {
+    if (e.target !== item) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      activateRow();
+    }
   };
 
   if (r.unread) {

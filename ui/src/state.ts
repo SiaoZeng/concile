@@ -13,7 +13,6 @@ import type {
   Room,
   SeatConfig,
   SeatSessionRecord,
-  SlashCommandEntry,
   SlashCommandSpec,
   WorkflowRecord,
   WorktreePatchPreview,
@@ -72,7 +71,6 @@ export const S = {
   activePollSeq: null as number | null,
   pollAbort: null as AbortController | null,
   catalogRetryTimer: null as number | null,
-  stopRequestedAt: 0,
   stoppingRooms: new Set<string>(),
   stoppingSeats: new Set<string>(),
   pendingUserBubbles: [] as Array<{ text: string; el: HTMLElement }>,
@@ -84,7 +82,7 @@ export const S = {
   openMenuSub: null as 'copy' | 'split' | null,
   toastTimer: null as number | null,
 
-  slashMatches: [] as SlashCommandEntry[],
+  slashMatches: [] as SlashCommandSpec[],
   slashSelectedIndex: 0,
   slashPopupOpen: false,
 
@@ -98,6 +96,7 @@ export const S = {
   lastSidebarKey: '',
   lastHeaderKey: '',
   lastProviderKey: '',
+  lastAlertKey: '',
   lastBannerKey: '',
   lastMentionKey: '',
   lastAttachmentKey: '',
@@ -119,6 +118,8 @@ export const D = {
   elHeader: null as unknown as HTMLElement,
   elProviderSlot: null as unknown as HTMLDivElement,
   elBannerSlot: null as unknown as HTMLDivElement,
+  elAlertSlot: null as unknown as HTMLDivElement,
+  elInteractiveBannerSlot: null as unknown as HTMLDivElement,
   elCanvas: null as unknown as HTMLDivElement,
   elCanvasContent: null as unknown as HTMLDivElement,
   elEmptyZone: null as unknown as HTMLDivElement,
@@ -137,8 +138,6 @@ export interface UiHooks {
   mountShell: () => void;
   updateShellLocale: () => void;
   rerenderAllForLocale: () => void;
-  applyHostDimensions: (ctx: any) => void;
-  maybeAdoptHostLocale: (ctx: any) => void;
   closeRoomMenu: () => void;
   updateSidebar: () => void;
   updateHeader: () => void;
@@ -173,10 +172,10 @@ export interface UiHooks {
   setRoomFlags: (roomId: string, flags: { pinned?: boolean; unread?: boolean; archived?: boolean }) => Promise<any>;
   setRoomLayout: (roomId: string, layout: 'stream' | 'split') => Promise<any>;
   requestStop: (roomId: string) => Promise<any>;
+  markSwitchingRoom: (roomId: string) => void;
   switchRoom: (roomId: string) => void;
   fetchCatalog: (forceRefresh?: boolean, roomIdOverride?: string) => Promise<void>;
   fetchState: (roomId?: string, fullReload?: boolean) => Promise<void>;
-  schedulePoll: (delayOverride?: number) => void;
   dispatch: (args: Record<string, any>) => Promise<any>;
   saveSeats: (nextSeats: SeatConfig[]) => Promise<void>;
   sendPrompt: (

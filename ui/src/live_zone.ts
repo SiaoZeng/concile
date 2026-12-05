@@ -2,7 +2,7 @@ import { getLocale, localizedSeatStatus, t } from './i18n';
 import { escapeHtml, StreamingMarkdownView } from './markdown';
 import { D, H, S } from './state';
 import type { LiveCardRefs, Room, SeatRunState } from './types';
-import { providerBadgeMeta, providerClass, showToast, stripModelPath } from './utils';
+import { providerBadgeMeta, providerClass, seatSupportsLiveSteer, showToast, stripModelPath } from './utils';
 
 function rescueDraftToComposer(handle: string, draft: string): void {
   const clean = draft.trim();
@@ -83,7 +83,12 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
         S.stoppingSeats.delete(stopKey);
         seatStopBtn.disabled = false;
         card.classList.remove('stopping');
-        statusPill.textContent = localizedSeatStatus(refs.lastStatus || st.status);
+        const rawStatus = refs.lastRawStatus || st.status;
+        statusPill.textContent = localizedSeatStatus(rawStatus);
+        refs.lastStatus = '';
+        if (refs.steerRow && (refs.isQueued || refs.supportsLiveSteer)) {
+          refs.steerRow.style.display = 'flex';
+        }
         H.handleActionError(err);
       });
   };
@@ -137,6 +142,7 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
     lastText: '',
     lastError: '',
     lastStatus: '',
+    lastRawStatus: st.status || '',
     lastActivity: '',
     thinkingDirty: false,
   };
@@ -151,7 +157,7 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
     }
   });
 
-  const supportsLiveSteer = ['codex', 'antigravity', 'pi', 'opencode', 'acp', 'hermes_acp'].includes(prov);
+  const supportsLiveSteer = seatSupportsLiveSteer(handle, prov);
   const steerRow = document.createElement('div');
   steerRow.className = 'steer-row';
   const inp = document.createElement('input');
@@ -244,6 +250,7 @@ export function reconcileLiveZone(room: Room): void {
   }
 
   // Create or patch active / queued streaming cards in-place
+  const thinkingScrollUpdates: Array<{ tb: HTMLDivElement; think: string; autoScroll: boolean }> = [];
   for (const { key, runId, handle, st } of pendingEntries) {
     let refs = S.liveCards.get(key);
     if (!refs) {
@@ -252,6 +259,8 @@ export function reconcileLiveZone(room: Room): void {
       D.elLiveZone.appendChild(refs.card);
     }
     refs.lastTurnId = st.turn_id || refs.lastTurnId;
+    refs.lastRawStatus = st.status || refs.lastRawStatus;
+    refs.supportsLiveSteer = seatSupportsLiveSteer(handle, st.provider || handle);
     const isStopping = S.stoppingSeats.has(key) || S.stoppingRooms.has(room.room_id);
     const effectiveStatusKey = isStopping ? `${st.status}:stopping` : st.status;
 
@@ -305,9 +314,8 @@ export function reconcileLiveZone(room: Room): void {
         if (refs.thinkingDetails.open) {
           const tb = refs.thinkingBody;
           const nearBottom = tb.scrollHeight - tb.scrollTop - tb.clientHeight < 28;
-          tb.textContent = think;
           refs.thinkingDirty = false;
-          if (nearBottom || wasEmpty) tb.scrollTop = tb.scrollHeight;
+          thinkingScrollUpdates.push({ tb, think, autoScroll: nearBottom || wasEmpty });
         } else {
           refs.thinkingDirty = true;
         }
@@ -374,6 +382,13 @@ export function reconcileLiveZone(room: Room): void {
         refs.steerBtn.title = awaitingCodexTurn ? '…' : '';
       }
     }
+  }
+  // Batch thinking DOM writes and scroll-to-bottom after all read phases to avoid per-card reflow thrashing.
+  for (const item of thinkingScrollUpdates) {
+    item.tb.textContent = item.think;
+  }
+  for (const item of thinkingScrollUpdates) {
+    if (item.autoScroll) item.tb.scrollTop = item.tb.scrollHeight;
   }
 }
 
