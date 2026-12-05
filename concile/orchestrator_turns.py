@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set
 
 from concile.autopilot import (
     AUTO_COMPACT_NATIVE_PROVIDERS,
+    DEFAULT_ROLLING_GRACE_S,
     build_autopilot_instruction,
     clamp_auto_max_rounds,
     evaluate_autopilot_round,
@@ -234,6 +235,22 @@ class OrchestratorTurnMixin:
             except Exception:
                 pass
 
+    def _resolve_rolling_grace_s(self) -> float:
+        """Return coalesce grace window (seconds) before rolling idle Autopilot peers past a slow seat."""
+        override = getattr(self, "_autopilot_rolling_grace_s", None)
+        if override is not None:
+            try:
+                return max(0.0, float(override))
+            except (TypeError, ValueError):
+                return DEFAULT_ROLLING_GRACE_S
+        raw = str(os.environ.get("CONCILE_AUTOPILOT_ROLLING_GRACE_S") or "").strip()
+        if raw:
+            try:
+                return max(0.0, float(raw))
+            except ValueError:
+                return DEFAULT_ROLLING_GRACE_S
+        return DEFAULT_ROLLING_GRACE_S
+
     def send_message(
         self,
         *,
@@ -256,6 +273,11 @@ class OrchestratorTurnMixin:
         _autopilot_max_rounds: Optional[int] = None,
         _autopilot_prompt_override: str = "",
         _autopilot_session: Optional[Dict[str, Any]] = None,
+        _autopilot_in_flight: Sequence[str] = (),
+        _autopilot_late_results: Sequence[str] = (),
+        _rolling_detach: Optional[Dict[str, Any]] = None,
+        _round_id: str = "",
+        _serial_writers_override: Optional[bool] = None,
         _inline_execute: bool = False,
         _results_sink: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
@@ -341,11 +363,11 @@ class OrchestratorTurnMixin:
             clean_prompt = parsed_slash.arg
             parsed_slash = None
 
-        if mode == "discuss":
-            targets = [c for c in seat_configs if c.get("enabled")]
-        elif explicit_targets:
+        if explicit_targets:
             addresses = " ".join("@" + normalize_seat_handle(h) for h in explicit_targets)
             targets = parse_mentions(addresses, seat_configs, locale=self._effective_locale())
+        elif mode == "discuss":
+            targets = [c for c in seat_configs if c.get("enabled")]
         elif parsed_slash and parsed_slash.name in ("goal", "btw"):
             # I1: For `/goal` and `/btw`, only leading `@mentions` select target seats; `@mentions`
             # inside the body text remain plain data and never steer seat selection.
@@ -871,7 +893,11 @@ class OrchestratorTurnMixin:
             if handle != verifier_handle and not policy.get("blocked") and not policy.get("blocks_file_writes")
         ]
         shared_writers = not room.get("worktree_enabled") and len(writers) > 1
-        strict_serial = bool(room.get("serial_writers", False))
+        strict_serial = (
+            bool(room.get("serial_writers", False))
+            if _serial_writers_override is None
+            else bool(_serial_writers_override)
+        )
         is_goal_slash = bool(parsed_slash and parsed_slash.name == "goal")
         # Multi-seat `discuss` is ALWAYS parallel; `chat` is parallel by default and only
         # serializes when the room opted into `serial_writers=True` or on multi-seat durable `/goal`.
@@ -958,7 +984,7 @@ class OrchestratorTurnMixin:
             )
             active_workflow_id = wf["workflow_id"]
 
-        round_id = f"rnd_{uuid.uuid4().hex[:8]}"
+        round_id = str(_round_id or "").strip() or f"rnd_{uuid.uuid4().hex[:8]}"
         question_ev: Optional[Dict[str, Any]] = None
         if clean_prompt:
             q_meta: Dict[str, Any] = {"mode": mode}
@@ -1035,6 +1061,7 @@ class OrchestratorTurnMixin:
                     "cancel_ev": ap_cancel_ev,
                     "superseded_ev": ap_superseded_ev,
                     "run_id": "",
+                    "run_ids": set(),
                     "participants": [c["handle"] for c in targets],
                 }
         else:
@@ -1163,6 +1190,7 @@ class OrchestratorTurnMixin:
             "agy_native_slash_handles": agy_native_slash_handles,
             "locale": run_locale,
         }
+        superseded_wakers: List[Any] = []
         with self._run_lock:
             self._run_events[run_id] = done_ev
             self._room_cancel_events.setdefault(room_id, []).append(cancel_ev)
@@ -1176,11 +1204,21 @@ class OrchestratorTurnMixin:
                             sup_ev.set()
                         else:
                             prev_ap["cancel_ev"].set()
+                        cb = prev_ap.get("wakeup_cb")
+                        if callable(cb):
+                            superseded_wakers.append(cb)
                     ap_session["run_id"] = run_id
+                    ap_session.setdefault("run_ids", set()).add(run_id)
                     self._autopilot_sessions.setdefault(room_id, []).append(ap_session)
                 else:
                     ap_session["run_id"] = run_id
+                    ap_session.setdefault("run_ids", set()).add(run_id)
             self._inflight_runs[run_id] = inflight_entry
+        for cb in superseded_wakers:
+            try:
+                cb()
+            except Exception:
+                pass
         if serial_chat and len(targets) > 1:
             wait_msg = t("status.queued_serial_peer", run_locale, seat="@" + targets[0]["handle"])
             init_peer_updates: List[tuple] = []
@@ -1438,7 +1476,18 @@ class OrchestratorTurnMixin:
                 hold_for_recovery = False
                 control_lock = threading.Lock()
                 with self._run_lock:
-                    self._active_seats[run_key] = {"provider": provider, "run_id": run_id, "room_id": room_id, "seat_handle": handle, "control_lock": control_lock}
+                    self._active_seats[run_key] = {
+                        "provider": provider,
+                        "run_id": run_id,
+                        "room_id": room_id,
+                        "seat_handle": handle,
+                        "control_lock": control_lock,
+                        "is_writer": bool(
+                            not seat_policy.get("blocks_file_writes")
+                            and not is_btw_slash
+                            and not btw_sidecar
+                        ),
+                    }
                 tot_toks = 0
                 turn_cost_usd = 0.0
                 try:
@@ -1483,12 +1532,19 @@ class OrchestratorTurnMixin:
                             writer_key = "workspace:" + hashlib.sha256(os.fsencode(root)).hexdigest()
                             with self._run_lock:
                                 sibling_peer_active = any(
-                                    info.get("room_id") == room_id and info.get("seat_handle") != handle
+                                    info.get("room_id") == room_id
+                                    and info.get("seat_handle") != handle
+                                    and bool(info.get("is_writer"))
                                     for info in self._active_seats.values()
                                 )
+                            rolling_multi_seat_ap = bool(
+                                ap_session is not None
+                                and ap_session.get("rolling_multi_writer") is True
+                            )
                             share_workspace_with_room_peers = parallel_shared_writers or (
-                                sibling_peer_active
+                                (sibling_peer_active or rolling_multi_seat_ap)
                                 and not serial_chat
+                                and not (strict_serial and mode == "chat")
                                 and not is_goal_slash
                                 and not workflow_id
                                 and mode in ("chat", "discuss")
@@ -1577,6 +1633,8 @@ class OrchestratorTurnMixin:
                             max_rounds=ap_max_rounds,
                             phase=mode,
                             peer_handles=[h for h in all_enabled_handles if h != handle],
+                            in_flight_handles=[h for h in _autopilot_in_flight if h != handle],
+                            late_result_handles=[h for h in _autopilot_late_results if h != handle],
                         )
                         if autopilot_active
                         else ""
@@ -2694,6 +2752,203 @@ class OrchestratorTurnMixin:
                                 "seconds": metadata.get("duration_ms", 0) / 1000}
                 return obj
 
+            def _finalize_run_record(
+                *,
+                workflow_status: str = "",
+                workflow_error: Optional[str] = None,
+            ) -> Dict[str, Any]:
+                local_dissent: Dict[str, Any] = {"detected": False, "notes": []}
+                try:
+                    with res_lock:
+                        snap_results = list(results)
+                    local_dissent = detect_dissent(snap_results, locale=run_locale)
+                    run_status = self.log._summarize_seat_states_status(snap_results)
+                    if workflow_status == "cancelled":
+                        run_status = "cancelled"
+                    elif (
+                        workflow_error is not None
+                        or workflow_status in ("rejected", "failed", "paused")
+                        or (workflow_status and any(not r.get("ok") for r in snap_results))
+                    ):
+                        run_status = "error"
+                    self.log.finish_run(run_id, status=run_status, dissent=local_dissent)
+                    if run_request:
+                        any_unknown = any(r.get("outcome_unknown") for r in snap_results)
+                        req_stat = (
+                            "outcome_unknown"
+                            if any_unknown
+                            else ("completed" if run_status == "completed" else "failed")
+                        )
+                        try:
+                            self.ledger.update_request(
+                                run_request,
+                                scope_room_id=request_scope,
+                                status=req_stat,
+                                run_id=run_id,
+                                result={
+                                    "room_id": room_id,
+                                    "run_id": run_id,
+                                    "round_id": round_id,
+                                    "goal_id": active_goal_id,
+                                    "status": run_status,
+                                    **({"error": workflow_error} if workflow_error else {}),
+                                },
+                            )
+                        except Exception:
+                            pass
+                finally:
+                    if deadline_timer is not None:
+                        deadline_timer.cancel()
+                    with self._run_lock:
+                        evs = self._room_cancel_events.get(room_id)
+                        if evs and cancel_ev in evs:
+                            evs.remove(cancel_ev)
+                        if evs is not None and not evs:
+                            self._room_cancel_events.pop(room_id, None)
+                        self._inflight_runs.pop(run_id, None)
+                        self._run_events.pop(run_id, None)
+                        self._cancelled_runs.discard(run_id)
+                        if ap_session is not None:
+                            rids_set = ap_session.get("run_ids")
+                            if isinstance(rids_set, set):
+                                rids_set.discard(run_id)
+                                if ap_session.get("run_id") == run_id:
+                                    ap_session["run_id"] = next(iter(rids_set), "")
+                    if _results_sink is not None:
+                        with res_lock:
+                            _results_sink.extend(results)
+                    if _rolling_detach is not None:
+                        done_ev.set()
+                return local_dissent
+
+            def _submit_rolling_wave(detach_ctx: Dict[str, Any]) -> Dict[str, Any]:
+                wave_obj: Dict[str, Any] = {
+                    "run_id": run_id,
+                    "round_num": _autopilot_round,
+                    "remaining": len(targets),
+                    "finalized": False,
+                    "finalize_fn": _finalize_run_record,
+                    "futures": [],
+                }
+                state_cond = detach_ctx["cond"]
+                active_seat_waves = detach_ctx["active_seat_waves"]
+                completed_queue = detach_ctx["completed_queue"]
+                waves_to_finalize = detach_ctx["waves_to_finalize"]
+
+                def _run_seat_rolling(cfg_item: Dict[str, Any]) -> None:
+                    seat_h = cfg_item["handle"]
+                    seat_res: Optional[Dict[str, Any]] = None
+                    try:
+                        _run_seat(cfg_item)
+                        with res_lock:
+                            for r_it in reversed(results):
+                                if r_it.get("handle") == seat_h:
+                                    seat_res = r_it
+                                    break
+                    except Exception as exc:
+                        message = redact_text(str(exc))
+                        try:
+                            self.log.update_run_seat(
+                                run_id,
+                                seat_h,
+                                {"status": "error", "error": message, "activity": "", "outcome_unknown": True},
+                            )
+                        except Exception:
+                            pass
+                        seat_res = {
+                            "handle": seat_h,
+                            "ok": False,
+                            "status": "error",
+                            "error": message,
+                            "text": "",
+                            "outcome_unknown": True,
+                        }
+                        with res_lock:
+                            results[:] = [r for r in results if r.get("handle") != seat_h]
+                            results.append(seat_res)
+                    if seat_res is None:
+                        seat_res = {
+                            "handle": seat_h,
+                            "ok": False,
+                            "status": "error",
+                            "error": "Seat finished without result.",
+                            "text": "",
+                            "outcome_unknown": True,
+                        }
+                        with res_lock:
+                            results.append(seat_res)
+                    with state_cond:
+                        completed_queue.append((seat_h, seat_res, run_id, _autopilot_round))
+                        if active_seat_waves.get(seat_h) == run_id:
+                            active_seat_waves.pop(seat_h, None)
+                        wave_obj["remaining"] = max(0, int(wave_obj["remaining"]) - 1)
+                        if wave_obj["remaining"] == 0 and not wave_obj["finalized"]:
+                            waves_to_finalize.append(wave_obj)
+                        state_cond.notify_all()
+
+                # Register wave & seat ownership BEFORE submitting futures so ultra-fast turns
+                # and partial submit failures can never race `on_seat_done` or leak `run_id`.
+                all_waves_list = detach_ctx.get("all_waves")
+                if isinstance(all_waves_list, list):
+                    all_waves_list.append(wave_obj)
+                detach_ctx["wave_out"] = wave_obj
+                with state_cond:
+                    for c_item in targets:
+                        active_seat_waves[c_item["handle"]] = run_id
+                submitted_count = 0
+                try:
+                    for c_item in targets:
+                        fut = self._pool.submit(_run_seat_rolling, c_item)
+                        wave_obj["futures"].append(fut)
+                        submitted_count += 1
+                except Exception as submit_exc:
+                    err_msg = redact_text(str(submit_exc))
+                    for c_item in targets[submitted_count:]:
+                        uh = c_item["handle"]
+                        try:
+                            self.log.update_run_seat(
+                                run_id,
+                                uh,
+                                {"status": "error", "error": err_msg, "activity": "", "outcome_unknown": True},
+                            )
+                        except Exception:
+                            pass
+                        with res_lock:
+                            results.append({
+                                "handle": uh,
+                                "ok": False,
+                                "status": "error",
+                                "error": err_msg,
+                                "text": "",
+                                "outcome_unknown": True,
+                            })
+                    with state_cond:
+                        for c_item in targets[submitted_count:]:
+                            if active_seat_waves.get(c_item["handle"]) == run_id:
+                                active_seat_waves.pop(c_item["handle"], None)
+                        wave_obj["remaining"] = max(0, wave_obj["remaining"] - (len(targets) - submitted_count))
+                        if submitted_count == 0:
+                            wave_obj["finalized"] = True
+                        elif wave_obj["remaining"] == 0 and not wave_obj["finalized"]:
+                            waves_to_finalize.append(wave_obj)
+                        state_cond.notify_all()
+                    if submitted_count == 0:
+                        _finalize_run_record()
+                    raise
+                return wave_obj
+
+            if _rolling_detach is not None and not serial_chat:
+                _submit_rolling_wave(_rolling_detach)
+                return
+
+            rolling_autopilot = bool(
+                autopilot_active
+                and _autopilot_round == 1
+                and not serial_chat
+                and not active_workflow_id
+                and len(targets) >= 2
+            )
+
             dissent: Dict[str, Any] = {"detected": False, "notes": []}
             try:
                 ap_prev_anchors: Dict[str, Dict[str, Any]] = {}
@@ -2710,300 +2965,589 @@ class OrchestratorTurnMixin:
                             ap_prev_anchors[ws_p] = capture_workspace_anchor(ws_p)
                         except Exception:
                             pass
-                try:
-                    workflow_status = ""
-                    workflow_error = None
-                    if active_workflow_id:
-                        try:
-                            wf = self.workflows.drive(active_workflow_id, run_id, execute_workflow_turn, verifier_seat=workflow_verifier, verify_only=workflow_verify_only)
-                            workflow_status = wf["status"]
-                        except Exception as exc:
-                            persisted = self.workflows.get_workflow(active_workflow_id)
-                            workflow_status = persisted["status"] if persisted else "failed"
-                            workflow_error = redact_text(str(exc))[:600]
-                            if workflow_error and workflow_status != "cancelled":
-                                try:
-                                    self.log.append_event(
-                                        room_id,
-                                        author_seat="user",
-                                        kind="system_note",
-                                        content=f"[Workflow `{(persisted or {}).get('kind', 'workflow')}` · {workflow_status}] {workflow_error}",
-                                        round_id=round_id,
-                                        metadata={"workflow_id": active_workflow_id, "workflow_status": workflow_status, "error": workflow_error},
-                                    )
-                                except Exception:
-                                    pass
-                    elif serial_chat:
-                        uncertain_writer = ""
-                        for idx, cfg in enumerate(targets):
-                            handle = cfg["handle"]
-                            with serial_lock:
-                                pre_cancelled = handle in serial_cancelled_seats
-                                pending_serial_seats.discard(handle)
-                                if pre_cancelled:
-                                    unstarted_seats.discard(handle)
-                                seat_queued_notes = list(pending_guidance.pop(handle, ()))
-                                if not pre_cancelled:
-                                    inflight_entry["serial_current_seat"] = handle
-                            if pre_cancelled:
-                                err_text = t("error.cancelled_queued", run_locale)
-                                self.log.update_run_seat(
-                                    run_id, handle, {"status": "cancelled", "error": err_text, "activity": "", "queued_note_mode": "", "duration_ms": 0}
-                                )
-                                results.append({"handle": handle, "ok": False, "status": "cancelled", "error": err_text, "text": ""})
-                                continue
-                            if uncertain_writer and handle in writers:
-                                with serial_lock:
-                                    unstarted_seats.discard(handle)
-                                    pending_guidance.pop(handle, None)
-                                message = t("worktree.writer_unconfirmed", run_locale, seat="@" + uncertain_writer)
-                                self.log.update_run_seat(run_id, handle, {"status": "error", "error": message, "activity": "", "queued_note_mode": ""})
-                                results.append({"handle": handle, "ok": False, "status": "error", "error": message, "text": ""})
-                                continue
-                            if idx + 1 < len(targets):
-                                wait_msg = t("status.queued_serial_peer", run_locale, seat="@" + handle)
-                                peer_updates: List[tuple] = []
-                                with serial_lock:
-                                    for waiting_cfg in targets[idx + 1:]:
-                                        w_handle = waiting_cfg["handle"]
-                                        if w_handle in pending_serial_seats:
-                                            w_notes = len(pending_guidance.get(w_handle) or ())
-                                            peer_msg = (
-                                                t("status.queued_serial_peer_noted", run_locale, seat="@" + handle, count=w_notes)
-                                                if w_notes > 0
-                                                else wait_msg
-                                            )
-                                            peer_updates.append((w_handle, peer_msg))
-                                for w_handle, peer_msg in peer_updates:
-                                    self.log.update_run_seat(
-                                        run_id,
-                                        w_handle,
-                                        {"activity": peer_msg, "queued_note_mode": "both"},
-                                        only_if_status="queued",
-                                    )
+
+                if rolling_autopilot:
+                    state_cond = threading.Condition()
+                    active_seat_waves: Dict[str, str] = {}
+                    completed_queue: List[tuple[str, Dict[str, Any], str, int]] = []
+                    waves_to_finalize: List[Dict[str, Any]] = []
+                    all_waves: List[Dict[str, Any]] = []
+
+                    def _wake_coord() -> None:
+                        with state_cond:
+                            state_cond.notify_all()
+
+                    if ap_session is not None:
+                        with self._run_lock:
+                            ap_session["wakeup_cb"] = _wake_coord
+                            ap_session["rolling_multi_writer"] = bool(len(writers) > 1 and not strict_serial)
+
+                    detach_ctx: Dict[str, Any] = {
+                        "cond": state_cond,
+                        "active_seat_waves": active_seat_waves,
+                        "completed_queue": completed_queue,
+                        "waves_to_finalize": waves_to_finalize,
+                        "all_waves": all_waves,
+                    }
+
+                    def _finalize_ready_waves() -> None:
+                        while True:
+                            with state_cond:
+                                if not waves_to_finalize:
+                                    return
+                                wave = waves_to_finalize.pop(0)
+                                if wave.get("finalized"):
+                                    continue
+                                wave["finalized"] = True
                             try:
-                                _run_seat(cfg, queued_notes=seat_queued_notes)
-                            except Exception as exc:
-                                # A seat may fail outside its provider handler during lease cleanup.
-                                # Close this round without starting a second writer on an uncertain outcome.
-                                message = redact_text(str(exc))
-                                self.log.update_run_seat(run_id, handle, {
-                                    "status": "error", "error": message, "activity": "", "outcome_unknown": True})
-                                results[:] = [result for result in results if result["handle"] != handle]
-                                results.append({"handle": handle, "ok": False, "status": "error", "error": message,
-                                                "text": "", "outcome_unknown": True})
-                            if handle in writers and results[-1].get("outcome_unknown"):
-                                uncertain_writer = handle
-                    else:
-                        futs = [self._pool.submit(_run_seat, c) for c in targets]
-                        for f in futs:
-                            try:
-                                f.result()
+                                wave["finalize_fn"]()
                             except Exception:
                                 pass
 
-                    dissent = detect_dissent(results, locale=run_locale)
-                    run_status = self.log._summarize_seat_states_status(results)
-                    if workflow_status == "cancelled":
-                        run_status = "cancelled"
-                    elif workflow_error is not None or workflow_status in ("rejected", "failed", "paused") or (workflow_status and any(not r.get("ok") for r in results)):
-                        run_status = "error"
-                    self.log.finish_run(run_id, status=run_status, dissent=dissent)
-                    if run_request:
-                        any_unknown = any(r.get("outcome_unknown") for r in results)
-                        req_stat = "outcome_unknown" if any_unknown else ("completed" if run_status == "completed" else "failed")
+                    def _measure_workspace_progress(batch_results: Sequence[Dict[str, Any]], live_rm: Optional[Dict[str, Any]], cur_r: int, participants: Sequence[str], hint_flag: List[bool]) -> tuple[bool, bool, bool]:
+                        ws_ch = False
+                        ws_cap = False
+                        art_ch = False
+                        if effective_auto_mode != "complete":
+                            return ws_ch, ws_cap, art_ch
+                        live_seat_map = {c["handle"]: c for c in ((live_rm or {}).get("seat_configs") or [])}
+                        active_ws_paths: Set[str] = set(ap_prev_anchors.keys())
+                        for h in participants:
+                            cfg_h = live_seat_map.get(h)
+                            if cfg_h is not None and live_rm is not None:
+                                try:
+                                    p_ws = str(self._seat_execution_scope(live_rm, cfg_h)[0] or workspace)
+                                    if p_ws:
+                                        active_ws_paths.add(p_ws)
+                                except Exception:
+                                    pass
+                        if not active_ws_paths and workspace:
+                            active_ws_paths.add(workspace)
+                        for ws_p in sorted(active_ws_paths):
+                            try:
+                                prev_a = ap_prev_anchors.get(ws_p)
+                                cur_a = capture_workspace_anchor(ws_p, prior_anchor=prev_a)
+                                if prev_a is not None:
+                                    cmp_res = compare_anchors(prev_a, cur_a)
+                                    if cmp_res.get("changed"):
+                                        ws_ch = True
+                                    if cmp_res.get("scan_cap_hit"):
+                                        ws_cap = True
+                                elif cur_a.get("scan_cap_hit"):
+                                    ws_cap = True
+                                ap_prev_anchors[ws_p] = cur_a
+                            except Exception:
+                                pass
+                        round_refs: List[str] = []
+                        for res_item in batch_results:
+                            ev_obj = res_item.get("event") if isinstance(res_item.get("event"), dict) else {}
+                            ev_meta = ev_obj.get("metadata") if isinstance(ev_obj.get("metadata"), dict) else {}
+                            frefs = ev_meta.get("file_refs")
+                            if isinstance(frefs, list):
+                                round_refs.extend(str(p) for p in frefs if p)
+                        if round_refs:
+                            try:
+                                extra_roots = [str(p) for p in ((live_rm or {}).get("extra_dirs") or ()) if p]
+                                allowed_roots = sorted(active_ws_paths | set(extra_roots))
+                                cur_art_fps = capture_artifact_fingerprint(
+                                    round_refs,
+                                    workspace_root=workspace,
+                                    allowed_roots=allowed_roots,
+                                )
+                                if detect_artifact_progress(
+                                    ap_artifact_fps,
+                                    cur_art_fps,
+                                    round_started_ns=ap_round_started_ns,
+                                ):
+                                    art_ch = True
+                                ap_artifact_fps.update(cur_art_fps)
+                                if not ws_ch and not art_ch and not hint_flag[0]:
+                                    ext_dirs = detect_external_artifact_dirs(
+                                        round_refs,
+                                        workspace_root=workspace,
+                                        allowed_roots=allowed_roots,
+                                    )
+                                    if ext_dirs:
+                                        hint_flag[0] = True
+                                        try:
+                                            self.log.append_event(
+                                                room_id,
+                                                author_seat="user",
+                                                kind="system_note",
+                                                content=t(
+                                                    "autopilot.hint.external_artifacts",
+                                                    run_locale,
+                                                    dirs=", ".join(ext_dirs),
+                                                    first=ext_dirs[0],
+                                                ),
+                                                metadata={
+                                                    "external_artifacts_hint": True,
+                                                    "external_dirs": ext_dirs,
+                                                    "auto_mode": effective_auto_mode,
+                                                    "round": cur_r,
+                                                },
+                                            )
+                                        except Exception:
+                                            pass
+                            except Exception:
+                                pass
+                        return ws_ch, ws_cap, art_ch
+
+                    def _emit_terminal_note(dec: Dict[str, Any], cur_r: int, ws_cap: bool) -> None:
+                        if not dec.get("reason_text"):
+                            return
                         try:
-                            self.ledger.update_request(
-                                run_request, scope_room_id=request_scope,
-                                status=req_stat,
-                                run_id=run_id,
-                                result={"room_id": room_id, "run_id": run_id, "round_id": round_id, "goal_id": active_goal_id,
-                                        "status": run_status, **({"error": workflow_error} if workflow_error else {})},
+                            self.log.append_event(
+                                room_id,
+                                author_seat="user",
+                                kind="system_note",
+                                content=dec["reason_text"],
+                                metadata={
+                                    "autopilot": True,
+                                    "autopilot_event": dec["action"],
+                                    "reason_code": dec["reason_code"],
+                                    "auto_mode": effective_auto_mode,
+                                    "round": cur_r,
+                                    "workspace_scan_capped": ws_cap,
+                                    "resumable": dec["action"] == "stop_andon"
+                                    and dec["reason_code"] not in ("auto_off", "need_human"),
+                                },
                             )
                         except Exception:
                             pass
-                finally:
-                    if deadline_timer is not None:
-                        deadline_timer.cancel()
-                    with self._run_lock:
-                        evs = self._room_cancel_events.get(room_id)
-                        if evs and cancel_ev in evs:
-                            evs.remove(cancel_ev)
-                        if evs is not None and not evs:
-                            self._room_cancel_events.pop(room_id, None)
-                        self._inflight_runs.pop(run_id, None)
-                        self._run_events.pop(run_id, None)
-                        self._cancelled_runs.discard(run_id)
-                    if _results_sink is not None:
-                        _results_sink.extend(results)
 
-                # Autonomous multi-round continuation loop (runs ONLY on root round 1 when Autopilot is active).
-                if autopilot_active and _autopilot_round == 1:
                     ap_participants = [c["handle"] for c in targets]
                     ap_room_enabled = list(all_enabled_handles)
                     cur_round = 1
-                    cur_results = list(results)
-                    cur_dissent = dissent
                     cur_phase = mode
                     done_seats: Set[str] = set()
                     no_progress_streak = 0
                     stance_key = ""
                     progress_sig = ""
                     seen_progress_sigs: Set[str] = set()
-                    external_hint_emitted = False
+                    external_hint_flag = [False]
                     final_run_id = run_id
+                    pending_wakes: List[str] = []
+                    pending_discuss = False
+                    pending_handoff_notes: Dict[str, List[str]] = {}
+                    rolled_past_turns: Set[tuple[str, str]] = set()
+                    pending_sync_sources: Dict[str, List[str]] = {}
+                    wave_had_ok: Dict[str, bool] = {}
+                    pending_terminal: Optional[Dict[str, Any]] = None
+                    pending_terminal_ws_cap = False
+                    deferred_ws_changed = False
+                    deferred_artifact_changed = False
+                    deferred_ws_scan_capped = False
+                    last_wait_key: tuple[str, ...] = ()
+                    grace_s = self._resolve_rolling_grace_s()
 
-                    while True:
-                        live_room = self.log.get_room(room_id)
-                        ws_changed = False
-                        ws_scan_capped = False
-                        artifact_changed = False
-                        if effective_auto_mode == "complete":
-                            live_seat_map = {
-                                c["handle"]: c for c in ((live_room or {}).get("seat_configs") or [])
-                            }
-                            active_ws_paths: Set[str] = set(ap_prev_anchors.keys())
-                            for h in ap_participants:
-                                cfg_h = live_seat_map.get(h)
-                                if cfg_h is not None and live_room is not None:
-                                    try:
-                                        p_ws = str(self._seat_execution_scope(live_room, cfg_h)[0] or workspace)
-                                        if p_ws:
-                                            active_ws_paths.add(p_ws)
-                                    except Exception:
-                                        pass
-                            if not active_ws_paths and workspace:
-                                active_ws_paths.add(workspace)
-                            for ws_p in sorted(active_ws_paths):
-                                try:
-                                    prev_a = ap_prev_anchors.get(ws_p)
-                                    cur_a = capture_workspace_anchor(ws_p, prior_anchor=prev_a)
-                                    if prev_a is not None:
-                                        cmp_res = compare_anchors(prev_a, cur_a)
-                                        if cmp_res.get("changed"):
-                                            ws_changed = True
-                                        if cmp_res.get("scan_cap_hit"):
-                                            ws_scan_capped = True
-                                    elif cur_a.get("scan_cap_hit"):
-                                        ws_scan_capped = True
-                                    ap_prev_anchors[ws_p] = cur_a
-                                except Exception:
-                                    pass
-                            round_refs: List[str] = []
-                            for res_item in cur_results:
-                                ev_obj = res_item.get("event") if isinstance(res_item.get("event"), dict) else {}
-                                ev_meta = ev_obj.get("metadata") if isinstance(ev_obj.get("metadata"), dict) else {}
-                                frefs = ev_meta.get("file_refs")
-                                if isinstance(frefs, list):
-                                    round_refs.extend(str(p) for p in frefs if p)
-                            if round_refs:
-                                try:
-                                    extra_roots = [
-                                        str(p) for p in ((live_room or {}).get("extra_dirs") or ()) if p
-                                    ]
-                                    allowed_roots = sorted(active_ws_paths | set(extra_roots))
-                                    cur_art_fps = capture_artifact_fingerprint(
-                                        round_refs,
-                                        workspace_root=workspace,
-                                        allowed_roots=allowed_roots,
-                                    )
-                                    if detect_artifact_progress(
-                                        ap_artifact_fps,
-                                        cur_art_fps,
-                                        round_started_ns=ap_round_started_ns,
+                    try:
+                        _submit_rolling_wave(detach_ctx)
+                        while True:
+                            _finalize_ready_waves()
+                            is_draining = bool(
+                                getattr(getattr(self, "scheduler", None), "admission", None)
+                                and self.scheduler.admission.is_draining()
+                            )
+                            user_stopped = bool(
+                                cancel_ev.is_set()
+                                or (ap_cancel_ev is not None and ap_cancel_ev.is_set())
+                                or self._closed
+                                or is_draining
+                            )
+                            superseded = bool(
+                                not user_stopped
+                                and ap_superseded_ev is not None
+                                and ap_superseded_ev.is_set()
+                            )
+
+                            with state_cond:
+                                if pending_terminal is not None or user_stopped or superseded:
+                                    if active_seat_waves or waves_to_finalize:
+                                        state_cond.wait(timeout=0.2)
+                                        continue
+                                    drained = list(completed_queue)
+                                    completed_queue.clear()
+                                    if any(
+                                        (r.get("status") == "cancelled") or bool(r.get("user_stopped"))
+                                        for _, r, _, _ in drained
                                     ):
-                                        artifact_changed = True
-                                    ap_artifact_fps.update(cur_art_fps)
-                                    if not ws_changed and not artifact_changed and not external_hint_emitted:
-                                        ext_dirs = detect_external_artifact_dirs(
-                                            round_refs,
-                                            workspace_root=workspace,
-                                            allowed_roots=allowed_roots,
-                                        )
-                                        if ext_dirs:
-                                            external_hint_emitted = True
-                                            try:
-                                                self.log.append_event(
-                                                    room_id,
-                                                    author_seat="user",
-                                                    kind="system_note",
-                                                    content=t(
-                                                        "autopilot.hint.external_artifacts",
-                                                        run_locale,
-                                                        dirs=", ".join(ext_dirs),
-                                                        first=ext_dirs[0],
-                                                    ),
-                                                    metadata={
-                                                        "external_artifacts_hint": True,
-                                                        "external_dirs": ext_dirs,
-                                                        "auto_mode": effective_auto_mode,
-                                                        "round": cur_round,
-                                                    },
-                                                )
-                                            except Exception:
-                                                pass
-                                except Exception:
-                                    pass
+                                        user_stopped = True
+                                        superseded = False
+                                    ap_summary["rounds"] = cur_round
+                                    ap_summary["final_run_id"] = final_run_id
+                                    if superseded:
+                                        ap_summary["stop_reason"] = "superseded"
+                                        break
+                                    if user_stopped:
+                                        ap_summary["stop_reason"] = "user_stop"
+                                        term_to_emit = {
+                                            "action": "stop_andon",
+                                            "reason_code": "user_stop",
+                                            "reason_text": t("autopilot.stop.user", run_locale),
+                                        }
+                                        ws_cap_emit = False
+                                    else:
+                                        assert pending_terminal is not None
+                                        ap_summary["stop_reason"] = pending_terminal["reason_code"]
+                                        term_to_emit = pending_terminal
+                                        ws_cap_emit = pending_terminal_ws_cap
+                                    # Emit outside state_cond right after break below.
+                                else:
+                                    term_to_emit = None
+                                    if not completed_queue:
+                                        if not active_seat_waves and not waves_to_finalize:
+                                            ap_summary["rounds"] = cur_round
+                                            ap_summary["final_run_id"] = final_run_id
+                                            break
+                                        state_cond.wait(timeout=0.2)
+                                        continue
+                                    if active_seat_waves and grace_s > 0.0:
+                                        coalesce_end = time.monotonic() + grace_s
+                                        while active_seat_waves:
+                                            rem = coalesce_end - time.monotonic()
+                                            if rem <= 0.0:
+                                                break
+                                            if (
+                                                cancel_ev.is_set()
+                                                or (ap_cancel_ev is not None and ap_cancel_ev.is_set())
+                                                or (ap_superseded_ev is not None and ap_superseded_ev.is_set())
+                                                or self._closed
+                                            ):
+                                                break
+                                            state_cond.wait(timeout=min(rem, 0.2))
+                                    batch = list(completed_queue)
+                                    completed_queue.clear()
+                                    inflight_turns = dict(active_seat_waves)
+                                    inflight_now = list(inflight_turns.keys())
 
-                        is_draining = bool(
-                            getattr(getattr(self, "scheduler", None), "admission", None)
-                            and self.scheduler.admission.is_draining()
-                        )
-                        user_stopped = bool(
-                            cancel_ev.is_set()
-                            or (ap_cancel_ev is not None and ap_cancel_ev.is_set())
-                            or self._closed
-                            or is_draining
-                        )
-                        if (
-                            not user_stopped
-                            and ap_superseded_ev is not None
-                            and ap_superseded_ev.is_set()
-                        ):
-                            ap_summary["rounds"] = cur_round
-                            ap_summary["stop_reason"] = "superseded"
-                            ap_summary["final_run_id"] = final_run_id
-                            break
-                        if live_room is not None:
+                            if term_to_emit is not None:
+                                _finalize_ready_waves()
+                                _emit_terminal_note(term_to_emit, cur_round, ws_cap_emit)
+                                break
+
+                            _finalize_ready_waves()
+                            live_room = self.log.get_room(room_id)
+                            # Honor mid-run `auto_mode="off"` before emitting rolling `waiting_inflight` or extra waves.
+                            is_draining_early = bool(
+                                getattr(getattr(self, "scheduler", None), "admission", None)
+                                and self.scheduler.admission.is_draining()
+                            )
+                            explicit_stop_early = bool(
+                                live_room is None
+                                or cancel_ev.is_set()
+                                or (ap_cancel_ev is not None and ap_cancel_ev.is_set())
+                                or self._closed
+                                or is_draining_early
+                            )
+                            auto_off_early = bool(
+                                not explicit_stop_early
+                                and live_room is not None
+                                and auto_mode is None
+                                and normalize_auto_mode(live_room.get("auto_mode")) == "off"
+                            )
+                            if live_room is None or auto_off_early:
+                                with state_cond:
+                                    still_running = bool(active_seat_waves or waves_to_finalize)
+                                if still_running:
+                                    pending_terminal = {
+                                        "action": "stop_done" if auto_off_early else "stop_andon",
+                                        "reason_code": "auto_off" if auto_off_early else "user_stop",
+                                        "reason_text": "",
+                                    }
+                                    pending_terminal_ws_cap = False
+                                    continue
+                                ap_summary["rounds"] = cur_round
+                                ap_summary["stop_reason"] = "auto_off" if auto_off_early else "user_stop"
+                                ap_summary["final_run_id"] = final_run_id
+                                break
+
                             live_enabled_now = [c["handle"] for c in live_room["seat_configs"] if c.get("enabled")]
                             if live_enabled_now:
                                 ap_room_enabled = live_enabled_now
                                 ap_participants = [h for h in ap_participants if h in live_enabled_now]
 
-                        decision = evaluate_autopilot_round(
-                            auto_mode=effective_auto_mode,
-                            round_num=cur_round,
-                            max_rounds=ap_max_rounds,
-                            results=cur_results,
-                            enabled_handles=ap_participants,
-                            room_enabled_handles=ap_room_enabled,
-                            done_seats=done_seats,
-                            dissent=cur_dissent,
-                            workspace_changed=ws_changed,
-                            no_progress_streak=no_progress_streak,
-                            prev_stance_key=stance_key,
-                            phase=cur_phase,
-                            user_cancelled=user_stopped,
-                            locale=run_locale,
-                            workspace_scan_capped=ws_scan_capped,
-                            artifact_changed=artifact_changed,
-                            prev_progress_sig=progress_sig,
-                            seen_progress_sigs=seen_progress_sigs,
-                        )
-                        done_seats = decision["done_seats"]
-                        no_progress_streak = decision["no_progress_streak"]
-                        stance_key = decision["stance_key"]
-                        next_sig = str(decision.get("progress_sig") or "")
-                        if no_progress_streak == 0:
-                            seen_progress_sigs.clear()
-                        if next_sig:
-                            progress_sig = next_sig
-                            seen_progress_sigs.add(next_sig)
+                            late_arrivals_now: List[str] = []
+                            batch_wave_rids: Set[str] = set()
+                            for seat_h, seat_res, w_rid, _w_r in batch:
+                                batch_wave_rids.add(w_rid)
+                                if seat_res.get("ok"):
+                                    wave_had_ok[w_rid] = True
+                                    sig_b = parse_seat_signal(
+                                        str(seat_res.get("text") or ""),
+                                        handle=seat_h,
+                                        enabled_handles=ap_room_enabled,
+                                        mode=cur_phase,
+                                        ok=True,
+                                    )
+                                    if (
+                                        sig_b.get("status") == "handoff"
+                                        or (sig_b.get("status") == "done" and sig_b.get("explicit"))
+                                    ) and sig_b.get("reason"):
+                                        for tgt_h in sig_b.get("to") or ():
+                                            if tgt_h in inflight_turns:
+                                                hlst = pending_handoff_notes.setdefault(tgt_h, [])
+                                                note_s = f"@{seat_h}: {sig_b['reason']}"[:160]
+                                                if note_s not in hlst:
+                                                    hlst.append(note_s)
+                                if (seat_h, w_rid) in rolled_past_turns:
+                                    rolled_past_turns.discard((seat_h, w_rid))
+                                    if seat_res.get("ok"):
+                                        if seat_h not in late_arrivals_now:
+                                            late_arrivals_now.append(seat_h)
+                                        for peer_h in ap_participants:
+                                            if peer_h != seat_h:
+                                                lst = pending_sync_sources.setdefault(peer_h, [])
+                                                if seat_h not in lst:
+                                                    lst.append(seat_h)
 
-                        if decision["action"] in ("stop_done", "stop_andon"):
-                            ap_summary["rounds"] = cur_round
-                            ap_summary["stop_reason"] = decision["reason_code"]
-                            ap_summary["final_run_id"] = final_run_id
+                            cur_results = [r for _, r, _, _ in batch]
+                            cur_dissent = detect_dissent(cur_results, locale=run_locale)
+                            ws_changed, ws_scan_capped, artifact_changed = _measure_workspace_progress(
+                                cur_results, live_room, cur_round, ap_participants, external_hint_flag
+                            )
+                            ws_changed = bool(ws_changed or deferred_ws_changed)
+                            ws_scan_capped = bool(ws_scan_capped or deferred_ws_scan_capped)
+                            artifact_changed = bool(artifact_changed or deferred_artifact_changed)
+
+                            is_draining = bool(
+                                getattr(getattr(self, "scheduler", None), "admission", None)
+                                and self.scheduler.admission.is_draining()
+                            )
+                            user_stopped = bool(
+                                cancel_ev.is_set()
+                                or (ap_cancel_ev is not None and ap_cancel_ev.is_set())
+                                or self._closed
+                                or is_draining
+                            )
+                            if not user_stopped and ap_superseded_ev is not None and ap_superseded_ev.is_set():
+                                if inflight_now:
+                                    continue
+                                ap_summary["rounds"] = cur_round
+                                ap_summary["stop_reason"] = "superseded"
+                                ap_summary["final_run_id"] = final_run_id
+                                break
+
+                            sync_peers_now = [p for p in ap_participants if pending_sync_sources.get(p)]
+                            sync_sources_now: List[str] = list(late_arrivals_now)
+                            for p in sync_peers_now:
+                                for src in pending_sync_sources.get(p) or ():
+                                    if src not in sync_sources_now:
+                                        sync_sources_now.append(src)
+                            allow_partial_retry = any(wave_had_ok.get(wr, False) for wr in batch_wave_rids)
+
+                            prev_no_progress_streak = no_progress_streak
+                            prev_stance_key_snap = stance_key
+                            decision = evaluate_autopilot_round(
+                                auto_mode=effective_auto_mode,
+                                round_num=cur_round,
+                                max_rounds=ap_max_rounds,
+                                results=cur_results,
+                                enabled_handles=ap_participants,
+                                room_enabled_handles=ap_room_enabled,
+                                done_seats=done_seats,
+                                dissent=cur_dissent,
+                                workspace_changed=ws_changed,
+                                no_progress_streak=no_progress_streak,
+                                prev_stance_key=stance_key,
+                                phase=cur_phase,
+                                user_cancelled=user_stopped,
+                                locale=run_locale,
+                                workspace_scan_capped=ws_scan_capped,
+                                artifact_changed=artifact_changed,
+                                prev_progress_sig=progress_sig,
+                                seen_progress_sigs=seen_progress_sigs,
+                                in_flight_handles=inflight_now,
+                                pending_wakes=pending_wakes,
+                                late_result_handles=sync_sources_now,
+                                pending_sync_peers=sync_peers_now,
+                                pending_discuss=pending_discuss,
+                                allow_partial_failure_retry=allow_partial_retry,
+                            )
+                            done_seats = decision["done_seats"]
+                            no_progress_streak = decision["no_progress_streak"]
+                            stance_key = decision["stance_key"]
+                            pending_wakes = list(decision.get("pending_wakes") or ())
+                            pending_discuss = bool(decision.get("pending_discuss", False))
+                            next_sig = str(decision.get("progress_sig") or "")
+                            if no_progress_streak == 0:
+                                seen_progress_sigs.clear()
+                            if next_sig:
+                                progress_sig = next_sig
+                                seen_progress_sigs.add(next_sig)
+
+                            if decision["action"] == "wait_inflight":
+                                deferred_ws_changed = ws_changed
+                                deferred_artifact_changed = artifact_changed
+                                deferred_ws_scan_capped = ws_scan_capped
+                                wait_key = tuple(sorted(inflight_now))
+                                if wait_key and wait_key != last_wait_key and decision.get("reason_text"):
+                                    last_wait_key = wait_key
+                                    try:
+                                        self.log.append_event(
+                                            room_id,
+                                            author_seat="user",
+                                            kind="system_note",
+                                            content=decision["reason_text"],
+                                            metadata={
+                                                "autopilot": True,
+                                                "autopilot_event": "wait_inflight",
+                                                "reason_code": "waiting_inflight",
+                                                "in_flight": list(inflight_now),
+                                                "auto_mode": effective_auto_mode,
+                                                "round": cur_round,
+                                            },
+                                        )
+                                    except Exception:
+                                        pass
+                                continue
+
+                            if decision["action"] in ("stop_done", "stop_andon"):
+                                with state_cond:
+                                    still_running = bool(active_seat_waves or waves_to_finalize)
+                                if still_running:
+                                    pending_terminal = decision
+                                    pending_terminal_ws_cap = ws_scan_capped
+                                    continue
+                                ap_summary["rounds"] = cur_round
+                                ap_summary["stop_reason"] = decision["reason_code"]
+                                ap_summary["final_run_id"] = final_run_id
+                                _emit_terminal_note(decision, cur_round, ws_scan_capped)
+                                break
+
+                            live_room = self.log.get_room(room_id)
+                            is_draining = bool(
+                                getattr(getattr(self, "scheduler", None), "admission", None)
+                                and self.scheduler.admission.is_draining()
+                            )
+                            explicit_stop_now = bool(
+                                live_room is None
+                                or self._closed
+                                or is_draining
+                                or cancel_ev.is_set()
+                                or (ap_cancel_ev is not None and ap_cancel_ev.is_set())
+                            )
+                            auto_off_now = bool(
+                                not explicit_stop_now
+                                and live_room is not None
+                                and auto_mode is None
+                                and normalize_auto_mode(live_room.get("auto_mode")) == "off"
+                            )
+                            if explicit_stop_now or auto_off_now:
+                                with state_cond:
+                                    still_running = bool(active_seat_waves or waves_to_finalize)
+                                if still_running:
+                                    pending_terminal = {
+                                        "action": "stop_done" if auto_off_now else "stop_andon",
+                                        "reason_code": "auto_off" if auto_off_now else "user_stop",
+                                        "reason_text": "",
+                                    }
+                                    continue
+                                ap_summary["rounds"] = cur_round
+                                ap_summary["stop_reason"] = "auto_off" if auto_off_now else "user_stop"
+                                ap_summary["final_run_id"] = final_run_id
+                                break
+                            if ap_superseded_ev is not None and ap_superseded_ev.is_set():
+                                with state_cond:
+                                    still_running = bool(active_seat_waves or waves_to_finalize)
+                                if still_running:
+                                    continue
+                                ap_summary["rounds"] = cur_round
+                                ap_summary["stop_reason"] = "superseded"
+                                ap_summary["final_run_id"] = final_run_id
+                                break
+
+                            # Eliminate TOCTOU: if a background seat completed while we evaluated this batch,
+                            # re-evaluate with the newly arrived result before launching a stale partial wave.
+                            with state_cond:
+                                live_inflight = dict(active_seat_waves)
+                                newly_arrived = bool(completed_queue) or (set(live_inflight.keys()) != set(inflight_turns.keys()))
+                            if newly_arrived:
+                                no_progress_streak = min(prev_no_progress_streak, no_progress_streak)
+                                stance_key = prev_stance_key_snap
+                                deferred_ws_changed = ws_changed
+                                deferred_artifact_changed = artifact_changed
+                                deferred_ws_scan_capped = ws_scan_capped
+                                if decision["next_mode"] == "discuss":
+                                    pending_discuss = True
+                                elif decision["reason_code"] in ("peer_handoff", "rolling_handoff"):
+                                    for h in decision["next_targets"]:
+                                        if h not in pending_wakes:
+                                            pending_wakes.append(h)
+                                continue
+
+                            # If user toggled `serial_writers` ON mid-session, disable rolling sharing & drain in-flight first.
+                            live_serial_now = bool(live_room.get("serial_writers", False))
+                            if live_serial_now and ap_session is not None:
+                                with self._run_lock:
+                                    ap_session["rolling_multi_writer"] = False
+                            if live_serial_now and live_inflight:
+                                no_progress_streak = min(prev_no_progress_streak, no_progress_streak)
+                                stance_key = prev_stance_key_snap
+                                deferred_ws_changed = ws_changed
+                                deferred_artifact_changed = artifact_changed
+                                deferred_ws_scan_capped = ws_scan_capped
+                                if decision["next_mode"] == "discuss":
+                                    pending_discuss = True
+                                else:
+                                    for h in decision["next_targets"]:
+                                        if h not in pending_wakes:
+                                            pending_wakes.append(h)
+                                continue
+
+                            live_enabled = [c["handle"] for c in live_room["seat_configs"] if c.get("enabled")]
+                            ap_room_enabled = live_enabled or ap_room_enabled
+                            next_targets = [
+                                h
+                                for h in decision["next_targets"]
+                                if h in live_enabled and h not in live_inflight
+                            ]
+                            if not next_targets:
+                                if live_inflight:
+                                    no_progress_streak = min(prev_no_progress_streak, no_progress_streak)
+                                    stance_key = prev_stance_key_snap
+                                    deferred_ws_changed = ws_changed
+                                    deferred_artifact_changed = artifact_changed
+                                    deferred_ws_scan_capped = ws_scan_capped
+                                    continue
+                                ap_summary["rounds"] = cur_round
+                                ap_summary["stop_reason"] = "no_targets"
+                                ap_summary["final_run_id"] = final_run_id
+                                break
+
+                            ap_participants = list(dict.fromkeys(ap_participants + next_targets))
+                            if ap_session is not None:
+                                ap_session["participants"] = list(ap_participants)
+                            if effective_auto_mode == "complete":
+                                live_seat_map = {c["handle"]: c for c in live_room["seat_configs"]}
+                                for h in next_targets:
+                                    cfg_h = live_seat_map.get(h)
+                                    if cfg_h is not None:
+                                        try:
+                                            p_ws = str(self._seat_execution_scope(live_room, cfg_h)[0] or workspace)
+                                            if p_ws and p_ws not in ap_prev_anchors:
+                                                ap_prev_anchors[p_ws] = capture_workspace_anchor(p_ws)
+                                        except Exception:
+                                            pass
+
+                            # Track rolled-past long-runners ONLY when independent rolling work advances past them
+                            # (never on pure `late_result_sync` waves to prevent sync ping-pong!).
+                            if live_inflight and decision["reason_code"] != "late_result_sync":
+                                for busy_h, busy_rid in live_inflight.items():
+                                    rolled_past_turns.add((busy_h, busy_rid))
+
+                            wave_late_sources: List[str] = []
+                            wave_handoff_hints: List[str] = []
+                            for h in next_targets:
+                                for src in pending_sync_sources.pop(h, ()):
+                                    if src not in wave_late_sources:
+                                        wave_late_sources.append(src)
+                                for hn in pending_handoff_notes.pop(h, ()):
+                                    if hn not in wave_handoff_hints:
+                                        wave_handoff_hints.append(hn)
+                            last_wait_key = ()
+                            next_round_id = f"rnd_{uuid.uuid4().hex[:8]}"
+
                             if decision["reason_text"]:
                                 try:
                                     self.log.append_event(
@@ -3011,138 +3555,527 @@ class OrchestratorTurnMixin:
                                         author_seat="user",
                                         kind="system_note",
                                         content=decision["reason_text"],
+                                        round_id=next_round_id,
+                                        target_seats=next_targets,
                                         metadata={
                                             "autopilot": True,
                                             "autopilot_event": decision["action"],
                                             "reason_code": decision["reason_code"],
-                                            "auto_mode": effective_auto_mode,
-                                            "round": cur_round,
-                                            "workspace_scan_capped": ws_scan_capped,
-                                            "resumable": decision["action"] == "stop_andon"
-                                            and decision["reason_code"] not in ("auto_off", "need_human"),
+                                            "round": cur_round + 1,
+                                            "max_rounds": ap_max_rounds,
+                                            **({"in_flight": list(live_inflight.keys())} if live_inflight else {}),
+                                            **({"late_sources": list(wave_late_sources)} if wave_late_sources else {}),
                                         },
                                     )
                                 except Exception:
                                     pass
-                            break
 
-                        live_room = self.log.get_room(room_id)
-                        is_draining = bool(
-                            getattr(getattr(self, "scheduler", None), "admission", None)
-                            and self.scheduler.admission.is_draining()
-                        )
-                        if ap_superseded_ev is not None and ap_superseded_ev.is_set():
-                            ap_summary["rounds"] = cur_round
-                            ap_summary["stop_reason"] = "superseded"
-                            ap_summary["final_run_id"] = final_run_id
-                            break
-                        if (
-                            live_room is None
-                            or self._closed
-                            or is_draining
-                            or (ap_cancel_ev is not None and ap_cancel_ev.is_set())
-                            or (auto_mode is None and normalize_auto_mode(live_room.get("auto_mode")) == "off")
-                        ):
-                            ap_summary["rounds"] = cur_round
-                            ap_summary["stop_reason"] = "user_stop"
-                            ap_summary["final_run_id"] = final_run_id
-                            break
+                            if decision["reason_code"] == "late_result_sync":
+                                next_prompt_override = (
+                                    f"Autopilot Round {cur_round + 1}/{ap_max_rounds}: New background results arrived above. "
+                                    "Integrate and verify all team findings."
+                                )
+                            elif decision["action"] == "continue_discuss":
+                                next_prompt_override = (
+                                    f"Autopilot Round {cur_round + 1}/{ap_max_rounds}: Resolve the open peer question, blocker, or disagreement above."
+                                )
+                            else:
+                                next_prompt_override = (
+                                    f"Autopilot Round {cur_round + 1}/{ap_max_rounds}: Continue implementing, testing, and verifying the next concrete step."
+                                )
+                            if wave_handoff_hints:
+                                next_prompt_override += " Deferred peer handoff: " + "; ".join(wave_handoff_hints[:3])
 
-                        live_enabled = [c["handle"] for c in live_room["seat_configs"] if c.get("enabled")]
-                        ap_room_enabled = live_enabled or ap_room_enabled
-                        next_targets = [h for h in decision["next_targets"] if h in live_enabled]
-                        if not next_targets:
-                            ap_summary["rounds"] = cur_round
-                            ap_summary["stop_reason"] = "no_targets"
-                            ap_summary["final_run_id"] = final_run_id
-                            break
+                            ap_round_started_ns = time.time_ns()
+                            deferred_ws_changed = False
+                            deferred_artifact_changed = False
+                            deferred_ws_scan_capped = False
+                            run_wave_serial_inline = bool(
+                                live_serial_now
+                                and decision["next_mode"] == "chat"
+                                and len(next_targets) > 1
+                                and not live_inflight
+                            )
+                            wave_detach: Optional[Dict[str, Any]] = None if run_wave_serial_inline else dict(detach_ctx)
+                            inline_sink: List[Dict[str, Any]] = []
+                            try:
+                                next_out = self.send_message(
+                                    room_id=room_id,
+                                    prompt="",
+                                    mode=decision["next_mode"],
+                                    explicit_targets=next_targets,
+                                    timeout=timeout,
+                                    wait_seconds=0,
+                                    auto_mode=effective_auto_mode,
+                                    _autopilot_round=cur_round + 1,
+                                    _autopilot_max_rounds=ap_max_rounds,
+                                    _autopilot_prompt_override=next_prompt_override,
+                                    _autopilot_session=ap_session,
+                                    _autopilot_in_flight=list(live_inflight.keys()),
+                                    _autopilot_late_results=wave_late_sources,
+                                    _rolling_detach=wave_detach,
+                                    _round_id=next_round_id,
+                                    _serial_writers_override=live_serial_now,
+                                    _inline_execute=True,
+                                    _results_sink=inline_sink,
+                                )
+                            except Exception as ap_exc:
+                                err_label = ", ".join(f"@{h}" for h in next_targets) + f" ({redact_text(str(ap_exc))[:140]})"
+                                err_dec = {
+                                    "action": "stop_andon",
+                                    "reason_code": "seat_error",
+                                    "reason_text": t("autopilot.stop.error", run_locale, seats=err_label),
+                                }
+                                with state_cond:
+                                    still_running = bool(active_seat_waves or waves_to_finalize)
+                                if still_running:
+                                    pending_terminal = err_dec
+                                    pending_terminal_ws_cap = False
+                                    continue
+                                ap_summary["rounds"] = cur_round
+                                ap_summary["stop_reason"] = "seat_error"
+                                ap_summary["final_run_id"] = final_run_id
+                                _emit_terminal_note(err_dec, cur_round, False)
+                                break
 
-                        ap_participants = list(dict.fromkeys(ap_participants + next_targets))
-                        if ap_session is not None:
-                            ap_session["participants"] = list(ap_participants)
-                        if effective_auto_mode == "complete":
-                            live_seat_map = {c["handle"]: c for c in live_room["seat_configs"]}
-                            for h in next_targets:
-                                cfg_h = live_seat_map.get(h)
-                                if cfg_h is not None:
+                            launched_rid = str(next_out.get("run_id") or final_run_id)
+                            if run_wave_serial_inline or (wave_detach is not None and wave_detach.get("wave_out") is None):
+                                with state_cond:
+                                    for res_it in inline_sink:
+                                        completed_queue.append(
+                                            (str(res_it.get("handle") or ""), res_it, launched_rid, cur_round + 1)
+                                        )
+                                    state_cond.notify_all()
+                            cur_round += 1
+                            cur_phase = decision["next_mode"]
+                            final_run_id = launched_rid
+                    finally:
+                        # Guarantee every submitted seat future across all waves finishes & finalizes before returning.
+                        for w_item in all_waves:
+                            for fut in w_item.get("futures") or ():
+                                try:
+                                    fut.result()
+                                except Exception:
+                                    pass
+                        _finalize_ready_waves()
+                        for w_item in all_waves:
+                            if not w_item.get("finalized"):
+                                w_item["finalized"] = True
+                                try:
+                                    w_item["finalize_fn"]()
+                                except Exception:
+                                    pass
+                else:
+                    try:
+                        workflow_status = ""
+                        workflow_error = None
+                        if active_workflow_id:
+                            try:
+                                wf = self.workflows.drive(active_workflow_id, run_id, execute_workflow_turn, verifier_seat=workflow_verifier, verify_only=workflow_verify_only)
+                                workflow_status = wf["status"]
+                            except Exception as exc:
+                                persisted = self.workflows.get_workflow(active_workflow_id)
+                                workflow_status = persisted["status"] if persisted else "failed"
+                                workflow_error = redact_text(str(exc))[:600]
+                                if workflow_error and workflow_status != "cancelled":
                                     try:
-                                        p_ws = str(self._seat_execution_scope(live_room, cfg_h)[0] or workspace)
-                                        if p_ws and p_ws not in ap_prev_anchors:
-                                            ap_prev_anchors[p_ws] = capture_workspace_anchor(p_ws)
+                                        self.log.append_event(
+                                            room_id,
+                                            author_seat="user",
+                                            kind="system_note",
+                                            content=f"[Workflow `{(persisted or {}).get('kind', 'workflow')}` · {workflow_status}] {workflow_error}",
+                                            round_id=round_id,
+                                            metadata={"workflow_id": active_workflow_id, "workflow_status": workflow_status, "error": workflow_error},
+                                        )
+                                    except Exception:
+                                        pass
+                        elif serial_chat:
+                            uncertain_writer = ""
+                            for idx, cfg in enumerate(targets):
+                                handle = cfg["handle"]
+                                with serial_lock:
+                                    pre_cancelled = handle in serial_cancelled_seats
+                                    pending_serial_seats.discard(handle)
+                                    if pre_cancelled:
+                                        unstarted_seats.discard(handle)
+                                    seat_queued_notes = list(pending_guidance.pop(handle, ()))
+                                    if not pre_cancelled:
+                                        inflight_entry["serial_current_seat"] = handle
+                                if pre_cancelled:
+                                    err_text = t("error.cancelled_queued", run_locale)
+                                    self.log.update_run_seat(
+                                        run_id, handle, {"status": "cancelled", "error": err_text, "activity": "", "queued_note_mode": "", "duration_ms": 0}
+                                    )
+                                    results.append({"handle": handle, "ok": False, "status": "cancelled", "error": err_text, "text": ""})
+                                    continue
+                                if uncertain_writer and handle in writers:
+                                    with serial_lock:
+                                        unstarted_seats.discard(handle)
+                                        pending_guidance.pop(handle, None)
+                                    message = t("worktree.writer_unconfirmed", run_locale, seat="@" + uncertain_writer)
+                                    self.log.update_run_seat(run_id, handle, {"status": "error", "error": message, "activity": "", "queued_note_mode": ""})
+                                    results.append({"handle": handle, "ok": False, "status": "error", "error": message, "text": ""})
+                                    continue
+                                if idx + 1 < len(targets):
+                                    wait_msg = t("status.queued_serial_peer", run_locale, seat="@" + handle)
+                                    peer_updates: List[tuple] = []
+                                    with serial_lock:
+                                        for waiting_cfg in targets[idx + 1:]:
+                                            w_handle = waiting_cfg["handle"]
+                                            if w_handle in pending_serial_seats:
+                                                w_notes = len(pending_guidance.get(w_handle) or ())
+                                                peer_msg = (
+                                                    t("status.queued_serial_peer_noted", run_locale, seat="@" + handle, count=w_notes)
+                                                    if w_notes > 0
+                                                    else wait_msg
+                                                )
+                                                peer_updates.append((w_handle, peer_msg))
+                                    for w_handle, peer_msg in peer_updates:
+                                        self.log.update_run_seat(
+                                            run_id,
+                                            w_handle,
+                                            {"activity": peer_msg, "queued_note_mode": "both"},
+                                            only_if_status="queued",
+                                        )
+                                try:
+                                    _run_seat(cfg, queued_notes=seat_queued_notes)
+                                except Exception as exc:
+                                    # A seat may fail outside its provider handler during lease cleanup.
+                                    # Close this round without starting a second writer on an uncertain outcome.
+                                    message = redact_text(str(exc))
+                                    self.log.update_run_seat(run_id, handle, {
+                                        "status": "error", "error": message, "activity": "", "outcome_unknown": True})
+                                    results[:] = [result for result in results if result["handle"] != handle]
+                                    results.append({"handle": handle, "ok": False, "status": "error", "error": message,
+                                                    "text": "", "outcome_unknown": True})
+                                if handle in writers and results[-1].get("outcome_unknown"):
+                                    uncertain_writer = handle
+                        else:
+                            futs = [self._pool.submit(_run_seat, c) for c in targets]
+                            for f in futs:
+                                try:
+                                    f.result()
+                                except Exception:
+                                    pass
+                    finally:
+                        dissent = _finalize_run_record(workflow_status=workflow_status, workflow_error=workflow_error)
+
+                    # Autonomous multi-round continuation loop (serial/single-seat root round 1 when Autopilot is active).
+                    if autopilot_active and _autopilot_round == 1:
+                        ap_participants = [c["handle"] for c in targets]
+                        ap_room_enabled = list(all_enabled_handles)
+                        cur_round = 1
+                        cur_results = list(results)
+                        cur_dissent = dissent
+                        cur_phase = mode
+                        done_seats = set()
+                        no_progress_streak = 0
+                        stance_key = ""
+                        progress_sig = ""
+                        seen_progress_sigs = set()
+                        external_hint_emitted = False
+                        final_run_id = run_id
+
+                        while True:
+                            live_room = self.log.get_room(room_id)
+                            ws_changed = False
+                            ws_scan_capped = False
+                            artifact_changed = False
+                            if effective_auto_mode == "complete":
+                                live_seat_map = {
+                                    c["handle"]: c for c in ((live_room or {}).get("seat_configs") or [])
+                                }
+                                active_ws_paths = set(ap_prev_anchors.keys())
+                                for h in ap_participants:
+                                    cfg_h = live_seat_map.get(h)
+                                    if cfg_h is not None and live_room is not None:
+                                        try:
+                                            p_ws = str(self._seat_execution_scope(live_room, cfg_h)[0] or workspace)
+                                            if p_ws:
+                                                active_ws_paths.add(p_ws)
+                                        except Exception:
+                                            pass
+                                if not active_ws_paths and workspace:
+                                    active_ws_paths.add(workspace)
+                                for ws_p in sorted(active_ws_paths):
+                                    try:
+                                        prev_a = ap_prev_anchors.get(ws_p)
+                                        cur_a = capture_workspace_anchor(ws_p, prior_anchor=prev_a)
+                                        if prev_a is not None:
+                                            cmp_res = compare_anchors(prev_a, cur_a)
+                                            if cmp_res.get("changed"):
+                                                ws_changed = True
+                                            if cmp_res.get("scan_cap_hit"):
+                                                ws_scan_capped = True
+                                        elif cur_a.get("scan_cap_hit"):
+                                            ws_scan_capped = True
+                                        ap_prev_anchors[ws_p] = cur_a
+                                    except Exception:
+                                        pass
+                                round_refs = []
+                                for res_item in cur_results:
+                                    ev_obj = res_item.get("event") if isinstance(res_item.get("event"), dict) else {}
+                                    ev_meta = ev_obj.get("metadata") if isinstance(ev_obj.get("metadata"), dict) else {}
+                                    frefs = ev_meta.get("file_refs")
+                                    if isinstance(frefs, list):
+                                        round_refs.extend(str(p) for p in frefs if p)
+                                if round_refs:
+                                    try:
+                                        extra_roots = [
+                                            str(p) for p in ((live_room or {}).get("extra_dirs") or ()) if p
+                                        ]
+                                        allowed_roots = sorted(active_ws_paths | set(extra_roots))
+                                        cur_art_fps = capture_artifact_fingerprint(
+                                            round_refs,
+                                            workspace_root=workspace,
+                                            allowed_roots=allowed_roots,
+                                        )
+                                        if detect_artifact_progress(
+                                            ap_artifact_fps,
+                                            cur_art_fps,
+                                            round_started_ns=ap_round_started_ns,
+                                        ):
+                                            artifact_changed = True
+                                        ap_artifact_fps.update(cur_art_fps)
+                                        if not ws_changed and not artifact_changed and not external_hint_emitted:
+                                            ext_dirs = detect_external_artifact_dirs(
+                                                round_refs,
+                                                workspace_root=workspace,
+                                                allowed_roots=allowed_roots,
+                                            )
+                                            if ext_dirs:
+                                                external_hint_emitted = True
+                                                try:
+                                                    self.log.append_event(
+                                                        room_id,
+                                                        author_seat="user",
+                                                        kind="system_note",
+                                                        content=t(
+                                                            "autopilot.hint.external_artifacts",
+                                                            run_locale,
+                                                            dirs=", ".join(ext_dirs),
+                                                            first=ext_dirs[0],
+                                                        ),
+                                                        metadata={
+                                                            "external_artifacts_hint": True,
+                                                            "external_dirs": ext_dirs,
+                                                            "auto_mode": effective_auto_mode,
+                                                            "round": cur_round,
+                                                        },
+                                                    )
+                                                except Exception:
+                                                    pass
                                     except Exception:
                                         pass
 
-                        if decision["reason_text"]:
-                            try:
-                                self.log.append_event(
-                                    room_id,
-                                    author_seat="user",
-                                    kind="system_note",
-                                    content=decision["reason_text"],
-                                    target_seats=next_targets,
-                                    metadata={
-                                        "autopilot": True,
-                                        "autopilot_event": decision["action"],
-                                        "reason_code": decision["reason_code"],
-                                        "round": cur_round + 1,
-                                        "max_rounds": ap_max_rounds,
-                                    },
-                                )
-                            except Exception:
-                                pass
-
-                        next_prompt_override = (
-                            f"Autopilot Round {cur_round + 1}/{ap_max_rounds}: Resolve the open peer question, blocker, or disagreement above."
-                            if decision["action"] == "continue_discuss"
-                            else f"Autopilot Round {cur_round + 1}/{ap_max_rounds}: Continue implementing, testing, and verifying the next concrete step."
-                        )
-                        next_results: List[Dict[str, Any]] = []
-                        ap_round_started_ns = time.time_ns()
-                        try:
-                            next_out = self.send_message(
-                                room_id=room_id,
-                                prompt="",
-                                mode=decision["next_mode"],
-                                explicit_targets=next_targets,
-                                timeout=timeout,
-                                wait_seconds=0,
-                                auto_mode=effective_auto_mode,
-                                _autopilot_round=cur_round + 1,
-                                _autopilot_max_rounds=ap_max_rounds,
-                                _autopilot_prompt_override=next_prompt_override,
-                                _autopilot_session=ap_session,
-                                _inline_execute=True,
-                                _results_sink=next_results,
+                            is_draining = bool(
+                                getattr(getattr(self, "scheduler", None), "admission", None)
+                                and self.scheduler.admission.is_draining()
                             )
-                        except Exception as ap_exc:
-                            ap_summary["rounds"] = cur_round
-                            ap_summary["stop_reason"] = "seat_error"
-                            ap_summary["final_run_id"] = final_run_id
-                            err_label = ", ".join(f"@{h}" for h in next_targets) + f" ({redact_text(str(ap_exc))[:140]})"
-                            try:
-                                self.log.append_event(
-                                    room_id,
-                                    author_seat="user",
-                                    kind="system_note",
-                                    content=t("autopilot.stop.error", run_locale, seats=err_label),
-                                    metadata={
-                                        "autopilot": True,
-                                        "autopilot_event": "stop_andon",
-                                        "reason_code": "seat_error",
-                                        "auto_mode": effective_auto_mode,
-                                        "round": cur_round,
-                                        "resumable": True,
-                                    },
-                                )
-                            except Exception:
-                                pass
-                            break
+                            user_stopped = bool(
+                                cancel_ev.is_set()
+                                or (ap_cancel_ev is not None and ap_cancel_ev.is_set())
+                                or self._closed
+                                or is_draining
+                            )
+                            if (
+                                not user_stopped
+                                and ap_superseded_ev is not None
+                                and ap_superseded_ev.is_set()
+                            ):
+                                ap_summary["rounds"] = cur_round
+                                ap_summary["stop_reason"] = "superseded"
+                                ap_summary["final_run_id"] = final_run_id
+                                break
+                            if live_room is not None:
+                                live_enabled_now = [c["handle"] for c in live_room["seat_configs"] if c.get("enabled")]
+                                if live_enabled_now:
+                                    ap_room_enabled = live_enabled_now
+                                    ap_participants = [h for h in ap_participants if h in live_enabled_now]
 
-                        cur_round += 1
-                        cur_results = next_results
-                        cur_dissent = detect_dissent(cur_results, locale=run_locale)
-                        cur_phase = decision["next_mode"]
-                        final_run_id = str(next_out.get("run_id") or final_run_id)
+                            decision = evaluate_autopilot_round(
+                                auto_mode=effective_auto_mode,
+                                round_num=cur_round,
+                                max_rounds=ap_max_rounds,
+                                results=cur_results,
+                                enabled_handles=ap_participants,
+                                room_enabled_handles=ap_room_enabled,
+                                done_seats=done_seats,
+                                dissent=cur_dissent,
+                                workspace_changed=ws_changed,
+                                no_progress_streak=no_progress_streak,
+                                prev_stance_key=stance_key,
+                                phase=cur_phase,
+                                user_cancelled=user_stopped,
+                                locale=run_locale,
+                                workspace_scan_capped=ws_scan_capped,
+                                artifact_changed=artifact_changed,
+                                prev_progress_sig=progress_sig,
+                                seen_progress_sigs=seen_progress_sigs,
+                            )
+                            done_seats = decision["done_seats"]
+                            no_progress_streak = decision["no_progress_streak"]
+                            stance_key = decision["stance_key"]
+                            next_sig = str(decision.get("progress_sig") or "")
+                            if no_progress_streak == 0:
+                                seen_progress_sigs.clear()
+                            if next_sig:
+                                progress_sig = next_sig
+                                seen_progress_sigs.add(next_sig)
+
+                            if decision["action"] in ("stop_done", "stop_andon"):
+                                ap_summary["rounds"] = cur_round
+                                ap_summary["stop_reason"] = decision["reason_code"]
+                                ap_summary["final_run_id"] = final_run_id
+                                if decision["reason_text"]:
+                                    try:
+                                        self.log.append_event(
+                                            room_id,
+                                            author_seat="user",
+                                            kind="system_note",
+                                            content=decision["reason_text"],
+                                            metadata={
+                                                "autopilot": True,
+                                                "autopilot_event": decision["action"],
+                                                "reason_code": decision["reason_code"],
+                                                "auto_mode": effective_auto_mode,
+                                                "round": cur_round,
+                                                "workspace_scan_capped": ws_scan_capped,
+                                                "resumable": decision["action"] == "stop_andon"
+                                                and decision["reason_code"] not in ("auto_off", "need_human"),
+                                            },
+                                        )
+                                    except Exception:
+                                        pass
+                                break
+
+                            live_room = self.log.get_room(room_id)
+                            is_draining = bool(
+                                getattr(getattr(self, "scheduler", None), "admission", None)
+                                and self.scheduler.admission.is_draining()
+                            )
+                            if ap_superseded_ev is not None and ap_superseded_ev.is_set():
+                                ap_summary["rounds"] = cur_round
+                                ap_summary["stop_reason"] = "superseded"
+                                ap_summary["final_run_id"] = final_run_id
+                                break
+                            explicit_stop_sync = bool(
+                                live_room is None
+                                or self._closed
+                                or is_draining
+                                or cancel_ev.is_set()
+                                or (ap_cancel_ev is not None and ap_cancel_ev.is_set())
+                            )
+                            auto_off_sync = bool(
+                                not explicit_stop_sync
+                                and live_room is not None
+                                and auto_mode is None
+                                and normalize_auto_mode(live_room.get("auto_mode")) == "off"
+                            )
+                            if explicit_stop_sync or auto_off_sync:
+                                ap_summary["rounds"] = cur_round
+                                ap_summary["stop_reason"] = "auto_off" if auto_off_sync else "user_stop"
+                                ap_summary["final_run_id"] = final_run_id
+                                break
+
+                            live_enabled = [c["handle"] for c in live_room["seat_configs"] if c.get("enabled")]
+                            ap_room_enabled = live_enabled or ap_room_enabled
+                            next_targets = [h for h in decision["next_targets"] if h in live_enabled]
+                            if not next_targets:
+                                ap_summary["rounds"] = cur_round
+                                ap_summary["stop_reason"] = "no_targets"
+                                ap_summary["final_run_id"] = final_run_id
+                                break
+
+                            ap_participants = list(dict.fromkeys(ap_participants + next_targets))
+                            if ap_session is not None:
+                                ap_session["participants"] = list(ap_participants)
+                            if effective_auto_mode == "complete":
+                                live_seat_map = {c["handle"]: c for c in live_room["seat_configs"]}
+                                for h in next_targets:
+                                    cfg_h = live_seat_map.get(h)
+                                    if cfg_h is not None:
+                                        try:
+                                            p_ws = str(self._seat_execution_scope(live_room, cfg_h)[0] or workspace)
+                                            if p_ws and p_ws not in ap_prev_anchors:
+                                                ap_prev_anchors[p_ws] = capture_workspace_anchor(p_ws)
+                                        except Exception:
+                                            pass
+
+                            next_round_id_sync = f"rnd_{uuid.uuid4().hex[:8]}"
+                            if decision["reason_text"]:
+                                try:
+                                    self.log.append_event(
+                                        room_id,
+                                        author_seat="user",
+                                        kind="system_note",
+                                        content=decision["reason_text"],
+                                        round_id=next_round_id_sync,
+                                        target_seats=next_targets,
+                                        metadata={
+                                            "autopilot": True,
+                                            "autopilot_event": decision["action"],
+                                            "reason_code": decision["reason_code"],
+                                            "round": cur_round + 1,
+                                            "max_rounds": ap_max_rounds,
+                                        },
+                                    )
+                                except Exception:
+                                    pass
+
+                            next_prompt_override = (
+                                f"Autopilot Round {cur_round + 1}/{ap_max_rounds}: Resolve the open peer question, blocker, or disagreement above."
+                                if decision["action"] == "continue_discuss"
+                                else f"Autopilot Round {cur_round + 1}/{ap_max_rounds}: Continue implementing, testing, and verifying the next concrete step."
+                            )
+                            next_results: List[Dict[str, Any]] = []
+                            ap_round_started_ns = time.time_ns()
+                            try:
+                                next_out = self.send_message(
+                                    room_id=room_id,
+                                    prompt="",
+                                    mode=decision["next_mode"],
+                                    explicit_targets=next_targets,
+                                    timeout=timeout,
+                                    wait_seconds=0,
+                                    auto_mode=effective_auto_mode,
+                                    _autopilot_round=cur_round + 1,
+                                    _autopilot_max_rounds=ap_max_rounds,
+                                    _autopilot_prompt_override=next_prompt_override,
+                                    _autopilot_session=ap_session,
+                                    _round_id=next_round_id_sync,
+                                    _inline_execute=True,
+                                    _results_sink=next_results,
+                                )
+                            except Exception as ap_exc:
+                                ap_summary["rounds"] = cur_round
+                                ap_summary["stop_reason"] = "seat_error"
+                                ap_summary["final_run_id"] = final_run_id
+                                err_label = ", ".join(f"@{h}" for h in next_targets) + f" ({redact_text(str(ap_exc))[:140]})"
+                                try:
+                                    self.log.append_event(
+                                        room_id,
+                                        author_seat="user",
+                                        kind="system_note",
+                                        content=t("autopilot.stop.error", run_locale, seats=err_label),
+                                        metadata={
+                                            "autopilot": True,
+                                            "autopilot_event": "stop_andon",
+                                            "reason_code": "seat_error",
+                                            "auto_mode": effective_auto_mode,
+                                            "round": cur_round,
+                                            "resumable": True,
+                                        },
+                                    )
+                                except Exception:
+                                    pass
+                                break
+
+                            cur_round += 1
+                            cur_results = next_results
+                            cur_dissent = detect_dissent(cur_results, locale=run_locale)
+                            cur_phase = decision["next_mode"]
+                            final_run_id = str(next_out.get("run_id") or final_run_id)
             finally:
                 if ap_session is not None and _autopilot_round == 1:
                     with self._run_lock:

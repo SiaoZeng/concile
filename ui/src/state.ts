@@ -71,7 +71,7 @@ export const S = {
   activePollSeq: null as number | null,
   pollAbort: null as AbortController | null,
   catalogRetryTimer: null as number | null,
-  stoppingRooms: new Set<string>(),
+  stoppingRooms: new Map<string, Set<string>>(),
   stoppingSeats: new Set<string>(),
   pendingUserBubbles: [] as Array<{ text: string; el: HTMLElement }>,
 
@@ -91,6 +91,7 @@ export const S = {
 
   renderedEventSeqs: new Set<number>(),
   splitGridsByRound: new Map<string, HTMLDivElement>(),
+  lastSplitRoundId: '',
   liveCards: new Map<string, LiveCardRefs>(),
 
   lastSidebarKey: '',
@@ -244,6 +245,15 @@ export function updateEmptyState(): void {
 
 export function hasRunningRun(): boolean {
   return S.activeRuns.some((r) => r.status === 'running');
+}
+
+export function pruneStoppingRoom(roomId: string): void {
+  const ids = S.stoppingRooms.get(roomId);
+  if (!ids) return;
+  const running = S.activeRuns.filter((r) => r.status === 'running');
+  if (!running.length || (ids.size > 0 && running.some((r) => !ids.has(r.run_id)))) {
+    S.stoppingRooms.delete(roomId);
+  }
 }
 
 export function useLongPoll(): boolean {

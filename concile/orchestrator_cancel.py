@@ -326,47 +326,88 @@ class OrchestratorCancelMixin:
     ) -> List[str]:
         """Cancel this process's in-flight turns of a room (all runs/seats, or scoped to `run_ids`/`seat_handles`)."""
         norm_seats = {normalize_seat_handle(h) for h in (seat_handles or set())} if seat_handles else None
-        with self._run_lock:
-            if norm_seats is None and run_ids:
-                for entry in self._autopilot_sessions.get(room_id, ()):
-                    if entry.get("run_id") in run_ids:
-                        entry["cancel_ev"].set()
-            targets = {
-                rid: info for rid, info in self._inflight_runs.items()
-                if info["room_id"] == room_id and rid in run_ids
-            }
-            for rid, info in targets.items():
-                if norm_seats is None:
-                    info["cancel_ev"].set()
-                    for ev in (info.get("seat_cancel_evs") or {}).values():
-                        ev.set()
-                    self._cancelled_runs.add(rid)
+        wakers: List[Any] = []
+        effective_run_ids: Set[str] = set(run_ids)
+        persisted_rids: Set[str] = set(run_ids)
+        targets: Dict[str, Dict[str, Any]] = {}
+        active: Dict[str, Dict[str, Any]] = {}
+        serial_targets: List[Any] = []
+        for attempt in range(4):
+            to_persist: Set[str] = set()
+            with self._run_lock:
+                if norm_seats is None and effective_run_ids:
+                    for entry in self._autopilot_sessions.get(room_id, ()):
+                        raw_rids = entry.get("run_ids")
+                        if isinstance(raw_rids, set):
+                            entry_rids = set(raw_rids)
+                        else:
+                            entry_rids = {entry["run_id"]} if entry.get("run_id") else set()
+                        if entry_rids & effective_run_ids:
+                            effective_run_ids.update(entry_rids)
+                            to_persist.update(r for r in entry_rids if r and r not in persisted_rids)
+                if to_persist and attempt < 3:
+                    pass
                 else:
-                    seat_evs = info.get("seat_cancel_evs") or {}
-                    for h in norm_seats:
-                        if h in seat_evs:
-                            seat_evs[h].set()
-                    info.setdefault("cancelled_seats", set()).update(norm_seats)
-            active = {
-                key: info for key, info in self._active_seats.items()
-                if info.get("room_id") == room_id
-                and info.get("run_id") in targets
-                and (norm_seats is None or info["seat_handle"] in norm_seats)
-            }
-            serial_targets = [
-                (
-                    rid,
-                    info["serial_lock"],
-                    info.get("pending_serial_seats"),
-                    info.get("unstarted_seats"),
-                    info.get("pending_guidance"),
-                    info["serial_cancelled_seats"],
-                    info["locale"],
-                )
-                for rid, info in targets.items()
-                if info.get("serial_lock") is not None
-                and (info.get("pending_serial_seats") or info.get("unstarted_seats"))
-            ]
+                    if norm_seats is None and effective_run_ids:
+                        for entry in self._autopilot_sessions.get(room_id, ()):
+                            raw_rids = entry.get("run_ids")
+                            if isinstance(raw_rids, set):
+                                entry_rids = set(raw_rids)
+                            else:
+                                entry_rids = {entry["run_id"]} if entry.get("run_id") else set()
+                            if entry_rids & effective_run_ids:
+                                entry["cancel_ev"].set()
+                                cb = entry.get("wakeup_cb")
+                                if callable(cb):
+                                    wakers.append(cb)
+                    targets = {
+                        rid: info for rid, info in self._inflight_runs.items()
+                        if info["room_id"] == room_id and rid in effective_run_ids
+                    }
+                    for rid, info in targets.items():
+                        if norm_seats is None:
+                            info["cancel_ev"].set()
+                            for ev in (info.get("seat_cancel_evs") or {}).values():
+                                ev.set()
+                            self._cancelled_runs.add(rid)
+                        else:
+                            seat_evs = info.get("seat_cancel_evs") or {}
+                            for h in norm_seats:
+                                if h in seat_evs:
+                                    seat_evs[h].set()
+                            info.setdefault("cancelled_seats", set()).update(norm_seats)
+                    active = {
+                        key: info for key, info in self._active_seats.items()
+                        if info.get("room_id") == room_id
+                        and info.get("run_id") in targets
+                        and (norm_seats is None or info["seat_handle"] in norm_seats)
+                    }
+                    serial_targets = [
+                        (
+                            rid,
+                            info["serial_lock"],
+                            info.get("pending_serial_seats"),
+                            info.get("unstarted_seats"),
+                            info.get("pending_guidance"),
+                            info["serial_cancelled_seats"],
+                            info["locale"],
+                        )
+                        for rid, info in targets.items()
+                        if info.get("serial_lock") is not None
+                        and (info.get("pending_serial_seats") or info.get("unstarted_seats"))
+                    ]
+                    break
+            for extra_rid in sorted(to_persist):
+                try:
+                    self.log.request_cancel(room_id, run_id=extra_rid)
+                except Exception:
+                    pass
+                persisted_rids.add(extra_rid)
+        for cb in wakers:
+            try:
+                cb()
+            except Exception:
+                pass
         stopped: List[str] = []
         for rid, s_lock, pending_set, unstarted_set, p_guidance, cancelled_set, loc in serial_targets:
             cancel_patches: List[str] = []
@@ -478,14 +519,59 @@ class OrchestratorCancelMixin:
                       run_id: Optional[str] = None) -> Dict[str, Any]:
         room = self.log.get_room(room_id)
         if not room:
-            return {"stopped": []}
+            return {"stopped": [], "stopped_run_ids": []}
         norm_seats = [normalize_seat_handle(h) for h in (seat_handles or []) if str(h or "").strip()]
-        if not norm_seats:
+        sibling_ap_rids: Set[str] = set()
+        if not norm_seats and run_id is not None:
             with self._run_lock:
                 for entry in self._autopilot_sessions.get(room["room_id"], ()):
-                    if run_id is None or entry.get("run_id") == run_id:
-                        entry["cancel_ev"].set()
+                    raw_rids = entry.get("run_ids")
+                    if isinstance(raw_rids, set):
+                        entry_rids = set(raw_rids)
+                    else:
+                        entry_rids = {entry["run_id"]} if entry.get("run_id") else set()
+                    if run_id in entry_rids:
+                        sibling_ap_rids.update(entry_rids)
         runs = self.log.request_cancel(room["room_id"], seat_handles=norm_seats or None, run_id=run_id)
+        if not norm_seats and sibling_ap_rids:
+            for sib_rid in sorted(sibling_ap_rids):
+                if sib_rid and sib_rid != run_id:
+                    for r_extra in self.log.request_cancel(room["room_id"], seat_handles=None, run_id=sib_rid):
+                        if r_extra not in runs:
+                            runs.append(r_extra)
+        if not norm_seats:
+            stop_wakers: List[Any] = []
+            runs_set = set(runs)
+            for _ in range(3):
+                late_sibs: Set[str] = set()
+                with self._run_lock:
+                    for entry in self._autopilot_sessions.get(room["room_id"], ()):
+                        raw_rids = entry.get("run_ids")
+                        if isinstance(raw_rids, set):
+                            entry_rids = set(raw_rids)
+                        else:
+                            entry_rids = {entry["run_id"]} if entry.get("run_id") else set()
+                        if run_id is None or run_id in entry_rids or bool(entry_rids & runs_set):
+                            missing = {r for r in entry_rids if r and r not in runs_set}
+                            if missing:
+                                late_sibs.update(missing)
+                                continue
+                            entry["cancel_ev"].set()
+                            cb = entry.get("wakeup_cb")
+                            if callable(cb):
+                                stop_wakers.append(cb)
+                if not late_sibs:
+                    break
+                for sib_rid in sorted(late_sibs):
+                    for r_extra in self.log.request_cancel(room["room_id"], seat_handles=None, run_id=sib_rid):
+                        if r_extra not in runs:
+                            runs.append(r_extra)
+                    runs_set.add(sib_rid)
+            for cb in stop_wakers:
+                try:
+                    cb()
+                except Exception:
+                    pass
         stopped = self._cancel_local(
             room["room_id"],
             run_ids=set(runs),
@@ -521,4 +607,4 @@ class OrchestratorCancelMixin:
                     rid_cand,
                     status=self.log._summarize_seat_states_status((updated.get("seat_states") or {}).values()),
                 )
-        return {"stopped": sorted(set(stopped))}
+        return {"stopped": sorted(set(stopped)), "stopped_run_ids": list(runs)}

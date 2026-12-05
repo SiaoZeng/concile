@@ -1,5 +1,5 @@
 import { getLocale, t } from './i18n';
-import { canAttachComposerQueuedNote, D, getBusySeats, H, S } from './state';
+import { canAttachComposerQueuedNote, D, getBusySeats, H, pruneStoppingRoom, S } from './state';
 import {
   decodeHtmlEntities,
   detectActiveSlash,
@@ -481,7 +481,7 @@ export function updateMentionBar(): void {
 export function updateComposerActions(): void {
   if (!S.currentRoom) return;
   const isRunning = S.activeRuns.some((r) => r.status === 'running');
-  if (!isRunning) S.stoppingRooms.delete(S.currentRoom.room_id);
+  pruneStoppingRoom(S.currentRoom.room_id);
   const hasEvents = S.allEvents.length > 0;
   const stopping = S.stoppingRooms.has(S.currentRoom.room_id);
   const key = `${getLocale()}:${S.dispatching}:${isRunning}:${hasEvents}:${S.currentRoom.room_id}:${stopping}`;
