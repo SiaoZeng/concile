@@ -160,7 +160,8 @@ class OrchestratorCatalogMixin:
             register(self.handle_provider_continuation)
 
     def reload_provider_instances(self) -> None:
-        """(Re)bind every stored instance; adapters of changed or removed instances are closed."""
+        """(Re)bind every stored instance; adapters of changed or removed instances are retired through the
+        session pool (`OrchestratorLifecycleMixin._register_adapter_hooks` adopts, `_close_adapter` retires)."""
         defaults = {iid: getattr(self, attr) for iid, attr in LEGACY_ADAPTER_ATTRS.items()}
         rows = self._instance_store.rows()
         with self._instances_lock:
@@ -219,16 +220,6 @@ class OrchestratorCatalogMixin:
             if fn is not None:
                 hooks.append((iid, fn))
         return hooks
-
-    @staticmethod
-    def _close_adapter(adapter: Any) -> None:
-        close = getattr(adapter, "close", None)
-        if close is None:
-            return
-        try:
-            close()
-        except Exception:
-            logger.warning("closing the adapter of a replaced provider instance failed", exc_info=True)
 
     def _all_adapters(self) -> List[Any]:
         """Default-instance adapters in construction order, then the adapters of the other instances."""

@@ -369,7 +369,8 @@ def test_codex_pi_and_acp_spawn_sites_scrub_for_their_driver(home, capture_popen
 
 def test_agy_native_acp_client_and_opencode_models_probe_scrub_for_their_driver(home, capture_popen, monkeypatch):
     # The `AcpClient` that AgyAdapter builds for native `agy acp` seats runs as `agy_acp` -> antigravity.
-    client = agy_adapter.AgyAdapter(agy_bin="/nonexistent/agy")._build_acp_client("/nonexistent/agy", "full")
+    adapter = agy_adapter.AgyAdapter(agy_bin="/nonexistent/agy")
+    client = adapter._build_acp_client(adapter._acp_launch("/nonexistent/agy", "full"))
     with pytest.raises(_Spawned):
         client._spawn(["/nonexistent/agy", "acp", "--stdio"], wants_sandbox=False)
     (agy,) = (c["env"] for c in capture_popen)

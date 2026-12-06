@@ -350,7 +350,6 @@ def test_agy_acp_compact_baseline_resets_precompact_used_and_enforces_strict_res
 
     class _AcpCompactStub:
         supports_acp_transport = True
-        supports_mcp_profile = True
 
         def run_acp_turn(self, prompt: str, **kw: Any) -> Dict[str, Any]:
             captured_kwargs.update(kw)

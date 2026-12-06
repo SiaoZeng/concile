@@ -725,7 +725,7 @@ def test_agy_native_acp_steering_neither_opens_nor_closes_a_continuation(replay,
         gates.release("late_update")
         gates.wait_passed("barrier_reply")
         assert delivered == []  # continuation open: no reply-end signal yet
-        client = adapter._acp_clients["room_x:agy"][0]
+        client = adapter._acp.peek("room_x:agy")
         with pytest.raises(RuntimeError, match="No active ACP"):
             client.steer_session("agy_ses_03", "Too late")
         with pytest.raises(RuntimeError, match="No active Antigravity ACP turn"):

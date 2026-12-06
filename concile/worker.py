@@ -439,6 +439,7 @@ class WorkerServer:
             "scheduler_running": sched_running,
             "scheduler_timezone": scheduler_timezone_status(),
             "critical_error_counts": critical_error_counts(),
+            "session_pool": self.server.orch.session_pool_metrics(),
             "log_file": owner_log_file() or "",
             **self.server.orch.ledger.worker_activity(),
         }

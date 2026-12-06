@@ -13,6 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from concile.pi_adapter import PiAdapter
+from concile.providers import registry
 from concile.providers.pi.protocol import PI_READ_ONLY_TOOLS, find_pi_bin, resolve_pi_access_policy
 from concile.redaction import (
     TurnCancelledError,
@@ -269,7 +270,7 @@ def test_pi_rpc_streaming_session_bind_warm_followup_and_flags(tmp_path):
     )
     try:
         caps = adapter.capabilities()
-        assert caps["supports_warm_followup"] is True
+        assert registry.capabilities_for("pi").warm_followup is True  # declared by the driver, not the adapter
         assert caps["supports_mid_turn_steering"] is True
 
         order: List[str] = []

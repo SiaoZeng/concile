@@ -160,21 +160,13 @@ SEATS_2 = ("antigravity", "codex")
 SEATS_4 = ("antigravity", "codex", "claude", "hermes")
 # Access modes the default transports can enforce (mirrors the standard seats used by the test suite).
 SEAT_ACCESS = {"antigravity": "turbo", "codex": "full-access", "claude": "read-only", "hermes": "full-access"}
-# Capability flags of the real adapters that `orchestrator_turns` consults to pick a seat's dispatch
-# path. The fakes advertise the production defaults so every seat takes the default route of a real
-# install (Antigravity: native ACP transport via `run_acp_turn`). `supports_mid_turn_steering` is
-# deliberately not advertised: live-steer needs a user message while a turn is running, which no
-# scenario does, and the fakes implement no `steer_turn`.
+# Runtime capability attributes of the real adapters that the registry consults to pick a seat's dispatch
+# path (capabilities themselves are declared by the drivers). The fakes advertise the production defaults so
+# every seat takes the default route of a real install (Antigravity: native ACP transport via `run_acp_turn`).
+# `supports_mid_turn_steering` is deliberately not advertised: live-steer needs a user message while a turn is
+# running, which no scenario does, and the fakes implement no `steer_turn`.
 FAKE_CAPABILITIES: Dict[str, Dict[str, bool]] = {
-    "antigravity": {"supports_acp_transport": True, "supports_warm_followup": True,
-                    "supports_progress_timeout": True, "supports_mcp_profile": True},
-    "codex": {"supports_warm_followup": True, "supports_progress_timeout": True, "supports_mcp_profile": True},
-    "claude": {"supports_progress_timeout": True},
-    "hermes": {"supports_progress_timeout": True},
-    "pi": {"supports_warm_followup": True, "supports_progress_timeout": True},
-    "opencode": {"supports_progress_timeout": True},
-    "acp": {"supports_progress_timeout": True},
-    "hermes_acp": {"supports_progress_timeout": True},
+    "antigravity": {"supports_acp_transport": True},
 }
 # Autopilot scenario: a 2-seat room in `complete` mode. Round 1 every seat answers
 # `[CONCILE_STATUS status=continue]` (the coordinator starts a second wave), round 2 `status=done`
