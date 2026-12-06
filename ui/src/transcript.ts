@@ -418,16 +418,24 @@ export function appendCommittedEvents(newEvents: ConcileEvent[], room: Room): vo
     const node = createCommittedNode(ev, seatByHandle);
 
     if (room.layout === 'split' && ev.round_id && ev.author_seat !== 'user' && ev.kind !== 'system_note') {
-      let grid = S.splitGridsByRound.get(ev.round_id);
+      let grid = S.lastSplitRoundId === ev.round_id ? S.splitGridsByRound.get(ev.round_id) : undefined;
       if (!grid) {
         grid = document.createElement('div');
         grid.className = 'split-grid';
         S.splitGridsByRound.set(ev.round_id, grid);
+        S.lastSplitRoundId = ev.round_id;
         frag.appendChild(grid);
         fragHasNodes = true;
       }
       grid.appendChild(node);
     } else {
+      if (
+        (ev.kind === 'question' && ev.round_id && S.lastSplitRoundId !== ev.round_id) ||
+        ev.metadata?.autopilot ||
+        ev.metadata?.mode === 'discuss'
+      ) {
+        S.lastSplitRoundId = '';
+      }
       frag.appendChild(node);
       fragHasNodes = true;
     }
@@ -450,7 +458,7 @@ export function syncAutopilotPauseCards(): void {
     const slashMeta = ev.metadata?.slash;
     const slashName = typeof slashMeta === 'string' ? slashMeta : slashMeta?.name;
     if (slashName === 'btw' && ev.round_id) btwRoundIds.add(ev.round_id);
-    if (ev.round_id && ev.kind === 'question' && !roundOriginSeq.has(ev.round_id)) {
+    if (ev.round_id && ev.author_seat === 'user' && !roundOriginSeq.has(ev.round_id)) {
       roundOriginSeq.set(ev.round_id, ev.seq);
     }
     if (
@@ -498,6 +506,7 @@ export function resetHistoryDOM(): void {
   D.elHistoryZone.innerHTML = '';
   S.renderedEventSeqs.clear();
   S.splitGridsByRound.clear();
+  S.lastSplitRoundId = '';
   S.pendingUserBubbles.length = 0;
 }
 

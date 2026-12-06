@@ -19,6 +19,7 @@ VALID_AUTO_MODES = frozenset({"off", "consensus", "complete"})
 DEFAULT_AUTO_MAX_ROUNDS = 12
 MIN_AUTO_MAX_ROUNDS = 1
 MAX_AUTO_MAX_ROUNDS = 50
+DEFAULT_ROLLING_GRACE_S = 3.0
 
 # Only providers with verified native context compaction (not prompt-template summaries).
 AUTO_COMPACT_NATIVE_PROVIDERS = frozenset({"codex", "antigravity"})
@@ -143,6 +144,8 @@ def build_autopilot_instruction(
     max_rounds: int,
     phase: str,
     peer_handles: Sequence[str],
+    in_flight_handles: Sequence[str] = (),
+    late_result_handles: Sequence[str] = (),
 ) -> str:
     """Return compact machine-readable status footer instructions for active autopilot turns."""
     clean_mode = normalize_auto_mode(auto_mode)
@@ -167,8 +170,24 @@ def build_autopilot_instruction(
             "use `status=done` ONLY when your part is verified complete; "
             "use `status=need_human` ONLY if a human decision is strictly required."
         )
+    notes: List[str] = []
+    busy_list = [h for h in dict.fromkeys(in_flight_handles or ()) if h]
+    if busy_list:
+        busy_txt = ", ".join(f"@{h}" for h in busy_list)
+        notes.append(
+            f"Note: {busy_txt} is still working in the background — continue independently without duplicating its work "
+            "or waiting on it; its result will be fed in automatically once finished."
+        )
+    late_list = [h for h in dict.fromkeys(late_result_handles or ()) if h]
+    if late_list:
+        late_txt = ", ".join(f"@{h}" for h in late_list)
+        notes.append(
+            f"Note: Background result from {late_txt} just arrived — review and integrate its findings before declaring `status=done`."
+        )
+    extra_block = ("\n" + "\n".join(notes)) if notes else ""
     return (
         goal_line
+        + extra_block
         + '\nEnd your reply with this exact single status line:\n'
         + '[CONCILE_STATUS status=continue|discuss|handoff|done|need_human to=@peer reason="brief reason"]'
     )
@@ -355,8 +374,14 @@ def evaluate_autopilot_round(
     artifact_changed: bool = False,
     prev_progress_sig: str = "",
     seen_progress_sigs: Optional[Sequence[str]] = None,
+    in_flight_handles: Optional[Sequence[str]] = None,
+    pending_wakes: Optional[Sequence[str]] = None,
+    late_result_handles: Optional[Sequence[str]] = None,
+    pending_sync_peers: Optional[Sequence[str]] = None,
+    pending_discuss: bool = False,
+    allow_partial_failure_retry: bool = False,
 ) -> Dict[str, Any]:
-    """Deterministically decide whether Autopilot stops (Quorum/Andon) or runs the next round."""
+    """Deterministically decide whether Autopilot stops (Quorum/Andon), waits on in-flight peers, or runs the next wave."""
     clean_mode = normalize_auto_mode(auto_mode)
     if clean_mode == "off":
         return {
@@ -368,6 +393,8 @@ def evaluate_autopilot_round(
             "done_seats": set(done_seats),
             "no_progress_streak": 0,
             "stance_key": "",
+            "pending_wakes": [],
+            "pending_discuss": False,
         }
 
     if user_cancelled:
@@ -380,6 +407,8 @@ def evaluate_autopilot_round(
             "done_seats": set(done_seats),
             "no_progress_streak": no_progress_streak,
             "stance_key": prev_stance_key,
+            "pending_wakes": [],
+            "pending_discuss": False,
         }
 
     mention_universe = list(room_enabled_handles) if room_enabled_handles is not None else list(enabled_handles)
@@ -401,6 +430,13 @@ def evaluate_autopilot_round(
             )
         signals[h] = sig
 
+    inflight_list: List[str] = [h for h in dict.fromkeys(in_flight_handles or ()) if h and h not in signals]
+    inflight_set: Set[str] = set(inflight_list)
+    busy_str = ", ".join(f"@{h}" for h in inflight_list)
+    late_list: List[str] = [h for h in dict.fromkeys(late_result_handles or ()) if h]
+    incoming_wakes: List[str] = [h for h in dict.fromkeys(pending_wakes or ()) if h and h in mention_universe]
+    sync_peers_all: List[str] = [h for h in dict.fromkeys(pending_sync_peers or ()) if h and h in mention_universe]
+
     # Only a genuine user Stop (global or per-seat) halts with `user_stop`; timeouts are handled separately.
     if any(s["status"] == "cancelled" for s in signals.values()):
         return {
@@ -409,9 +445,10 @@ def evaluate_autopilot_round(
             "next_mode": "chat",
             "reason_code": "user_stop",
             "reason_text": t("autopilot.stop.user", locale),
-            "done_seats": set(done_seats),
+            "done_seats": set(done_seats) - inflight_set,
             "no_progress_streak": no_progress_streak,
             "stance_key": prev_stance_key,
+            "pending_wakes": [],
         }
 
     usage_limited = [h for h, s in signals.items() if s["status"] == "usage_limit"]
@@ -423,38 +460,58 @@ def evaluate_autopilot_round(
             "next_mode": "chat",
             "reason_code": "usage_limit",
             "reason_text": t("autopilot.stop.usage_limit", locale, seats=seats_str),
-            "done_seats": set(done_seats),
+            "done_seats": set(done_seats) - inflight_set,
             "no_progress_streak": no_progress_streak,
             "stance_key": prev_stance_key,
+            "pending_wakes": [],
         }
 
     errored = [h for h, s in signals.items() if s["status"] == "error"]
     timed_out_seats = [h for h, s in signals.items() if s["status"] == "timeout"]
     failed_seats = errored + timed_out_seats
     if failed_seats and len(failed_seats) == len(results):
-        if timed_out_seats:
-            seats_str = ", ".join(f"@{h}" for h in timed_out_seats)
+        if inflight_set:
+            updated_after_fail = (set(done_seats) - set(failed_seats)) - inflight_set
+            return {
+                "action": "wait_inflight",
+                "next_targets": [],
+                "next_mode": "chat",
+                "reason_code": "waiting_inflight",
+                "reason_text": t("autopilot.waiting_inflight", locale, busy=busy_str),
+                "done_seats": updated_after_fail,
+                "no_progress_streak": no_progress_streak,
+                "stance_key": prev_stance_key,
+                "pending_wakes": incoming_wakes,
+                "pending_discuss": bool(pending_discuss),
+            }
+        if not allow_partial_failure_retry:
+            if timed_out_seats:
+                seats_str = ", ".join(f"@{h}" for h in timed_out_seats)
+                return {
+                    "action": "stop_andon",
+                    "next_targets": [],
+                    "next_mode": "chat",
+                    "reason_code": "seat_timeout",
+                    "reason_text": t("autopilot.stop.timeout", locale, seats=seats_str),
+                    "done_seats": set(done_seats),
+                    "no_progress_streak": no_progress_streak,
+                    "stance_key": prev_stance_key,
+                    "pending_wakes": [],
+                    "pending_discuss": False,
+                }
+            seats_str = ", ".join(f"@{h}" for h in errored)
             return {
                 "action": "stop_andon",
                 "next_targets": [],
                 "next_mode": "chat",
-                "reason_code": "seat_timeout",
-                "reason_text": t("autopilot.stop.timeout", locale, seats=seats_str),
+                "reason_code": "seat_error",
+                "reason_text": t("autopilot.stop.error", locale, seats=seats_str),
                 "done_seats": set(done_seats),
                 "no_progress_streak": no_progress_streak,
                 "stance_key": prev_stance_key,
+                "pending_wakes": [],
+                "pending_discuss": False,
             }
-        seats_str = ", ".join(f"@{h}" for h in errored)
-        return {
-            "action": "stop_andon",
-            "next_targets": [],
-            "next_mode": "chat",
-            "reason_code": "seat_error",
-            "reason_text": t("autopilot.stop.error", locale, seats=seats_str),
-            "done_seats": set(done_seats),
-            "no_progress_streak": no_progress_streak,
-            "stance_key": prev_stance_key,
-        }
 
     need_human = [(h, s.get("reason") or "") for h, s in signals.items() if s["status"] == "need_human"]
     if need_human:
@@ -465,14 +522,15 @@ def evaluate_autopilot_round(
             "next_mode": "chat",
             "reason_code": "need_human",
             "reason_text": t("autopilot.stop.need_human", locale, detail=detail),
-            "done_seats": set(done_seats),
+            "done_seats": set(done_seats) - inflight_set,
             "no_progress_streak": no_progress_streak,
             "stance_key": prev_stance_key,
+            "pending_wakes": [],
         }
 
     # Update cumulative Quorum set (Mattern credit tracking across participating seats).
     prev_done = set(done_seats)
-    updated_done = set(prev_done)
+    updated_done = set(prev_done) - inflight_set
     for h, sig in signals.items():
         st = sig["status"]
         if st in ("done", "handoff"):
@@ -500,11 +558,23 @@ def evaluate_autopilot_round(
                     handoff_targets.append(tgt)
     continue_seats = [h for h, s in signals.items() if s["status"] == "continue"]
 
-    # If discussion/dissent/handoff was raised, wake handed-off / all participating peers out of `done`.
-    if has_dissent or discuss_requesters:
+    # Partition deferred wakes & handoffs between currently idle vs still in-flight seats.
+    ready_wakes: List[str] = [h for h in incoming_wakes if h not in inflight_set]
+    deferred_wakes: List[str] = [h for h in incoming_wakes if h in inflight_set]
+    idle_handoff_targets: List[str] = []
+    for tgt in handoff_targets:
+        if tgt in inflight_set:
+            if tgt not in deferred_wakes:
+                deferred_wakes.append(tgt)
+        elif tgt not in idle_handoff_targets:
+            idle_handoff_targets.append(tgt)
+
+    # If discussion/dissent/handoff/deferred-wake was raised, wake targeted peers out of `done`.
+    discuss_requested = bool(has_dissent or discuss_requesters or pending_discuss)
+    if discuss_requested:
         updated_done.clear()
-    elif handoff_targets:
-        for tgt in handoff_targets:
+    else:
+        for tgt in idle_handoff_targets + ready_wakes:
             updated_done.discard(tgt)
 
     # Count strict Quorum progress only when genuine `done` seats grow (handoff ping-pong never resets stagnation).
@@ -515,9 +585,9 @@ def evaluate_autopilot_round(
         and any(signals.get(h, {}).get("status") == "done" for h in added_done)
     )
 
-    # Active participants: start with the round's active participant set; expand only on explicit handoff/discuss.
+    # Active participants: start with the round's active participant set; expand only on explicit handoff/discuss/wakes.
     all_active = [h for h in enabled_handles if h]
-    for tgt in handoff_targets:
+    for tgt in handoff_targets + incoming_wakes + sync_peers_all:
         if tgt not in all_active and tgt in mention_universe:
             all_active.append(tgt)
     if discuss_requesters:
@@ -531,48 +601,106 @@ def evaluate_autopilot_round(
                 if h not in all_active:
                     all_active.append(h)
 
-    # Quorum termination check (no single seat can unilaterally close the team goal).
-    if clean_mode == "consensus":
-        # In parallel Round 1 (`mode="chat"`) with >=2 participants, seats have not yet read each
-        # other's answers — require at least one cross-check discussion round before declaring consensus.
-        peers_saw_each_other = (len(all_active) < 2) or (round_num >= 2) or (phase == "discuss")
-        if (
-            peers_saw_each_other
-            and not has_dissent
-            and not discuss_requesters
-            and not handoff_targets
-            and not failed_seats
-            and all(h in updated_done for h in all_active)
-        ):
-            return {
-                "action": "stop_done",
-                "next_targets": [],
-                "next_mode": "discuss",
-                "reason_code": "quorum_consensus",
-                "reason_text": t("autopilot.done.consensus", locale, rounds=round_num),
-                "done_seats": updated_done,
-                "no_progress_streak": 0,
-                "stance_key": "",
-            }
-    else:
-        if (
-            not has_dissent
-            and not discuss_requesters
-            and not handoff_targets
-            and not continue_seats
-            and not failed_seats
-            and all(h in updated_done for h in all_active)
-        ):
-            return {
-                "action": "stop_done",
-                "next_targets": [],
-                "next_mode": "chat",
-                "reason_code": "quorum_done",
-                "reason_text": t("autopilot.done.complete", locale, rounds=round_num),
-                "done_seats": updated_done,
-                "no_progress_streak": 0,
-                "stance_key": "",
-            }
+    idle_active = [h for h in all_active if h not in inflight_set]
+    idle_sync_peers = [h for h in sync_peers_all if h not in inflight_set]
+
+    def _wait_inflight(
+        *,
+        wakes: Sequence[str] = deferred_wakes,
+        done: Set[str] = updated_done,
+        streak: int = no_progress_streak,
+        s_key: str = prev_stance_key,
+        keep_discuss: bool = bool(pending_discuss),
+    ) -> Dict[str, Any]:
+        return {
+            "action": "wait_inflight",
+            "next_targets": [],
+            "next_mode": "discuss" if (clean_mode == "consensus" or keep_discuss) else "chat",
+            "reason_code": "waiting_inflight",
+            "reason_text": t("autopilot.waiting_inflight", locale, busy=busy_str),
+            "done_seats": set(done),
+            "no_progress_streak": streak,
+            "stance_key": s_key,
+            "pending_wakes": list(dict.fromkeys(wakes)),
+            "pending_discuss": bool(keep_discuss),
+        }
+
+    # Quorum termination check (never close while ANY seat is still in-flight or has pending wakes/discuss/late sync).
+    if not inflight_set and not deferred_wakes and not ready_wakes and not sync_peers_all and not pending_discuss:
+        if clean_mode == "consensus":
+            # In parallel Round 1 (`mode="chat"`) with >=2 participants, seats have not yet read each
+            # other's answers — require at least one cross-check discussion round before declaring consensus.
+            peers_saw_each_other = (len(all_active) < 2) or (round_num >= 2) or (phase == "discuss")
+            if (
+                peers_saw_each_other
+                and not has_dissent
+                and not discuss_requesters
+                and not handoff_targets
+                and not failed_seats
+                and all(h in updated_done for h in all_active)
+            ):
+                return {
+                    "action": "stop_done",
+                    "next_targets": [],
+                    "next_mode": "discuss",
+                    "reason_code": "quorum_consensus",
+                    "reason_text": t("autopilot.done.consensus", locale, rounds=round_num),
+                    "done_seats": updated_done,
+                    "no_progress_streak": 0,
+                    "stance_key": "",
+                    "pending_wakes": [],
+                }
+        else:
+            if (
+                not has_dissent
+                and not discuss_requesters
+                and not handoff_targets
+                and not continue_seats
+                and not failed_seats
+                and all(h in updated_done for h in all_active)
+            ):
+                return {
+                    "action": "stop_done",
+                    "next_targets": [],
+                    "next_mode": "chat",
+                    "reason_code": "quorum_done",
+                    "reason_text": t("autopilot.done.complete", locale, rounds=round_num),
+                    "done_seats": updated_done,
+                    "no_progress_streak": 0,
+                    "stance_key": "",
+                    "pending_wakes": [],
+                }
+
+    # Early wait checks while long-runner(s) are still in-flight (must run BEFORE max_rounds/stagnation!).
+    if inflight_set:
+        if clean_mode == "consensus":
+            # Need >=2 idle seats to hold a peer discussion; once all idle seats agree, wait for the long-runner.
+            if len(idle_active) < 2:
+                return _wait_inflight()
+            idle_already_converged = (
+                (round_num >= 2 or phase == "discuss")
+                and not has_dissent
+                and not discuss_requesters
+                and not idle_handoff_targets
+                and not ready_wakes
+                and not continue_seats
+                and not failed_seats
+                and all(h in updated_done for h in idle_active)
+            )
+            if idle_already_converged:
+                return _wait_inflight()
+        else:
+            if discuss_requested:
+                if len(idle_active) < 2:
+                    # Single idle seat cannot discuss with itself — preserve `pending_discuss` and wake everyone once busy peer returns.
+                    return _wait_inflight(
+                        wakes=list(dict.fromkeys(list(deferred_wakes) + list(all_active))),
+                        keep_discuss=True,
+                    )
+            elif not idle_handoff_targets and not ready_wakes and not any(h not in inflight_set for h in continue_seats):
+                # No independent work/handoff for idle seats (e.g. all idle seats are done, or handoff target is busy,
+                # or only a pure late-result sync is pending while another rolling wave is still finishing).
+                return _wait_inflight()
 
     # Hard safety round cap (Andon-Cord).
     if round_num >= max_rounds:
@@ -585,6 +713,8 @@ def evaluate_autopilot_round(
             "done_seats": updated_done,
             "no_progress_streak": no_progress_streak,
             "stance_key": prev_stance_key,
+            "pending_wakes": deferred_wakes,
+            "pending_discuss": False,
         }
 
     # Stagnation / Temporal-Decay Andon-Cord.
@@ -594,11 +724,17 @@ def evaluate_autopilot_round(
     ) + f"|dissent={int(has_dissent)}"
 
     if clean_mode == "consensus":
-        if round_num >= 2 and stance_key == prev_stance_key:
+        late_sync_consensus = bool((late_list or sync_peers_all) and not inflight_set)
+        if late_sync_consensus:
+            next_streak = 0
+            updated_done.clear()
+        elif round_num >= 2 and stance_key == prev_stance_key:
             next_streak = no_progress_streak + 1
         else:
             next_streak = 0
         if next_streak >= 2:
+            if inflight_set:
+                return _wait_inflight(streak=next_streak, s_key=stance_key)
             return {
                 "action": "stop_andon",
                 "next_targets": [],
@@ -608,52 +744,140 @@ def evaluate_autopilot_round(
                 "done_seats": updated_done,
                 "no_progress_streak": next_streak,
                 "stance_key": stance_key,
+                "pending_wakes": [],
             }
+        next_targets = list(idle_active) if inflight_set else list(all_active)
+        if inflight_set:
+            reason_code = "rolling_discuss"
+            reason_text = t(
+                "autopilot.next.rolling",
+                locale,
+                round=round_num + 1,
+                max_rounds=max_rounds,
+                seats=", ".join(f"@{h}" for h in next_targets),
+                busy=busy_str,
+            )
+        elif late_sync_consensus and late_list:
+            reason_code = "late_result_sync"
+            reason_text = t(
+                "autopilot.next.late_sync",
+                locale,
+                round=round_num + 1,
+                max_rounds=max_rounds,
+                from_seats=", ".join(f"@{h}" for h in late_list),
+                seats=", ".join(f"@{h}" for h in next_targets),
+            )
+        else:
+            reason_code = "consensus_round"
+            reason_text = t("autopilot.next.discuss", locale, round=round_num + 1, max_rounds=max_rounds)
         return {
             "action": "continue_discuss",
-            "next_targets": list(all_active),
+            "next_targets": next_targets,
             "next_mode": "discuss",
-            "reason_code": "consensus_round",
-            "reason_text": t("autopilot.next.discuss", locale, round=round_num + 1, max_rounds=max_rounds),
+            "reason_code": reason_code,
+            "reason_text": reason_text,
             "done_seats": updated_done,
             "no_progress_streak": next_streak,
             "stance_key": stance_key,
+            "pending_wakes": deferred_wakes,
         }
 
-    # `complete` mode: decide whether next round is a blocker/dissent discussion or continued work.
-    if has_dissent or discuss_requesters:
+    # `complete` mode: decide whether next round is a blocker/dissent discussion, handoff, late-sync, or continued work.
+    has_late_progress = bool(late_list or idle_sync_peers)
+    if discuss_requested:
         next_action = "continue_discuss"
         next_mode = "discuss"
-        next_targets = list(all_active)
-        reason_code = "blocker_discuss"
-        reason_text = t("autopilot.next.blocker_discuss", locale, round=round_num + 1, max_rounds=max_rounds)
-    elif handoff_targets:
+        next_targets = list(idle_active) if inflight_set else list(all_active)
+        if inflight_set:
+            reason_code = "rolling_discuss"
+            reason_text = t(
+                "autopilot.next.rolling",
+                locale,
+                round=round_num + 1,
+                max_rounds=max_rounds,
+                seats=", ".join(f"@{h}" for h in next_targets),
+                busy=busy_str,
+            )
+        else:
+            reason_code = "blocker_discuss"
+            reason_text = t("autopilot.next.blocker_discuss", locale, round=round_num + 1, max_rounds=max_rounds)
+    elif idle_handoff_targets or ready_wakes:
         next_action = "continue_discuss"
         next_mode = "chat"
-        next_targets = [h for h in all_active if h in handoff_targets or h in continue_seats]
-        reason_code = "peer_handoff"
+        wake_now = list(dict.fromkeys(idle_handoff_targets + ready_wakes))
+        next_targets = [
+            h
+            for h in all_active
+            if h not in inflight_set and (h in wake_now or h in continue_seats or h in idle_sync_peers)
+        ]
+        for h in wake_now:
+            if h not in next_targets and h not in inflight_set:
+                next_targets.append(h)
+        for h in next_targets:
+            updated_done.discard(h)
+        if inflight_set:
+            reason_code = "rolling_handoff"
+            reason_text = t(
+                "autopilot.next.rolling",
+                locale,
+                round=round_num + 1,
+                max_rounds=max_rounds,
+                seats=", ".join(f"@{h}" for h in next_targets),
+                busy=busy_str,
+            )
+        else:
+            reason_code = "peer_handoff"
+            reason_text = t(
+                "autopilot.next.handoff",
+                locale,
+                round=round_num + 1,
+                max_rounds=max_rounds,
+                seats=", ".join(f"@{h}" for h in wake_now),
+            )
+    elif idle_sync_peers and not inflight_set:
+        next_action = "continue_work"
+        next_mode = "chat"
+        next_targets = [h for h in all_active if h in idle_sync_peers or h not in updated_done]
+        for h in idle_sync_peers:
+            updated_done.discard(h)
+        reason_code = "late_result_sync"
+        from_str = ", ".join(f"@{h}" for h in (late_list or [h for h in all_active if h not in idle_sync_peers]))
         reason_text = t(
-            "autopilot.next.handoff",
+            "autopilot.next.late_sync",
             locale,
             round=round_num + 1,
             max_rounds=max_rounds,
-            seats=", ".join(f"@{h}" for h in handoff_targets),
+            from_seats=from_str or "@peer",
+            seats=", ".join(f"@{h}" for h in next_targets),
         )
     else:
         next_action = "continue_work"
         next_mode = "chat"
-        # Selective continuation: only non-done, non-errored (or retryable) active participants continue.
-        next_targets = [h for h in all_active if h not in updated_done]
+        # Selective continuation: only non-done, idle active participants continue.
+        next_targets = [h for h in all_active if h not in updated_done and h not in inflight_set]
         if not next_targets:
+            if inflight_set:
+                return _wait_inflight()
             next_targets = list(all_active)
-        reason_code = "work_remaining"
-        reason_text = t(
-            "autopilot.next.work",
-            locale,
-            round=round_num + 1,
-            max_rounds=max_rounds,
-            seats=", ".join(f"@{h}" for h in next_targets),
-        )
+        if inflight_set:
+            reason_code = "rolling_work"
+            reason_text = t(
+                "autopilot.next.rolling",
+                locale,
+                round=round_num + 1,
+                max_rounds=max_rounds,
+                seats=", ".join(f"@{h}" for h in next_targets),
+                busy=busy_str,
+            )
+        else:
+            reason_code = "work_remaining"
+            reason_text = t(
+                "autopilot.next.work",
+                locale,
+                round=round_num + 1,
+                max_rounds=max_rounds,
+                seats=", ".join(f"@{h}" for h in next_targets),
+            )
 
     progress_sig, has_substantive_reason = _build_progress_signature(signals, results)
     seen_sigs: Set[str] = {str(s) for s in (seen_progress_sigs or ()) if s}
@@ -664,6 +888,7 @@ def evaluate_autopilot_round(
         workspace_changed
         or artifact_changed
         or newly_done
+        or has_late_progress
         or ((phase != next_mode) and not is_repeated_sig)
     )
     if hard_progress:
@@ -681,6 +906,8 @@ def evaluate_autopilot_round(
             stagnation_limit = 3
 
     if next_streak >= stagnation_limit:
+        if inflight_set:
+            return _wait_inflight(streak=next_streak, s_key=stance_key)
         stag_key = "autopilot.stop.stagnation_work_truncated" if workspace_scan_capped else "autopilot.stop.stagnation_work"
         return {
             "action": "stop_andon",
@@ -693,6 +920,7 @@ def evaluate_autopilot_round(
             "stance_key": stance_key,
             "progress_sig": progress_sig,
             "workspace_scan_capped": workspace_scan_capped,
+            "pending_wakes": [],
         }
 
     return {
@@ -706,6 +934,8 @@ def evaluate_autopilot_round(
         "stance_key": stance_key,
         "progress_sig": progress_sig,
         "workspace_scan_capped": workspace_scan_capped,
+        "pending_wakes": deferred_wakes,
+        "pending_discuss": False,
     }
 
 

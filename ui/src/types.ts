@@ -79,6 +79,7 @@ export interface SeatRunState {
   thread_id?: string;
   turn_id?: string;
   error?: string;
+  partial_event_id?: string;
   duration_ms?: number;
 }
 

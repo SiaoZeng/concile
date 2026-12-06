@@ -141,7 +141,7 @@ const GEMINI_GENERIC_TIERS = new Set([
   'pro', 'flash', 'ultra', 'nano', 'high', 'low', 'medium', 'lite', 'mini', 'thinking', 'preview', 'latest',
 ]);
 const MODEL_NOISE_RE = /-(?:latest|free|thinking|preview|nvfp4|fp8|bf16|fp16|uncensored|instruct|chat)$/;
-const TERMINAL_SEAT_STATUSES = new Set(['completed', 'failed', 'cancelled', 'stopped']);
+const TERMINAL_SEAT_STATUSES = new Set(['completed', 'error', 'interrupted', 'cancelled', 'failed', 'stopped']);
 const TERMINAL_GOAL_STATUSES = new Set(['completed', 'cancelled', 'failed']);
 
 export function sanitizeHandleInput(raw: string): string {

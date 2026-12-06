@@ -4,6 +4,7 @@ import {
   H,
   hasRunningRun,
   jumpToBottom,
+  pruneStoppingRoom,
   S,
   scrollToEndIfFollowing,
   updateEmptyState,
@@ -106,9 +107,14 @@ export function setRoomLayout(roomId: string, layout: 'stream' | 'split'): Promi
 }
 
 export function requestStop(roomId: string): Promise<any> {
-  S.stoppingRooms.add(roomId);
+  // Empty Set marks a room-wide stop_run in-flight (wildcard) until dispatch() hydrates authoritative stopped_run_ids.
+  S.stoppingRooms.set(roomId, new Set());
+  const addedSeatKeys: string[] = [];
   if (S.currentRoom?.room_id === roomId) {
-    for (const refs of S.liveCards.values()) {
+    for (const [key, refs] of S.liveCards.entries()) {
+      if (S.stoppingSeats.has(key)) continue;
+      S.stoppingSeats.add(key);
+      addedSeatKeys.push(key);
       refs.statusPill.textContent = t('msg.statusStopping');
       refs.card.classList.add('stopping');
       refs.seatStopBtn.disabled = true;
@@ -130,8 +136,10 @@ export function requestStop(roomId: string): Promise<any> {
     })
     .catch((err) => {
       S.stoppingRooms.delete(roomId);
+      for (const k of addedSeatKeys) S.stoppingSeats.delete(k);
       if (S.currentRoom?.room_id === roomId) {
-        for (const refs of S.liveCards.values()) {
+        for (const [key, refs] of S.liveCards.entries()) {
+          if (S.stoppingSeats.has(key)) continue;
           refs.card.classList.remove('stopping');
           refs.seatStopBtn.disabled = false;
           if (refs.lastRawStatus) refs.statusPill.textContent = localizedSeatStatus(refs.lastRawStatus);
@@ -140,9 +148,7 @@ export function requestStop(roomId: string): Promise<any> {
       handleActionError(err);
     })
     .finally(() => {
-      if (S.currentRoom?.room_id === roomId && !S.activeRuns.some((r) => r.status === 'running')) {
-        S.stoppingRooms.delete(roomId);
-      }
+      if (S.currentRoom?.room_id === roomId) pruneStoppingRoom(roomId);
       S.lastActionKey = '';
       H.updateComposerActions();
     });
@@ -565,6 +571,14 @@ export async function dispatch(args: Record<string, any>): Promise<any> {
       (sc?.room?.room_id && sc.room.room_id !== activeTargetRoom) ||
         (args.room_id && args.room_id !== activeTargetRoom),
     );
+  if (actName === 'stop_run' && !args.seat_handle && !args.targets && !args.run_id) {
+    const stopRid = String(sc?.room?.room_id || args.room_id || '');
+    const ids: string[] = Array.isArray(sc?.stopped_run_ids)
+      ? sc.stopped_run_ids
+      : (sc?.active_runs || []).filter((r: any) => r.status === 'running').map((r: any) => r.run_id);
+    if (stopRid && ids.length) S.stoppingRooms.set(stopRid, new Set(ids));
+    else if (stopRid) S.stoppingRooms.delete(stopRid);
+  }
   if (isBgRoomAction) {
     if (Array.isArray(sc.rooms)) {
       S.allRooms = sc.rooms;

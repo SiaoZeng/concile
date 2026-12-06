@@ -1,6 +1,6 @@
 import { getLocale, localizedSeatStatus, t } from './i18n';
 import { escapeHtml, StreamingMarkdownView } from './markdown';
-import { D, H, S } from './state';
+import { D, H, pruneStoppingRoom, S } from './state';
 import type { LiveCardRefs, Room, SeatRunState } from './types';
 import { providerBadgeMeta, providerClass, seatSupportsLiveSteer, showToast, stripModelPath } from './utils';
 
@@ -225,13 +225,21 @@ export function reconcileLiveZone(room: Room): void {
   const liveCls = room.layout === 'split' ? 'live-zone split' : 'live-zone';
   if (D.elLiveZone.className !== liveCls) D.elLiveZone.className = liveCls;
 
+  const liveHandles = new Set<string>();
+  for (const run of S.activeRuns) {
+    if (run.status !== 'running') continue;
+    for (const [handle, st] of Object.entries(run.seat_states || {})) {
+      if (st.status === 'queued' || st.status === 'running' || st.status === 'streaming') liveHandles.add(handle);
+    }
+  }
   const pendingEntries: Array<{ key: string; runId: string; handle: string; st: SeatRunState }> = [];
   for (const run of S.activeRuns) {
     if (run.status !== 'running') continue;
     for (const [handle, st] of Object.entries(run.seat_states || {})) {
-      if (st.status !== 'completed') {
-        pendingEntries.push({ key: `${run.run_id}:${handle}`, runId: run.run_id, handle, st });
-      }
+      if (st.status === 'completed') continue;
+      const isLive = st.status === 'queued' || st.status === 'running' || st.status === 'streaming';
+      if (!isLive && (st.partial_event_id || liveHandles.has(handle))) continue;
+      pendingEntries.push({ key: `${run.run_id}:${handle}`, runId: run.run_id, handle, st });
     }
   }
 
@@ -244,9 +252,6 @@ export function reconcileLiveZone(room: Room): void {
       S.liveCards.delete(key);
       S.stoppingSeats.delete(key);
     }
-  }
-  if (!S.activeRuns.some((r) => r.status === 'running')) {
-    S.stoppingRooms.delete(room.room_id);
   }
 
   // Create or patch active / queued streaming cards in-place
@@ -261,12 +266,15 @@ export function reconcileLiveZone(room: Room): void {
     refs.lastTurnId = st.turn_id || refs.lastTurnId;
     refs.lastRawStatus = st.status || refs.lastRawStatus;
     refs.supportsLiveSteer = seatSupportsLiveSteer(handle, st.provider || handle);
-    const isStopping = S.stoppingSeats.has(key) || S.stoppingRooms.has(room.room_id);
+    const stopIds = S.stoppingRooms.get(room.room_id);
+    const isStopping = S.stoppingSeats.has(key) || Boolean(stopIds && (!stopIds.size || stopIds.has(runId)));
     const effectiveStatusKey = isStopping ? `${st.status}:stopping` : st.status;
 
     const isQueued = st.status === 'queued';
     const isActive = st.status === 'running' || st.status === 'streaming';
     const isTerminal = !isQueued && !isActive;
+
+    if (stopIds?.size && stopIds.has(runId) && (isQueued || isActive)) S.stoppingSeats.add(key);
 
     if (effectiveStatusKey !== refs.lastStatus) {
       refs.lastStatus = effectiveStatusKey;
@@ -383,6 +391,7 @@ export function reconcileLiveZone(room: Room): void {
       }
     }
   }
+  pruneStoppingRoom(room.room_id);
   // Batch thinking DOM writes and scroll-to-bottom after all read phases to avoid per-card reflow thrashing.
   for (const item of thinkingScrollUpdates) {
     item.tb.textContent = item.think;
