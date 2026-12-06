@@ -26,10 +26,12 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional
 
 from concile.i18n import current_locale, t
+from concile.log import get_logger
 from concile.proc_utils import (
     child_seat_env,
     popen_group_kwargs,
     reap_after_stream,
+    run_probe,
     terminate_tree,
     validate_resume_id,
 )
@@ -44,6 +46,10 @@ from concile.redaction import (
     truncate_text,
     validate_cli_token,
 )
+
+logger = get_logger(__name__)
+
+_DRIVER = "claude"  # credential-table driver for child_seat_env()/run_probe()
 
 DeltaCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
@@ -192,20 +198,14 @@ class ClaudeCodeAdapter:
         binary = self._claude_bin or find_claude_bin()
         if not binary:
             return {"available": False, "loggedIn": False}
+        proc = run_probe([binary, "auth", "status"], driver=_DRIVER, timeout=6, runner=subprocess.run)
         try:
-            proc = subprocess.run(
-                [binary, "auth", "status"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=6,
-            )
-            data = json.loads(proc.stdout or "{}")
-            if isinstance(data, dict):
-                return {"available": True, "loggedIn": bool(data.get("loggedIn")), "authMethod": data.get("authMethod")}
-        except Exception:
-            pass
+            data = json.loads(proc.stdout or "{}") if proc is not None else None
+        except ValueError:
+            logger.debug("Claude auth status probe returned non-JSON output", exc_info=True)
+            data = None
+        if isinstance(data, dict):
+            return {"available": True, "loggedIn": bool(data.get("loggedIn")), "authMethod": data.get("authMethod")}
         return {"available": True, "loggedIn": None}
 
     def health(self) -> Dict[str, Any]:
@@ -281,8 +281,9 @@ class ClaudeCodeAdapter:
             procs = list(self._active_procs.items())
             for key, _proc in procs:
                 self._cancelled_keys.add(key)
+        # Synchronous escalation: a daemon reaper thread would die with the interpreter at shutdown.
         for _key, proc in procs:
-            terminate_tree(proc, grace=1.5)
+            terminate_tree(proc, grace=1.5, wait=True)
 
     def run_turn(
         self,
@@ -393,7 +394,7 @@ class ClaudeCodeAdapter:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
-            env=child_seat_env(),
+            env=child_seat_env(_DRIVER),
             **popen_group_kwargs(),
         )
         if run_key:

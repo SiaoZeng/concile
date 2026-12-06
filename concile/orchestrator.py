@@ -41,6 +41,7 @@ from concile.orchestrator_common import (  # noqa: F401 (re-exported)
 )
 from concile.orchestrator_goals import OrchestratorGoalMixin
 from concile.orchestrator_interactions import OrchestratorInteractionMixin
+from concile.orchestrator_lifecycle import OrchestratorClosedError, OrchestratorLifecycleMixin
 from concile.orchestrator_slash import OrchestratorSlashMixin
 from concile.orchestrator_turns import OrchestratorTurnMixin
 
@@ -50,6 +51,7 @@ _hb_limiter = RateLimiter(interval=60.0)
 __all__ = [
     "CATALOG_TTL_SECONDS",
     "ConcileOrchestrator",
+    "OrchestratorClosedError",
     "StaleLeaseOwnerError",
     "detect_dissent",
     "parse_mentions",
@@ -57,6 +59,7 @@ __all__ = [
 
 
 class ConcileOrchestrator(
+    OrchestratorLifecycleMixin,
     OrchestratorCatalogMixin,
     OrchestratorSlashMixin,
     OrchestratorGoalMixin,
@@ -86,6 +89,7 @@ class ConcileOrchestrator(
         interactive_approvals_enabled: bool = True,
         interaction_ttl_seconds: float = 120.0,
     ) -> None:
+        self._owns_log = event_log is None
         self.log = event_log or EventLog()
         self.ledger = ledger or ExecutionLedger(self.log)
         self._owner_id = owner_id or f"proc_{os.getpid()}_{uuid.uuid4().hex[:8]}"
@@ -285,51 +289,3 @@ class ConcileOrchestrator(
         with self._seat_locks_guard:
             for k in [k for k in self._seat_locks if k.startswith(prefix)]:
                 self._seat_locks.pop(k, None)
-
-    def close(self) -> None:
-        with self._reconcile_lock:
-            self._closed = True
-        with self._hb_lock:
-            self._hb_stop.set()
-            self._hb_slots.clear()
-            hb_thread = self._hb_thread
-            self._hb_thread = None
-        if hb_thread is not None and hb_thread.is_alive() and hb_thread is not threading.current_thread():
-            hb_thread.join(timeout=1.0)
-        try:
-            self.scheduler.stop(timeout=2.0)
-        except Exception:
-            _log.warning("scheduler stop failed during close", exc_info=True)
-        with self._run_lock:
-            for info in self._inflight_runs.values():
-                info["cancel_ev"].set()
-            wakers = []
-            for entries in self._autopilot_sessions.values():
-                for entry in entries:
-                    entry["cancel_ev"].set()
-                    cb = entry.get("wakeup_cb")
-                    if callable(cb):
-                        wakers.append(cb)
-        for cb in wakers:
-            try:
-                cb()
-            except Exception:
-                pass
-        with self._interaction_waiters_lock:
-            for _iid, (ev, box) in list(self._interaction_waiters.items()):
-                self.ledger.cancel_pending_interactions(interaction_id=_iid)
-                box.setdefault("response", {"decision": "deny", "cancelled": True})
-                ev.set()
-        for adapter in (self.agy, self.codex, self.claude, self.hermes, self.opencode, self.pi, self.acp, self.hermes_acp):
-            closer = getattr(adapter, "close", None)
-            if closer is not None:
-                try:
-                    closer()
-                except Exception:
-                    _log.warning("adapter %s close failed", type(adapter).__name__, exc_info=True)
-        try:
-            self.log.flush_live_states()
-        except Exception:
-            _log.warning("flushing live run states failed during close", exc_info=True)
-        self._coord_pool.shutdown(wait=False)
-        self._pool.shutdown(wait=False)

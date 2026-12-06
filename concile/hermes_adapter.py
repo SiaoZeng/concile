@@ -23,6 +23,7 @@ from concile.proc_utils import (
     child_seat_env,
     popen_group_kwargs,
     reap_after_stream,
+    run_probe,
     terminate_tree,
     validate_resume_id,
 )
@@ -37,6 +38,8 @@ from concile.redaction import (
     truncate_text,
     validate_cli_token,
 )
+
+_DRIVER = "hermes"  # credential-table driver for child_seat_env()/run_probe()
 
 DeltaCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
@@ -473,17 +476,12 @@ class HermesAdapter:
             "supports_mid_turn_steering": False,
         }
         if cli:
-            try:
-                p_chat = subprocess.run([cli, "chat", "--help"], capture_output=True, text=True, timeout=6)
+            p_chat = run_probe([cli, "chat", "--help"], driver=_DRIVER, timeout=6, runner=subprocess.run)
+            if p_chat is not None:
                 out_chat = (p_chat.stdout or "") + (p_chat.stderr or "")
                 caps["supports_stream_json"] = "stream-json" in out_chat
-            except Exception:
-                pass
-            try:
-                p_acp = subprocess.run([cli, "acp", "--check"], capture_output=True, text=True, timeout=6)
-                caps["supports_acp"] = p_acp.returncode == 0
-            except Exception:
-                pass
+            p_acp = run_probe([cli, "acp", "--check"], driver=_DRIVER, timeout=6, runner=subprocess.run)
+            caps["supports_acp"] = p_acp is not None and p_acp.returncode == 0
         self._probed_caps = dict(caps)
         return caps
 
@@ -694,8 +692,9 @@ class HermesAdapter:
             procs = list(self._active_procs.items())
             for key, _proc in procs:
                 self._cancelled_keys.add(key)
+        # Synchronous escalation: a daemon reaper thread would die with the interpreter at shutdown.
         for _key, proc in procs:
-            terminate_tree(proc, grace=1.5)
+            terminate_tree(proc, grace=1.5, wait=True)
 
     def run_turn(
         self,
@@ -767,7 +766,7 @@ class HermesAdapter:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
-            env=child_seat_env(),
+            env=child_seat_env(_DRIVER),
             **popen_group_kwargs(),
         )
         if run_key:
