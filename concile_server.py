@@ -143,9 +143,7 @@ class ConcileServer(ServerDispatchMixin):
         raw_ws = args.get("workspace")
         ws = str(raw_ws).strip() if isinstance(raw_ws, str) and raw_ws.strip() else None
         req_room = str(args.get("room_id") or "").strip()
-        if req_room:
-            # Opening addresses an existing room; it never creates (or resurrects) one under a given id.
-            self._require_existing_room(req_room)
+        # Opening addresses an existing room: an unknown id raises `RoomNotFoundError` (no resurrection).
         room = self.orch.open_room(req_room or None, ws)
         snap = self.orch.get_snapshot(room["room_id"], event_limit=100)
         return {
@@ -242,9 +240,7 @@ class ConcileServer(ServerDispatchMixin):
                         structured = hit2[1]
                         hit_fresh = True
                 if not hit_fresh:
-                    if req_room:
-                        # A poll for a deleted (or never created) room fails instead of recreating it.
-                        self._require_existing_room(req_room)
+                    # A poll for a deleted (or never created) room raises `RoomNotFoundError`; it never recreates it.
                     snap = self.orch.get_snapshot(req_room or None, event_limit=limit, after_seq=after_seq)
                     events = snap.get("events") or []
                     # Version encodes the cursor the client will send next; a possibly truncated

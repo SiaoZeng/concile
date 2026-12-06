@@ -17,11 +17,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import concile_server  # noqa: E402
-from concile.event_log import EventLog  # noqa: E402
-from concile.event_log_rooms import RoomNotFoundError  # noqa: E402
-from concile.i18n import t  # noqa: E402
-from concile.orchestrator import ConcileOrchestrator  # noqa: E402
+import concile_server
+from concile.event_log import EventLog
+from concile.event_log_rooms import RoomNotFoundError
+from concile.i18n import t
+from concile.orchestrator import ConcileOrchestrator
 
 
 class Env:

@@ -206,16 +206,6 @@ class ServerDispatchMixin:
         if action == "resolve_interaction" and not all(str(args.get(k) or "").strip() for k in ("interaction_id", "decision")):
             raise ValueError(t("dispatch.app.interaction_input"))
 
-    def _open_dispatch_room(self, room_id: Any) -> Dict[str, Any]:
-        """Resolve the room a dispatch addresses. Never creates a room under a caller-chosen id.
-
-        An unknown (never created or already deleted) `room_id` raises `RoomNotFoundError`, so a dispatch
-        that arrives after `delete_room` cannot resurrect the room. Without a room id the most recent room
-        is used, created only on first run when no room exists yet (`create_room` is the explicit path).
-        """
-        rid = str(room_id or "").strip()
-        return self._require_existing_room(rid) if rid else self.orch.open_room(None)
-
     def _require_existing_room(self, room_id: str) -> Dict[str, Any]:
         """The room `room_id`, or `RoomNotFoundError` (localized) when no such room exists."""
         room = self.orch.log.get_room(room_id)
@@ -266,7 +256,10 @@ class ServerDispatchMixin:
                 raise ValueError(t("dispatch.app.id_invalid", field="room_id"))
             return self._delete_room(rid)
 
-        room = self._open_dispatch_room(args.get("room_id"))
+        # An unknown (never created or deleted) room id raises `RoomNotFoundError`: a dispatch arriving after
+        # `delete_room` cannot resurrect the room. Without an id the most recent room is used (first-run
+        # bootstrap creates one); `create_room` is the explicit create path.
+        room = self.orch.open_room(str(args.get("room_id") or "").strip() or None)
         if action in _ROOM_ACTIONS_ALLOWED_WHILE_DELETING:
             return self._execute_room_action(action, args, room, reserved_request)
         with self.orch.room_work_admission(room["room_id"]):
@@ -278,14 +271,16 @@ class ServerDispatchMixin:
             raise RoomDeletionRejected(t("dispatch.app.room_deleting", room=rid))
         try:
             timeout = float(self.room_delete_idle_timeout)
-            deadline = time.monotonic() + timeout
-            # Dispatches admitted before the fence register their runs before they return.
-            idle = self.orch.wait_room_admissions(rid, timeout)
-            if idle:
-                self.orch.stop_room_run(rid)
-                idle = self.orch.wait_room_idle(rid, max(0.0, deadline - time.monotonic()))
-            if not idle:
-                logger.warning("Room deletion aborted: room %s did not become idle within %.1f s", rid, timeout)
+            # Once fenced, no new run, autopilot session or rolling wave can register for the room, so a
+            # single stop reaches every run that will ever exist (it also cancels autopilot sessions).
+            # Calls admitted before the fence either registered their run already or are refused at
+            # registration; the idle wait covers them, the coordinators and the open wave futures.
+            self.orch.stop_room_run(rid)
+            if not self.orch.wait_room_idle(rid, timeout):
+                logger.warning(
+                    "Room deletion aborted: room %s did not become idle within %.1f s (pending: %s)",
+                    rid, timeout, ", ".join(self.orch.room_idle_blockers(rid)) or "runs of live peer processes",
+                )
                 raise RoomDeletionRejected(t("dispatch.app.room_delete_busy", room=rid, seconds=f"{timeout:g}"))
             cleanup_errors: List[str] = []
             try:
