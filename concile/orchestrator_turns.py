@@ -49,9 +49,8 @@ from concile.orchestrator_common import (
 )
 from concile.orchestrator_lifecycle import OrchestratorClosedError
 from concile.providers import registry
-from concile.providers.base import SeatRef, TurnInput
+from concile.providers.base import SeatRef, TurnCallbacks, TurnInput, run_turn
 from concile.providers.drivers import EXEC_RESUME_SEND_METHOD, ROOM_FORK_PENDING_TRANSPORT
-from concile.providers.legacy_wrappers import TurnCallbacks, run_turn
 from concile.providers.registry import Instance
 from concile.providers.slash_modes import NATIVE_SKILL_SOURCE, SESSION_COMMAND_SOURCE
 from concile.redaction import (

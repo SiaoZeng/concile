@@ -23,8 +23,7 @@ from concile.orchestrator_common import CATALOG_TTL_SECONDS, _CATALOG_PROVIDER_T
 from concile.providers import registry
 from concile.providers.drivers import DEFAULT_INSTANCE_BY_ID, DRIVER_SPECS, LEGACY_ADAPTER_ATTRS, resolve_instance_id
 from concile.providers.instances import InstanceStore, default_instance_spec, validate_instance
-from concile.providers.legacy_wrappers import create_adapter
-from concile.providers.registry import Instance, Unavailable
+from concile.providers.registry import Instance, Unavailable, create_adapter
 from concile.providers.slash_modes import SESSION_COMMANDS_REVISION_KEY
 from concile.redaction import normalize_workspace_path, redact_text
 from concile.slash_commands import build_capability_catalog

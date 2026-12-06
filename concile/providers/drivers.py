@@ -2,8 +2,8 @@
 
 Plan v1.1 Anhang A.1/A.3, delta sota-1.2 §1.3/§4.1 (3A) and decision E-5. This module is pure data plus
 validation: it imports no adapter, so `concile.proc_utils` (which every adapter imports) can derive its
-credential table from here. `providers.legacy_wrappers` binds these specs to the existing adapters and
-`providers.registry` exposes the complete drivers as `DRIVERS`.
+credential table from here. `providers.registry` binds these specs to their native drivers and adapters and
+exposes the complete drivers as `DRIVERS`.
 
 Drivers: `codex`, `claude`, `pi`, `antigravity` (one driver, config `transport` = auto | acp | stream-json),
 `hermes` and `acp` (generic ACP, config `flavor` = opencode | agy | hermes | generic, plus `command`/`args` for

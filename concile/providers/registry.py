@@ -1,18 +1,18 @@
 """Driver registry and instance building (plan v1.1 Anhang A.1/A.3, pattern M1).
 
 * `DRIVERS`: exactly one driver per kind (`codex`, `claude`, `pi`, `antigravity`, `hermes`, `acp`,
-  `openai_http`), each a `driver_base.DriverBase`: the native drivers of `_NATIVE_DRIVERS` (Codex 3D, Pi 3E,
-  ACP 3F, `openai_http` 3H, whose runtime is bound in place of an adapter) or `LegacyDriver` for the other kinds.
+  `openai_http`), each a native `driver_base.DriverBase` subclass of `_NATIVE_DRIVERS` (Codex 3D, Pi 3E, ACP 3F,
+  Claude / Hermes / Antigravity 3G, `openai_http` 3H, whose runtime is bound in place of an adapter).
+* `create_adapter`: the one adapter factory of every adapter-backed driver (`DriverBase.bind_runtime`).
 * `build_instance()` never raises (rule A.3/1): a disabled instance, an invalid stored row, an unresolvable
   secret reference, an unsupported CLI version or an internal error yields `Unavailable(reason)` and a log line
   (reasons never contain secret values).
 * Read-only accessors: `capabilities_for`, `label_for`, `adapter_id_for`, `instance_ids_where`,
   `access_mode_options_for`. They answer for the default instances (= the legacy provider ids of
   `seat.provider`) without touching the database, and for stored specs.
-* Binding (3B): `bind_instance()` builds a stored row with its legacy adapter (the orchestrator's injected
-  adapter for a default instance, a new one per other instance) and never raises either. `access_policy`,
-  `steer`, `fork_session`, `native_steering`, ... answer for a built instance through its driver and adapter.
-* Native drivers (3D-3G) replace `LegacyDriver` per kind in `_NATIVE_DRIVERS` (Codex: `providers.codex.driver`).
+* Binding (3B): `bind_instance()` builds a stored row with its adapter (the orchestrator's injected adapter
+  for a default instance, a new one per other instance) and never raises either. `access_policy`, `steer`,
+  `fork_session`, `native_steering`, ... answer for a built instance through its driver and adapter.
 """
 
 from __future__ import annotations
@@ -22,9 +22,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
+from concile.agy_adapter import AgyAdapter
+from concile.claude_adapter import ClaudeCodeAdapter
+from concile.codex_adapter import CodexAdapter
+from concile.hermes_adapter import HermesAdapter
 from concile.log import get_logger
-from concile.providers.acp.session import AcpProviderDriver
-from concile.providers.base import Capabilities, InstanceSpec, ProbeResult, SeatRef, SeatSession
+from concile.providers.acp.session import AcpProviderDriver, create_acp_adapter
+from concile.providers.base import Capabilities, InstanceSpec, ProbeResult, SeatRef, SeatSession, resolve_negotiable
 from concile.providers.compat import CompatTable
 from concile.providers.drivers import (
     AGY_TRANSPORT_ENV,
@@ -32,31 +36,38 @@ from concile.providers.drivers import (
     DEFAULT_INSTANCES,
     DRIVER_SPECS,
     PICKER_UNENFORCED,
+    AcpDriver,
+    DriverSpec,
     resolve_instance_id,
 )
 from concile.providers.env import KeychainRunner, SecretRefError, instance_env, resolve_overlay
 from concile.providers.instances import default_instance_spec, spec_from_row, validate_instance
-from concile.providers import legacy_wrappers
 from concile.providers.codex.driver import CodexProviderDriver
 from concile.providers.driver_base import DriverBase
-from concile.providers.legacy_wrappers import LegacyDriver
+from concile.providers.oneshot_drivers import AntigravityProviderDriver, ClaudeProviderDriver, HermesProviderDriver
 from concile.providers.openai_http.config import DRIVER_KIND as OPENAI_HTTP_KIND
 from concile.providers.openai_http.driver import OpenAIHttpDriver
 from concile.providers.pi.driver import PiProviderDriver
+from concile.providers.pi.driver import create_adapter as create_pi_adapter
 
 logger = get_logger(__name__)
 
-# Native drivers (own seat sessions on `DriverBase`): kind -> driver class; every other kind runs on
-# `LegacyDriver` (strangler phase). The registry calls the same driver methods for both, never a kind.
-_NATIVE_DRIVERS: Mapping[str, Callable[[Any], DriverBase]] = {
+_STEER_KEY = "supports_mid_turn_steering"
+_INTERVIEW_KEY = "supports_structured_interview"
+
+# Every driver kind -> its native driver class (own seat sessions on `DriverBase`). The registry calls the
+# same driver methods for each, never a kind.
+_NATIVE_DRIVERS: Mapping[str, Callable[[DriverSpec], DriverBase]] = {
     "codex": CodexProviderDriver,
+    "claude": ClaudeProviderDriver,
     "pi": PiProviderDriver,
+    "antigravity": AntigravityProviderDriver,
+    "hermes": HermesProviderDriver,
     "acp": AcpProviderDriver,
     OPENAI_HTTP_KIND: OpenAIHttpDriver,
 }
 
-DRIVERS: Mapping[str, DriverBase] = {kind: _NATIVE_DRIVERS.get(kind, LegacyDriver)(spec)
-                                     for kind, spec in DRIVER_SPECS.items()}
+DRIVERS: Mapping[str, DriverBase] = {kind: _NATIVE_DRIVERS[kind](spec) for kind, spec in DRIVER_SPECS.items()}
 
 DEFAULT_INSTANCE_IDS = tuple(d.instance_id for d in DEFAULT_INSTANCES)
 
@@ -66,7 +77,7 @@ class Instance:
     """A startable instance: validated spec, driver, capabilities, child environment, bound adapter."""
 
     spec: InstanceSpec
-    driver: DriverBase = field(compare=False, repr=False)  # `LegacyDriver` or a native driver (`_NATIVE_DRIVERS`)
+    driver: DriverBase = field(compare=False, repr=False)  # the kind's native driver (`_NATIVE_DRIVERS`)
     capabilities: Capabilities = field(compare=False)
     probe: Optional[ProbeResult] = None
     env: Mapping[str, str] = field(default_factory=dict, compare=False, repr=False)  # resolved secrets inside
@@ -77,7 +88,7 @@ class Instance:
         return self.spec.instance_id
 
     def open_session(self, seat: SeatRef) -> SeatSession:
-        """A `SeatSession` (`LegacySeatSession` or the native driver's session) for `seat`."""
+        """The native driver's `SeatSession` for `seat`."""
         return self.driver.open_session(self, seat)
 
 
@@ -111,8 +122,7 @@ def build_instance(
 ) -> BuildResult:
     """Build one instance from a spec or a raw `provider_instances` row. Never raises.
 
-    `adapter` binds the legacy adapter object that sessions of this instance drive (the orchestrator's,
-    until 3B constructs them per instance). `probe=True` runs the passive version probe (<= 4 s subprocess)
+    `adapter` binds the adapter object (or runtime) that sessions of this instance drive. `probe=True` runs the passive version probe (<= 4 s subprocess)
     and makes `broken` / `unsupported` CLI versions unavailable (compat.json, `<data_dir>/compat.local.json`).
     """
     instance_id: Any = getattr(spec, "instance_id", None) or (spec.get("instance_id") if isinstance(spec, Mapping) else "")
@@ -198,7 +208,7 @@ def driver_for(instance: Union[str, InstanceSpec]) -> str:
 
 
 def adapter_id_for(instance: Union[str, InstanceSpec]) -> str:
-    """The provider id the legacy adapter / access-policy resolver of the instance uses (`acp` -> `agy_acp`)."""
+    """The provider id the adapter / access-policy resolver of the instance uses (`acp` -> `agy_acp`)."""
     spec = _spec(instance)
     return DRIVER_SPECS[spec.driver].adapter_id(spec.config, spec.instance_id)
 
@@ -249,6 +259,38 @@ def _is_builtin_default(spec: InstanceSpec) -> bool:
             and dict(spec.config) == DRIVER_SPECS[default.driver].validate_config(default.config))
 
 
+def create_adapter(
+    spec: DriverSpec,
+    inst: InstanceSpec,
+    *,
+    data_dir: Path,
+    approval_bridge_enabled: bool,
+    on_change: Callable[[], None],
+    overlay: Optional[Mapping[str, str]] = None,
+) -> Any:
+    """A new adapter for `inst` (the orchestrator owns and closes it): the one adapter factory.
+
+    `overlay` is the instance's resolved env overlay (`providers.env.resolve_overlay`); only drivers with
+    `env_overlay` take one (validation rejects `env` entries elsewhere).
+    """
+    env = dict(overlay) if overlay else None
+    if env and not spec.env_overlay:
+        raise ValueError(f"driver `{spec.kind}` applies no per-instance env overlay")
+    if spec.kind == "antigravity":
+        return AgyAdapter(data_dir=data_dir)
+    if spec.kind == "codex":
+        return CodexAdapter(approval_bridge_enabled=approval_bridge_enabled)
+    if spec.kind == "claude":
+        return ClaudeCodeAdapter(approval_bridge_enabled=approval_bridge_enabled)
+    if spec.kind == "hermes":
+        return HermesAdapter()
+    if spec.kind == PiProviderDriver.kind:
+        return create_pi_adapter(inst, data_dir=data_dir, overlay=env)
+    if isinstance(spec, AcpDriver):
+        return create_acp_adapter(spec, inst, approval_bridge_enabled=approval_bridge_enabled, on_change=on_change, env=env)
+    raise ValueError(f"no adapter for driver `{spec.kind}`")
+
+
 def bind_instance(
     row: Union[InstanceSpec, Mapping[str, Any]],
     *,
@@ -256,18 +298,18 @@ def bind_instance(
     data_dir: Path,
     approval_bridge_enabled: bool,
     on_change: Callable[[], None],
-    create_adapter: Optional[Callable[..., Any]] = None,
+    create_adapter: Callable[..., Any] = create_adapter,
     environ: Optional[Mapping[str, str]] = None,
     keychain_runner: Optional[KeychainRunner] = None,
 ) -> Tuple[BuildResult, Any]:
-    """Build a stored instance with its legacy adapter. Never raises.
+    """Build a stored instance with its adapter. Never raises.
 
     Returns `(result, created_adapter)`: a default instance binds the orchestrator's adapter from
     `default_adapters` (keyed by instance id; it must keep its built-in config and take no env overlay, so a
     hand-edited row cannot be silently ignored), every other instance gets a new adapter with its resolved
     overlay, which the caller owns (`created_adapter`, None for default instances or on failure).
-    The driver builds the new runtime (`DriverBase.bind_runtime`): the adapter of `create_adapter` (default
-    `legacy_wrappers.create_adapter`), or its own runtime (openai_http, resolving its secret references with
+    The driver builds the new runtime (`DriverBase.bind_runtime`): the adapter of `create_adapter` (default:
+    this module's factory), or its own runtime (openai_http, resolving its secret references with
     `environ` / `keychain_runner`).
     """
     instance_id: Any = getattr(row, "instance_id", None) or (row.get("instance_id") if isinstance(row, Mapping) else "")
@@ -284,7 +326,7 @@ def bind_instance(
                                   keychain_runner=keychain_runner), None
         overlay = resolve_overlay(spec.env, environ=environ, keychain_runner=keychain_runner)
         adapter = DRIVERS[spec.driver].bind_runtime(
-            spec, create_adapter=create_adapter or legacy_wrappers.create_adapter, data_dir=data_dir,
+            spec, create_adapter=create_adapter, data_dir=data_dir,
             approval_bridge_enabled=approval_bridge_enabled, on_change=on_change, overlay=overlay, environ=environ,
             keychain_runner=keychain_runner)
     except SecretRefError as exc:
@@ -304,13 +346,34 @@ def access_policy(inst: Instance, access_mode: str, *, approval_bridge_enabled: 
     return inst.driver.access_policy(inst.spec, inst.adapter, access_mode, approval_bridge_enabled=approval_bridge_enabled)
 
 
+def _advertised_capabilities(adapter: Any) -> Optional[Mapping[str, Any]]:
+    """The adapter's runtime capability map (`capabilities()`), or None when it has none or it fails."""
+    fn = getattr(adapter, "capabilities", None)
+    if not callable(fn):
+        return None
+    try:
+        caps = fn()
+    except Exception:
+        logger.debug("adapter capabilities() failed; treating capabilities as unknown", exc_info=True)
+        return None
+    return caps if isinstance(caps, Mapping) else None
+
+
 def native_steering(inst: Instance) -> bool:
     """The negotiated `mid_turn_steering` of a bound instance, right now."""
-    return legacy_wrappers.native_steering(inst.capabilities, inst.adapter)
+    caps = inst.capabilities
+    if caps.mid_turn_steering in ("always", "never"):  # nothing to negotiate: no runtime capability lookup
+        return caps.mid_turn_steering == "always"
+    return resolve_negotiable(caps.mid_turn_steering, _advertised_capabilities(inst.adapter), _STEER_KEY)
 
 
 def structured_interview_available(inst: Instance) -> bool:
-    return legacy_wrappers.structured_interview_available(inst.capabilities, inst.adapter)
+    """Whether the negotiated structured-interview capability is available on the bound adapter right now."""
+    if inst.capabilities.structured_interview == "never":
+        return False
+    probe = getattr(inst.adapter, _INTERVIEW_KEY, None)
+    advertised = {_INTERVIEW_KEY: bool(probe())} if callable(probe) else None
+    return resolve_negotiable(inst.capabilities.structured_interview, advertised, _INTERVIEW_KEY)
 
 
 def steer(inst: Instance, text: str, *, room_id: str, seat: str, run_id: str, run_key: str, session_id: str,
@@ -332,7 +395,7 @@ def fork_session(inst: Instance, native_session_id: str) -> str:
 
 def schedule_instance_for(inst: Instance) -> str:
     """Instance id whose adapter lists `inst`'s native schedules (its own id unless the flavor delegates)."""
-    return legacy_wrappers.schedule_adapter_id(inst.driver.spec, inst.spec) or inst.spec.instance_id
+    return inst.driver.spec.schedule_instance(inst.spec.config) or inst.spec.instance_id
 
 
 def turn_extras(inst: Instance, caps: Capabilities, facts: Mapping[str, Any]) -> Dict[str, Any]:

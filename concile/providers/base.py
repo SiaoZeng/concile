@@ -1,5 +1,6 @@
 """Provider contract (plan v1.1 Anhang A.3, docs/T3CODE_PROVIDER_PATTERNS.md §3.1/§3.2): typed capabilities,
-turn input, the event stream, `ProviderFailure`, instance specs and the driver / seat-session protocols.
+turn input, the event stream, `ProviderFailure`, instance specs, the driver / seat-session protocols and
+`run_turn`, the turn engine's blocking consumer of one seat-session turn (`TurnCallbacks`).
 
 Stdlib only and free of other `concile` modules except the leaves `providers.timeouts` and `providers.usage`,
 so every layer can import it. Classification lives in `providers.failure`, normalization in `providers.usage`.
@@ -51,12 +52,14 @@ __all__ = [
     "TextSnapshot",
     "TimeoutPolicy",
     "ToolActivity",
+    "TurnCallbacks",
     "TurnInput",
     "TurnStarted",
     "TurnTerminal",
     "Usage",
     "UsageReport",
     "resolve_negotiable",
+    "run_turn",
 ]
 
 # How a capability that the agent negotiates at runtime (e.g. in the ACP `initialize` result) resolves:
@@ -412,3 +415,63 @@ class ProviderDriver(Protocol):
     def open_session(self, inst: Any, seat: SeatRef) -> SeatSession: ...  # `inst`: a built registry Instance
 
     def list_models(self, inst: Any, *, refresh: bool = False) -> List[ModelInfo]: ...
+
+
+# --------------------------------------------------------------------------- blocking turns with callbacks
+
+
+@dataclass
+class TurnCallbacks:
+    """Callbacks the turn engine registers for one blocking turn (all optional)."""
+
+    on_delta: Optional[Callable[[str, str], None]] = None
+    on_thinking: Optional[Callable[[str, str], None]] = None
+    on_status: Optional[Callable[[str], None]] = None
+    on_session_bound: Optional[Callable[[str, str], None]] = None
+    on_context_delivered: Optional[Callable[[], None]] = None
+    on_turn_started: Optional[Callable[[str, str], None]] = None  # (native session id, provider turn id)
+    on_request: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None  # approvals / user input
+
+
+def run_turn(session: SeatSession, inp: TurnInput, callbacks: TurnCallbacks) -> Dict[str, Any]:
+    """Run one turn on `session`, dispatching its events to `callbacks`; returns the terminal's details.
+
+    The original exception of a non-completed turn is re-raised (the turn engine keeps its exception-based
+    bookkeeping). An exception raised by a callback aborts the turn and is re-raised the same way.
+    """
+    terminal: List[TurnTerminal] = []
+    cb = callbacks
+
+    def emit(event: ProviderEvent) -> None:
+        if isinstance(event, TextSnapshot):
+            fn = cb.on_thinking if event.reasoning else cb.on_delta
+            if fn is not None:
+                fn(event.text, "")
+        elif isinstance(event, ToolActivity):
+            if cb.on_status is not None:
+                cb.on_status(event.label)
+        elif isinstance(event, SessionBound):
+            if cb.on_session_bound is not None:
+                cb.on_session_bound(event.native_session_id, event.transport)
+        elif isinstance(event, ContextDelivered):
+            if cb.on_context_delivered is not None:
+                cb.on_context_delivered()
+        elif isinstance(event, TurnStarted):
+            if cb.on_turn_started is not None and session.caps.emits_turn_started:
+                cb.on_turn_started(event.native_session_id, event.provider_turn_id)
+        elif isinstance(event, RuntimeRequest):
+            if cb.on_request is not None:
+                response = cb.on_request(dict(event.payload))
+                session.respond(event.request_id, str((response or {}).get("decision") or "deny"), response=response)
+        elif isinstance(event, TurnTerminal):
+            terminal.append(event)
+
+    session.start_turn(inp, emit)
+    if not terminal:
+        raise RuntimeError("seat session ended without a terminal event")
+    end = terminal[-1]
+    if end.error is not None:
+        raise end.error
+    if end.status != "completed":
+        raise RuntimeError(f"seat turn ended as {end.status} without an error")
+    return dict(end.details)

@@ -37,9 +37,9 @@ PROVIDER_LITERAL_ALLOWLIST: Dict[str, int] = {
     # 3G claude / hermes / agy). `codex_adapter.py` / `codex_recovery.py` need none (3D: names live in
     # `concile/providers/codex/`); `pi_adapter.py` takes its names from `providers/pi/protocol.py` since 3E;
     # `acp_adapter.py` is a temporary alias of `providers/acp/adapter.py` since 3F.
-    "concile/agy_adapter.py": 59,
-    "concile/claude_adapter.py": 26,
-    "concile/hermes_adapter.py": 37,
+    "concile/agy_adapter.py": 58,
+    "concile/claude_adapter.py": 25,
+    "concile/hermes_adapter.py": 35,
     # i18n catalog keys (`provider.<id>` labels, provider-specific notices and errors).
     "concile/i18n.py": 182,
     # Schema owner: default seats of new rooms, legacy seat inference, the `rooms` column default.
@@ -57,18 +57,14 @@ PROVIDER_LITERAL_ALLOWLIST: Dict[str, int] = {
 
 # "file::qualname" -> LOC of the functions already over MAX_FUNCTION_LOC. MAY ONLY SHRINK.
 OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
-    "concile/agy_adapter.py::AgyAdapter._run_warm_slot_turn": 431,
+    "concile/agy_adapter.py::AgyAdapter._run_warm_slot_turn": 402,
     "concile/agy_adapter.py::AgyAdapter.run_acp_turn": 184,
-    "concile/agy_adapter.py::AgyAdapter.run_turn": 555,
-    "concile/agy_adapter.py::AgyAdapter.run_turn.<locals>._invoke": 479,
     "concile/agy_adapter.py::_AgyBrainMonitor._poll_locked": 187,
     "concile/autopilot.py::evaluate_autopilot_round": 582,
-    "concile/claude_adapter.py::ClaudeCodeAdapter.run_turn": 479,
     "concile/codex_adapter.py::CodexAdapter.run_turn": 215,
     "concile/codex_adapter.py::run_codex_exec_fallback": 183,
     "concile/event_log_rooms.py::EventLogRoomsMixin.ensure_room": 229,
     "concile/event_log_runs.py::EventLogRunsMixin.build_projection": 169,
-    "concile/hermes_adapter.py::HermesAdapter.run_turn": 316,
     "concile/hermes_adapter.py::_parse_hermes_config": 164,
     "concile/http_transport.py::make_http_server": 271,
     "concile/ledger_leases.py::LedgerLeaseMixin._acquire_lease_key": 172,

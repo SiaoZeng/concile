@@ -8,13 +8,13 @@ Supports Claude Code CLI 2.x (`--print --output-format stream-json --verbose
     * `read-only`      -> `--permission-mode plan`
     * `workspace-edit` -> `--permission-mode acceptEdits`
     * `full-access`/`turbo` -> `--permission-mode bypassPermissions --dangerously-skip-permissions`
-- Activity-aware idle watchdog (`idle_timeout=600`) + long max timeout (`timeout=1800`).
+- Process harness (prompt on stdin, progress-deadline watchdog, bounded stderr tail, Stop) is the shared
+  `providers.transport.oneshot.OneShotStreamRunner` (`idle_timeout=600`, `timeout=1800`).
 - Never silently spawns a blank session on timeout or Stop (`SessionResumeError` only).
 """
 
 from __future__ import annotations
 
-import collections
 import hashlib
 import json
 import os
@@ -23,18 +23,12 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from concile.i18n import current_locale, t
 from concile.log import RateLimiter, get_logger
-from concile.proc_utils import (
-    child_seat_env,
-    popen_group_kwargs,
-    reap_after_stream,
-    run_probe,
-    terminate_tree,
-    validate_resume_id,
-)
+from concile.proc_utils import run_probe, validate_resume_id
+from concile.providers.transport.oneshot import OneShotOutcome, OneShotStreamRunner, ProcessTable
 from concile.redaction import (
     ProgressDeadline,
     SessionResumeError,
@@ -182,9 +176,7 @@ class ClaudeCodeAdapter:
     def __init__(self, claude_bin: Optional[str] = None, *, approval_bridge_enabled: bool = False) -> None:
         self._claude_bin = claude_bin
         self._approval_bridge_enabled = bool(approval_bridge_enabled)
-        self._procs_lock = threading.Lock()
-        self._active_procs: Dict[str, subprocess.Popen[str]] = {}
-        self._cancelled_keys: set[str] = set()
+        self._active_procs = ProcessTable()
 
     def set_approval_bridge_enabled(self, enabled: bool) -> None:
         self._approval_bridge_enabled = bool(enabled)
@@ -269,23 +261,93 @@ class ClaudeCodeAdapter:
                 )
         return models
 
+
     def cancel(self, key: str) -> bool:
-        with self._procs_lock:
-            proc = self._active_procs.get(key)
-            if proc is None or proc.poll() is not None:
-                return False
-            self._cancelled_keys.add(key)
-        return terminate_tree(proc, grace=1.5)
+        return self._active_procs.cancel(key)
 
     def close(self) -> None:
         """Terminate every in-flight provider process tree (server shutdown)."""
-        with self._procs_lock:
-            procs = list(self._active_procs.items())
-            for key, _proc in procs:
-                self._cancelled_keys.add(key)
-        # Synchronous escalation: a daemon reaper thread would die with the interpreter at shutdown.
-        for _key, proc in procs:
-            terminate_tree(proc, grace=1.5, wait=True)
+        self._active_procs.close()
+
+    def _build_command(self, binary: str, *, model: str, effort: str, session_id: Optional[str], fork_session: bool,
+                       max_budget_usd: Optional[float], json_schema: Optional[Dict[str, Any]],
+                       add_dirs: Optional[List[str]], mode_norm: str, bridged: bool) -> List[str]:
+        cmd: List[str] = [binary, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+        if bridged:
+            cmd.extend(["--input-format", "stream-json"])
+        if model:
+            cmd.extend(["--model", model])
+        if effort:
+            cmd.extend(["--effort", effort])
+        if session_id:
+            cmd.extend(["--resume", session_id])
+            if fork_session:
+                cmd.append("--fork-session")
+        if max_budget_usd is not None and float(max_budget_usd) > 0:
+            cmd.extend(["--max-budget-usd", f"{float(max_budget_usd):.4f}"])
+        if isinstance(json_schema, dict) and json_schema:
+            cmd.extend(["--json-schema", json.dumps(json_schema, separators=(",", ":"), ensure_ascii=False)])
+        for extra_dir in (add_dirs or []):
+            if extra_dir and Path(extra_dir).is_dir():
+                cmd.extend(["--add-dir", str(extra_dir)])
+        if mode_norm == "read-only":
+            # I11 / P0-A3: `--restricted` ignores user/project/local settings files and removes built-in
+            # code/command tools + WebFetch; `--strict-mcp-config` (without `--mcp-config`) loads 0 MCP servers.
+            cmd.extend(["--restricted", "--permission-mode", "plan", "--permission-prompts", "none",
+                        "--tools", "Read,Glob,Grep", "--strict-mcp-config"])
+        elif mode_norm in ("turbo", "full-access", "danger-full-access"):
+            cmd.extend(["--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"])
+        elif bridged:
+            cmd.extend(["--restricted", "--strict-mcp-config", "--tools", "Read,Glob,Grep,Edit,Write",
+                        "--permission-mode", "default", "--permission-prompts", "host"])
+        else:
+            cmd.extend(["--permission-mode", "acceptEdits", "--permission-prompts", "none"])
+        return cmd
+
+    def _answer_permission(self, runner: OneShotStreamRunner, req_obj: Dict[str, Any], *, run_key: str,
+                           thread_id: str, cwd: Optional[str], add_dirs: Optional[List[str]],
+                           on_permission_request: Callable[[Dict[str, Any]], Dict[str, Any]]) -> None:
+        """Answer one `control_request` of the bidirectional bridge (runs on its own thread)."""
+        req_id = str(req_obj.get("request_id") or req_obj.get("id") or "")
+        inner = req_obj.get("request") if isinstance(req_obj.get("request"), dict) else req_obj
+        tool_name = str(inner.get("tool_name") or inner.get("tool") or "tool")
+        tool_input = inner.get("input") if isinstance(inner.get("input"), dict) else {}
+        req_info = {
+            "provider": "claude",
+            "provider_request_id": req_id,
+            "method": str(inner.get("subtype") or req_obj.get("type") or "permission_request"),
+            "kind": "approval",
+            "thread_id": thread_id,
+            "turn_id": "",
+            "params": {"tool_name": tool_name, "input": tool_input, "raw": inner},
+            "allowed_decisions": ["approve", "deny", "cancel"],
+        }
+        try:
+            if tool_name not in {"Read", "Glob", "Grep", "Edit", "Write"}:
+                raise PermissionError("Tool is outside the workspace-edit policy")
+            if tool_name in {"Write", "Edit"}:
+                raw_path = tool_input.get("file_path")
+                if not cwd or not isinstance(raw_path, str) or not raw_path.strip():
+                    raise PermissionError("A file path is required for workspace edits")
+                target = (Path(cwd) / raw_path).resolve()
+                roots = [Path(cwd).resolve(), *(Path(d).resolve() for d in add_dirs or [] if d and Path(d).is_dir())]
+                if not any(target.is_relative_to(root) for root in roots):
+                    raise PermissionError("File is outside the authorized directories")
+            runner.touch()
+            resp = on_permission_request(req_info) or {}
+            runner.touch()
+        except Exception as exc:
+            logger.debug("Claude permission handler failed; denying the request", exc_info=True)
+            resp = {"decision": "deny", "error": redact_text(str(exc))}
+        if self._active_procs.is_cancelled(run_key) or runner.timed_out or not self._approval_bridge_enabled:
+            resp = {"decision": "deny"}
+        allow = str(resp.get("decision") or "deny").strip().lower() in ("approve", "allow", "accept")
+        if allow:
+            answer: Dict[str, Any] = {"behavior": "allow", "updatedInput": tool_input}
+        else:
+            answer = {"behavior": "deny", "message": str(resp.get("reason") or "Denied by Concile user policy")}
+        runner.write_line(json.dumps({"type": "control_response", "response": {
+            "subtype": "success", "request_id": req_id, "response": answer}}, ensure_ascii=False))
 
     def run_turn(
         self,
@@ -330,439 +392,204 @@ class ClaudeCodeAdapter:
             raise PermissionError(t(policy.get("reason_key") or "policy.claude_workspace_edit_unavailable", turn_locale))
         eff_timeout = max(1, int(timeout))
         eff_idle = 0 if (idle_timeout is not None and int(idle_timeout) <= 0) else max(1, min(int(idle_timeout), eff_timeout))
-        use_bidir_bridge = bool(
+        bridged = bool(
             self._approval_bridge_enabled
             and mode_norm not in ("read-only", "turbo", "full-access", "danger-full-access")
             and on_permission_request is not None
         )
-
-        if mode_norm == "workspace-edit" and (not cwd or not use_bidir_bridge):
+        if mode_norm == "workspace-edit" and (not cwd or not bridged):
             raise PermissionError(t("policy.claude_workspace_edit_unavailable", turn_locale))
 
-        cmd: List[str] = [
-            binary,
-            "-p",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-        ]
-        if use_bidir_bridge:
-            cmd.extend(["--input-format", "stream-json"])
-        if clean_model:
-            cmd.extend(["--model", clean_model])
-        if clean_effort:
-            cmd.extend(["--effort", clean_effort])
-        if session_id:
-            cmd.extend(["--resume", session_id])
-            if fork_session:
-                cmd.append("--fork-session")
-        if max_budget_usd is not None and float(max_budget_usd) > 0:
-            cmd.extend(["--max-budget-usd", f"{float(max_budget_usd):.4f}"])
-        if isinstance(json_schema, dict) and json_schema:
-            cmd.extend(["--json-schema", json.dumps(json_schema, separators=(",", ":"), ensure_ascii=False)])
-        for extra_dir in (add_dirs or []):
-            if extra_dir and Path(extra_dir).is_dir():
-                cmd.extend(["--add-dir", str(extra_dir)])
-
-        if mode_norm == "read-only":
-            # I11 / P0-A3: `--restricted` ignores user/project/local settings files and removes built-in
-            # code/command tools + WebFetch; `--strict-mcp-config` (without `--mcp-config`) loads 0 MCP servers.
-            cmd.extend([
-                "--restricted",
-                "--permission-mode",
-                "plan",
-                "--permission-prompts",
-                "none",
-                "--tools",
-                "Read,Glob,Grep",
-                "--strict-mcp-config",
-            ])
-        elif mode_norm in ("turbo", "full-access", "danger-full-access"):
-            cmd.extend(["--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"])
-        elif use_bidir_bridge:
-            cmd.extend(["--restricted", "--strict-mcp-config", "--tools", "Read,Glob,Grep,Edit,Write",
-                        "--permission-mode", "default", "--permission-prompts", "host"])
-        else:
-            cmd.extend(["--permission-mode", "acceptEdits", "--permission-prompts", "none"])
-
-        proc = subprocess.Popen(
-            cmd,
-            cwd=cwd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            env=child_seat_env(_DRIVER),
-            **popen_group_kwargs(),
+        cmd = self._build_command(binary, model=clean_model, effort=clean_effort, session_id=session_id,
+                                  fork_session=fork_session, max_budget_usd=max_budget_usd, json_schema=json_schema,
+                                  add_dirs=add_dirs, mode_norm=mode_norm, bridged=bridged)
+        # Bridged turns speak stream-json on stdin (user frame, later permission answers); others pass plain text.
+        payload = (json.dumps({"type": "user", "message": {"role": "user", "content": clean_prompt}}, ensure_ascii=False)
+                   + "\n") if bridged else clean_prompt
+        runner = OneShotStreamRunner(
+            cmd, popen=subprocess.Popen, driver=_DRIVER, label="Claude", stdin_payload=payload,
+            keep_stdin_open=bridged, cwd=cwd, procs=self._active_procs, run_key=run_key,
+            deadline=ProgressDeadline(eff_timeout, eff_idle, max_timeout),
+            timeout_message=lambda kind, lim: t(
+                "claude.timeout_total" if kind == "total" else "claude.timeout_idle", turn_locale,
+                **({"timeout": lim} if kind == "total" else {"idle": lim})),
+            on_status=on_status,
         )
-        if run_key:
-            with self._procs_lock:
-                self._cancelled_keys.discard(run_key)
-                self._active_procs[run_key] = proc
-
-        start_ts = time.monotonic()
-        pd = ProgressDeadline(eff_timeout, eff_idle, max_timeout, now=start_ts)
-        last_activity = [start_ts]
-        timeout_reason = [""]
-        stop_watchdog = threading.Event()
-        stderr_chunks: Deque[str] = collections.deque(maxlen=80)
-
-        def _drain_stderr() -> None:
-            if proc.stderr is None:
-                return
-            try:
-                for ln in proc.stderr:
-                    last_activity[0] = time.monotonic()
-                    stderr_chunks.append(ln)
-            except Exception:
-                logger.debug("Claude stderr drain stopped on error", exc_info=True)
-
-        def _watchdog() -> None:
-            while not stop_watchdog.wait(0.5):
-                if proc.poll() is not None:
-                    return
-                now = time.monotonic()
-                t_kind, t_lim, ext_info = pd.check(now, last_activity[0])
-                if ext_info is not None and on_status is not None:
-                    try:
-                        on_status(ProgressDeadline.format_extension("Claude", ext_info))
-                    except Exception:
-                        if _LOG_LIMITER.allow("Claude deadline status callback failed"):
-                            logger.debug("Claude deadline status callback failed", exc_info=True)
-                if t_kind == "total":
-                    timeout_reason[0] = t("claude.timeout_total", turn_locale, timeout=t_lim)
-                    terminate_tree(proc)
-                    return
-                if t_kind == "idle":
-                    timeout_reason[0] = t("claude.timeout_idle", turn_locale, idle=t_lim)
-                    terminate_tree(proc)
-                    return
-
-        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
-        err_thread.start()
-        wd_thread = threading.Thread(target=_watchdog, daemon=True, name="concile-claude-watchdog")
-        wd_thread.start()
-
-        stream_text_parts: List[str] = []
-        assistant_messages: List[str] = []
-        thought_parts: List[str] = []
-        final_result_text = ""
-        detected_sid = "" if fork_session else (session_id or "")
-        bound_sid = ""
-        detected_model = clean_model
-        last_delta_cb = 0.0
-        last_think_cb = 0.0
-        result_error = ""
-        execution_started = False
-        delivered_emitted = False
-        usage_info: Dict[str, Any] = {}
-        cost_usd: Optional[float] = None
-        stdin_lock = threading.Lock()
-
-        def _mark_delivered() -> None:
-            nonlocal execution_started, delivered_emitted
-            execution_started = True
-            if not delivered_emitted:
-                delivered_emitted = True
-                if on_context_delivered is not None:
-                    on_context_delivered()
-
-        def _respond_permission_async(req_obj: Dict[str, Any]) -> None:
-            req_id = str(req_obj.get("request_id") or req_obj.get("id") or "")
-            inner = req_obj.get("request") if isinstance(req_obj.get("request"), dict) else req_obj
-            tool_name = str(inner.get("tool_name") or inner.get("tool") or "tool")
-            tool_input = inner.get("input") if isinstance(inner.get("input"), dict) else {}
-            req_info = {
-                "provider": "claude",
-                "provider_request_id": req_id,
-                "method": str(inner.get("subtype") or req_obj.get("type") or "permission_request"),
-                "kind": "approval",
-                "thread_id": detected_sid,
-                "turn_id": "",
-                "params": {"tool_name": tool_name, "input": tool_input, "raw": inner},
-                "allowed_decisions": ["approve", "deny", "cancel"],
-            }
-            try:
-                if tool_name not in {"Read", "Glob", "Grep", "Edit", "Write"}:
-                    raise PermissionError("Tool is outside the workspace-edit policy")
-                if tool_name in {"Write", "Edit"}:
-                    raw_path = tool_input.get("file_path")
-                    if not cwd or not isinstance(raw_path, str) or not raw_path.strip():
-                        raise PermissionError("A file path is required for workspace edits")
-                    target = (Path(cwd) / raw_path).resolve()
-                    roots = [Path(cwd).resolve(), *(Path(d).resolve() for d in add_dirs or [] if d and Path(d).is_dir())]
-                    if not any(target.is_relative_to(root) for root in roots):
-                        raise PermissionError("File is outside the authorized directories")
-                assert on_permission_request is not None
-                last_activity[0] = time.monotonic()
-                resp = on_permission_request(req_info) or {}
-                last_activity[0] = time.monotonic()
-            except Exception as exc:
-                logger.debug("Claude permission handler failed; denying the request", exc_info=True)
-                resp = {"decision": "deny", "error": redact_text(str(exc))}
-            with self._procs_lock:
-                cancelled_now = bool(run_key and run_key in self._cancelled_keys)
-            if cancelled_now or timeout_reason[0] or not self._approval_bridge_enabled:
-                resp = {"decision": "deny"}
-            dec = str(resp.get("decision") or "deny").strip().lower()
-            allow = dec in ("approve", "allow", "accept")
-            if allow:
-                ctrl_resp: Dict[str, Any] = {
-                    "type": "control_response",
-                    "response": {
-                        "subtype": "success",
-                        "request_id": req_id,
-                        "response": {"behavior": "allow", "updatedInput": tool_input},
-                    },
-                }
-            else:
-                ctrl_resp = {
-                    "type": "control_response",
-                    "response": {
-                        "subtype": "success",
-                        "request_id": req_id,
-                        "response": {
-                            "behavior": "deny",
-                            "message": str(resp.get("reason") or "Denied by Concile user policy"),
-                        },
-                    },
-                }
-            with stdin_lock:
-                try:
-                    if proc.stdin and proc.poll() is None:
-                        proc.stdin.write(json.dumps(ctrl_resp, ensure_ascii=False) + "\n")
-                        proc.stdin.flush()
-                except (BrokenPipeError, OSError):
-                    logger.debug("could not write the permission response to Claude", exc_info=True)
-
-        try:
-            assert proc.stdin is not None
-            try:
-                if use_bidir_bridge:
-                    user_frame = {
-                        "type": "user",
-                        "message": {"role": "user", "content": clean_prompt},
-                    }
-                    with stdin_lock:
-                        proc.stdin.write(json.dumps(user_frame, ensure_ascii=False) + "\n")
-                        proc.stdin.flush()
-                else:
-                    proc.stdin.write(clean_prompt)
-                    proc.stdin.close()
-            except (BrokenPipeError, OSError):
-                # CLI exited early (bad flag, auth error): fall through and surface its stderr.
-                logger.debug("could not write the prompt to Claude stdin", exc_info=True)
-
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
-                last_activity[0] = time.monotonic()
-                if timeout_reason[0]:
-                    break
-                line = raw_line.strip()
-                if not line or not line.startswith("{"):
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    if _LOG_LIMITER.allow("Claude emitted a non-JSON line; skipping it"):
-                        logger.debug("Claude emitted a non-JSON line; skipping it", exc_info=True)
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-
-                if obj.get("session_id"):
-                    if fork_session and str(obj["session_id"]).strip() == session_id:
-                        raise TurnExecutionError("Claude returned the parent identity during a fork.")
-                    detected_sid = str(obj["session_id"]).strip()
-                    if detected_sid and detected_sid != bound_sid:
-                        bound_sid = detected_sid
-                        if on_session_bound is not None:
-                            on_session_bound(detected_sid, "claude_stream_json")
-
-                mtype = str(obj.get("type") or "")
-                if mtype in ("control_request", "permission_request") and use_bidir_bridge and on_permission_request is not None:
+        stream = _ClaudeStream(session_id=session_id, fork_session=fork_session, model=clean_model,
+                               json_schema=json_schema, on_delta=on_delta, on_thinking=on_thinking,
+                               on_status=on_status, on_session_bound=on_session_bound,
+                               on_context_delivered=on_context_delivered)
+        with runner:
+            for obj in runner.records():
+                mtype = stream.handle(obj)
+                if mtype in ("control_request", "permission_request") and bridged and on_permission_request is not None:
                     threading.Thread(
-                        target=_respond_permission_async,
-                        args=(obj,),
-                        daemon=True,
-                        name="concile-claude-perm",
+                        target=self._answer_permission, args=(runner, obj), daemon=True, name="concile-claude-perm",
+                        kwargs={"run_key": run_key, "thread_id": stream.session_id, "cwd": cwd, "add_dirs": add_dirs,
+                                "on_permission_request": on_permission_request},
                     ).start()
-                    continue
-                if mtype == "system":
-                    if obj.get("model"):
-                        detected_model = str(obj["model"])
-                elif mtype == "stream_event":
-                    ev = obj.get("event") if isinstance(obj.get("event"), dict) else {}
-                    etype = str(ev.get("type") or "")
-                    if etype == "content_block_delta":
-                        _mark_delivered()
-                        delta = ev.get("delta") if isinstance(ev.get("delta"), dict) else {}
-                        dtype = str(delta.get("type") or "")
-                        if dtype == "text_delta" and isinstance(delta.get("text"), str) and delta["text"]:
-                            chunk = delta["text"]
-                            stream_text_parts.append(chunk)
-                            now = time.monotonic()
-                            if on_delta is not None and (now - last_delta_cb >= 0.15):
-                                last_delta_cb = now
-                                try:
-                                    on_delta("".join(stream_text_parts), chunk)
-                                except Exception:
-                                    if _LOG_LIMITER.allow("Claude on_delta callback failed"):
-                                        logger.debug("Claude on_delta callback failed", exc_info=True)
-                        elif dtype == "thinking_delta" and isinstance(delta.get("thinking"), str) and delta["thinking"]:
-                            th = delta["thinking"]
-                            thought_parts.append(th)
-                            now = time.monotonic()
-                            if on_thinking is not None and (now - last_think_cb >= 0.2):
-                                last_think_cb = now
-                                try:
-                                    on_thinking("".join(thought_parts), th)
-                                except Exception:
-                                    if _LOG_LIMITER.allow("Claude on_thinking callback failed"):
-                                        logger.debug("Claude on_thinking callback failed", exc_info=True)
-                    elif etype == "content_block_start":
-                        _mark_delivered()
-                        cb = ev.get("content_block") if isinstance(ev.get("content_block"), dict) else {}
-                        if cb.get("type") == "tool_use" and on_status is not None:
-                            tname = str(cb.get("name") or "tool")
-                            try:
-                                on_status(f"Claude: {tname}")
-                            except Exception:
-                                if _LOG_LIMITER.allow("Claude tool status callback failed"):
-                                    logger.debug("Claude tool status callback failed", exc_info=True)
-                    elif etype == "message_stop" and stream_text_parts:
-                        if not "".join(stream_text_parts[-2:]).endswith("\n\n"):
-                            stream_text_parts.append("\n\n")
-                elif mtype == "assistant":
-                    _mark_delivered()
-                    msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
-                    if msg.get("model"):
-                        detected_model = str(msg["model"])
-                    if isinstance(msg.get("usage"), dict):
-                        usage_info = dict(msg["usage"])
-                    txt, th = _extract_content_blocks(msg.get("content"))
-                    if txt.strip():
-                        assistant_messages.append(txt.strip())
-                        if not stream_text_parts and on_delta is not None:
-                            try:
-                                on_delta("\n\n".join(assistant_messages), txt)
-                            except Exception:
-                                if _LOG_LIMITER.allow("Claude assistant-message on_delta callback failed"):
-                                    logger.debug("Claude assistant-message on_delta callback failed", exc_info=True)
-                    if th.strip() and not thought_parts:
-                        thought_parts.append(th.strip())
-                elif mtype == "result":
-                    if isinstance(obj.get("usage"), dict):
-                        usage_info = dict(obj["usage"])
-                    if isinstance(obj.get("total_cost_usd"), (int, float)):
-                        cost_usd = float(obj["total_cost_usd"])
-                    elif isinstance(obj.get("cost_usd"), (int, float)):
-                        cost_usd = float(obj["cost_usd"])
-                    if obj.get("is_error"):
-                        result_error = str(obj.get("result") or obj.get("error") or "Claude Code error")
-                    elif json_schema and isinstance(obj.get("structured_output"), dict):
-                        final_result_text = json.dumps(obj["structured_output"], ensure_ascii=False)
-                    elif isinstance(obj.get("result"), str) and obj["result"].strip():
-                        final_result_text = obj["result"].strip()
-                    if use_bidir_bridge:
-                        with stdin_lock:
-                            try:
-                                if proc.stdin:
-                                    proc.stdin.close()
-                            except OSError:
-                                logger.debug("could not close Claude stdin", exc_info=True)
+                elif mtype == "result" and bridged:
+                    runner.close_stdin()
+        return stream.finish(runner.outcome, locale=turn_locale, session_id=session_id, effort=clean_effort)
 
-            reap_after_stream(proc, timeout=10)
-        finally:
-            stop_watchdog.set()
-            # Also reaps leftover process-group members after the leader exited (F01).
-            terminate_tree(proc, grace=2.0)
-            was_cancelled = False
-            if run_key:
-                with self._procs_lock:
-                    if self._active_procs.get(run_key) is proc:
-                        self._active_procs.pop(run_key, None)
-                    was_cancelled = run_key in self._cancelled_keys
-                    self._cancelled_keys.discard(run_key)
-            err_thread.join(timeout=1.0)
-            wd_thread.join(timeout=1.0)
 
-        combined_text = (
-            final_result_text
-            or "".join(stream_text_parts).strip()
-            or "\n\n".join(assistant_messages).strip()
-        )
-        combined_thinking = "".join(thought_parts).strip()
-        redacted_partial = truncate_text(redact_text(combined_text), 120_000) if combined_text else ""
-        redacted_thinking = truncate_text(redact_text(combined_thinking), 16_000) if combined_thinking else ""
+class _ClaudeStream:
+    """Parse state of one `claude -p --output-format stream-json` turn."""
 
-        if on_delta is not None and combined_text:
-            try:
-                on_delta(combined_text, "")
-            except Exception:
-                if _LOG_LIMITER.allow("Claude final on_delta flush failed"):
-                    logger.debug("Claude final on_delta flush failed", exc_info=True)
-        if on_thinking is not None and combined_thinking:
-            try:
-                on_thinking(combined_thinking, "")
-            except Exception:
-                if _LOG_LIMITER.allow("Claude final on_thinking flush failed"):
-                    logger.debug("Claude final on_thinking flush failed", exc_info=True)
+    def __init__(self, *, session_id: Optional[str], fork_session: bool, model: str,
+                 json_schema: Optional[Dict[str, Any]], on_delta: Optional[DeltaCallback],
+                 on_thinking: Optional[DeltaCallback], on_status: Optional[StatusCallback],
+                 on_session_bound: Optional[Callable[[str, str], None]],
+                 on_context_delivered: Optional[Callable[[], None]]) -> None:
+        self._parent_sid = session_id
+        self._fork = fork_session
+        self._json_schema = json_schema
+        self._on_delta = on_delta
+        self._on_thinking = on_thinking
+        self._on_status = on_status
+        self._on_session_bound = on_session_bound
+        self._on_context_delivered = on_context_delivered
+        self.session_id = "" if fork_session else (session_id or "")
+        self._bound_sid = ""
+        self.model = model
+        self._text: List[str] = []
+        self._messages: List[str] = []
+        self._thoughts: List[str] = []
+        self._final = ""
+        self._error = ""
+        self._started = False
+        self._delivered = False
+        self._last_delta = 0.0
+        self._last_think = 0.0
+        self._usage: Dict[str, Any] = {}
+        self._cost: Optional[float] = None
 
-        if was_cancelled:
-            raise TurnCancelledError(
-                t("claude.cancelled", turn_locale),
-                partial_text=redacted_partial,
-                partial_thinking=redacted_thinking,
-                thread_id=detected_sid,
-            )
-        if timeout_reason[0]:
-            raise TurnTimeoutError(
-                timeout_reason[0],
-                partial_text=redacted_partial,
-                partial_thinking=redacted_thinking,
-                thread_id=detected_sid,
-            )
+    def _mark_delivered(self) -> None:
+        self._started = True
+        if not self._delivered:
+            self._delivered = True
+            if self._on_context_delivered is not None:
+                self._on_context_delivered()
 
-        if proc.returncode != 0 or result_error:
-            err_str = redact_text((result_error or "".join(stderr_chunks)).strip())[:800]
-            if (
-                session_id
-                and not execution_started
-                and not redacted_partial
-                and not redacted_thinking
-                and is_session_not_found_error(err_str, expected_session_id=session_id)
-            ):
-                raise SessionResumeError(t("error.session_not_found", turn_locale, provider="Claude", id=session_id, detail=err_str))
-            msg = (
-                f"claude CLI exited {proc.returncode}: {err_str or 'no output'}"
-                if proc.returncode != 0
-                else f"claude CLI error: {err_str}"
-            )
-            raise TurnExecutionError(
-                msg,
-                partial_text=redacted_partial,
-                partial_thinking=redacted_thinking,
-                thread_id=detected_sid,
-                terminal_status="error",
-                exit_code=proc.returncode,
-            )
+    def _call(self, fn: Optional[Callable[..., None]], what: str, *args: Any) -> None:
+        if fn is None:
+            return
+        try:
+            fn(*args)
+        except Exception:
+            if _LOG_LIMITER.allow(f"Claude {what} callback failed"):
+                logger.debug("Claude %s callback failed", what, exc_info=True)
 
-        if fork_session and (not detected_sid or detected_sid == session_id):
+    def handle(self, obj: Dict[str, Any]) -> str:
+        """Apply one stdout record; returns its `type`."""
+        if obj.get("session_id"):
+            if self._fork and str(obj["session_id"]).strip() == self._parent_sid:
+                raise TurnExecutionError("Claude returned the parent identity during a fork.")
+            self.session_id = str(obj["session_id"]).strip()
+            if self.session_id and self.session_id != self._bound_sid:
+                self._bound_sid = self.session_id
+                if self._on_session_bound is not None:
+                    self._on_session_bound(self.session_id, "claude_stream_json")
+        mtype = str(obj.get("type") or "")
+        if mtype == "system":
+            if obj.get("model"):
+                self.model = str(obj["model"])
+        elif mtype == "stream_event":
+            self._stream_event(obj.get("event") if isinstance(obj.get("event"), dict) else {})
+        elif mtype == "assistant":
+            self._mark_delivered()
+            msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+            if msg.get("model"):
+                self.model = str(msg["model"])
+            if isinstance(msg.get("usage"), dict):
+                self._usage = dict(msg["usage"])
+            txt, th = _extract_content_blocks(msg.get("content"))
+            if txt.strip():
+                self._messages.append(txt.strip())
+                if not self._text:
+                    self._call(self._on_delta, "assistant-message on_delta", "\n\n".join(self._messages), txt)
+            if th.strip() and not self._thoughts:
+                self._thoughts.append(th.strip())
+        elif mtype == "result":
+            self._result(obj)
+        return mtype
+
+    def _stream_event(self, ev: Dict[str, Any]) -> None:
+        etype = str(ev.get("type") or "")
+        if etype == "content_block_delta":
+            self._mark_delivered()
+            delta = ev.get("delta") if isinstance(ev.get("delta"), dict) else {}
+            dtype = str(delta.get("type") or "")
+            if dtype == "text_delta" and isinstance(delta.get("text"), str) and delta["text"]:
+                self._text.append(delta["text"])
+                now = time.monotonic()
+                if self._on_delta is not None and now - self._last_delta >= 0.15:
+                    self._last_delta = now
+                    self._call(self._on_delta, "on_delta", "".join(self._text), delta["text"])
+            elif dtype == "thinking_delta" and isinstance(delta.get("thinking"), str) and delta["thinking"]:
+                self._thoughts.append(delta["thinking"])
+                now = time.monotonic()
+                if self._on_thinking is not None and now - self._last_think >= 0.2:
+                    self._last_think = now
+                    self._call(self._on_thinking, "on_thinking", "".join(self._thoughts), delta["thinking"])
+        elif etype == "content_block_start":
+            self._mark_delivered()
+            block = ev.get("content_block") if isinstance(ev.get("content_block"), dict) else {}
+            if block.get("type") == "tool_use":
+                self._call(self._on_status, "tool status", f"Claude: {block.get('name') or 'tool'}")
+        elif etype == "message_stop" and self._text and not "".join(self._text[-2:]).endswith("\n\n"):
+            self._text.append("\n\n")
+
+    def _result(self, obj: Dict[str, Any]) -> None:
+        if isinstance(obj.get("usage"), dict):
+            self._usage = dict(obj["usage"])
+        if isinstance(obj.get("total_cost_usd"), (int, float)):
+            self._cost = float(obj["total_cost_usd"])
+        elif isinstance(obj.get("cost_usd"), (int, float)):
+            self._cost = float(obj["cost_usd"])
+        if obj.get("is_error"):
+            self._error = str(obj.get("result") or obj.get("error") or "Claude Code error")
+        elif self._json_schema and isinstance(obj.get("structured_output"), dict):
+            self._final = json.dumps(obj["structured_output"], ensure_ascii=False)
+        elif isinstance(obj.get("result"), str) and obj["result"].strip():
+            self._final = obj["result"].strip()
+
+    def finish(self, outcome: OneShotOutcome, *, locale: str, session_id: Optional[str], effort: str) -> Dict[str, Any]:
+        """Final flush and the turn result, or the exception of a stopped / timed-out / failed turn."""
+        combined_text = self._final or "".join(self._text).strip() or "\n\n".join(self._messages).strip()
+        combined_thinking = "".join(self._thoughts).strip()
+        partial = truncate_text(redact_text(combined_text), 120_000) if combined_text else ""
+        thinking = truncate_text(redact_text(combined_thinking), 16_000) if combined_thinking else ""
+        if combined_text:
+            self._call(self._on_delta, "final on_delta", combined_text, "")
+        if combined_thinking:
+            self._call(self._on_thinking, "final on_thinking", combined_thinking, "")
+        sid = self.session_id
+        if outcome.status == "cancelled":
+            raise TurnCancelledError(t("claude.cancelled", locale), partial_text=partial, partial_thinking=thinking,
+                                     thread_id=sid)
+        if outcome.status == "timeout":
+            raise TurnTimeoutError(outcome.timeout_reason, partial_text=partial, partial_thinking=thinking, thread_id=sid)
+        if outcome.returncode != 0 or self._error:
+            err_str = redact_text((self._error or outcome.stderr_tail).strip())[:800]
+            if (session_id and not self._started and not partial and not thinking
+                    and is_session_not_found_error(err_str, expected_session_id=session_id)):
+                raise SessionResumeError(t("error.session_not_found", locale, provider="Claude", id=session_id,
+                                           detail=err_str))
+            msg = (f"claude CLI exited {outcome.returncode}: {err_str or 'no output'}" if outcome.returncode != 0
+                   else f"claude CLI error: {err_str}")
+            raise TurnExecutionError(msg, partial_text=partial, partial_thinking=thinking, thread_id=sid,
+                                     terminal_status="error", exit_code=outcome.returncode)
+        if self._fork and (not sid or sid == session_id):
             raise TurnExecutionError("Claude did not confirm a forked session.")
-
         return {
             "transport": "claude_stream_json",
-            "thread_id": detected_sid,
-            "session_id": detected_sid,
-            "model": detected_model or clean_model,
-            "effort": clean_effort,
-            "thinking": redacted_thinking,
-            "response": redacted_partial,
-            "usage": usage_info,
-            "cost_usd": cost_usd,
+            "thread_id": sid,
+            "session_id": sid,
+            "model": self.model,
+            "effort": effort,
+            "thinking": thinking,
+            "response": partial,
+            "usage": self._usage,
+            "cost_usd": self._cost,
         }

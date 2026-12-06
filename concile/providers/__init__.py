@@ -2,7 +2,7 @@
 
 Plan v1.1 Anhang A (task 3A). Deliberately import-free: low-level modules (`redaction`, `proc_utils`,
 `db_schema` via migration 004) import leaf modules of this package (`timeouts`, `drivers`,
-`instances`, `compat`) without pulling in the adapters that `registry` / `legacy_wrappers` bind.
+`instances`, `compat`) without pulling in the adapters that `registry` binds.
 
 Layering (each module only imports the ones above it):
 
@@ -12,6 +12,7 @@ Layering (each module only imports the ones above it):
   default instances). Imported by `proc_utils` for the credential table.
 * `compat`, `usage`, `instances`: version compatibility, usage normalization, instance persistence.
 * `env`, `failure`: child environment with secret references, failure classification.
-* `legacy_wrappers`: the existing `concile/*_adapter.py` exposed through the contract (strangler).
+* native drivers (`driver_base`, `codex`, `pi`, `acp`, `oneshot_drivers`, `openai_http`): the adapters behind
+  the contract.
 * `registry`: `DRIVERS`, `build_instance()` and read-only accessors for the orchestrator.
 """

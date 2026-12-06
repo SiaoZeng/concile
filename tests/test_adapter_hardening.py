@@ -388,17 +388,6 @@ def test_agy_run_acp_turn_rejects_second_turn_on_same_key(tmp_path):
     assert adapter._acp_active_sessions["room:agy"] == "sess_running"
 
 
-def test_agy_cold_path_refuses_oversized_argv_prompt(tmp_path):
-    marker = tmp_path / "spawned"
-    fake = _write_exec(tmp_path / "fake_agy", f"open({str(marker)!r}, 'w').write('x')\n")
-    adapter = AgyAdapter(agy_bin=str(fake), brain_root=tmp_path / "brain")
-    with pytest.raises(TurnExecutionError) as exc_info:
-        adapter.run_turn("x" * (101 * 1024), workspace_path=str(tmp_path), access_mode="read-only", timeout=5)
-    assert exc_info.value.outcome_unknown is False
-    assert "KiB" in str(exc_info.value)
-    assert not marker.exists(), "oversized prompt must be rejected before any agy subprocess starts"
-
-
 # ---------------------------------------------------------------------------------------------
 # F23: ACP timeout teardown is serialized with connect()
 # ---------------------------------------------------------------------------------------------

@@ -12,7 +12,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from concile.acp_adapter import AcpClient, ContinuationCallback
 from concile.agy_profile import prepare_agy_lean_gemini_dir, split_agy_model_effort
@@ -22,10 +22,16 @@ from concile.proc_utils import (
     child_seat_env,
     is_safe_external_id,
     popen_group_kwargs,
-    reap_after_stream,
     run_probe,
     terminate_tree,
     validate_resume_id,
+)
+from concile.providers.transport.oneshot import (
+    OneShotOutcome,
+    OneShotStreamRunner,
+    ProcessTable,
+    StderrTail,
+    close_process_pipes,
 )
 from concile.redaction import (
     ProgressDeadline,
@@ -48,8 +54,6 @@ DeltaCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
 
 _EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
-# One-shot `agy --print=<prompt>` carries the prompt on argv; Linux limits one argument to 128 KiB.
-_AGY_ARGV_PROMPT_LIMIT_BYTES = 100 * 1024
 _EFFORT_SUFFIX_RE = re.compile(r"^(.*?)-(low|medium|high|xhigh|max)$")
 _DISPLAY_EFFORT_RE = re.compile(r"\s*\((Low|Medium|High|XHigh|Max)\)\s*$", re.IGNORECASE)
 _SUBAGENT_CID_RE = re.compile(r'"conversationId"\s*:\s*"([0-9a-fA-F-]{8,64})"')
@@ -768,9 +772,7 @@ class AgyAdapter:
         self._cache_lock = threading.Lock()
         self._models_fetch_lock = threading.Lock()
         self._models_refreshing = False
-        self._procs_lock = threading.Lock()
-        self._active_procs: Dict[str, subprocess.Popen[str]] = {}
-        self._cancelled_keys: set[str] = set()
+        self._active_procs = ProcessTable()
         self._warm_lock = threading.Lock()
         self._warm_procs: "collections.OrderedDict[str, Dict[str, Any]]" = collections.OrderedDict()
         self._max_warm_procs = 16
@@ -1269,20 +1271,20 @@ class AgyAdapter:
                 acp_pair[0].close()
             except Exception:
                 logger.debug("could not close the AGY warm ACP client on reset", exc_info=True)
+        self._discard_warm_slot(session_key)
+
+    def _discard_warm_slot(self, session_key: str) -> None:
+        """Terminate and forget the warm stream-json process of `session_key` (if any)."""
         with self._warm_lock:
             slot = self._warm_procs.pop(session_key, None)
-        if slot is not None:
-            with slot["lock"]:
-                proc = slot.get("proc")
-                slot["proc"] = None
-                if proc is not None:
-                    terminate_tree(proc, grace=0.5, wait=True)
-                    for stream in (proc.stdin, proc.stdout, proc.stderr):
-                        if stream is not None:
-                            try:
-                                stream.close()
-                            except Exception:
-                                logger.debug("could not close an AGY warm session stream on reset", exc_info=True)
+        if slot is None:
+            return
+        with slot["lock"]:
+            proc = slot.get("proc")
+            slot["proc"] = None
+            if proc is not None:
+                terminate_tree(proc, grace=0.5, wait=True)
+                close_process_pipes(proc)
 
     def run_warm_turn(
         self,
@@ -1384,16 +1386,6 @@ class AgyAdapter:
         on_context_delivered: Optional[Callable[[], None]],
     ) -> Dict[str, Any]:
         with slot["lock"]:
-            def _close_pipes(p: Optional[subprocess.Popen[str]]) -> None:
-                if p is None:
-                    return
-                for stream in (p.stdin, p.stdout, p.stderr):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except Exception:
-                            logger.debug("could not close an AGY warm pipe", exc_info=True)
-
             proc = slot["proc"]
             expected_cid = str(conversation_id or "")
             if proc is not None and (
@@ -1403,7 +1395,7 @@ class AgyAdapter:
                 or (expected_cid and slot.get("cid", "") != expected_cid)
             ):
                 terminate_tree(proc, grace=0.5, wait=True)
-                _close_pipes(proc)
+                close_process_pipes(proc)
                 proc = None
                 slot["proc"] = None
             if proc is not None:
@@ -1419,7 +1411,7 @@ class AgyAdapter:
                         break
                 if eof_seen or proc.poll() is not None:
                     terminate_tree(proc, grace=0.5, wait=True)
-                    _close_pipes(proc)
+                    close_process_pipes(proc)
                     proc = None
                     slot["proc"] = None
             if proc is None:
@@ -1439,9 +1431,9 @@ class AgyAdapter:
                                         stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
                                         bufsize=1, env=child_seat_env(_DRIVER, overlay=lean_env or None),
                                         **popen_group_kwargs())
-                lines = queue.Queue()
-                stderr_tail: Deque[str] = collections.deque(maxlen=40)
-                def read_lines(stream, dest):
+                lines: "queue.Queue[Optional[str]]" = queue.Queue()
+
+                def read_lines(stream: Any, dest: "queue.Queue[Optional[str]]") -> None:
                     try:
                         for line in stream:
                             dest.put(line)
@@ -1451,25 +1443,12 @@ class AgyAdapter:
                         except Exception:
                             logger.debug("could not close the AGY warm stdout stream", exc_info=True)
                         dest.put(None)
-                def drain_err(stream, dest):
-                    try:
-                        for line in stream:
-                            dest.append(line)
-                    except Exception:
-                        logger.debug("AGY warm stderr drain stopped on error", exc_info=True)
-                    finally:
-                        try:
-                            stream.close()
-                        except Exception:
-                            logger.debug("could not close the AGY warm stderr stream", exc_info=True)
+
                 reader_t = threading.Thread(target=read_lines, args=(proc.stdout, lines), daemon=True)
                 reader_t.start()
-                threading.Thread(target=drain_err, args=(proc.stderr, stderr_tail), daemon=True).start()
+                stderr_tail = StderrTail(proc.stderr, name="agy-warm", max_lines=40, close_on_eof=True).start()
                 slot.update(proc=proc, cid=expected_cid, identity=identity, lines=lines, stderr_tail=stderr_tail, max_step_idx=-1, reader=reader_t)
-            if run_key:
-                with self._procs_lock:
-                    self._active_procs[run_key] = proc
-                    self._cancelled_keys.discard(run_key)
+            self._active_procs.register(run_key, proc)
             chunks: List[str] = []
             stdout_text_steps: Set[int] = set()
             transcript_texts: Dict[int, str] = {}
@@ -1609,9 +1588,7 @@ class AgyAdapter:
                 proc.stdin.flush()
                 last_activity_ts = time.monotonic()
                 while True:
-                    with self._procs_lock:
-                        cancelled_now = bool(run_key and run_key in self._cancelled_keys)
-                    if cancelled_now:
+                    if self._active_procs.is_cancelled(run_key):
                         live_txt = _build_warm_text()
                         partial_clean = truncate_text(redact_text(live_txt), 120_000) if live_txt else ""
                         partial_th = _build_warm_thinking()
@@ -1659,15 +1636,15 @@ class AgyAdapter:
                         _flush_pending_deltas()
                         _flush_pending_thinking()
                         _poll_warm_brain(force=True)
-                        with self._procs_lock:
-                            cancelled = run_key and run_key in self._cancelled_keys
+                        cancelled = self._active_procs.is_cancelled(run_key)
                         live_txt = _build_warm_text()
                         partial_clean = truncate_text(redact_text(live_txt), 120_000) if live_txt else ""
                         partial_th = _build_warm_thinking()
                         if cancelled:
                             raise TurnCancelledError("AGY warm turn stopped", partial_text=partial_clean,
                                                      partial_thinking=partial_th, thread_id=slot["cid"])
-                        err_diag = redact_text("".join(slot.get("stderr_tail") or ()))[-600:]
+                        tail = slot.get("stderr_tail")
+                        err_diag = tail.text()[-600:] if tail is not None else ""
                         if conversation_id and not bound and is_session_not_found_error(err_diag, expected_session_id=conversation_id):
                             raise SessionResumeError(t("error.session_not_found", turn_locale, provider="Antigravity", id=conversation_id, detail=err_diag))
                         raise TurnExecutionError("AGY warm stream ended before result", partial_text=partial_clean,
@@ -1782,15 +1759,11 @@ class AgyAdapter:
             except BaseException:
                 # A late result from an interrupted request must never acknowledge the next frame.
                 terminate_tree(proc, grace=0.5, wait=True)
-                _close_pipes(proc)
+                close_process_pipes(proc)
                 slot["proc"] = None
                 raise
             finally:
-                if run_key:
-                    with self._procs_lock:
-                        if self._active_procs.get(run_key) is proc:
-                            self._active_procs.pop(run_key, None)
-                        self._cancelled_keys.discard(run_key)
+                self._active_procs.release(run_key, proc)
 
     def _resolve_brain_root(self) -> Path:
         return self._brain_root if self._brain_root is not None else default_agy_brain_root()
@@ -1902,14 +1875,7 @@ class AgyAdapter:
                     outcomes.append(client.abort_connect())
                 except Exception:
                     logger.debug("AGY abort of a connecting ACP client failed", exc_info=True)
-        with self._procs_lock:
-            proc = self._active_procs.get(key)
-            if proc is not None and proc.poll() is None:
-                self._cancelled_keys.add(key)
-            else:
-                proc = None
-        if proc is not None:
-            outcomes.append(terminate_tree(proc, grace=1.5))
+        outcomes.append(self._active_procs.cancel(key))
         return any(outcomes)
 
     def close(self) -> None:
@@ -1925,13 +1891,7 @@ class AgyAdapter:
                 client.close()
             except Exception:
                 logger.debug("could not close an AGY ACP client during close", exc_info=True)
-        with self._procs_lock:
-            procs = list(self._active_procs.items())
-            for key, _proc in procs:
-                self._cancelled_keys.add(key)
-        # Synchronous escalation: a daemon reaper thread would die with the interpreter at shutdown.
-        for _key, proc in procs:
-            terminate_tree(proc, grace=1.5, wait=True)
+        self._active_procs.close()
         with self._warm_lock:
             warm_slots = list(self._warm_procs.values())
             self._warm_procs.clear()
@@ -1963,6 +1923,7 @@ class AgyAdapter:
         agent: str = "",
         mcp_profile: str = "lean",
     ) -> Dict[str, Any]:
+        """One stream-json turn in its own `agy` process; the prompt goes over stdin (never argv)."""
         turn_locale = current_locale()
         binary = self._agy_bin or find_agy_bin()
         if not binary:
@@ -1976,523 +1937,382 @@ class AgyAdapter:
         # A one-shot command may append to the same conversation outside the
         # warm process. Its next follow-up must reload that updated conversation.
         if run_key:
-            with self._warm_lock:
-                warm = self._warm_procs.pop(run_key, None)
-            if warm:
-                with warm["lock"]:
-                    proc = warm.get("proc")
-                    warm["proc"] = None
-                    if proc is not None:
-                        terminate_tree(proc, grace=0.5, wait=True)
-                        for stream in (proc.stdin, proc.stdout, proc.stderr):
-                            if stream is not None:
-                                try:
-                                    stream.close()
-                                except Exception:
-                                    logger.debug("could not close an AGY process stream", exc_info=True)
+            self._discard_warm_slot(run_key)
 
         conversation_id = validate_resume_id(conversation_id, "Antigravity", locale=turn_locale) or None
         clean_prompt = redact_text(prompt)
-        # F07: the one-shot transport passes the prompt on argv (`--print=`). Linux caps a single
-        # argument at 128 KiB (E2BIG) and argv is visible to local users via `ps`; refuse oversized
-        # prompts before spawning instead of failing opaquely (warm/ACP seats use stdin).
-        prompt_bytes = len(clean_prompt.encode("utf-8", "replace"))
-        if prompt_bytes > _AGY_ARGV_PROMPT_LIMIT_BYTES:
-            raise TurnExecutionError(
-                t("agy.prompt_too_large", turn_locale,
-                  size=(prompt_bytes + 1023) // 1024, limit=_AGY_ARGV_PROMPT_LIMIT_BYTES // 1024),
-                thread_id=str(conversation_id or ""),
-                outcome_unknown=False,
-            )
         resolved_model = self.resolve_model_id(model, effort)
         clean_effort = (effort or "").strip().lower()
         if clean_effort not in _EFFORT_ORDER:
             clean_effort = ""
-
-        cwd = workspace_path if workspace_path and Path(workspace_path).is_dir() else None
         eff_timeout = max(1, int(timeout))
         eff_idle = 0 if (idle_timeout is not None and int(idle_timeout) <= 0) else max(1, min(int(idle_timeout), eff_timeout))
 
-        def _invoke(resume_id: Optional[str]) -> Dict[str, Any]:
-            cmd = [binary, "--output-format", "stream-json"]
-            clean_agent = str(agent or "").strip()
-            if clean_agent:
-                cmd.extend(["--agent", validate_cli_token(clean_agent, "agent")])
-            if resolved_model:
-                cmd.extend(["--model", resolved_model])
-            if clean_effort:
-                cmd.extend(["--effort", clean_effort])
-            if resume_id:
-                cmd.extend(["--resume", resume_id])
+        # P2-10: `--input-format stream-json` reads one NDJSON user message per stdin line (agy >= 1.5 `--help`),
+        # so the prompt never travels on argv (no E2BIG for large prompts, not visible in `ps`).
+        cmd = [binary, "--input-format", "stream-json", "--output-format", "stream-json"]
+        clean_agent = str(agent or "").strip()
+        if clean_agent:
+            cmd.extend(["--agent", validate_cli_token(clean_agent, "agent")])
+        if resolved_model:
+            cmd.extend(["--model", resolved_model])
+        if clean_effort:
+            cmd.extend(["--effort", clean_effort])
+        if conversation_id:
+            cmd.extend(["--resume", conversation_id])
+        if mode_norm == "read-only":
+            # I11 / P0-A3 / D3: Enforce read-only via session-only `--settings` deny rules
+            # (`Deny > Ask > Allow` across Global/Project/Shared scopes and modes) + `--sandbox`,
+            # without `--mode plan` (which warns and has no effect under `--disable-slash-commands`).
+            cmd.extend(["--sandbox", "--settings", json.dumps(build_agy_read_only_settings(), separators=(",", ":"))])
+        elif mode_norm in ("turbo", "full-access", "danger-full-access"):
+            cmd.extend(["--mode", "auto", "--dangerously-skip-permissions",
+                        "--settings", json.dumps(build_agy_mcp_settings(mcp_profile), separators=(",", ":"))])
+        else:
+            raise PermissionError(t("policy.unverified_tool_boundary", turn_locale))
+        # I8 / D4: Disable AGY's unanchored slash-command body scanner unless an explicitly
+        # authorized native AGY slash command is being executed without raw peer history.
+        if not allow_slash_commands:
+            cmd.append("--disable-slash-commands")
 
-            if mode_norm == "read-only":
-                # I11 / P0-A3 / D3: Enforce read-only via session-only `--settings` deny rules
-                # (`Deny > Ask > Allow` across Global/Project/Shared scopes and modes) + `--sandbox`,
-                # without `--mode plan` (which warns and has no effect under `--disable-slash-commands`).
-                cmd.extend([
-                    "--sandbox",
-                    "--settings",
-                    json.dumps(build_agy_read_only_settings(), separators=(",", ":")),
-                ])
-            elif mode_norm in ("turbo", "full-access", "danger-full-access"):
-                cmd.extend([
-                    "--mode", "auto", "--dangerously-skip-permissions",
-                    "--settings", json.dumps(build_agy_mcp_settings(mcp_profile), separators=(",", ":")),
-                ])
-            else:
-                raise PermissionError(t("policy.unverified_tool_boundary", turn_locale))
-
-            # I8 / D4: Disable AGY's unanchored slash-command body scanner unless an explicitly
-            # authorized native AGY slash command is being executed without raw peer history.
-            if not allow_slash_commands:
-                cmd.append("--disable-slash-commands")
-
-            cmd.append(f"--print={clean_prompt}")
-
-            brain_monitor = _AgyBrainMonitor(self._resolve_brain_root(), initial_cid=resume_id or "", locale=turn_locale)
-
-            _, lean_env = self._lean_gemini_env(mcp_profile)
-            proc = subprocess.Popen(
-                cmd,
-                cwd=cwd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                env=child_seat_env(_DRIVER, overlay=lean_env or None),
-                **popen_group_kwargs(),
-            )
-            if run_key:
-                with self._procs_lock:
-                    self._cancelled_keys.discard(run_key)
-                    self._active_procs[run_key] = proc
-
-            state_lock = threading.Lock()
-            text_parts: List[str] = []
-            stdout_text_steps: Set[int] = set()
-            transcript_texts: Dict[int, str] = {}
-            thought_parts: List[str] = []
-            stdout_think_steps: Set[int] = set()
-            transcript_thinking: Dict[int, str] = {}
-            rich_status_step = [-1]
-            last_text_step: Optional[int] = None
-            final_text = ""
-            result_error = ""
-            result_status = ""
-            detected_cid_box = [resume_id or ""]
-            bound_emitted = [""]
-
-            def _maybe_bind_session(cid_val: str) -> None:
-                clean_cid = str(cid_val or "").strip()
-                if not clean_cid:
-                    return
-                should_emit = False
-                with state_lock:
-                    detected_cid_box[0] = clean_cid
-                    if bound_emitted[0] != clean_cid:
-                        bound_emitted[0] = clean_cid
-                        should_emit = True
-                if should_emit and on_session_bound is not None:
-                    on_session_bound(clean_cid, "agy_stream_json")
-            detected_model = resolved_model
-            usage: Dict[str, Any] = {}
-            last_delta_cb = [0.0]
-            last_think_cb = [0.0]
-            last_status_text = [""]
-            start_ts = time.monotonic()
-            pd = ProgressDeadline(eff_timeout, eff_idle, max_timeout, now=start_ts)
-            last_activity = [start_ts]
-            timeout_reason = [""]
-            stop_watchdog = threading.Event()
-
-            stderr_chunks: Deque[str] = collections.deque(maxlen=80)
-
-            def _build_live_text_locked() -> str:
-                base = "".join(text_parts)
-                extras: List[str] = []
-                for step_idx in sorted(transcript_texts):
-                    if step_idx in stdout_text_steps:
-                        continue
-                    snippet = transcript_texts[step_idx].strip()
-                    if snippet and snippet not in base:
-                        extras.append(snippet)
-                if not extras:
-                    return base
-                extra_block = "\n\n".join(extras)
-                if not base.strip():
-                    return extra_block
-                sep = "\n" if base.endswith("\n") else "\n\n"
-                return f"{base}{sep}{extra_block}"
-
-            def _snapshot_thinking_locked() -> Tuple[str, List[str]]:
-                """Fast in-lock snapshot (bounded in memory) so redaction & formatting happen lock-free."""
-                if len(thought_parts) > 128:
-                    joined = "".join(thought_parts)
-                    if len(joined) > 32_000:
-                        thought_parts[:] = [joined[-32_000:]]
-                    else:
-                        thought_parts[:] = [joined]
-                base = "".join(thought_parts).strip()
-                extras = [
-                    transcript_thinking[step_idx].strip()
-                    for step_idx in sorted(transcript_thinking)
-                    if step_idx not in stdout_think_steps and transcript_thinking[step_idx].strip()
-                ]
-                return base, extras
-
-            def _format_thinking_snapshot(base: str, extras: List[str]) -> str:
-                red_base = redact_text(base).strip() if base else ""
-                dedup_extras = [s for s in extras if s not in red_base]
-                if not dedup_extras:
-                    combined = red_base
-                else:
-                    extra_block = "\n\n".join(dedup_extras)
-                    combined = f"{red_base}\n\n{extra_block}" if red_base else extra_block
-                return _tail_bound_thinking(combined, 16_000) if combined else ""
-
-            def _emit_status(text: str) -> None:
-                if on_status is None or not text:
-                    return
-                with state_lock:
-                    if text == last_status_text[0]:
-                        return
-                    last_status_text[0] = text
-                try:
-                    on_status(text)
-                except Exception:
-                    if _LOG_LIMITER.allow("AGY status callback failed"):
-                        logger.debug("AGY status callback failed", exc_info=True)
-
-            def _drain_stderr() -> None:
-                if proc.stderr is None:
-                    return
-                try:
-                    for ln in proc.stderr:
-                        with state_lock:
-                            last_activity[0] = time.monotonic()
-                        stderr_chunks.append(ln)
-                except Exception:
-                    logger.debug("AGY stderr drain stopped on error", exc_info=True)
-
-            def _watchdog() -> None:
-                while not stop_watchdog.wait(0.5):
-                    if proc.poll() is not None:
-                        return
-                    now = time.monotonic()
-                    with state_lock:
-                        cur_cid = detected_cid_box[0]
-                    poll_res = brain_monitor.poll(cur_cid)
-                    live_delta_payload: Optional[Tuple[str, str]] = None
-                    live_think_snap: Optional[Tuple[str, List[str], str]] = None
-                    status_to_emit = ""
-                    with state_lock:
-                        if poll_res["active"]:
-                            last_activity[0] = now
-                        if poll_res.get("truncated"):
-                            rich_status_step[0] = -1
-                        if poll_res["texts"]:
-                            added_chunk = ""
-                            for s_idx, txt in poll_res["texts"]:
-                                if transcript_texts.get(s_idx) != txt:
-                                    transcript_texts[s_idx] = txt
-                                    added_chunk = txt
-                            if added_chunk and on_delta is not None:
-                                last_delta_cb[0] = now
-                                live_delta_payload = (_build_live_text_locked(), added_chunk)
-                        if poll_res.get("thinking"):
-                            added_think = ""
-                            for s_idx, th_txt in poll_res["thinking"]:
-                                if transcript_thinking.get(s_idx) != th_txt:
-                                    transcript_thinking[s_idx] = th_txt
-                                    added_think = th_txt
-                            if added_think and on_thinking is not None:
-                                last_think_cb[0] = now
-                                b_th, ex_th = _snapshot_thinking_locked()
-                                live_think_snap = (b_th, ex_th, added_think)
-                        if poll_res["status"]:
-                            p_step = int(poll_res.get("status_step", -1))
-                            if p_step >= 0 and poll_res.get("status_is_tool"):
-                                rich_status_step[0] = max(rich_status_step[0], p_step)
-                            status_to_emit = poll_res["status"]
-
-                    if live_delta_payload is not None and on_delta is not None:
-                        try:
-                            on_delta(live_delta_payload[0], live_delta_payload[1])
-                        except Exception:
-                            if _LOG_LIMITER.allow("AGY watchdog live on_delta callback failed"):
-                                logger.debug("AGY watchdog live on_delta callback failed", exc_info=True)
-                    if live_think_snap is not None and on_thinking is not None:
-                        formatted_think = _format_thinking_snapshot(live_think_snap[0], live_think_snap[1])
-                        if formatted_think:
-                            try:
-                                on_thinking(formatted_think, live_think_snap[2])
-                            except Exception:
-                                if _LOG_LIMITER.allow("AGY watchdog live on_thinking callback failed"):
-                                    logger.debug("AGY watchdog live on_thinking callback failed", exc_info=True)
-                    if status_to_emit:
-                        _emit_status(status_to_emit)
-
-                    with state_lock:
-                        last_act_snap = last_activity[0]
-                    t_kind, t_lim, ext_info = pd.check(
-                        now,
-                        last_act_snap,
-                        active_work=bool(poll_res.get("active") or poll_res.get("has_running_tasks")),
-                    )
-                    if ext_info is not None:
-                        _emit_status(ProgressDeadline.format_extension("agy", ext_info))
-                    if t_kind == "total":
-                        timeout_reason[0] = t("agy.timeout_total", turn_locale, timeout=t_lim)
-                        terminate_tree(proc)
-                        return
-                    if t_kind == "idle":
-                        timeout_reason[0] = t("agy.timeout_idle", turn_locale, idle=t_lim)
-                        terminate_tree(proc)
-                        return
-
-            err_thread = threading.Thread(target=_drain_stderr, daemon=True)
-            err_thread.start()
-            wd_thread = threading.Thread(target=_watchdog, daemon=True, name="concile-agy-watchdog")
-            wd_thread.start()
-
-            execution_started = False
-            delivered_emitted = False
-            prior_max_step_idx = brain_monitor.prior_max_step_index()
-            expected_prompt_stripped = clean_prompt.strip()
-            try:
-                assert proc.stdout is not None
-                for raw_line in proc.stdout:
-                    now_out = time.monotonic()
-                    with state_lock:
-                        last_activity[0] = now_out
-                    if timeout_reason[0]:
-                        break
-                    line = raw_line.strip()
-                    if not line or not line.startswith("{"):
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError:
-                        if _LOG_LIMITER.allow("AGY emitted a non-JSON line; skipping it"):
-                            logger.debug("AGY emitted a non-JSON line; skipping it", exc_info=True)
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
-
-                    ev_type = str(obj.get("event") or "")
-                    if ev_type != "step_update" and obj.get("conversation_id"):
-                        _maybe_bind_session(str(obj["conversation_id"]))
-
-                    if ev_type == "init":
-                        init_info = obj.get("init") if isinstance(obj.get("init"), dict) else {}
-                        if init_info.get("model"):
-                            detected_model = str(init_info["model"])
-                    elif ev_type == "step_update":
-                        su = obj.get("step_update") if isinstance(obj.get("step_update"), dict) else {}
-                        su_cid = str(su.get("conversation_id") or obj.get("conversation_id") or "").strip()
-                        with state_lock:
-                            cur_active_cid = detected_cid_box[0]
-                        if su_cid and not cur_active_cid:
-                            _maybe_bind_session(su_cid)
-                            cur_active_cid = su_cid
-                        same_conv = (not su_cid) or (not cur_active_cid) or (su_cid == cur_active_cid)
-                        step_type = str(su.get("step_type") or "").strip()
-                        step_type_low = step_type.lower()
-                        step_state_up = str(su.get("state") or "").strip().upper()
-                        step_idx = su.get("step_index")
-                        is_stale_step = isinstance(step_idx, int) and prior_max_step_idx >= 0 and step_idx <= prior_max_step_idx
-                        if same_conv and not is_stale_step:
-                            execution_started = True
-                        # I7: Confirm prompt delivery ONLY on a correlated `user_input` step for THIS dispatch!
-                        # Stray background/tool/agent/stale/subagent `step_update`s MUST NOT confirm delivery.
-                        if (
-                            not delivered_emitted
-                            and same_conv
-                            and not is_stale_step
-                            and step_type_low == "user_input"
-                            and step_state_up not in ("ERROR", "FAILED", "CANCELLED")
-                        ):
-                            prompt_match_ok = True
-                            ev_text = str(su.get("text") or su.get("content") or "").strip()
-                            if ev_text and expected_prompt_stripped and ev_text != expected_prompt_stripped:
-                                prompt_match_ok = False
-                            if prompt_match_ok and isinstance(step_idx, int) and cur_active_cid:
-                                tp_text = brain_monitor.read_user_input_content(cur_active_cid, step_idx)
-                                if tp_text is not None and tp_text.strip() and expected_prompt_stripped:
-                                    if tp_text.strip() != expected_prompt_stripped:
-                                        prompt_match_ok = False
-                            if prompt_match_ok:
-                                delivered_emitted = True
-                                if on_context_delivered is not None:
-                                    on_context_delivered()
-                        if not same_conv:
-                            continue
-                        td = su.get("text_delta")
-                        if isinstance(td, str) and td:
-                            cur_step = su.get("step_index")
-                            delta_to_emit: Optional[str] = None
-                            with state_lock:
-                                if isinstance(cur_step, int) and last_text_step is not None and cur_step != last_text_step and text_parts:
-                                    tail = "".join(text_parts[-3:])
-                                    if not tail.endswith("\n\n"):
-                                        text_parts.append("\n" if tail.endswith("\n") else "\n\n")
-                                if isinstance(cur_step, int):
-                                    last_text_step = cur_step
-                                    stdout_text_steps.add(cur_step)
-                                text_parts.append(td)
-                                now = time.monotonic()
-                                if on_delta is not None and (now - last_delta_cb[0] >= 0.15):
-                                    last_delta_cb[0] = now
-                                    delta_to_emit = _build_live_text_locked()
-                            if delta_to_emit is not None and on_delta is not None:
-                                try:
-                                    on_delta(delta_to_emit, td)
-                                except Exception:
-                                    if _LOG_LIMITER.allow("AGY on_delta callback failed"):
-                                        logger.debug("AGY on_delta callback failed", exc_info=True)
-                        thoughts, status_msg = _extract_step_thinking_and_status(su)
-                        for th in thoughts:
-                            think_snap: Optional[Tuple[str, List[str]]] = None
-                            with state_lock:
-                                if isinstance(step_idx, int):
-                                    stdout_think_steps.add(step_idx)
-                                thought_parts.append(th)
-                                now = time.monotonic()
-                                if on_thinking is not None and (now - last_think_cb[0] >= 0.2):
-                                    last_think_cb[0] = now
-                                    think_snap = _snapshot_thinking_locked()
-                            if think_snap is not None and on_thinking is not None:
-                                formatted_th = _format_thinking_snapshot(think_snap[0], think_snap[1])
-                                if formatted_th:
-                                    try:
-                                        on_thinking(formatted_th, th)
-                                    except Exception:
-                                        if _LOG_LIMITER.allow("AGY on_thinking callback failed"):
-                                            logger.debug("AGY on_thinking callback failed", exc_info=True)
-                        if status_msg:
-                            with state_lock:
-                                superseded = isinstance(step_idx, int) and step_idx <= rich_status_step[0]
-                            if not superseded:
-                                _emit_status(status_msg)
-                    elif ev_type == "result":
-                        res_obj = obj.get("result") if isinstance(obj.get("result"), dict) else {}
-                        if res_obj.get("conversation_id"):
-                            with state_lock:
-                                detected_cid_box[0] = str(res_obj["conversation_id"])
-                        raw_status = str(res_obj.get("status") or "").strip().upper()
-                        if raw_status:
-                            result_status = raw_status
-                        if res_obj.get("is_error") or res_obj.get("error") or raw_status in ("ERROR", "FAILED", "CANCELLED", "INTERRUPTED"):
-                            err_detail = res_obj.get("error") or res_obj.get("message") or raw_status or "Antigravity error"
-                            result_error = str(err_detail)
-                        if isinstance(res_obj.get("response"), str) and res_obj["response"].strip():
-                            final_text = res_obj["response"].strip()
-                        if isinstance(res_obj.get("usage"), dict):
-                            usage = res_obj["usage"]
-
-                reap_after_stream(proc, timeout=10)
-            finally:
-                stop_watchdog.set()
-                # Exceptions while streaming must never leave an orphaned `agy` tree behind; this
-                # also reaps leftover group members after a normal exit (F01).
-                terminate_tree(proc, grace=2.0)
-                was_cancelled = False
-                if run_key:
-                    with self._procs_lock:
-                        if self._active_procs.get(run_key) is proc:
-                            self._active_procs.pop(run_key, None)
-                        was_cancelled = run_key in self._cancelled_keys
-                        self._cancelled_keys.discard(run_key)
-                err_thread.join(timeout=1.0)
-                wd_thread.join(timeout=1.0)
-
-            with state_lock:
-                final_cid_for_poll = detected_cid_box[0]
-            if final_cid_for_poll:
-                final_poll = brain_monitor.poll(final_cid_for_poll)
-                with state_lock:
-                    for s_idx, txt in final_poll.get("texts") or ():
-                        if transcript_texts.get(s_idx) != txt:
-                            transcript_texts[s_idx] = txt
-                    for s_idx, th_txt in final_poll.get("thinking") or ():
-                        if transcript_thinking.get(s_idx) != th_txt:
-                            transcript_thinking[s_idx] = th_txt
-
-            with state_lock:
-                detected_cid = detected_cid_box[0]
-                fallback_transcript = "\n\n".join(
-                    transcript_texts[k] for k in sorted(transcript_texts) if transcript_texts[k].strip()
-                ).strip()
-                combined_text = (final_text or "".join(text_parts).strip() or fallback_transcript).strip()
-                final_think_base, final_think_extras = _snapshot_thinking_locked()
-            redacted_thinking = _format_thinking_snapshot(final_think_base, final_think_extras)
-            redacted_partial = truncate_text(redact_text(combined_text), 120_000) if combined_text else ""
-            if on_delta is not None and combined_text:
-                try:
-                    on_delta(combined_text, "")
-                except Exception:
-                    if _LOG_LIMITER.allow("AGY final on_delta callback failed"):
-                        logger.debug("AGY final on_delta callback failed", exc_info=True)
-            if on_thinking is not None and redacted_thinking:
-                try:
-                    on_thinking(redacted_thinking, "")
-                except Exception:
-                    if _LOG_LIMITER.allow("AGY final on_thinking callback failed"):
-                        logger.debug("AGY final on_thinking callback failed", exc_info=True)
-
-            if was_cancelled:
-                raise TurnCancelledError(
-                    t("agy.cancelled", turn_locale),
-                    partial_text=redacted_partial,
-                    partial_thinking=redacted_thinking,
-                    thread_id=detected_cid,
-                )
-            if timeout_reason[0]:
-                raise TurnTimeoutError(
-                    timeout_reason[0],
-                    partial_text=redacted_partial,
-                    partial_thinking=redacted_thinking,
-                    thread_id=detected_cid,
-                )
-
-            if proc.returncode != 0 or result_error:
-                err_str = redact_text((result_error or "".join(stderr_chunks)).strip())[:800]
-                if (
-                    resume_id
-                    and not execution_started
-                    and not redacted_partial
-                    and not redacted_thinking
-                    and is_session_not_found_error(err_str, expected_session_id=resume_id)
-                ):
-                    raise SessionResumeError(t("error.session_not_found", turn_locale, provider="Antigravity", id=resume_id, detail=err_str))
-                term_status = "interrupted" if result_status in ("CANCELLED", "INTERRUPTED") else "error"
-                msg = (
-                    f"agy exited {proc.returncode}: {err_str or 'no output'}"
-                    if proc.returncode != 0
-                    else f"agy result error: {err_str}"
-                )
-                raise TurnExecutionError(
-                    msg,
-                    partial_text=redacted_partial,
-                    partial_thinking=redacted_thinking,
-                    thread_id=detected_cid,
-                    terminal_status=term_status,
-                    exit_code=proc.returncode,
-                )
-
-            return {
-                "transport": "agy_stream_json",
-                "thread_id": detected_cid,
-                "model": detected_model or resolved_model,
-                "effort": clean_effort,
-                "thinking": redacted_thinking,
-                "response": redacted_partial,
-                "usage": usage,
-            }
-
+        stream = _AgyStream(
+            _AgyBrainMonitor(self._resolve_brain_root(), initial_cid=conversation_id or "", locale=turn_locale),
+            resume_id=conversation_id or "", model=resolved_model, prompt=clean_prompt, on_delta=on_delta,
+            on_thinking=on_thinking, on_status=on_status, on_session_bound=on_session_bound,
+            on_context_delivered=on_context_delivered,
+        )
+        _, lean_env = self._lean_gemini_env(mcp_profile)
+        frame = {"event": "user", "message": {"role": "user", "content": clean_prompt}}
+        runner = OneShotStreamRunner(
+            cmd, popen=subprocess.Popen, driver=_DRIVER, label="agy",
+            stdin_payload=json.dumps(frame, ensure_ascii=False) + "\n", keep_stdin_open=True,
+            cwd=workspace_path if workspace_path and Path(workspace_path).is_dir() else None,
+            overlay=lean_env or None, procs=self._active_procs, run_key=run_key,
+            deadline=ProgressDeadline(eff_timeout, eff_idle, max_timeout),
+            timeout_message=lambda kind, lim: t(
+                "agy.timeout_total" if kind == "total" else "agy.timeout_idle", turn_locale,
+                **({"timeout": lim} if kind == "total" else {"idle": lim})),
+            on_status=stream.status, on_tick=stream.tick,
+        )
+        stream.touch = runner.touch
+        with runner:
+            for obj in runner.records():
+                if stream.handle(obj) == "result":
+                    runner.close_stdin()  # end of input: the CLI exits after this turn
         # Never silently fall back to a blank session on timeout/cancel/error:
         # SessionResumeError is handled by ConcileOrchestrator, which rebuilds full chat history.
-        return _invoke(conversation_id)
+        return stream.finish(runner.outcome, locale=turn_locale, effort=clean_effort)
+
+
+class _AgyStream:
+    """Parse state of one `agy --output-format stream-json` turn, merged with the brain transcript.
+
+    `handle()` runs on the reader (stdout) thread, `tick()` on the runner's watchdog thread; both share the
+    state under `_lock` and run user callbacks outside it.
+    """
+
+    def __init__(self, brain: _AgyBrainMonitor, *, resume_id: str, model: str, prompt: str,
+                 on_delta: Optional[DeltaCallback], on_thinking: Optional[DeltaCallback],
+                 on_status: Optional[StatusCallback], on_session_bound: Optional[Callable[[str, str], None]],
+                 on_context_delivered: Optional[Callable[[], None]]) -> None:
+        self._brain = brain
+        self._resume_id = resume_id
+        self.model = model
+        self._expected_prompt = prompt.strip()
+        self._on_delta = on_delta
+        self._on_thinking = on_thinking
+        self._on_status = on_status
+        self._on_session_bound = on_session_bound
+        self._on_context_delivered = on_context_delivered
+        self.touch: Callable[[], None] = lambda: None  # the runner's activity mark
+        self._lock = threading.Lock()
+        self._text: List[str] = []
+        self._stdout_text_steps: Set[int] = set()
+        self._transcript_texts: Dict[int, str] = {}
+        self._thoughts: List[str] = []
+        self._stdout_think_steps: Set[int] = set()
+        self._transcript_thinking: Dict[int, str] = {}
+        self._rich_status_step = -1
+        self._last_text_step: Optional[int] = None
+        self._final = ""
+        self._error = ""
+        self._result_status = ""
+        self.cid = resume_id
+        self._bound = ""
+        self._usage: Dict[str, Any] = {}
+        self._last_delta = 0.0
+        self._last_think = 0.0
+        self._last_status = ""
+        self._started = False
+        self._delivered = False
+        self._prior_max_step = brain.prior_max_step_index()
+
+    # ------------------------------------------------------------------ helpers (call with `_lock` held)
+
+    def _live_text_locked(self) -> str:
+        base = "".join(self._text)
+        extras: List[str] = []
+        for step_idx in sorted(self._transcript_texts):
+            if step_idx in self._stdout_text_steps:
+                continue
+            snippet = self._transcript_texts[step_idx].strip()
+            if snippet and snippet not in base:
+                extras.append(snippet)
+        if not extras:
+            return base
+        extra_block = "\n\n".join(extras)
+        if not base.strip():
+            return extra_block
+        sep = "\n" if base.endswith("\n") else "\n\n"
+        return f"{base}{sep}{extra_block}"
+
+    def _thinking_snapshot_locked(self) -> Tuple[str, List[str]]:
+        """Fast in-lock snapshot (bounded in memory) so redaction & formatting happen lock-free."""
+        if len(self._thoughts) > 128:
+            joined = "".join(self._thoughts)
+            self._thoughts[:] = [joined[-32_000:] if len(joined) > 32_000 else joined]
+        base = "".join(self._thoughts).strip()
+        extras = [self._transcript_thinking[idx].strip() for idx in sorted(self._transcript_thinking)
+                  if idx not in self._stdout_think_steps and self._transcript_thinking[idx].strip()]
+        return base, extras
+
+    @staticmethod
+    def _format_thinking(base: str, extras: List[str]) -> str:
+        red_base = redact_text(base).strip() if base else ""
+        dedup_extras = [s for s in extras if s not in red_base]
+        if not dedup_extras:
+            combined = red_base
+        else:
+            extra_block = "\n\n".join(dedup_extras)
+            combined = f"{red_base}\n\n{extra_block}" if red_base else extra_block
+        return _tail_bound_thinking(combined, 16_000) if combined else ""
+
+    def _call(self, fn: Optional[Callable[..., None]], what: str, *args: Any) -> None:
+        if fn is None:
+            return
+        try:
+            fn(*args)
+        except Exception:
+            if _LOG_LIMITER.allow(f"AGY {what} callback failed"):
+                logger.debug("AGY %s callback failed", what, exc_info=True)
+
+    def status(self, text: str) -> None:
+        if self._on_status is None or not text:
+            return
+        with self._lock:
+            if text == self._last_status:
+                return
+            self._last_status = text
+        self._call(self._on_status, "status", text)
+
+    def _bind(self, cid_val: str) -> None:
+        clean_cid = str(cid_val or "").strip()
+        if not clean_cid:
+            return
+        with self._lock:
+            self.cid = clean_cid
+            emit = self._bound != clean_cid
+            self._bound = clean_cid
+        if emit and self._on_session_bound is not None:
+            self._on_session_bound(clean_cid, "agy_stream_json")
+
+    # ------------------------------------------------------------------ watchdog thread
+
+    def tick(self) -> bool:
+        """Poll the brain transcript; True while AGY reports active background work (extends the deadline)."""
+        now = time.monotonic()
+        with self._lock:
+            cur_cid = self.cid
+        poll_res = self._brain.poll(cur_cid)
+        if poll_res["active"]:
+            self.touch()
+        delta: Optional[Tuple[str, str]] = None
+        think: Optional[Tuple[str, List[str], str]] = None
+        status_text = ""
+        with self._lock:
+            if poll_res.get("truncated"):
+                self._rich_status_step = -1
+            added_chunk = ""
+            for s_idx, txt in poll_res["texts"] or ():
+                if self._transcript_texts.get(s_idx) != txt:
+                    self._transcript_texts[s_idx] = txt
+                    added_chunk = txt
+            if added_chunk and self._on_delta is not None:
+                self._last_delta = now
+                delta = (self._live_text_locked(), added_chunk)
+            added_think = ""
+            for s_idx, th_txt in poll_res.get("thinking") or ():
+                if self._transcript_thinking.get(s_idx) != th_txt:
+                    self._transcript_thinking[s_idx] = th_txt
+                    added_think = th_txt
+            if added_think and self._on_thinking is not None:
+                self._last_think = now
+                think = (*self._thinking_snapshot_locked(), added_think)
+            if poll_res["status"]:
+                p_step = int(poll_res.get("status_step", -1))
+                if p_step >= 0 and poll_res.get("status_is_tool"):
+                    self._rich_status_step = max(self._rich_status_step, p_step)
+                status_text = poll_res["status"]
+        if delta is not None:
+            self._call(self._on_delta, "watchdog live on_delta", *delta)
+        if think is not None:
+            formatted = self._format_thinking(think[0], think[1])
+            if formatted:
+                self._call(self._on_thinking, "watchdog live on_thinking", formatted, think[2])
+        if status_text:
+            self.status(status_text)
+        return bool(poll_res.get("active") or poll_res.get("has_running_tasks"))
+
+    # ------------------------------------------------------------------ reader thread
+
+    def handle(self, obj: Dict[str, Any]) -> str:
+        """Apply one stdout record; returns its `event`."""
+        ev_type = str(obj.get("event") or "")
+        if ev_type != "step_update" and obj.get("conversation_id"):
+            self._bind(str(obj["conversation_id"]))
+        if ev_type == "init":
+            init_info = obj.get("init") if isinstance(obj.get("init"), dict) else {}
+            if init_info.get("model"):
+                self.model = str(init_info["model"])
+        elif ev_type == "step_update":
+            self._step_update(obj)
+        elif ev_type == "result":
+            res_obj = obj.get("result") if isinstance(obj.get("result"), dict) else {}
+            if res_obj.get("conversation_id"):
+                with self._lock:
+                    self.cid = str(res_obj["conversation_id"])
+            raw_status = str(res_obj.get("status") or "").strip().upper()
+            if raw_status:
+                self._result_status = raw_status
+            if res_obj.get("is_error") or res_obj.get("error") or raw_status in ("ERROR", "FAILED", "CANCELLED", "INTERRUPTED"):
+                self._error = str(res_obj.get("error") or res_obj.get("message") or raw_status or "Antigravity error")
+            if isinstance(res_obj.get("response"), str) and res_obj["response"].strip():
+                self._final = res_obj["response"].strip()
+            if isinstance(res_obj.get("usage"), dict):
+                self._usage = res_obj["usage"]
+        return ev_type
+
+    def _confirm_delivery(self, su: Dict[str, Any], step_idx: Any, cid: str) -> None:
+        """I7: confirm prompt delivery ONLY on a correlated `user_input` step of THIS dispatch."""
+        ev_text = str(su.get("text") or su.get("content") or "").strip()
+        if ev_text and self._expected_prompt and ev_text != self._expected_prompt:
+            return
+        if isinstance(step_idx, int) and cid:
+            tp_text = self._brain.read_user_input_content(cid, step_idx)
+            if tp_text is not None and tp_text.strip() and self._expected_prompt and tp_text.strip() != self._expected_prompt:
+                return
+        self._delivered = True
+        if self._on_context_delivered is not None:
+            self._on_context_delivered()
+
+    def _step_update(self, obj: Dict[str, Any]) -> None:
+        su = obj.get("step_update") if isinstance(obj.get("step_update"), dict) else {}
+        su_cid = str(su.get("conversation_id") or obj.get("conversation_id") or "").strip()
+        with self._lock:
+            cur_cid = self.cid
+        if su_cid and not cur_cid:
+            self._bind(su_cid)
+            cur_cid = su_cid
+        same_conv = (not su_cid) or (not cur_cid) or (su_cid == cur_cid)
+        step_idx = su.get("step_index")
+        is_stale = isinstance(step_idx, int) and self._prior_max_step >= 0 and step_idx <= self._prior_max_step
+        if same_conv and not is_stale:
+            self._started = True
+        # Stray background/tool/agent/stale/subagent `step_update`s MUST NOT confirm delivery.
+        if (not self._delivered and same_conv and not is_stale
+                and str(su.get("step_type") or "").strip().lower() == "user_input"
+                and str(su.get("state") or "").strip().upper() not in ("ERROR", "FAILED", "CANCELLED")):
+            self._confirm_delivery(su, step_idx, cur_cid)
+        if not same_conv:
+            return
+        td = su.get("text_delta")
+        if isinstance(td, str) and td:
+            delta_text: Optional[str] = None
+            with self._lock:
+                if (isinstance(step_idx, int) and self._last_text_step is not None
+                        and step_idx != self._last_text_step and self._text):
+                    tail = "".join(self._text[-3:])
+                    if not tail.endswith("\n\n"):
+                        self._text.append("\n" if tail.endswith("\n") else "\n\n")
+                if isinstance(step_idx, int):
+                    self._last_text_step = step_idx
+                    self._stdout_text_steps.add(step_idx)
+                self._text.append(td)
+                now = time.monotonic()
+                if self._on_delta is not None and now - self._last_delta >= 0.15:
+                    self._last_delta = now
+                    delta_text = self._live_text_locked()
+            if delta_text is not None:
+                self._call(self._on_delta, "on_delta", delta_text, td)
+        thoughts, status_msg = _extract_step_thinking_and_status(su)
+        for th in thoughts:
+            snap: Optional[Tuple[str, List[str]]] = None
+            with self._lock:
+                if isinstance(step_idx, int):
+                    self._stdout_think_steps.add(step_idx)
+                self._thoughts.append(th)
+                now = time.monotonic()
+                if self._on_thinking is not None and now - self._last_think >= 0.2:
+                    self._last_think = now
+                    snap = self._thinking_snapshot_locked()
+            if snap is not None:
+                formatted = self._format_thinking(*snap)
+                if formatted:
+                    self._call(self._on_thinking, "on_thinking", formatted, th)
+        if status_msg:
+            with self._lock:
+                superseded = isinstance(step_idx, int) and step_idx <= self._rich_status_step
+            if not superseded:
+                self.status(status_msg)
+
+    # ------------------------------------------------------------------ end of turn
+
+    def finish(self, outcome: OneShotOutcome, *, locale: str, effort: str) -> Dict[str, Any]:
+        """Final transcript merge and flush; the turn result or the exception of a stopped/failed turn."""
+        with self._lock:
+            final_cid = self.cid
+        if final_cid:
+            final_poll = self._brain.poll(final_cid)
+            with self._lock:
+                for s_idx, txt in final_poll.get("texts") or ():
+                    self._transcript_texts[s_idx] = txt
+                for s_idx, th_txt in final_poll.get("thinking") or ():
+                    self._transcript_thinking[s_idx] = th_txt
+        with self._lock:
+            cid = self.cid
+            fallback = "\n\n".join(self._transcript_texts[k] for k in sorted(self._transcript_texts)
+                                    if self._transcript_texts[k].strip()).strip()
+            combined_text = (self._final or "".join(self._text).strip() or fallback).strip()
+            think_base, think_extras = self._thinking_snapshot_locked()
+        thinking = self._format_thinking(think_base, think_extras)
+        partial = truncate_text(redact_text(combined_text), 120_000) if combined_text else ""
+        if combined_text:
+            self._call(self._on_delta, "final on_delta", combined_text, "")
+        if thinking:
+            self._call(self._on_thinking, "final on_thinking", thinking, "")
+        if outcome.status == "cancelled":
+            raise TurnCancelledError(t("agy.cancelled", locale), partial_text=partial, partial_thinking=thinking,
+                                     thread_id=cid)
+        if outcome.status == "timeout":
+            raise TurnTimeoutError(outcome.timeout_reason, partial_text=partial, partial_thinking=thinking, thread_id=cid)
+        if outcome.returncode != 0 or self._error:
+            err_str = redact_text((self._error or outcome.stderr_tail).strip())[:800]
+            resume_id = self._resume_id
+            if (resume_id and not self._started and not partial and not thinking
+                    and is_session_not_found_error(err_str, expected_session_id=resume_id)):
+                raise SessionResumeError(t("error.session_not_found", locale, provider="Antigravity", id=resume_id,
+                                           detail=err_str))
+            msg = (f"agy exited {outcome.returncode}: {err_str or 'no output'}" if outcome.returncode != 0
+                   else f"agy result error: {err_str}")
+            raise TurnExecutionError(msg, partial_text=partial, partial_thinking=thinking, thread_id=cid,
+                                     terminal_status="interrupted" if self._result_status in ("CANCELLED", "INTERRUPTED")
+                                     else "error", exit_code=outcome.returncode)
+        return {
+            "transport": "agy_stream_json",
+            "thread_id": cid,
+            "model": self.model,
+            "effort": effort,
+            "thinking": thinking,
+            "response": partial,
+            "usage": self._usage,
+        }
