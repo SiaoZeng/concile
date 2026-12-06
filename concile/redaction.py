@@ -10,7 +10,7 @@ import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
 
 MAX_RESULT_CHARS = 32_000
 _SAFE_CLI_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
@@ -19,41 +19,241 @@ _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
 _LEASE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,191}$")
 _SEAT_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
-# Conservative egress redaction patterns so secrets never leak across app boundaries.
-_SECRET_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1<REDACTED>"),
-    (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{16,}"), r"\1<REDACTED>"),
-    (
+_REDACTED = "<REDACTED>"
+
+
+class SecretRule(NamedTuple):
+    """One egress redaction rule of the table-driven `SECRET_RULES` list.
+
+    ``name``         stable identifier (tests and docs refer to it).
+    ``pattern``      compiled regex. It must stay linear on long word-character runs: no unbounded
+                     identifier prefix before the anchor literal, bounded repeats where a failed attempt
+                     could otherwise rescan the rest of the text.
+    ``replacement``  `re.sub` replacement: template string or callable.
+    ``triggers``     regex fragments unioned into the global fast-reject prefilter `_MAYBE_SECRET_RE`.
+                     They are lowercased and matched case-sensitively against the lowercased text (so no
+                     uppercase escapes such as `\\S`, `\\D`, `\\W`, `\\B`). Every text the pattern can match
+                     MUST contain one of them.
+    ``guard``        cheap `(text, lowered_text) -> bool` check run before the pattern, so long
+                     messages containing common words only execute the regexes that could match.
+    ``locator``      optional case-sensitive regex over the lowercased text. Every pattern match must
+                     start at most ``lookback`` characters before a locator match and no later than its
+                     end. When set, the (expensive) pattern is only tried anchored around locator hits
+                     instead of scanning the whole text; results are identical to `pattern.sub`.
+    """
+
+    name: str
+    pattern: re.Pattern[str]
+    replacement: Union[str, Callable[[re.Match[str]], str]]
+    triggers: Tuple[str, ...]
+    guard: Callable[[str, str], bool]
+    locator: Optional[re.Pattern[str]] = None
+    lookback: int = 0
+
+
+# Vendor token shapes with a distinctive literal prefix: (name, prefix regex, body regex).
+# The prefixes double as prefilter triggers.
+# Shapes are modelled on public token formats (gitleaks rules served as a reference only).
+VENDOR_TOKEN_SHAPES: Tuple[Tuple[str, str, str], ...] = (
+    ("openai_anthropic", r"sk-", r"[A-Za-z0-9_-]{16,}"),
+    ("stripe_secret", r"[sr]k_(?:live|test)_", r"[A-Za-z0-9]{16,}"),
+    ("stripe_webhook", r"whsec_", r"[A-Za-z0-9]{24,}"),
+    ("github_classic", r"gh[pousr]_", r"[A-Za-z0-9]{20,}"),
+    ("github_fine_grained", r"github_pat_", r"[A-Za-z0-9_]{22,}"),
+    ("gitlab", r"gl(?:pat|dt|rt|ptt|cbt|soat|oas)-", r"[A-Za-z0-9_-]{20,}"),
+    ("huggingface", r"hf_", r"[A-Za-z0-9]{30,}"),
+    ("npm", r"npm_", r"[A-Za-z0-9]{36,}"),
+    ("pypi", r"pypi-", r"[A-Za-z0-9_-]{50,}"),
+    ("google_oauth_access", r"ya29\.", r"[A-Za-z0-9_-]{20,}"),
+    ("google_oauth_client_secret", r"GOCSPX-", r"[A-Za-z0-9_-]{20,}"),
+    ("google_api_key", r"AIza", r"[0-9A-Za-z_-]{20,}"),
+    ("aws_access_key_id", r"(?:AKIA|ASIA)", r"[0-9A-Z]{16}"),
+    ("slack_token", r"xox[abeoprs]-", r"[A-Za-z0-9-]{10,}"),
+    ("slack_app_token", r"xapp-", r"[0-9]-[A-Za-z0-9-]{10,}"),
+    ("sendgrid", r"SG\.", r"[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"),
+    ("digitalocean", r"do[opr]_v1_", r"[a-f0-9]{64}"),
+    ("shopify", r"shp(?:at|ca|pa|ss)_", r"[a-fA-F0-9]{32}"),
+    ("telegram_bot", r"\d{8,10}:", r"[A-Za-z0-9_-]{35}"),
+    ("jwt", r"eyJ", r"[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+)
+
+# Credential key names for `key = value` / `"key": "value"` / `--key value` forms. The keyword may be
+# preceded by anything (`GITHUB_TOKEN`, `x-api-key`, `SharedAccessKey`) but must END the key name, except
+# `secret`, which also matches with a separator-led suffix (`AWS_SECRET_ACCESS_KEY`, `secret.value`).
+# Deliberately absent: `pwd` (`PWD=` is the working directory), bare `key`, `credentials`, `auth`.
+_KEYWORD_KEYS: Tuple[str, ...] = (
+    r"(?:api|access|secret|account|private|signing|encryption|master|client|app|auth)[_-]?key",
+    r"token",
+    r"passw(?:or)?d",
+    r"passphrase",
+    r"[_-]pass",
+    r"session[_-]?proof",
+    r"capability",
+    r"secret(?:[_.-][a-z0-9_.-]{0,40})?",
+)
+_KEYWORD_TRIGGERS: Tuple[str, ...] = (
+    r"key\b", r"token\b", r"secret", r"passw", r"passphrase", r"[_-]pass\b", r"session[_-]?proof\b", r"capability\b",
+)
+
+
+def _secret_value(min_unquoted: int) -> str:
+    """Value forms: double/single-quoted (escape-aware, >= 6 chars) or an unquoted run."""
+    return (
+        r"(?:\"(?P<dq>(?:[^\"\\\r\n]|\\.){6,})\""
+        r"|'(?P<sq>(?:[^'\\\r\n]|\\.){6,})'"
+        r"|(?P<uv>[^\s'\",;}{&]{%d,}))" % min_unquoted
+    )
+
+
+# Values that only reference an environment variable (`$TOKEN`, `${DB_PASSWORD}`, `%API_KEY%`) carry no
+# secret. Upper-case names only, so a mixed-case literal password such as `$Abc_def1` is still redacted.
+_VAR_REFERENCE_RE = re.compile(r"\$\{?[A-Z_][A-Z0-9_]*\}?|%[A-Z_][A-Z0-9_]*%")
+
+
+def _repl_assignment(m: "re.Match[str]") -> str:
+    quote = ""
+    value = m.group("uv")
+    if m.group("dq") is not None:
+        quote, value = '"', m.group("dq")
+    elif m.group("sq") is not None:
+        quote, value = "'", m.group("sq")
+    if _VAR_REFERENCE_RE.fullmatch(value):
+        return m.group(0)
+    return f"{m.group('head')}{quote}{_REDACTED}{quote}"
+
+
+def _repl_url_userinfo(m: "re.Match[str]") -> str:
+    # `scheme://user:password@` keeps the user (diagnostic value, usually not secret) and redacts the
+    # password; `scheme://<long token>@` (token-as-username, e.g. git over HTTPS) redacts the whole user.
+    if m.group("pw") is not None:
+        return f"{m.group('scheme')}{m.group('user')}:{_REDACTED}@"
+    return f"{m.group('scheme')}{_REDACTED}@"
+
+
+# Case-sensitive scan of the lowercased text. All branch heads are plain literals, so `sre` derives a
+# first-character set and rejects positions in C; IGNORECASE heads disable that and cost ~5x more on
+# long messages (measured: 45 us vs 240 us per 7.5 KB markdown message).
+_KEYWORD_HINT_RE = re.compile(
+    r"(?:key|token|secret[a-z0-9_.-]{0,41}|passw(?:or)?d|passphrase|_pass|-pass|session[_-]?proof|capability)"
+    r"[\"']?\s*(?::=|=>|[:=])"
+)
+
+
+def _has_any(*needles: str) -> Callable[[str, str], bool]:
+    return lambda _text, low: any(n in low for n in needles)
+
+
+SECRET_RULES: Tuple[SecretRule, ...] = (
+    SecretRule(
+        # PEM/OpenSSH/PGP private key blocks, incl. JSON-escaped (`\n`) bodies. A block whose END line is
+        # missing (truncated output) is redacted through the trailing run of key-material characters.
+        "private_key_block",
         re.compile(
-            r"\b(?:"
-            r"sk-[A-Za-z0-9_-]{16,}|"
-            r"gh[pousr]_[A-Za-z0-9]{20,}|"
-            r"AIza[0-9A-Za-z_-]{20,}|"
-            r"(?:AKIA|ASIA)[0-9A-Z]{16}|"
-            r"xox[baprs]-[A-Za-z0-9-]{10,}|"
-            r"\d{8,10}:[A-Za-z0-9_-]{35}|"
-            r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-            r")\b"
+            r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----"
+            r"(?:[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----|(?:[A-Za-z0-9+/=:,\s-]|\\[rn])*)"
         ),
-        "<REDACTED>",
-    ),
-    (re.compile(r"(https?://)([^:@/\s]+):([^@/\s]+)@"), r"\1\2:<REDACTED>@"),
-    (re.compile(r"(?i)(#cap=)[A-Za-z0-9._~+/=-]{8,}"), r"\1<REDACTED>"),
-    (re.compile(r"(?i)(\bconcile_session(?:_\d+)?=)[A-Za-z0-9._~+/=-]{8,}"), r"\1<REDACTED>"),
-    (
-        # NOTE: no leading `[A-Za-z0-9_]*` identifier prefix. That prefix made the pattern O(n²)
-        # on long word-character runs (base64 blobs, hashes, minified code: 7 s for 23 KB) while
-        # matching exactly the same spans at the keyword; the untouched prefix (e.g. `GITHUB_`)
-        # stays in the output either way, so redaction results are identical.
-        re.compile(
-            r"(?i)((?:api[_-]?key|token|secret|password|private[_-]?key|session[_-]?proof|capability)\b\s*[:=]\s*['\"]?)"
-            r"([^\s'\",;}{&]{8,})"
-        ),
-        r"\1<REDACTED>",
-    ),
-    (
-        re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"),
         "<REDACTED_KEY>",
+        (r"PRIVATE KEY",),
+        lambda text, _low: "PRIVATE KEY" in text,
+    ),
+    SecretRule(
+        # `Authorization: Bearer|Basic|Token|Bot <credential>`, also `Proxy-Authorization` and JSON/dict forms.
+        "authorization_header",
+        re.compile(
+            r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic|token|bot)\s+)[A-Za-z0-9._~+/=-]{8,}"
+        ),
+        r"\1" + _REDACTED,
+        (r"authorization",),
+        _has_any("authorization"),
+    ),
+    SecretRule(
+        "bearer_token",
+        re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{16,}"),
+        r"\1" + _REDACTED,
+        (r"bearer\s",),
+        _has_any("bearer"),
+    ),
+    SecretRule(
+        "vendor_token",
+        re.compile(r"\b(?:" + "|".join(prefix + body for _, prefix, body in VENDOR_TOKEN_SHAPES) + r")\b"),
+        _REDACTED,
+        tuple(prefix for _, prefix, _ in VENDOR_TOKEN_SHAPES),
+        # No separate hint: the `\b`-anchored pattern itself is as cheap as any prefix pre-scan measured
+        # (~130 us per 7.5 KB message), so a guard would only add a second pass on hits.
+        lambda _text, _low: True,
+    ),
+    SecretRule(
+        # Userinfo in URLs of ANY scheme (postgres, mongodb+srv, redis, amqp, ftp, git+https, ...).
+        # Repeats are bounded so failed attempts never rescan long runs; the greedy password part
+        # backtracks to the LAST `@` of the authority, so passwords containing `@` are fully covered.
+        "url_userinfo",
+        re.compile(
+            r"(?i)\b(?P<scheme>[a-z][a-z0-9+.-]{0,31}://)"
+            r"(?:(?P<user>[^:@/\s]{0,256}):(?P<pw>[^/\s]{1,512})|[A-Za-z0-9._~%+-]{16,256})@"
+        ),
+        _repl_url_userinfo,
+        (r"://",),
+        lambda text, _low: "://" in text and "@" in text,
+        locator=re.compile("://"),
+        lookback=32,  # longest scheme `[a-z][a-z0-9+.-]{0,31}`
+    ),
+    SecretRule(
+        "capability_fragment",
+        re.compile(r"(?i)(#cap=)[A-Za-z0-9._~+/=-]{8,}"),
+        r"\1" + _REDACTED,
+        (r"#cap=",),
+        _has_any("#cap="),
+    ),
+    SecretRule(
+        "concile_session_cookie",
+        re.compile(r"(?i)(\bconcile_session(?:_\d+)?=)[A-Za-z0-9._~+/=-]{8,}"),
+        r"\1" + _REDACTED,
+        (r"concile_session",),
+        _has_any("concile_session"),
+    ),
+    SecretRule(
+        # `Cookie:` / `Set-Cookie:` header values (whole value up to line end or closing quote). Requires a
+        # `name=value` pair so prose such as "cookie: chocolate chip" is left alone.
+        "cookie_header",
+        re.compile(r"(?i)\b((?:set-)?cookie[\"']?\s*:\s*[\"']?)[^\s=;,\"']+=[^\r\n\"']+"),
+        r"\1" + _REDACTED,
+        (r"cookie",),
+        lambda text, low: "cookie" in low and ":" in text,
+    ),
+    SecretRule(
+        # Signed-URL query signatures: Azure SAS `sig=`, S3 `X-Amz-Signature=`, GCS `X-Goog-Signature=`.
+        "url_signature",
+        re.compile(r"(?i)([?&](?:x-(?:amz|goog)-)?sig(?:nature)?=)[^&#\s\"'<>]{8,}"),
+        r"\1" + _REDACTED,
+        (r"sig(?:nature)?=",),
+        lambda text, low: "sig" in low and "=" in text,
+    ),
+    SecretRule(
+        # Command-line flags with a separate value: `--password hunter2`, `--api-key "..."`.
+        "cli_flag_secret",
+        re.compile(
+            r"(?i)(?P<head>--(?:[a-z0-9]+-)*(?:password|passwd|passphrase|token|secret|api-key|access-key|secret-key)"
+            r"\s+)(?!-)" + _secret_value(6)
+        ),
+        _repl_assignment,
+        _KEYWORD_TRIGGERS,
+        lambda text, _low: "--" in text,
+    ),
+    SecretRule(
+        # `key=value`, `key: value`, `"key": "value"`, `'key' => 'value'`, `key := "value"` with quoted or
+        # unquoted keys. NOTE: no leading `[A-Za-z0-9_]*` identifier prefix. That prefix made the pattern
+        # O(n²) on long word-character runs (base64 blobs, hashes, minified code: 7 s for 23 KB) while
+        # matching the same spans at the keyword; the untouched prefix (e.g. `GITHUB_`) stays in the output.
+        "keyword_assignment",
+        re.compile(
+            r"(?i)(?P<head>(?:" + "|".join(_KEYWORD_KEYS) + r")[\"']?\s*(?::=|=>|[:=])\s*)" + _secret_value(8)
+        ),
+        _repl_assignment,
+        _KEYWORD_TRIGGERS,
+        lambda text, _low: "=" in text or ":" in text,
+        locator=_KEYWORD_HINT_RE,
+        lookback=len("encryption_"),  # longest `(?:api|...|encryption|...)[_-]?` head before the `key` hint
+
     ),
 )
 
@@ -277,52 +477,59 @@ def is_session_not_found_error(message: str, *, expected_session_id: Optional[st
     return True
 
 
-# Single C-level fast-reject prefilter matching any possible prefix/keyword of `_SECRET_PATTERNS`.
+# Single C-level fast-reject prefilter: the union of every rule's triggers (deduplicated, table order).
 # ~99% of short strings in snapshots (IDs, statuses, model names, handles, timestamps) exit in 1 C scan
-# instead of running all 8 compiled regex `.sub()` passes.
+# instead of evaluating the per-rule guards and `.sub()` passes.
+# It runs case-sensitively on the lowercased text for the same reason as `_KEYWORD_HINT_RE`.
 _MAYBE_SECRET_RE = re.compile(
-    r"(?i)bearer\s|sk-|gh[pousr]_|AIza|AKIA|ASIA|xox[baprs]-|eyJ|://|#cap=|concile_session|"
-    r"key\b|token\b|secret\b|password\b|session[_-]?proof\b|capability\b|PRIVATE KEY|\d{8,10}:"
+    "|".join(OrderedDict.fromkeys(t.lower() for rule in SECRET_RULES for t in rule.triggers))
 )
 
 
-# Per-pattern cheap literal/char pre-guards paired with `_SECRET_PATTERNS` so long markdown
-# messages containing common words (`https://`, `token`, `key`) only execute the specific
-# regex(es) that could possibly match while maintaining 100% identical egress redaction.
-_RE_AUTH_BEARER, _REPL_AUTH_BEARER = _SECRET_PATTERNS[0]
-_RE_BEARER, _REPL_BEARER = _SECRET_PATTERNS[1]
-_RE_TOKEN_PREFIXES, _REPL_TOKEN_PREFIXES = _SECRET_PATTERNS[2]
-_RE_URL_AUTH, _REPL_URL_AUTH = _SECRET_PATTERNS[3]
-_RE_CAP_FRAG, _REPL_CAP_FRAG = _SECRET_PATTERNS[4]
-_RE_SESSION_COOKIE, _REPL_SESSION_COOKIE = _SECRET_PATTERNS[5]
-_RE_SECRET_ASSIGN, _REPL_SECRET_ASSIGN = _SECRET_PATTERNS[6]
-_RE_PEM_KEY, _REPL_PEM_KEY = _SECRET_PATTERNS[7]
-
-_PREFIX_HINT_RE = re.compile(r"sk-|gh[pousr]_|AIza|AKIA|ASIA|xox[baprs]-|eyJ|\d{8,10}:")
-_ASSIGN_HINT_RE = re.compile(r"(?i)(?:key|token|secret|password|session[_-]?proof|capability)\b\s*[:=]")
+def _sub_located(rule: SecretRule, locator: "re.Pattern[str]", text: str, low: str) -> str:
+    """`rule.pattern.sub(rule.replacement, text)`, but only trying anchored matches near locator hits."""
+    if len(low) != len(text):
+        # A few code points (e.g. U+0130) lowercase to two characters: indices no longer align.
+        return rule.pattern.sub(rule.replacement, text)
+    pattern, repl = rule.pattern, rule.replacement
+    pieces: List[str] = []
+    last = 0
+    for hit in locator.finditer(low):
+        if hit.end() <= last:
+            continue
+        for pos in range(max(last, hit.start() - rule.lookback), hit.end()):
+            m = pattern.match(text, pos)
+            if m is not None:
+                break
+        else:
+            continue
+        pieces.append(text[last:m.start()])
+        pieces.append(repl(m) if callable(repl) else m.expand(repl))
+        last = m.end()
+    if not pieces:
+        return text
+    pieces.append(text[last:])
+    return "".join(pieces)
 
 
 def _redact_uncached(text: str) -> str:
-    if len(text) < 10 or _MAYBE_SECRET_RE.search(text) is None:
+    if len(text) < 10:
         return text
-    cleaned = text
-    low = cleaned.lower()
-    if "bearer" in low:
-        if "authorization" in low:
-            cleaned = _RE_AUTH_BEARER.sub(_REPL_AUTH_BEARER, cleaned)
-        cleaned = _RE_BEARER.sub(_REPL_BEARER, cleaned)
-    if _PREFIX_HINT_RE.search(cleaned) is not None:
-        cleaned = _RE_TOKEN_PREFIXES.sub(_REPL_TOKEN_PREFIXES, cleaned)
-    if "://" in cleaned and "@" in cleaned:
-        cleaned = _RE_URL_AUTH.sub(_REPL_URL_AUTH, cleaned)
-    if "#cap=" in low:
-        cleaned = _RE_CAP_FRAG.sub(_REPL_CAP_FRAG, cleaned)
-    if "concile_session" in low:
-        cleaned = _RE_SESSION_COOKIE.sub(_REPL_SESSION_COOKIE, cleaned)
-    if (":" in cleaned or "=" in cleaned) and _ASSIGN_HINT_RE.search(cleaned) is not None:
-        cleaned = _RE_SECRET_ASSIGN.sub(_REPL_SECRET_ASSIGN, cleaned)
-    if "PRIVATE KEY" in cleaned:
-        cleaned = _RE_PEM_KEY.sub(_REPL_PEM_KEY, cleaned)
+    low = text.lower()
+    if _MAYBE_SECRET_RE.search(low) is None:
+        return text
+    cleaned = low_src = text
+    for rule in SECRET_RULES:
+        # Guards may see a stale `low` (they are only necessary conditions and substitutions only remove
+        # text); locators need exact index alignment, so `low` is refreshed after any substitution.
+        if not rule.guard(cleaned, low):
+            continue
+        if rule.locator is None:
+            cleaned = rule.pattern.sub(rule.replacement, cleaned)
+            continue
+        if cleaned is not low_src:
+            low, low_src = cleaned.lower(), cleaned
+        cleaned = _sub_located(rule, rule.locator, cleaned, low)
     return cleaned
 
 
