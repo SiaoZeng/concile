@@ -177,7 +177,10 @@ class FakeAdapter:
 
         with self._lock:
             self.turns += 1
-        tid = kw.get("thread_id") or kw.get("conversation_id") or kw.get("session_id") or f"{self.provider}_bench_thread"
+        tid = (
+            kw.get("thread_id") or kw.get("conversation_id") or kw.get("session_id")
+            or f"{self.provider}_bench_thread"
+        )
         _cb("on_session_bound", tid, f"{self.provider}_bench")
         _cb("on_context_delivered")
         text = ""
@@ -399,7 +402,9 @@ class Rig:
         fg, bg = self.txns.snapshot()
         run = res.get("run") or {}
         if run.get("status") != "completed":
-            raise RuntimeError(f"bench turn did not complete: status={run.get('status')!r} seats={run.get('seat_states')!r}")
+            raise RuntimeError(
+                f"bench turn did not complete: status={run.get('status')!r} seats={run.get('seat_states')!r}"
+            )
         per_seat = [sum(self.fakes[p].take_self_times()) for p in self.seats]
         if any(t <= 0.0 for t in per_seat):
             raise RuntimeError("a bench seat was not dispatched to its fake adapter")
@@ -583,7 +588,9 @@ def run_scenario(name: str, details: Optional[Dict[str, Any]] = None) -> Dict[st
     raise ValueError(f"unknown scenario {name!r}")
 
 
-def measure_scenario(name: str, runs: int = RUNS, details: Optional[Dict[str, Any]] = None) -> Dict[str, Dict[str, Any]]:
+def measure_scenario(
+    name: str, runs: int = RUNS, details: Optional[Dict[str, Any]] = None
+) -> Dict[str, Dict[str, Any]]:
     """Run one scenario `runs` times; return {metric: {value: median, runs: [...]}}."""
     raw: Dict[str, List[float]] = {}
     for _ in range(runs):
@@ -699,7 +706,9 @@ def gate(baseline_doc: Dict[str, Any], *, runs: int = RUNS, retries: int = 2,
         timing, reason = timing_comparable(baseline_doc)
         if not timing:
             log(reason)
-    base_metrics = {m: v for m, v in baseline_doc["metrics"].items() if METRICS.get(m, ("", "", "", 0.0))[2] in scenarios}
+    base_metrics = {
+        m: v for m, v in baseline_doc["metrics"].items() if METRICS.get(m, ("", "", "", 0.0))[2] in scenarios
+    }
     current: Dict[str, Dict[str, Any]] = {}
     for name in scenarios:
         current.update(measure(name, runs))

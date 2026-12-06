@@ -184,7 +184,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("paths", nargs="*", default=list(DEFAULT_PATHS),
                         help="files/directories relative to the repo root (default: %(default)s)")
     parser.add_argument("--max-loc", type=int, default=150, help="function LOC budget (default: %(default)s)")
-    parser.add_argument("--top", type=int, default=10, help="number of largest functions to list (default: %(default)s)")
+    parser.add_argument(
+        "--top", type=int, default=10, help="number of largest functions to list (default: %(default)s)"
+    )
     parser.add_argument("--json", action="store_true", help="emit JSON instead of text")
     args = parser.parse_args(argv)
     report = build_report(args.paths, max_loc=max(1, args.max_loc), top=max(0, args.top))

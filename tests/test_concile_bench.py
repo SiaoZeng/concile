@@ -168,7 +168,9 @@ def test_idle_instrument_detects_a_polling_background_thread(monkeypatch):
 
 def test_benchmark_gate_against_baseline():
     baseline = bench.load_baseline()
-    assert set(baseline["metrics"]) == set(bench.METRICS), "baseline is stale: re-run scripts/bench.py --update-baseline"
+    assert set(baseline["metrics"]) == set(bench.METRICS), (
+        "baseline is stale: re-run scripts/bench.py --update-baseline"
+    )
     messages = []
     findings, current = bench.gate(baseline, retries=2, log=messages.append)
     report = bench.format_findings(findings)
@@ -176,7 +178,7 @@ def test_benchmark_gate_against_baseline():
     print("\n".join(messages))
     comparable, reason = bench.timing_comparable(baseline)
     if not comparable:
-        warnings.warn(reason)
+        warnings.warn(reason, stacklevel=2)
     assert current["idle_wakeups"]["value"] == 0, report
     assert bench.failures(findings) == [], f"G-perf regression against tests/bench_baseline.json:\n{report}"
 
