@@ -144,6 +144,12 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "dispatch.app.locale_saved": "Locale set to {language}.",
         "dispatch.app.room_created": "Created room {room}.",
         "dispatch.app.room_deleted": "Deleted room {room}.",
+        "dispatch.app.room_deleting": "Room {room} is being deleted; it accepts no new work.",
+        "dispatch.app.room_delete_busy": (
+            "Room {room} was not deleted: its seats did not stop within {seconds} s. "
+            "Stop was requested; delete again once all seats are idle."
+        ),
+        "dispatch.app.room_deleted_cleanup_failed": "Deleted room {room}, but some cleanup steps failed: {steps}",
         "dispatch.app.room_updated": "Updated room {room}.",
         "dispatch.app.workspace_busy": "Finish pending runs and goals and disable worktrees before changing this room's workspace.",
         "dispatch.app.workspace_changed": "The room's workspace changed while the request was being prepared. Reopen the room and verify the workspace.",
@@ -457,6 +463,12 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "dispatch.app.locale_saved": "語言已設為 {language}。",
         "dispatch.app.room_created": "已建立聊天室 {room}。",
         "dispatch.app.room_deleted": "已刪除聊天室 {room}。",
+        "dispatch.app.room_deleting": "聊天室 {room} 正在刪除中，不再接受新的工作。",
+        "dispatch.app.room_delete_busy": (
+            "聊天室 {room} 未刪除：席位未在 {seconds} 秒內停止。"
+            "已送出停止要求；請等所有席位閒置後再刪除一次。"
+        ),
+        "dispatch.app.room_deleted_cleanup_failed": "已刪除聊天室 {room}，但部分清理步驟失敗：{steps}",
         "dispatch.app.room_updated": "已更新聊天室 {room}。",
         "dispatch.app.workspace_busy": "請先完成進行中的執行與目標，並停用工作樹，再變更此聊天室的工作區。",
         "dispatch.app.workspace_changed": "準備請求時聊天室的工作區已變更。請重新開啟聊天室並確認工作區。",
@@ -770,6 +782,14 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "dispatch.app.locale_saved": "Sprache auf {language} gesetzt.",
         "dispatch.app.room_created": "Raum {room} erstellt.",
         "dispatch.app.room_deleted": "Raum {room} gelöscht.",
+        "dispatch.app.room_deleting": "Raum {room} wird gerade gelöscht und nimmt keine neuen Aufträge an.",
+        "dispatch.app.room_delete_busy": (
+            "Raum {room} wurde nicht gelöscht: Die Seats haben nicht innerhalb von {seconds} s angehalten. "
+            "Der Stopp wurde angefordert; erneut löschen, sobald alle Seats ruhen."
+        ),
+        "dispatch.app.room_deleted_cleanup_failed": (
+            "Raum {room} gelöscht, aber einige Aufräumschritte sind fehlgeschlagen: {steps}"
+        ),
         "dispatch.app.room_updated": "Raum {room} aktualisiert.",
         "dispatch.app.workspace_busy": "Vor dem Workspace-Wechsel laufende Runs und offene Ziele abschließen und Worktrees deaktivieren.",
         "dispatch.app.workspace_changed": "Der Workspace wurde während der Vorbereitung geändert. Bitte den Raum neu öffnen und den Workspace prüfen.",

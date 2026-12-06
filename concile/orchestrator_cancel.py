@@ -1,12 +1,14 @@
-"""Active turn steering, adapter cancellation, cancel retry watcher, and room stop control."""
+"""Active turn steering, adapter cancellation, cancel retry watcher, room stop control, and room
+deletion fencing."""
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Set
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set
 
 from concile.i18n import t
 from concile.redaction import normalize_seat_handle, redact_text
@@ -31,6 +33,23 @@ def _strip_leading_target_mentions(text: str, handles: Sequence[str]) -> str:
             break
         rem = rest
     return rem
+
+
+
+class RoomDeletionRejected(RuntimeError):
+    """Room work or a room deletion was refused before any state change."""
+
+
+class _RoomDeletionFence:
+    """Rooms being deleted plus the number of admitted room-scoped dispatches per room.
+
+    Shares the orchestrator's `_run_lock`, so fence checks and run bookkeeping are one critical section.
+    """
+
+    def __init__(self, lock: threading.Lock) -> None:
+        self.cond = threading.Condition(lock)
+        self.deleting: Set[str] = set()
+        self.admitted: Dict[str, int] = {}
 
 
 class OrchestratorCancelMixin:
@@ -515,6 +534,123 @@ class OrchestratorCancelMixin:
                         pass
             time.sleep(0.2)
 
+    # ------------------------------------------------------------------ room deletion fencing
+    def _room_fence_locked(self) -> _RoomDeletionFence:
+        """Process-local deletion fence. Caller holds `_run_lock`.
+
+        Created on first use because the orchestrator constructor lives outside this mixin; the
+        fence is in-memory admission state and never persisted.
+        """
+        fence: Optional[_RoomDeletionFence] = getattr(self, "_room_deletion_fence", None)
+        if fence is None:
+            fence = _RoomDeletionFence(self._run_lock)
+            self._room_deletion_fence = fence
+        return fence
+
+    @contextlib.contextmanager
+    def room_work_admission(self, room_id: str) -> Iterator[None]:
+        """Admit one room-scoped dispatch; refuse it while the room is being deleted.
+
+        Admitted dispatches are counted so a deletion can wait until every dispatch that passed this
+        check before the room was fenced has registered its run (and can therefore be stopped).
+        """
+        with self._run_lock:
+            fence = self._room_fence_locked()
+            rejected = room_id in fence.deleting
+            if not rejected:
+                fence.admitted[room_id] = fence.admitted.get(room_id, 0) + 1
+        if rejected:
+            raise RoomDeletionRejected(t("dispatch.app.room_deleting", self._effective_locale(), room=room_id))
+        try:
+            yield
+        finally:
+            with self._run_lock:
+                left = fence.admitted.get(room_id, 0) - 1
+                if left > 0:
+                    fence.admitted[room_id] = left
+                else:
+                    fence.admitted.pop(room_id, None)
+                fence.cond.notify_all()
+
+    def begin_room_deletion(self, room_id: str) -> bool:
+        """Fence `room_id` against new work. Returns False when its deletion is already in progress."""
+        with self._run_lock:
+            fence = self._room_fence_locked()
+            if room_id in fence.deleting:
+                return False
+            fence.deleting.add(room_id)
+            return True
+
+    def end_room_deletion(self, room_id: str) -> None:
+        with self._run_lock:
+            self._room_fence_locked().deleting.discard(room_id)
+
+    def is_room_deleting(self, room_id: str) -> bool:
+        with self._run_lock:
+            return room_id in self._room_fence_locked().deleting
+
+    def wait_room_admissions(self, room_id: str, timeout: float) -> bool:
+        """Wait until no admitted room-scoped dispatch of `room_id` is executing. False on timeout."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._run_lock:
+            fence = self._room_fence_locked()
+            while fence.admitted.get(room_id, 0) > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                fence.cond.wait(remaining)
+            return True
+
+    def _room_has_live_writer(self, room_id: str) -> bool:
+        """True while a persisted `running` run of the room may still have a live executor.
+
+        Rows owned by this process count even without an `_inflight_runs` entry: a dispatch that
+        passed admission just before the room was fenced persists its run before registering it
+        locally. Only rows whose owner process is gone (the same rows the orphan reaper in
+        `stop_room_run` finalizes) have no writer left and do not block deletion.
+        """
+        return any(self.log._pid_alive(pid) for pid in self._running_run_owners(room_id).values())
+
+    def _running_run_owners(self, room_id: str) -> Dict[str, int]:
+        """`run_id -> owner_pid` of the room's `running` runs.
+
+        `owner_pid` is not part of the public run projection (`_row_to_run`), so it is read directly.
+        """
+        with self.log._read() as conn:
+            rows = conn.execute(
+                "SELECT run_id, owner_pid FROM runs WHERE room_id = ? AND status = 'running'", (room_id,)
+            ).fetchall()
+        return {str(row["run_id"]): int(row["owner_pid"] or 0) for row in rows}
+
+    def wait_room_idle(self, room_id: str, timeout: float) -> bool:
+        """Block until no seat of `room_id` is queued or running, or `timeout` seconds elapse.
+
+        Local runs are awaited on their completion events; runs owned by other host processes are
+        awaited through the event log change notification (local condition + SQLite data_version).
+        Returns True when the room is idle, False on timeout.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            # Take the change token before inspecting state so a commit in between is not missed.
+            token = self.log.change_token()
+            with self._run_lock:
+                pending = [
+                    self._run_events[run_id] for run_id, info in self._inflight_runs.items()
+                    if info.get("room_id") == room_id and run_id in self._run_events
+                ]
+                seat_active = any(info.get("room_id") == room_id for info in self._active_seats.values())
+            remaining = deadline - time.monotonic()
+            if pending:
+                if remaining <= 0:
+                    return False
+                pending[0].wait(remaining)
+                continue
+            if not seat_active and not self._room_has_live_writer(room_id):
+                return True
+            if remaining <= 0:
+                return False
+            self.log.wait_for_change(token, remaining)
+
     def stop_room_run(self, room_id: str, *, seat_handles: Optional[Sequence[str]] = None,
                       run_id: Optional[str] = None) -> Dict[str, Any]:
         room = self.log.get_room(room_id)
@@ -579,6 +715,7 @@ class OrchestratorCancelMixin:
         )
         # Reap any orphaned/wedged running DB rows that have no live local thread and no living peer owner.
         run_locale = self._effective_locale()
+        owners = self._running_run_owners(room["room_id"]) if runs else {}
         for rid_cand in runs:
             with self._run_lock:
                 is_local = rid_cand in self._inflight_runs
@@ -587,7 +724,7 @@ class OrchestratorCancelMixin:
             row = self.log.get_run(rid_cand)
             if not row or row.get("status") != "running":
                 continue
-            owner_pid = int(row.get("owner_pid") or 0)
+            owner_pid = owners.get(rid_cand, 0)
             if owner_pid != os.getpid() and self.log._pid_alive(owner_pid):
                 continue
             states = row.get("seat_states") or {}
