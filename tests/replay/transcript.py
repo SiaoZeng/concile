@@ -9,8 +9,13 @@ fake process (`fake_popen.FakePopen`) executes strictly in order:
     Optional: ``argv`` (recorded launch argv, redacted; informational), ``stdin_framing``
     (``lines`` = one outbound frame per stdin line [default]; ``eof`` = the whole stdin content up to
     EOF is ONE raw frame, e.g. a prompt written with ``stdin.write(prompt); stdin.close()``;
-    ``none`` = stdin is not a pipe), ``ignore_outbound`` (list of frame patterns that are consumed
-    silently wherever they appear), ``metadata`` (free-form dict), ``note``.
+    ``none`` = stdin is not a pipe), ``ignore_outbound`` (list of frame patterns, matched in
+    ``subset`` mode, that are consumed silently wherever they appear unless the frame matches the
+    ``expect_outbound`` entry the process is waiting for: tolerated redundant frames such as a
+    re-sent interrupt), ``metadata`` (free-form dict), ``note``, ``summary`` (outcome
+    of the scenario driver in ``scripts/record_replay.py``: an object with exactly ``ok`` (bool),
+    ``error`` (str) and ``action`` (bool or null); replaying the fixture through the same driver
+    must reproduce it).
 
 ``expect_outbound``
     The adapter must write this to the process' stdin next. Exactly one of ``frame`` (JSON pattern,
@@ -23,6 +28,13 @@ fake process (`fake_popen.FakePopen`) executes strictly in order:
     The fake process writes ``frame`` (serialized as one JSON line) or ``raw`` (verbatim text plus a
     newline) to ``stream`` (``stdout`` [default] | ``stderr``). Optional ``label``; when the test
     registered a gate with that label, emission blocks until the test releases it.
+
+``expect_signal``
+    The adapter must signal the process (``terminate`` / ``kill`` / ``send_signal``) next; the
+    process survives it and the transcript continues (e.g. a one-shot CLI that prints its final
+    result after SIGTERM and exits by itself). Optional ``signal`` (e.g. ``"SIGTERM"``) restricts
+    which signal is accepted. Outbound stdin data arriving first is a mismatch unless
+    ``ignore_outbound`` covers it.
 
 ``runtime_exit`` (exactly once, last entry)
     ``trigger``: ``self`` [default] (exit immediately), ``stdin_eof`` (exit when the adapter closes
@@ -57,6 +69,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 FORMAT_VERSION = 1
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+RECORDED_DIR = Path(__file__).resolve().parent / "recorded"
 
 PROTOCOLS = ("jsonrpc-stdio", "pi-rpc", "stream-json")
 STDIN_FRAMINGS = ("lines", "eof", "none")
@@ -67,12 +80,14 @@ STREAMS = ("stdout", "stderr")
 _ALLOWED_KEYS: Dict[str, frozenset] = {
     "transcript_start": frozenset({
         "type", "format", "provider", "protocol", "scenario", "version", "argv", "stdin_framing",
-        "ignore_outbound", "metadata", "note",
+        "ignore_outbound", "metadata", "note", "summary",
     }),
     "expect_outbound": frozenset({"type", "label", "frame", "raw", "eof", "match", "note"}),
     "emit_inbound": frozenset({"type", "label", "frame", "raw", "stream", "note"}),
+    "expect_signal": frozenset({"type", "label", "signal", "note"}),
     "runtime_exit": frozenset({"type", "label", "trigger", "code", "signal", "note"}),
 }
+SUMMARY_KEYS = frozenset({"ok", "error", "action"})
 _PATTERN_TOKENS = ("$any", "$capture", "$ref", "$contains", "$regex", "$type")
 _TYPE_CHECKS = {
     "string": lambda v: isinstance(v, str),
@@ -110,6 +125,11 @@ class Transcript:
     @property
     def stdin_framing(self) -> str:
         return str(self.header.get("stdin_framing") or "lines")
+
+    @property
+    def summary(self) -> Optional[Dict[str, Any]]:
+        value = self.header.get("summary")
+        return dict(value) if isinstance(value, dict) else None
 
     @property
     def ignore_outbound(self) -> List[Any]:
@@ -211,6 +231,8 @@ def _validate_header(rec: Dict[str, Any], where: str) -> None:
         raise TranscriptError(f"{where}: stdin_framing must be one of {STDIN_FRAMINGS}")
     if "metadata" in rec and not isinstance(rec["metadata"], dict):
         raise TranscriptError(f"{where}: metadata must be an object")
+    if "summary" in rec:
+        _validate_summary(rec["summary"], where)
     ignore = rec.get("ignore_outbound", [])
     if not isinstance(ignore, list):
         raise TranscriptError(f"{where}: ignore_outbound must be a list of frame patterns")
@@ -218,6 +240,27 @@ def _validate_header(rec: Dict[str, Any], where: str) -> None:
         _validate_pattern(pat, f"{where} ignore_outbound[{idx}]", emit=False)
         if _collect_tokens(pat, "$capture") or _collect_tokens(pat, "$ref"):
             raise TranscriptError(f"{where}: ignore_outbound patterns cannot use $capture/$ref")
+
+
+def _validate_summary(summary: Any, where: str) -> None:
+    if not isinstance(summary, dict) or set(summary) != SUMMARY_KEYS:
+        got = sorted(summary) if isinstance(summary, dict) else type(summary).__name__
+        raise TranscriptError(f"{where}: summary must be an object with exactly {sorted(SUMMARY_KEYS)}, got {got}")
+    if not isinstance(summary["ok"], bool):
+        raise TranscriptError(f"{where}: summary.ok must be a boolean")
+    if not isinstance(summary["error"], str):
+        raise TranscriptError(f"{where}: summary.error must be a string")
+    if summary["action"] is not None and not isinstance(summary["action"], bool):
+        raise TranscriptError(f"{where}: summary.action must be a boolean or null")
+
+
+def _validate_signal_name(rec: Dict[str, Any], where: str) -> None:
+    if not isinstance(rec["signal"], str):
+        raise TranscriptError(f"{where}: signal must be a name such as 'SIGTERM'")
+    try:
+        _signal_number(rec["signal"])
+    except TranscriptError as exc:
+        raise TranscriptError(f"{where}: {exc}") from exc
 
 
 def _validate_entry(rec: Dict[str, Any], where: str, framing: str) -> None:
@@ -252,6 +295,9 @@ def _validate_entry(rec: Dict[str, Any], where: str, framing: str) -> None:
             _validate_pattern(rec["frame"], where, emit=True)
         if rec.get("stream", "stdout") not in STREAMS:
             raise TranscriptError(f"{where}: stream must be one of {STREAMS}")
+    elif rtype == "expect_signal":
+        if "signal" in rec:
+            _validate_signal_name(rec, where)
     elif rtype == "runtime_exit":
         if rec.get("trigger", "self") not in EXIT_TRIGGERS:
             raise TranscriptError(f"{where}: trigger must be one of {EXIT_TRIGGERS}")
@@ -259,12 +305,7 @@ def _validate_entry(rec: Dict[str, Any], where: str, framing: str) -> None:
         if not isinstance(code, int) or isinstance(code, bool):
             raise TranscriptError(f"{where}: code must be an integer")
         if "signal" in rec:
-            if not isinstance(rec["signal"], str):
-                raise TranscriptError(f"{where}: signal must be a name such as 'SIGTERM'")
-            try:
-                _signal_number(rec["signal"])
-            except TranscriptError as exc:
-                raise TranscriptError(f"{where}: {exc}") from exc
+            _validate_signal_name(rec, where)
             if rec.get("trigger", "self") == "stdin_eof":
                 raise TranscriptError(f"{where}: signal cannot be combined with trigger 'stdin_eof'")
 
@@ -346,6 +387,27 @@ def load_fixture(provider: str, scenario: str) -> Transcript:
 
 def list_fixtures() -> List[Path]:
     return sorted(FIXTURES_DIR.glob("*/*.ndjson"))
+
+
+_COMPANION_RE = re.compile(r"-\d+$")
+
+
+def list_recorded() -> List[Path]:
+    """Primary real recordings `recorded/<provider>/<scenario>.ndjson` (``-2``/``-3`` companions excluded)."""
+    return sorted(p for p in RECORDED_DIR.glob("*/*.ndjson") if not _COMPANION_RE.search(p.stem))
+
+
+def load_recorded_group(primary: Union[str, Path]) -> List[Transcript]:
+    """Load a recording plus its companions (``<scenario>-2.ndjson``, ...) in spawn order."""
+    path = Path(primary)
+    group = [load_transcript(path)]
+    idx = 2
+    while True:
+        companion = path.with_name(f"{path.stem}-{idx}{path.suffix}")
+        if not companion.is_file():
+            return group
+        group.append(load_transcript(companion))
+        idx += 1
 
 
 # --------------------------------------------------------------------------- writer

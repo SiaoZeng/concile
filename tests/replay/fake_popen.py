@@ -81,6 +81,8 @@ class FakePopen:
         self.pid = _next_pid()
         self.returncode: Optional[int] = None
         self.signals: List[int] = []
+        # Signals consumed by `expect_signal` entries: the process survived them.
+        self._survived_signals = 0
         self.outbound: List[Tuple[str, Any]] = []
         self.late_outbound: List[Tuple[str, Any]] = []
         self.errors: List[str] = []
@@ -310,6 +312,23 @@ class FakePopen:
                 return True
         return False
 
+    def _match_expected(self, entry: Dict[str, Any], kind: str, value: Any,
+                        text: str) -> Tuple[Optional[str], Dict[str, Any]]:
+        """Match one outbound item against an ``expect_outbound`` entry; no side effects."""
+        if "eof" in entry:
+            return (None, {}) if kind == "eof" else (f"expected the adapter to close stdin, got {kind} {text!r}", {})
+        if kind == "eof":
+            return f"adapter closed stdin; expected {json.dumps(entry.get('frame', entry.get('raw')))}", {}
+        if "frame" in entry:
+            if kind != "frame":
+                return f"expected a JSON frame, got raw text {text!r}", {}
+            err, caps = match_frame(entry["frame"], value, mode=str(entry.get("match") or "exact"),
+                                    placeholders=self._placeholders, captures=self._captures)
+        else:
+            err, caps = match_frame(entry["raw"], text, mode="exact",
+                                    placeholders=self._placeholders, captures=self._captures)
+        return (f"outbound mismatch: {err}", {}) if err else (None, caps)
+
     def _expect(self, index: int, entry: Dict[str, Any]) -> bool:
         where = self.transcript.describe(index)
         while True:
@@ -321,31 +340,15 @@ class FakePopen:
             if kind == "signal":
                 self._signal_error(int(value), index)
                 return False
+            err, caps = self._match_expected(entry, kind, value, text)
+            if err is None:
+                self._captures.update(caps)
+                return True
+            # The expected entry wins over `ignore_outbound`; only non-matching frames are skipped.
             if self._matches_ignored(kind, value):
                 continue
-            break
-        if "eof" in entry:
-            if kind != "eof":
-                self._fail(f"{where}: expected the adapter to close stdin, got {kind} {text!r}")
-                return False
-            return True
-        if kind == "eof":
-            self._fail(f"{where}: adapter closed stdin; expected {json.dumps(entry.get('frame', entry.get('raw')))}")
+            self._fail(f"{where}: {err}")
             return False
-        if "frame" in entry:
-            if kind != "frame":
-                self._fail(f"{where}: expected a JSON frame, got raw text {text!r}")
-                return False
-            err, caps = match_frame(entry["frame"], value, mode=str(entry.get("match") or "exact"),
-                                    placeholders=self._placeholders, captures=self._captures)
-        else:
-            err, caps = match_frame(entry["raw"], text, mode="exact",
-                                    placeholders=self._placeholders, captures=self._captures)
-        if err:
-            self._fail(f"{where}: outbound mismatch: {err}")
-            return False
-        self._captures.update(caps)
-        return True
 
     def _emit(self, index: int, entry: Dict[str, Any]) -> bool:
         where = self.transcript.describe(index)
@@ -368,6 +371,33 @@ class FakePopen:
         except (OSError, ReplayProcessError, TranscriptError) as exc:
             self._fail(f"{where}: could not emit inbound frame: {exc}")
             return False
+        return True
+
+    def _expect_signal(self, index: int, entry: Dict[str, Any]) -> bool:
+        """Wait until the adapter signals the process; the process survives and the transcript continues."""
+        where = self.transcript.describe(index)
+        wanted_sig = signal_number(entry["signal"]) if entry.get("signal") else None
+        while True:
+            try:
+                kind, value, text = self._outq.get(timeout=self._expect_timeout)
+            except queue.Empty:
+                self._fail(f"{where}: adapter never signalled the process within {self._expect_timeout}s")
+                return False
+            if kind == "signal":
+                break
+            if self._matches_ignored(kind, value):
+                continue
+            self._fail(f"{where}: expected the adapter to signal the process, got outbound {kind} {text!r}")
+            return False
+        sig = int(value)
+        if wanted_sig is not None and sig != wanted_sig and not self._teardown:
+            self._fail(f"{where}: expected {entry['signal']}, received signal {sig}", returncode=-sig)
+            return False
+        with self._lock:
+            self._survived_signals += 1
+            if len(self.signals) == self._survived_signals:
+                # No newer signal is pending: later emits must not treat this one as fatal.
+                self._signalled.clear()
         return True
 
     def _exit(self, index: int, entry: Dict[str, Any]) -> None:
@@ -409,6 +439,8 @@ class FakePopen:
                     ok = self._expect(index, entry)
                 elif etype == "emit_inbound":
                     ok = self._emit(index, entry)
+                elif etype == "expect_signal":
+                    ok = self._expect_signal(index, entry)
                 else:
                     self._exit(index, entry)
                     ok = self.returncode is not None and not self.errors

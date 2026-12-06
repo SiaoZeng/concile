@@ -13,6 +13,7 @@ Modules:
 - `fake_provider`  Gate-driven fake adapter for `send_message` characterization tests.
 - `normalize`      Normalization of persisted events/runs and golden comparison (`golden/`).
 
-Fixtures live in `fixtures/<provider>/<scenario>.ndjson`; real recordings are produced with
-`scripts/record_replay.py`.
+Hand-authored fixtures live in `fixtures/<provider>/<scenario>.ndjson`. Real provider recordings,
+produced (or `--reprocess`ed) by `scripts/record_replay.py` and minimized + leak-audited there, live
+in `recorded/<provider>/<scenario>.ndjson` and are replayed by `test_concile_replay_recorded.py`.
 """
