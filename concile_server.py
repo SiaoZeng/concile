@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -23,7 +24,8 @@ from concile.agy_adapter import AgyAdapter
 from concile.catalog_service import compact_catalog_payload
 from concile.claude_adapter import ClaudeCodeAdapter
 from concile.codex_adapter import CodexAdapter
-from concile.db_schema import DatabaseNewerError, migrate_database
+from concile.db_maintenance import BackupVerificationError, MaintenanceRefusedError, backup, maintenance
+from concile.db_schema import DatabaseNewerError, MigrationError, migrate_database
 from concile.event_log import EventLog
 from concile.execution_ledger import DedupConflictError, DedupScopeError, GLOBAL_REQUEST_SCOPE
 from concile.hermes_adapter import HermesAdapter
@@ -582,6 +584,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--drain", action="store_true", help="Put the live worker into draining mode over private UDS")
     parser.add_argument("--undrain", action="store_true", help="Leave draining mode and accept mutations again")
     parser.add_argument("--shutdown", action="store_true", help="Drain and stop the live worker once it is idle")
+    parser.add_argument("--backup", action="store_true", help="Write a verified database backup (works while the worker runs)")
+    parser.add_argument("--maintenance", action="store_true",
+                        help="Check integrity and optimize the database (refused while a worker owns data_dir)")
+    parser.add_argument("--vacuum", action="store_true", help="With --maintenance: VACUUM and switch to auto_vacuum=INCREMENTAL")
     parser.add_argument("--http", action="store_true", help="Serve local loopback HTTP bridge for Hermes Desktop / browser")
     parser.add_argument("--host", default="127.0.0.1", help="HTTP bind host (loopback only)")
     parser.add_argument("--port", type=int, default=8787, help="HTTP bind port (default: 8787)")
@@ -619,6 +625,31 @@ def main(argv: Optional[List[str]] = None) -> int:
             except WorkerError as exc:
                 sys.stderr.write(f"Concile worker {flag} failed: {exc}\n")
                 return 1
+
+    if parsed.vacuum and not parsed.maintenance:
+        sys.stderr.write("Concile: --vacuum requires --maintenance\n")
+        return 2
+    if parsed.backup and parsed.maintenance:
+        sys.stderr.write("Concile: run --backup and --maintenance one after the other\n")
+        return 2
+    if parsed.backup or parsed.maintenance:
+        # Exit codes: 0 ok, 1 failed (integrity failure, unverifiable backup), 2 refused (no database, owner busy).
+        command = "backup" if parsed.backup else "maintenance"
+        try:
+            if parsed.backup:
+                path = backup(data_dir)
+                result: Dict[str, Any] = {"ok": True, "backup_path": str(path), "size_bytes": path.stat().st_size}
+            else:
+                result = maintenance(data_dir, vacuum=parsed.vacuum)
+        except MaintenanceRefusedError as exc:
+            sys.stderr.write(f"Concile database {command} refused: {exc}\n")
+            return 2
+        except (BackupVerificationError, MigrationError, WorkerError, OSError, sqlite3.DatabaseError) as exc:
+            logger.debug("database %s failed", command, exc_info=True)
+            sys.stderr.write(f"Concile database {command} failed: {exc}\n")
+            return 1
+        sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        return 0 if result["ok"] else 1
 
     # Anti-recursion guard: when Concile spawns a child seat CLI (`agy`, `codex`, `claude`, ...),
     # that child inherits `CONCILE_CHILD_SEAT=1`. If the child CLI still starts this MCP server
