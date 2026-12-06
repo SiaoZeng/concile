@@ -1299,18 +1299,25 @@ def test_autopilot_artifact_progress_and_btw_leading_mention_scoping(
         log.close()
 
 
+@pytest.mark.parametrize("codex_read_only_enforceable", [False, True], ids=["codex_ro_blocked", "codex_ro_enforced"])
 def test_btw_skips_workspace_write_lease_and_enforces_readonly_where_supported(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codex_read_only_enforceable: bool
 ) -> None:
     """/btw vs. an active workspace write lease (fail-closed, CONTRIBUTING #4).
 
-    * A seat whose read-only mode IS enforceable (agy) downgrades to read-only and needs no writer fence.
-    * A seat whose read-only mode is NOT enforceable (codex without a verified sandbox here) is a potential
-      writer: it must never run concurrently with the lease holder, so it is rejected instead of starting
-      an unfenced writable process (previously it ran with only a prompt-level "READ-ONLY" instruction).
+    `/btw` downgrades a seat to read-only only when the provider's read-only policy is not `blocked`
+    (`orchestrator_turns._run_seat`); the writer fence is then skipped only if that policy blocks file writes.
+
+    * Read-only enforceable (agy; codex pinned to an enforced contract): downgrade, no writer fence, runs.
+    * Read-only NOT enforceable (codex's real contract: `blocked`, because shell and external MCP stay
+      unconfined): the seat keeps its writable mode, so it is a potential writer that must never run
+      concurrently with the lease holder; it is rejected instead of starting an unfenced writable process.
+
+    The codex capability is pinned in both branches so the outcome never depends on the host.
     """
     import hashlib
     import os
+    from concile.codex_adapter import resolve_codex_access_policy
     from concile.workspace_evidence import detect_git_root
 
     ws = tmp_path / "shared_ws"
@@ -1351,6 +1358,26 @@ def test_btw_skips_workspace_write_lease_and_enforces_readonly_where_supported(
         monkeypatch.setattr(orch.agy, "run_turn", fake_agy)
         monkeypatch.setattr(orch.codex, "run_turn", fake_codex)
 
+        def pinned_codex_policy(access_mode: str) -> Dict[str, Any]:
+            policy = resolve_codex_access_policy(access_mode)
+            if str(access_mode).strip().lower() != "read-only":
+                return policy
+            if codex_read_only_enforceable:
+                return {
+                    **policy,
+                    "effective_access_mode": "read-only",
+                    "enforceable": True,
+                    "blocked": False,
+                    "enforcement": "test_pinned_read_only",
+                    "blocks_file_writes": True,
+                    "blocks_shell": True,
+                    "blocks_mcp_mutations": True,
+                    "reason_key": "",
+                }
+            return {**policy, "enforceable": False, "blocked": True, "blocks_file_writes": True}
+
+        monkeypatch.setattr(orch.codex, "resolve_access_policy", pinned_codex_policy)
+
         # Simulate an active durable `/goal` writer holding the canonical workspace write lease.
         root = str(detect_git_root(str(ws)) or ws.resolve())
         writer_key = "workspace:" + hashlib.sha256(os.fsencode(root)).hexdigest()
@@ -1366,15 +1393,22 @@ def test_btw_skips_workspace_write_lease_and_enforces_readonly_where_supported(
         try:
             # 1. `@codex /btw Stand?` must NOT start an unfenced writer while another run holds the lease.
             ro_policy = orch.resolve_seat_access_policy("codex", "read-only")
+            assert bool(ro_policy["blocked"]) is (not codex_read_only_enforceable)
             res_codex = orch.send_message(room_id=rid, prompt="@codex /btw Stand?", wait_seconds=10)
             assert res_codex["targets"] == ["codex"]
-            if ro_policy.get("blocks_file_writes"):
-                # Enforced read-only sandbox available: the side question runs without a writer fence.
+            codex_state = ((res_codex.get("run") or {}).get("seat_states") or {}).get("codex") or {}
+            if codex_read_only_enforceable:
+                # Enforced read-only: the side question runs downgraded, without a writer fence.
                 assert len(codex_prompts) == 1 and "READ-ONLY" in codex_prompts[0]
+                assert codex_state.get("status") == "completed"
+                codex_evs = [e for e in log.list_events(rid, limit=20) if e["author_seat"] == "codex"]
+                assert codex_evs[-1]["metadata"].get("effective_access_mode") == "read-only"
+                assert codex_evs[-1]["metadata"].get("slash") == "btw"
             else:
+                # Not enforceable: stays a potential writer, takes the writer fence and is rejected.
                 assert codex_prompts == []
-                codex_state = ((res_codex.get("run") or {}).get("seat_states") or {}).get("codex") or {}
                 assert codex_state.get("status") == "error"
+                assert "other_goal_owner" in str(codex_state.get("error") or "")
             # Held workspace lease remains untouched with original owner/generation!
             still_held = orch.ledger.get_lease(writer_key)
             assert still_held is not None
