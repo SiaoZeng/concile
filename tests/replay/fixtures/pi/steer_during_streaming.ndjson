@@ -1,15 +1,17 @@
-{"type": "transcript_start", "format": 1, "provider": "pi", "protocol": "pi-rpc", "scenario": "steer_during_streaming", "version": "hand-authored", "argv": ["<bin>/pi", "--mode", "rpc"], "note": "Mid-turn steer via Pi RPC `steer` while the assistant streams (PiAdapter.steer_turn)."}
+{"type": "transcript_start", "format": 1, "provider": "pi", "protocol": "pi-rpc", "scenario": "steer_during_streaming", "version": "hand-authored", "argv": ["<bin>/pi", "--mode", "rpc"], "note": "Mid-turn steer while the assistant streams (PiAdapter.steer_turn) via `prompt` + streamingBehavior 'steer' (Pi >= 0.32.2; Concile requires >= 1.6.0). The turn ends on agent_settled plus an idle get_state probe."}
 {"type": "expect_outbound", "label": "get_state", "frame": {"id": {"$capture": "state_id"}, "type": "get_state"}}
 {"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "state_id"}, "command": "get_state", "success": true, "data": {"sessionId": "ses_pi_steer", "sessionFile": "<home>/.pi/agent/sessions/ses_pi_steer.jsonl", "model": {"id": "claude-sonnet-4-5", "provider": "anthropic"}, "thinkingLevel": "medium", "isStreaming": false, "isCompacting": false, "pendingMessageCount": 0}}}
 {"type": "expect_outbound", "label": "prompt", "frame": {"id": {"$capture": "prompt_id"}, "type": "prompt", "message": "Refactor the parser"}}
 {"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "prompt_id"}, "command": "prompt", "success": true}}
 {"type": "emit_inbound", "frame": {"type": "agent_start"}}
 {"type": "emit_inbound", "label": "first_delta", "frame": {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "Working"}}}
-{"type": "expect_outbound", "label": "steer", "frame": {"id": {"$capture": "steer_id"}, "type": "steer", "message": "Focus on tests"}}
-{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "steer_id"}, "command": "steer", "success": true}}
+{"type": "expect_outbound", "label": "steer", "frame": {"id": {"$capture": "steer_id"}, "type": "prompt", "message": "Focus on tests", "streamingBehavior": "steer"}}
+{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "steer_id"}, "command": "prompt", "success": true, "data": {"disposition": "queued"}}}
 {"type": "emit_inbound", "frame": {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": " on tests."}}}
 {"type": "emit_inbound", "frame": {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Working on tests."}], "stopReason": "stop"}}}
 {"type": "emit_inbound", "frame": {"type": "turn_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Working on tests."}], "stopReason": "stop"}, "toolResults": []}}
 {"type": "emit_inbound", "frame": {"type": "agent_end", "messages": [{"role": "assistant", "content": [{"type": "text", "text": "Working on tests."}], "stopReason": "stop"}]}}
 {"type": "emit_inbound", "label": "settled", "frame": {"type": "agent_settled"}}
+{"type": "expect_outbound", "label": "settle_probe", "frame": {"id": {"$capture": "probe_id"}, "type": "get_state"}}
+{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "probe_id"}, "command": "get_state", "success": true, "data": {"sessionId": "ses_pi_steer", "sessionFile": "<home>/.pi/agent/sessions/ses_pi_steer.jsonl", "model": {"id": "claude-sonnet-4-5", "provider": "anthropic"}, "thinkingLevel": "medium", "isStreaming": false, "isCompacting": false, "pendingMessageCount": 0}}}
 {"type": "runtime_exit", "trigger": "stdin_eof", "code": 0}

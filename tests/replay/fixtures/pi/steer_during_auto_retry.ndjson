@@ -1,0 +1,27 @@
+{"type": "transcript_start", "format": 1, "provider": "pi", "protocol": "pi-rpc", "scenario": "steer_during_auto_retry", "version": "hand-authored", "argv": ["<bin>/pi", "--mode", "rpc"], "note": "Task 1E. The first attempt streams partial text, fails with a retryable 529 and ends with agent_end (no willRetry flag). While Pi waits in auto_retry (after auto_retry_start, before the retried agent_start) the user steers via `prompt` + streamingBehavior 'steer'; Pi queues it and delivers it to the retried run. The superseded attempt's text and error must not leak into the result; the turn ends on agent_settled plus an idle get_state probe."}
+{"type": "expect_outbound", "label": "get_state", "frame": {"id": {"$capture": "state_id"}, "type": "get_state"}}
+{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "state_id"}, "command": "get_state", "success": true, "data": {"sessionId": "ses_pi_retry_steer", "sessionFile": "<home>/.pi/agent/sessions/ses_pi_retry_steer.jsonl", "model": {"id": "claude-sonnet-4-5", "provider": "anthropic"}, "thinkingLevel": "medium", "isStreaming": false, "isCompacting": false, "pendingMessageCount": 0}}}
+{"type": "expect_outbound", "label": "prompt", "frame": {"id": {"$capture": "prompt_id"}, "type": "prompt", "message": "Profile the parser"}}
+{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "prompt_id"}, "command": "prompt", "success": true, "data": {"disposition": "started"}}}
+{"type": "emit_inbound", "frame": {"type": "agent_start"}}
+{"type": "emit_inbound", "frame": {"type": "turn_start"}}
+{"type": "emit_inbound", "frame": {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "Partial before overload"}}}
+{"type": "emit_inbound", "frame": {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Partial before overload"}], "stopReason": "error", "errorMessage": "529 overloaded_error: Overloaded"}}}
+{"type": "emit_inbound", "frame": {"type": "turn_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Partial before overload"}], "stopReason": "error", "errorMessage": "529 overloaded_error: Overloaded"}, "toolResults": []}}
+{"type": "emit_inbound", "frame": {"type": "agent_end", "messages": [{"role": "user", "content": "Profile the parser"}, {"role": "assistant", "content": [{"type": "text", "text": "Partial before overload"}], "stopReason": "error", "errorMessage": "529 overloaded_error: Overloaded"}]}}
+{"type": "emit_inbound", "label": "auto_retry_start", "frame": {"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "delayMs": 2000, "errorMessage": "529 overloaded_error: Overloaded"}}
+{"type": "expect_outbound", "label": "steer", "frame": {"id": {"$capture": "steer_id"}, "type": "prompt", "message": "Include the benchmarks", "streamingBehavior": "steer"}}
+{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "steer_id"}, "command": "prompt", "success": true, "data": {"disposition": "queued"}}}
+{"type": "emit_inbound", "frame": {"type": "queue_update", "steering": ["Include the benchmarks"], "followUp": []}}
+{"type": "emit_inbound", "frame": {"type": "agent_start"}}
+{"type": "emit_inbound", "frame": {"type": "queue_update", "steering": [], "followUp": []}}
+{"type": "emit_inbound", "frame": {"type": "turn_start"}}
+{"type": "emit_inbound", "frame": {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "Retried with the benchmarks."}}}
+{"type": "emit_inbound", "frame": {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Retried with the benchmarks."}], "usage": {"input": 40, "output": 8, "totalTokens": 48}, "stopReason": "stop"}}}
+{"type": "emit_inbound", "frame": {"type": "turn_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Retried with the benchmarks."}], "usage": {"input": 40, "output": 8, "totalTokens": 48}, "stopReason": "stop"}, "toolResults": []}}
+{"type": "emit_inbound", "frame": {"type": "agent_end", "messages": [{"role": "assistant", "content": [{"type": "text", "text": "Retried with the benchmarks."}], "usage": {"input": 40, "output": 8, "totalTokens": 48}, "stopReason": "stop"}], "willRetry": false}}
+{"type": "emit_inbound", "frame": {"type": "auto_retry_end", "success": true, "attempt": 1}}
+{"type": "emit_inbound", "label": "settled", "frame": {"type": "agent_settled", "aborted": false}}
+{"type": "expect_outbound", "label": "settle_probe", "frame": {"id": {"$capture": "probe_id"}, "type": "get_state"}}
+{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "probe_id"}, "command": "get_state", "success": true, "data": {"sessionId": "ses_pi_retry_steer", "sessionFile": "<home>/.pi/agent/sessions/ses_pi_retry_steer.jsonl", "model": {"id": "claude-sonnet-4-5", "provider": "anthropic"}, "thinkingLevel": "medium", "isStreaming": false, "isCompacting": false, "pendingMessageCount": 0}}}
+{"type": "runtime_exit", "trigger": "stdin_eof", "code": 0}

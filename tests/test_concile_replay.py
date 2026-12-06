@@ -242,14 +242,12 @@ def test_pi_steer_during_streaming_replay(tmp_path, replay_env, workspace):
     assert box["result"]["response"] == "Working on tests."
 
 
-def test_pi_agent_end_then_auto_retry_current_behavior(tmp_path, replay_env, workspace):
-    """P1-7 CURRENT behavior: the 80 ms `agent_end` heuristic settles the turn before Pi's retry.
+def test_pi_agent_end_then_auto_retry_waits_for_settlement(tmp_path, replay_env, workspace):
+    """P1-7 fixed (task 1E): `agent_end` does not end the turn; `agent_settled` + idle `get_state` does.
 
-    Still true on the sota-1.2 line (`pi_adapter` keeps the 80 ms fallback). Port task 1E flips
-    this test: with `agent_settled` + `get_state` settlement the turn must wait for the retried
-    attempt. Then release the gate BEFORE joining and assert
-    `response == "Recovered answer after retry."` with no TurnExecutionError (and add the
-    `get_state` probe frames to the fixture).
+    The gate holds `auto_retry_start` right after the failed attempt's `agent_end`. Nothing can end
+    the turn while it is held (no timer heuristic), so after the release the retried answer is
+    delivered and the turn completes without the superseded 529 error.
     """
     gates = ReplayGates(["auto_retry_start"])
     factory = replay_env(pi_adapter, "agent_end_then_auto_retry", provider="pi", gates=gates)
@@ -261,17 +259,21 @@ def test_pi_agent_end_then_auto_retry_current_behavior(tmp_path, replay_env, wor
             access_mode="full-access", timeout=120, idle_timeout=120, on_delta=rec.on_delta,
         ))
         gates.wait_reached("auto_retry_start")
-        # The retry is held back by the gate, so only the heuristic can end the turn here.
-        join_thread(box["thread"], "pi turn settled by the agent_end heuristic")
+        # The failed attempt's agent_end was delivered, yet the turn is still open.
+        assert box["thread"].is_alive() and "result" not in box and "error" not in box, box
         gates.release("auto_retry_start")
-        gates.wait_passed("settled")
+        join_thread(box["thread"], "pi turn settled after the auto-retry")
+        gates.wait_passed("settle_probe")
     finally:
         adapter.close()
     factory.assert_complete()
-    err = box.get("error")
-    assert isinstance(err, TurnExecutionError), box
-    assert "529 overloaded_error" in str(err)
-    assert "Recovered answer after retry." not in json.dumps(rec.calls, default=str)
+    assert "error" not in box, box.get("error")
+    res = box["result"]
+    assert res["response"] == "Recovered answer after retry."
+    assert res["stop_reason"] == "stop"
+    assert res["usage"]["totalTokens"] == 37
+    assert rec.last("delta")[0] == "Recovered answer after retry."
+    assert "529 overloaded_error" not in json.dumps(res, default=str)
 
 
 # --------------------------------------------------------------------------- ACP (opencode, hermes_acp)
@@ -648,12 +650,14 @@ def test_recorder_round_trip_jsonrpc_rewrites_ids(tmp_path, monkeypatch, workspa
     outbound = [e for e in recorded.entries if e["type"] == "expect_outbound"]
     assert outbound[0]["frame"] == {"id": {"$capture": "req_1"}, "type": "get_state"}
     assert outbound[1]["frame"] == {"id": {"$capture": "req_2"}, "type": "prompt", "message": "Say hello"}
-    assert len(outbound) == 2
+    # Task 1E: the settlement probe after `agent_settled`.
+    assert outbound[2]["frame"] == {"id": {"$capture": "req_3"}, "type": "get_state"}
+    assert len(outbound) == 3
     responses = [
         e["frame"] for e in recorded.entries
         if e["type"] == "emit_inbound" and e["frame"].get("type") == "response"
     ]
-    assert [r["id"] for r in responses] == [{"$ref": "req_1"}, {"$ref": "req_2"}]
+    assert [r["id"] for r in responses] == [{"$ref": "req_1"}, {"$ref": "req_2"}, {"$ref": "req_3"}]
     assert recorded.entries[-1] == {"type": "runtime_exit", "trigger": "stdin_eof", "code": 0}
 
     replay = ReplayProcessFactory([recorded], placeholders={"<workspace>": str(workspace)})
