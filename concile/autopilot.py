@@ -1,6 +1,7 @@
 """Autonomous multi-round continuation (Autopilot) and Auto-Compact policies for Concile.
 
-Pure Python 3.9+ standard library, strictly acyclic (depends only on `i18n` and `orchestrator_common`).
+Pure Python 3.9+ standard library, strictly acyclic (depends only on `i18n`, `orchestrator_common` and
+`db_schema` for the single `VALID_AUTO_MODES` definition).
 Implements Jidoka-Andon safety stops, cross-seat Quorum termination, workspace-delta stagnation
 detection, peer-handoff / blocker-discussion routing, and threshold-based Auto-Compact with
 post-compact baseline tracking.
@@ -12,13 +13,13 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from concile.db_schema import VALID_AUTO_MODES
 from concile.i18n import t
 from concile.orchestrator_common import _MENTION_RE
 from concile.log import get_logger
 
 logger = get_logger(__name__)
 
-VALID_AUTO_MODES = frozenset({"off", "consensus", "complete"})
 DEFAULT_AUTO_MAX_ROUNDS = 12
 MIN_AUTO_MAX_ROUNDS = 1
 MAX_AUTO_MAX_ROUNDS = 50

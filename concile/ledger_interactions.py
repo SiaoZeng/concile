@@ -17,9 +17,12 @@ from concile.ledger_common import (
     StaleInteractionError,
     VALID_DEDUP_STATUSES,
     VALID_INTERACTION_KINDS,
+    InteractionStatus,
+    StatusEntity,
     _request_scope,
     _safe_json_loads,
     compute_payload_sha256,
+    rejected_transition,
 )
 from concile.redaction import normalize_seat_handle, redact_nested, validate_id, validate_request_id
 
@@ -571,8 +574,12 @@ class LedgerInteractionMixin:
                 raise PermissionError(
                     f"Interaction {iid!r} belongs to seat @{row['seat_handle']}, not @{expected_seat_handle}."
                 )
-            if str(row["status"]) != "pending":
-                raise ValueError(f"Interaction {iid!r} is already {row['status']!r} (not pending).")
+            if str(row["status"]) != InteractionStatus.PENDING:
+                # Resolving is the `pending -> resolved` transition; a settled interaction is final.
+                raise rejected_transition(
+                    StatusEntity.INTERACTION, row["status"], InteractionStatus.RESOLVED, subject=iid,
+                    message=f"Interaction {iid!r} is already {row['status']!r} (not pending).",
+                )
             exp = row["expires_at"]
             if exp is not None and float(exp) <= now:
                 conn.execute(

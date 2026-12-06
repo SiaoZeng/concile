@@ -30,6 +30,7 @@ from concile.db_schema import (
 )
 from concile.event_log import EventLog
 from concile.i18n import SUPPORTED_LOCALES, t
+from concile.migrations_002_status_checks import REPORT_META_KEY, STATUS_TABLES, status_check_clause
 from concile.worker import acquire_owner_lock, worker_lock_path
 
 FIXTURES = REPO / "tests" / "fixtures"
@@ -39,6 +40,8 @@ BACKUP_NAME = re.compile(r"^concile-\d{8}T\d{6}Z-v0(-\d+)?\.db$")
 # Room columns older releases lack; migration 001 adds them with these column defaults.
 ROOM_COLUMN_DEFAULTS = {"serial_writers": 0, "mcp_profile": "lean", "auto_mode": "off", "auto_max_rounds": 12,
                         "auto_compact": 1}
+LATEST = latest_schema_version()
+ALL_MIGRATIONS = tuple(range(1, LATEST + 1))
 
 
 def _load_fixture(db_path: Path, name: str) -> Path:
@@ -56,6 +59,16 @@ def _load_fixture(db_path: Path, name: str) -> Path:
 def _signature(db_path: Path) -> dict:
     with closing(sqlite3.connect(db_path)) as conn:
         return schema_signature(conn)
+
+
+def _status_checks(db_path: Path) -> dict:
+    """The `CHECK(status IN (...))` column constraint of every status table (`schema_signature` ignores CHECKs)."""
+    out = {}
+    with closing(sqlite3.connect(db_path)) as conn:
+        for table, _, _ in STATUS_TABLES:
+            sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()[0]
+            out[table] = re.findall(r"CHECK\(status IN \([^)]*\)\)", sql)
+    return out
 
 
 def _fresh_signature(tmp_path: Path) -> dict:
@@ -94,8 +107,8 @@ def _mode(path: Path) -> int:
 
 def test_migrations_are_strictly_ascending_and_lock_matches_worker(tmp_path, monkeypatch):
     numbers = [n for n, _, _ in db_schema.MIGRATIONS]
-    assert numbers == sorted(set(numbers)) and numbers[0] == 1
-    assert latest_schema_version() == numbers[-1] == 1
+    assert numbers == sorted(set(numbers)) and numbers[:2] == [1, 2]
+    assert latest_schema_version() == numbers[-1] == LATEST
     assert owner_lock_path(tmp_path.resolve()) == worker_lock_path(tmp_path)
     baseline = db_schema.MIGRATIONS[0]
     for broken in ([], [baseline, baseline], [(2, "x", baseline[2]), baseline], [(0, "x", baseline[2])]):
@@ -108,11 +121,11 @@ def test_migrations_are_strictly_ascending_and_lock_matches_worker(tmp_path, mon
 def test_fresh_database_is_baseline_without_backup(tmp_path):
     db = tmp_path / "concile.db"
     result = migrate_database(db)
-    assert result.from_version == 0 and result.to_version == 1 and result.applied == (1,)
+    assert result.from_version == 0 and result.to_version == LATEST and result.applied == ALL_MIGRATIONS
     assert result.backup_path is None and not (tmp_path / "backups").exists()  # nothing to back up
     assert _mode(db) == 0o600
     with closing(sqlite3.connect(db)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == LATEST
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         rooms = {r[1]: r for r in conn.execute("PRAGMA table_info(rooms)")}
         assert rooms["default_access_mode"][4] == "'read-only'"  # fail-closed column default
@@ -149,9 +162,14 @@ def test_migrated_release_database_has_identical_schema_and_data(tmp_path, fixtu
         assert log.get_room("room_dflt0001")["default_access_mode"] == "full-access"
 
     assert _signature(db) == _fresh_signature(tmp_path)
+    # Migration 002: the status CHECK constraints are textually identical to a fresh database's.
+    fresh_checks = _status_checks(tmp_path / "fresh" / "concile.db")
+    assert _status_checks(db) == fresh_checks
+    assert fresh_checks == {table: [status_check_clause(values)] for table, _, values in STATUS_TABLES}
     after_rows = _rows(db)
     with closing(sqlite3.connect(db)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == LATEST
+        assert conn.execute("SELECT 1 FROM meta WHERE key = ?", (REPORT_META_KEY,)).fetchone() is None
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert dict(conn.execute("SELECT room_id, default_access_mode FROM rooms").fetchall()) == {
@@ -215,13 +233,14 @@ def test_backup_is_written_first_with_pre_migration_schema_and_private_modes(tmp
     db = _load_fixture(tmp_path / "concile.db", "db_v1_2_0.sql")
     before_signature = _signature(db)
     before_rows = _rows(db)
-    (number, name, baseline), = db_schema.MIGRATIONS
+    migrations = list(db_schema.MIGRATIONS)
+    number, name, baseline = migrations[0]
 
     def failing(conn):
         baseline(conn)
         raise RuntimeError("injected failure after the baseline DDL")
 
-    monkeypatch.setattr(db_schema, "MIGRATIONS", [(number, name, failing)])
+    monkeypatch.setattr(db_schema, "MIGRATIONS", [(number, name, failing)] + migrations[1:])
     with pytest.raises(RuntimeError, match="injected"):
         migrate_database(db)
     # The failed migration rolled back completely, but the backup was already taken.
@@ -237,9 +256,9 @@ def test_backup_is_written_first_with_pre_migration_schema_and_private_modes(tmp
         assert schema_signature(conn) == before_signature
     assert _rows(first) == before_rows
 
-    monkeypatch.setattr(db_schema, "MIGRATIONS", [(number, name, baseline)])
+    monkeypatch.setattr(db_schema, "MIGRATIONS", migrations)
     result = migrate_database(db)
-    assert result.applied == (1,) and result.backup_path is not None
+    assert result.applied == ALL_MIGRATIONS and result.backup_path is not None
     # Backups are never deleted automatically: both copies remain, with distinct names.
     assert sorted(backup_dir.iterdir()) == sorted([first, result.backup_path])
     assert all(BACKUP_NAME.match(p.name) for p in backup_dir.iterdir())
@@ -265,12 +284,15 @@ def test_second_start_runs_no_migration_and_no_one_time_fix(tmp_path, monkeypatc
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     rows = _rows(db)
     calls = []
-    (number, name, baseline), = db_schema.MIGRATIONS
-    monkeypatch.setattr(db_schema, "MIGRATIONS", [(number, name, lambda c: calls.append(c) or baseline(c))])
+
+    def recorded(migrate):
+        return lambda c: calls.append(c) or migrate(c)
+
+    monkeypatch.setattr(db_schema, "MIGRATIONS", [(n, name, recorded(m)) for n, name, m in db_schema.MIGRATIONS])
 
     state = _file_state(db)
     for _ in range(3):
-        assert migrate_database(db) == (1, 1, (), None)
+        assert migrate_database(db) == (LATEST, LATEST, (), None)
     assert _file_state(db) == state  # the version check only reads
     with closing(EventLog(db)) as log:
         from concile.execution_ledger import ExecutionLedger
@@ -365,7 +387,7 @@ def test_unknown_columns_are_kept_and_foreign_databases_are_refused(tmp_path, ca
     concile_root = logging.getLogger("concile")  # the `concile` tree does not propagate to the root logger
     concile_root.addHandler(caplog.handler)
     try:
-        assert migrate_database(db).applied == (1,)
+        assert migrate_database(db).applied == ALL_MIGRATIONS
     finally:
         concile_root.removeHandler(caplog.handler)
     assert any(r.levelno == logging.WARNING and "other_line_flag" in r.getMessage() for r in caplog.records)
@@ -388,6 +410,99 @@ def test_unknown_columns_are_kept_and_foreign_databases_are_refused(tmp_path, ca
     with closing(sqlite3.connect(foreign)) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
         assert [r[0] for r in conn.execute("SELECT name FROM sqlite_master")] == ["notes"]
+
+
+# --------------------------------------------------------------------------- migration 002 (status CHECK constraints)
+
+# One status per table that no release ever wrote, and the value migration 002 stores instead.
+LEGACY_STATUSES = {
+    "runs": ("failed", "error"),
+    "goals": ("Done", "completed"),
+    "goal_attempts": ("lost", "outcome_unknown"),
+    "pending_interactions": ("open", "expired"),
+    "workflows": ("error", "failed"),
+    "schedules": ("running", "needs_reconcile"),
+}
+
+
+@pytest.mark.parametrize("fixture", RELEASE_FIXTURES)
+def test_unknown_legacy_statuses_are_mapped_logged_and_reported(tmp_path, fixture, caplog):
+    db = _load_fixture(tmp_path / "legacy_status" / "concile.db", fixture)
+    keys = {table: key for table, key, _ in STATUS_TABLES}
+    changed = {}
+    with closing(sqlite3.connect(db)) as conn:
+        for table, (legacy, _) in LEGACY_STATUSES.items():
+            row_id = conn.execute(f'SELECT "{keys[table]}" FROM {table} ORDER BY 1 LIMIT 1').fetchone()[0]
+            conn.execute(f'UPDATE {table} SET status = ? WHERE "{keys[table]}" = ?', (legacy, row_id))
+            changed[table] = row_id
+        conn.commit()
+    before = _rows(db)
+    concile_root = logging.getLogger("concile")
+    concile_root.addHandler(caplog.handler)
+    try:
+        assert migrate_database(db).applied == ALL_MIGRATIONS  # never aborts on legacy values
+    finally:
+        concile_root.removeHandler(caplog.handler)
+    after = _rows(db)
+    assert {t: len(after[t]) for t in LEGACY_STATUSES} == {t: len(before[t]) for t in LEGACY_STATUSES}  # no row lost
+    with closing(sqlite3.connect(db)) as conn:
+        for table, (_legacy, target) in LEGACY_STATUSES.items():
+            stored = conn.execute(f'SELECT status FROM {table} WHERE "{keys[table]}" = ?', (changed[table],))
+            assert stored.fetchone()[0] == target, table
+        report = json.loads(conn.execute("SELECT value FROM meta WHERE key = ?", (REPORT_META_KEY,)).fetchone()[0])
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert sorted((m["table"], m["id"], m["from"], m["to"]) for m in report["mapped"]) == sorted(
+        (table, changed[table], legacy, target) for table, (legacy, target) in LEGACY_STATUSES.items())
+    for table, (legacy, _) in LEGACY_STATUSES.items():
+        assert any(r.levelno == logging.WARNING and str(changed[table]) in r.getMessage()
+                   and repr(legacy) in r.getMessage() for r in caplog.records), table
+    # Every other column is unchanged (migration 001 only moves the staged handover payload out of workflows).
+    for table in LEGACY_STATUSES:
+        ignored = {"status", "artifacts_json"} if table == "workflows" else {"status"}
+
+        def strip(rows):
+            return sorted(({k: v for k, v in r.items() if k not in ignored} for r in rows),
+                          key=lambda r: json.dumps(r, sort_keys=True))
+
+        assert strip(after[table]) == strip(before[table]), table
+
+
+def test_status_check_rebuild_keeps_unknown_columns_and_indexes(tmp_path):
+    db = _load_fixture(tmp_path / "extra_runs" / "concile.db", "db_v1_2_0.sql")
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("ALTER TABLE runs ADD COLUMN other_line_note TEXT NOT NULL DEFAULT ''")
+        conn.execute("UPDATE runs SET other_line_note = 'kept ' || run_id")
+        conn.commit()
+        expected = dict(conn.execute("SELECT run_id, other_line_note FROM runs").fetchall())
+    migrate_database(db)
+    with closing(sqlite3.connect(db)) as conn:
+        assert dict(conn.execute("SELECT run_id, other_line_note FROM runs").fetchall()) == expected
+        sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'runs'").fetchone()[0]
+        assert status_check_clause(next(v for t, _, v in STATUS_TABLES if t == "runs")) in sql
+        indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'runs'")}
+        assert {"idx_runs_room_created", "idx_runs_running", "idx_runs_room_created_id"} <= indexes
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+            conn.execute("UPDATE runs SET status = 'failed'")
+
+
+def test_migration_002_failure_keeps_version_1_and_data(tmp_path, monkeypatch):
+    db = _load_fixture(tmp_path / "concile.db", "db_v1_1_0.sql")
+    migrations = list(db_schema.MIGRATIONS)
+
+    def failing(conn):
+        migrations[1][2](conn)
+        raise RuntimeError("injected failure after the status rebuilds")
+
+    monkeypatch.setattr(db_schema, "MIGRATIONS", [migrations[0], (2, migrations[1][1], failing)] + migrations[2:])
+    with pytest.raises(RuntimeError, match="injected"):
+        migrate_database(db)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert _status_checks(db) == {table: [] for table, _, _ in STATUS_TABLES}  # rolled back completely
+    rows = _rows(db)
+    monkeypatch.setattr(db_schema, "MIGRATIONS", migrations)
+    assert migrate_database(db).applied == ALL_MIGRATIONS[1:]
+    assert _rows(db) == rows
 
 
 # --------------------------------------------------------------------------- downgrade guard
@@ -474,7 +589,7 @@ def test_waiting_threads_find_the_database_migrated(tmp_path):
     time.sleep(0.3)
     assert results == [] and all(th.is_alive() for th in threads)  # all wait for the flock
     try:
-        assert migrate_database(db, owner_lock_held=True).applied == (1,)
+        assert migrate_database(db, owner_lock_held=True).applied == ALL_MIGRATIONS
     finally:
         os.close(holder)
     for th in threads:
@@ -500,10 +615,10 @@ def test_concurrent_processes_migrate_exactly_once(tmp_path):
         out, err = proc.communicate(timeout=60)
         assert proc.returncode == 0, err
         outputs.append(json.loads(out))
-    assert sorted(outputs) == [[], [1]]
+    assert sorted(outputs) == [[], list(ALL_MIGRATIONS)]
     assert len(list((tmp_path / "backups").iterdir())) == 1
     with closing(sqlite3.connect(db)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == LATEST
 
 
 def test_lock_wait_times_out_with_clear_error(tmp_path):

@@ -19,6 +19,19 @@ from concile.db_schema import (
     _allocate_event_caps,
 )
 from concile.i18n import t
+from concile.ledger_common import (
+    ACTIVE_SEAT_STATUSES,
+    TERMINAL_RUN_STATUSES,
+    TERMINAL_SEAT_STATUSES,
+    UNSUCCESSFUL_WORKFLOW_STATUSES,
+    VALID_SEAT_STATUSES,
+    RunStatus,
+    SeatStatus,
+    StatusEntity,
+    is_allowed_transition,
+    rejected_transition,
+    transition,
+)
 from concile.redaction import (
     normalize_seat_handle,
     redact_nested,
@@ -35,6 +48,7 @@ _FLUSH_LIMITER = RateLimiter(30.0)
 STREAM_FLUSH_INTERVAL = 0.25
 _LIVE_IDLE_EVICT_S = 45.0
 _STREAMING_PATCH_KEYS = frozenset({"partial_text", "partial_thinking", "activity", "status", "updated_at"})
+_FAILED_SEAT_STATUSES = TERMINAL_SEAT_STATUSES - {SeatStatus.COMPLETED.value}
 
 
 
@@ -79,16 +93,16 @@ class EventLogRunsMixin:
     def _summarize_seat_states_status(states: Iterable[Dict[str, Any]]) -> str:
         items = [st for st in states if isinstance(st, dict)]
         if not items:
-            return "error"
-        ok_count = sum(1 for st in items if st.get("status") == "completed")
-        cancel_count = sum(1 for st in items if st.get("status") == "cancelled")
+            return RunStatus.ERROR.value
+        ok_count = sum(1 for st in items if st.get("status") == SeatStatus.COMPLETED)
+        cancel_count = sum(1 for st in items if st.get("status") == SeatStatus.CANCELLED)
         if ok_count == len(items):
-            return "completed"
+            return RunStatus.COMPLETED.value
         if ok_count > 0:
-            return "partial_error"
+            return RunStatus.PARTIAL_ERROR.value
         if cancel_count == len(items):
-            return "cancelled"
-        return "error"
+            return RunStatus.CANCELLED.value
+        return RunStatus.ERROR.value
 
     @staticmethod
     def _persist_partial_checkpoints_locked(
@@ -114,7 +128,7 @@ class EventLogRunsMixin:
                 continue
             raw_partial = str(st.get("partial_text") or "").strip()
             raw_error = str(st.get("error") or "").strip()
-            if not raw_partial and status not in ("error", "interrupted", "cancelled") and not raw_error:
+            if not raw_partial and status not in _FAILED_SEAT_STATUSES and not raw_error:
                 continue
             try:
                 norm_handle = normalize_seat_handle(handle)
@@ -151,8 +165,9 @@ class EventLogRunsMixin:
                 continue
 
             has_partial = bool(raw_partial)
-            norm_term_status = status if status in ("error", "interrupted", "cancelled") else ("error" if raw_error else "interrupted")
-            if status not in ("completed", "error", "interrupted", "cancelled"):
+            norm_term_status = status if status in _FAILED_SEAT_STATUSES else (
+                SeatStatus.ERROR.value if raw_error else SeatStatus.INTERRUPTED.value)
+            if status not in TERMINAL_SEAT_STATUSES:
                 st["status"] = norm_term_status
             fallback_msg = raw_error or f"Seat @{norm_handle} ended with status `{norm_term_status}`."
             clean_content = truncate_text(redact_text(raw_partial if has_partial else fallback_msg), MAX_EVENT_CHARS)
@@ -333,8 +348,8 @@ class EventLogRunsMixin:
                     states = {}
                 for handle, st in list(states.items()):
                     if isinstance(st, dict):
-                        if st.get("status") in ("queued", "running", "streaming"):
-                            st["status"] = "interrupted"
+                        if st.get("status") in ACTIVE_SEAT_STATUSES:
+                            st["status"] = SeatStatus.INTERRUPTED.value
                             st["error"] = t("error.interrupted_restart", self.get_locale() or None)
                             st["activity"] = ""
                             states[handle] = st
@@ -354,8 +369,9 @@ class EventLogRunsMixin:
                         "SELECT workflow_id, status FROM workflows WHERE room_id = ? AND driver_run_id = ?",
                         (row["room_id"], run_id),
                     ).fetchone()
-                    if workflow and workflow["status"] in ("failed", "rejected", "cancelled"):
-                        run_status = "cancelled" if workflow["status"] == "cancelled" else "error"
+                    if workflow and workflow["status"] in UNSUCCESSFUL_WORKFLOW_STATUSES:
+                        run_status = (RunStatus.CANCELLED.value if workflow["status"] == "cancelled"
+                                      else RunStatus.ERROR.value)
                         receipt = {"room_id": row["room_id"], "round_id": row["round_id"], "run_id": run_id,
                                    "workflow_id": workflow["workflow_id"], "status": run_status}
                         conn.execute(
@@ -367,7 +383,7 @@ class EventLogRunsMixin:
                 conn.execute(
                     "UPDATE runs SET status = ?, seat_states_json = ?, completed_at = ? WHERE run_id = ?",
                     (
-                        run_status,
+                        transition(StatusEntity.RUN, RunStatus.RUNNING, run_status, subject=run_id),
                         json.dumps(redact_nested(states), ensure_ascii=False),
                         now,
                         run_id,
@@ -407,7 +423,7 @@ class EventLogRunsMixin:
         now = time.time()
         seat_states = {
             cfg["handle"]: {
-                "status": "queued",
+                "status": SeatStatus.QUEUED.value,
                 "provider": cfg.get("provider", ""),
                 "label": cfg.get("label", cfg["handle"]),
                 "model": cfg.get("model", ""),
@@ -442,7 +458,7 @@ class EventLogRunsMixin:
                     rid,
                     round_id,
                     clean_mode,
-                    "running",
+                    RunStatus.RUNNING.value,
                     redact_text(prompt_preview)[:300],
                     json.dumps(seat_states, ensure_ascii=False),
                     json.dumps({"detected": False, "notes": []}),
@@ -489,12 +505,22 @@ class EventLogRunsMixin:
         *,
         only_if_status: Optional[str] = None,
     ) -> None:
-        """Merge a seat patch. Streaming partials coalesce in memory; transitions flush immediately."""
+        """Merge a seat patch. Streaming partials coalesce in memory; transitions flush immediately.
+
+        `only_if_status` is a compare-and-set precondition: the patch applies only while the seat is in
+        exactly that (valid) status. Status changes follow `ALLOWED_TRANSITIONS[seat]`; a disallowed one
+        (e.g. a late streaming/activity callback on a terminal seat) is dropped, an unknown value raises.
+        """
         handle = normalize_seat_handle(seat_handle)
         clean_patch = dict(patch or {})
         clean_patch["updated_at"] = time.time()
         coalesce = _is_streaming_patch(patch or {})
         req_status = str(only_if_status or "").strip().lower()
+        patch_status = str(clean_patch.get("status") or "").strip().lower()
+        if req_status and req_status not in VALID_SEAT_STATUSES:
+            raise rejected_transition(StatusEntity.SEAT, req_status, patch_status or req_status, subject="only_if_status")
+        if patch_status and patch_status not in VALID_SEAT_STATUSES:
+            raise rejected_transition(StatusEntity.SEAT, None, patch_status, subject=handle)
 
         with self._live_lock:
             entry = self._live_runs.get(run_id)
@@ -515,16 +541,14 @@ class EventLogRunsMixin:
             cur = entry["states"].get(handle)
             if not isinstance(cur, dict):
                 cur = {}
-            # Monotonic terminal-status guard: a late streaming/activity callback MUST NEVER
-            # overwrite a terminal seat state (`completed`/`error`/`interrupted`/`cancelled`)
-            # back to `streaming` / `running` / `queued`.
             cur_status = str(cur.get("status") or "").strip().lower()
             if req_status and cur_status != req_status:
                 return
-            patch_status = str(clean_patch.get("status") or "").strip().lower()
-            if cur_status in ("completed", "error", "interrupted", "cancelled") and (
-                coalesce or patch_status in ("streaming", "running", "queued")
-            ):
+            # Monotonic guard as a table lookup: a status-less streaming patch counts as `streaming`, so a
+            # late streaming/activity callback MUST NEVER touch a terminal seat; a seat without a (known)
+            # status yet accepts any valid patch.
+            target = patch_status or (SeatStatus.STREAMING.value if coalesce else cur_status)
+            if cur_status in VALID_SEAT_STATUSES and not is_allowed_transition(StatusEntity.SEAT, cur_status, target):
                 return
             cur.update(clean_patch)
             if isinstance(cur.get("partial_text"), str):
@@ -669,6 +693,10 @@ class EventLogRunsMixin:
         status: str,
         dissent: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
+        # Only a `running` run is finished (compare-and-set below); the target must be a terminal run status.
+        if str(status) not in TERMINAL_RUN_STATUSES:
+            raise rejected_transition(StatusEntity.RUN, RunStatus.RUNNING, status, subject=run_id)
+        status = str(status)
         now = time.time()
         with self._live_lock:
             entry = self._live_runs.get(run_id)

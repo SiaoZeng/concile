@@ -41,6 +41,13 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from concile.event_log import EventLog
 from concile.execution_ledger import ExecutionLedger, StaleInteractionError
+from concile.ledger_common import (
+    TERMINAL_WORKFLOW_STATUSES,
+    VALID_WORKFLOW_STATUSES,
+    StatusEntity,
+    WorkflowStatus,
+    transition,
+)
 from concile.redaction import (
     TurnCancelledError,
     TurnTimeoutError,
@@ -64,19 +71,14 @@ WORKFLOW_KINDS: Tuple[str, ...] = (
     "alien-science",
 )
 
-VALID_WORKFLOW_STATUSES = frozenset({
-    "created",
-    "running",
-    "verifying",
-    "paused",
-    "needs_handover",
-    "completed",
-    "rejected",
-    "failed",
-    "cancelled",
-})
+# `VALID_WORKFLOW_STATUSES` / `TERMINAL_WORKFLOW_STATUSES` and the workflow state machine live in
+# `concile.ledger_common`; this module re-exports the sets.
 
-TERMINAL_WORKFLOW_STATUSES = frozenset({"completed", "cancelled"})
+
+def _next_status(wf: Dict[str, Any], new: Union[str, WorkflowStatus]) -> str:
+    """Validate the status write `wf -> new` against `ALLOWED_TRANSITIONS[workflow]`."""
+    return transition(StatusEntity.WORKFLOW, wf["status"], new, subject=str(wf["workflow_id"]))
+
 
 _D4_FORBIDDEN_OVERRIDE_KEYS = frozenset({
     "objective",
@@ -530,6 +532,7 @@ class WorkflowEngine:
         if reason:
             artifacts["pause_reason"] = redact_text(str(reason))[:500]
         now = time.time()
+        _next_status(wf, WorkflowStatus.PAUSED)
         with self._write_revision(wf) as conn:
             conn.execute(
                 """
@@ -552,6 +555,7 @@ class WorkflowEngine:
         if reason:
             artifacts["cancel_reason"] = redact_text(str(reason))[:500]
         now = time.time()
+        _next_status(wf, WorkflowStatus.CANCELLED)
         with self._write_revision(wf) as conn:
             conn.execute(
                 """
@@ -601,7 +605,7 @@ class WorkflowEngine:
         if idx >= len(steps):
             # All steps already completed; ensure status reflects ready for verification.
             now = time.time()
-            next_status = wf["status"] if wf["status"] in ("verifying", "rejected") else "verifying"
+            next_status = _next_status(wf, wf["status"] if wf["status"] in ("verifying", "rejected") else "verifying")
             with self._write_revision(wf) as conn:
                 conn.execute(
                     """
@@ -616,6 +620,7 @@ class WorkflowEngine:
 
         step = dict(steps[idx])
         now = time.time()
+        _next_status(wf, WorkflowStatus.RUNNING)
         step["status"] = "running"
         step["attempts"] = int(step.get("attempts") or 0) + 1
         step["started_at"] = now
@@ -646,6 +651,7 @@ class WorkflowEngine:
             if partial:
                 step["partial_output"] = redact_text(str(partial))[:4000]
             steps[idx] = step
+            _next_status(running_wf, WorkflowStatus.PAUSED)
             with self._write_revision(running_wf) as conn:
                 conn.execute(
                     """
@@ -662,6 +668,7 @@ class WorkflowEngine:
             step["status"] = "failed"
             step["error"] = redact_text(str(exc))[:800]
             steps[idx] = step
+            _next_status(running_wf, WorkflowStatus.FAILED)
             with self._write_revision(running_wf) as conn:
                 conn.execute(
                     """
@@ -684,6 +691,7 @@ class WorkflowEngine:
             step["partial_output"] = redact_nested(raw_output.get("partial_output") or raw_output)
             step["error"] = redact_text(str(raw_output.get("reason") or "Step interrupted"))[:800]
             steps[idx] = step
+            _next_status(running_wf, WorkflowStatus.PAUSED)
             with self._write_revision(running_wf) as conn:
                 conn.execute(
                     """
@@ -706,6 +714,7 @@ class WorkflowEngine:
                 step["status"] = "failed"
                 step["error"] = redact_text(str(exc))[:800]
                 steps[idx] = step
+                _next_status(running_wf, WorkflowStatus.FAILED)
                 with self._write_revision(running_wf) as conn:
                     conn.execute(
                         """
@@ -766,7 +775,7 @@ class WorkflowEngine:
         next_idx = idx + 1
         while next_idx < len(steps) and steps[next_idx].get("status") == "completed":
             next_idx += 1
-        next_status = "verifying" if next_idx >= len(steps) else "running"
+        next_status = _next_status(running_wf, "verifying" if next_idx >= len(steps) else "running")
 
         # NOTE (D4): SQL UPDATE intentionally NEVER touches `objective` or `acceptance_criteria`.
         with self._write_revision(running_wf) as conn:
@@ -890,6 +899,7 @@ class WorkflowEngine:
                     "replaces_evidence_for": target,
                 })
             steps.append(step)
+        _next_status(wf, WorkflowStatus.RUNNING)
         # NOTE (D4): Never touches `objective` or `acceptance_criteria`.
         with self._write_revision(wf) as conn:
             conn.execute(
@@ -991,6 +1001,7 @@ class WorkflowEngine:
             raise VerifierBudgetExceededError(pre_err)
 
         # Persist verifying transition first.
+        _next_status(wf, WorkflowStatus.VERIFYING)
         with self._write_revision(wf) as conn:
             conn.execute(
                 """
@@ -1025,11 +1036,12 @@ class WorkflowEngine:
             interrupted = isinstance(exc, (InterruptedError, TimeoutError, TurnCancelledError, TurnTimeoutError))
             v_budget["used_seconds"] += max(0.0, time.monotonic() - t0)
             result = {"verdict": "interrupted" if interrupted else "failed", "summary": redact_text(str(exc))[:800]}
+            settled = _next_status(verifying_wf, WorkflowStatus.PAUSED if interrupted else WorkflowStatus.FAILED)
             with self._write_revision(verifying_wf) as conn:
                 conn.execute(
                     "UPDATE workflows SET status = ?, verifier_result_json = ?, verifier_budget_json = ?, "
                     "revision = revision + 1, updated_at = ? WHERE workflow_id = ?",
-                    ("paused" if interrupted else "failed", json.dumps(result), json.dumps(v_budget),
+                    (settled, json.dumps(result), json.dumps(v_budget),
                      time.time(), wf["workflow_id"]),
                 )
             raise
@@ -1071,6 +1083,7 @@ class WorkflowEngine:
                 "evidence_refs": [],
                 "verified_at": time.time(),
             }
+            _next_status(verifying_wf, WorkflowStatus.PAUSED)
             with self._write_revision(verifying_wf) as conn:
                 conn.execute(
                     """
@@ -1177,6 +1190,7 @@ class WorkflowEngine:
             "verified_at": time.time(),
         }
 
+        final_status = _next_status(verifying_wf, final_status)
         # NOTE (D4): SQL UPDATE NEVER touches `objective` or `acceptance_criteria`.
         with self._write_revision(verifying_wf) as conn:
             binding = verifying_wf["artifacts"].get("goal_binding")
@@ -1397,6 +1411,7 @@ class WorkflowEngine:
             }
             artifacts["handovers"] = handovers
             artifacts["pending_handover_id"] = iid
+            _next_status(wf, WorkflowStatus.NEEDS_HANDOVER)
 
             conn.execute("INSERT INTO workflow_handovers VALUES (?, ?)", (
                 iid, json.dumps(redact_nested(workspace_payload or {}), ensure_ascii=False),
@@ -1508,6 +1523,7 @@ class WorkflowEngine:
             next_builder = wf["builder_seat"]
         handovers[interaction_id] = rec
         artifacts["handovers"] = handovers
+        next_status = _next_status(wf, next_status)
         if artifacts.get("pending_handover_id") == interaction_id:
             artifacts["pending_handover_id"] = ""
 
