@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import functools
 import json
 import os
 import re
@@ -16,6 +17,7 @@ from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Se
 
 from concile.i18n import t
 from concile.log import get_logger
+from concile.migrations_002_status_checks import migrate_002_status_checks
 from concile.migrations_003_schedules import migrate_003_schedules
 from concile.redaction import normalize_seat_handle, redact_text
 
@@ -858,6 +860,7 @@ def _migration_001_baseline(conn: sqlite3.Connection) -> None:
 
 MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "baseline v1.2", _migration_001_baseline),
+    (2, "status CHECK constraints", functools.partial(migrate_002_status_checks, rebuild_table=_rebuild_table)),
     (3, "schedule time zones, claims and history", migrate_003_schedules),
 ]
 

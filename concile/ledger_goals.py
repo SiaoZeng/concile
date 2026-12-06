@@ -15,10 +15,15 @@ from concile.ledger_common import (
     LeaseConflictError,
     OPEN_GOAL_STATUSES,
     StaleInteractionError,
+    TERMINAL_ATTEMPT_STATUSES,
     TERMINAL_GOAL_STATUSES,
     VALID_ATTEMPT_STATUSES,
     VALID_GOAL_STATUSES,
+    AttemptStatus,
+    GoalStatus,
+    StatusEntity,
     _safe_json_loads,
+    transition,
 )
 from concile.redaction import (
     normalize_seat_handle,
@@ -290,6 +295,8 @@ class LedgerGoalMixin:
                 if status not in (None, cur["status"]):
                     raise StaleInteractionError(f"Goal {gid} already ended with status {cur['status']}.")
                 return self._row_to_goal(cur)
+            if status is not None:
+                transition(StatusEntity.GOAL, cur["status"], status, subject=gid)
             if reconciled_attempt_id:
                 latest = conn.execute(
                     "SELECT attempt_id, run_id FROM goal_attempts WHERE goal_id=? "
@@ -450,9 +457,12 @@ class LedgerGoalMixin:
             ).fetchone()
             if attempt is None:
                 return
+            attempt_status = transition(StatusEntity.ATTEMPT, AttemptStatus.RESERVED,
+                                        AttemptStatus.CANCELLED if cancelled else AttemptStatus.FAILED, subject=attempt_id)
             conn.execute("UPDATE goal_attempts SET status=?, ended_at=? WHERE attempt_id=?",
-                         ("cancelled" if cancelled else "failed", now, attempt_id))
-            status = "paused" if resume else ("cancelled" if cancelled else "failed")
+                         (attempt_status, now, attempt_id))
+            # Compare-and-set below: only a `created`/`active` goal whose latest attempt this is settles.
+            status = (GoalStatus.PAUSED if resume else (GoalStatus.CANCELLED if cancelled else GoalStatus.FAILED)).value
             conn.execute(
                 """UPDATE goals SET status=?, revision=revision+1, updated_at=?, completed_at=?
                    WHERE goal_id=? AND status IN ('created','active') AND ? = (
@@ -494,8 +504,10 @@ class LedgerGoalMixin:
             cur = conn.execute("SELECT * FROM goal_attempts WHERE attempt_id = ?", (aid,)).fetchone()
             if cur is None:
                 raise ValueError(f"Unknown attempt_id: {aid}")
+            if status is not None:
+                transition(StatusEntity.ATTEMPT, cur["status"], status, subject=aid)
             new_status = status if status is not None else str(cur["status"])
-            ended_at = now if (ended or new_status in ("completed", "failed", "interrupted", "cancelled", "outcome_unknown")) else cur["ended_at"]
+            ended_at = now if (ended or new_status in TERMINAL_ATTEMPT_STATUSES) else cur["ended_at"]
             conn.execute(
                 """
                 UPDATE goal_attempts
