@@ -33,14 +33,14 @@ _IDENTIFIER_LIKE = re.compile(r"\S+")
 
 # file -> number of identifier-like provider literals it may still contain. MAY ONLY SHRINK.
 PROVIDER_LITERAL_ALLOWLIST: Dict[str, int] = {
-    # Legacy adapters (strangler phase): they move behind native sessions in 3D-3G (3D codex, 3E pi, 3F acp,
-    # 3G claude / hermes / agy). `codex_recovery.py` holds only prose and needs no entry.
+    # Legacy adapters (strangler phase): they move behind native sessions in 3D-3G (3D codex, 3F acp,
+    # 3G claude / hermes / agy). `codex_recovery.py` holds only prose and needs no entry; `pi_adapter.py` takes
+    # its names from `providers/pi/protocol.py` since 3E.
     "concile/acp_adapter.py": 41,
     "concile/agy_adapter.py": 59,
     "concile/claude_adapter.py": 26,
     "concile/codex_adapter.py": 56,
     "concile/hermes_adapter.py": 37,
-    "concile/pi_adapter.py": 26,
     # i18n catalog keys (`provider.<id>` labels, provider-specific notices and errors).
     "concile/i18n.py": 182,
     # Schema owner: default seats of new rooms, legacy seat inference, the `rooms` column default.
@@ -85,8 +85,6 @@ OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
     "concile/orchestrator_turns.py::OrchestratorTurnMixin.send_message.<locals>._execute": 2709,
     "concile/orchestrator_turns.py::OrchestratorTurnMixin.send_message.<locals>._execute.<locals>._run_seat": 1156,
     "concile/orchestrator_turns.py::OrchestratorTurnMixin.send_message.<locals>._execute.<locals>._submit_rolling_wave": 188,
-    "concile/pi_adapter.py::PiRpcClient._handle_record": 175,
-    "concile/pi_adapter.py::PiRpcClient.run_turn": 190,
     "concile/scheduler.py::ConcileScheduler._dispatch_claim": 230,
     "concile/server_dispatch.py::ServerDispatchMixin._execute_room_action": 430,
     "concile/slash_commands.py::build_capability_catalog": 152,

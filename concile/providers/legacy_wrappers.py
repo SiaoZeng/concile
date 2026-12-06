@@ -9,6 +9,8 @@ Since 3B the turn engine runs every seat turn as `instance.open_session(seat)` +
 `start_turn` that maps the events back to its callbacks) and reaches the other adapter operations through
 the module functions below (`create_adapter`, `legacy_access_policy`, `legacy_steer`, `legacy_fork_session`,
 `legacy_turn_extras`, `LegacySeatSession.compact`); the adapters move behind native sessions in 3D-3G.
+`pi` already runs natively (`providers.pi.driver`); `create_adapter` stays the one adapter factory of every
+driver and builds its `PiAdapter` there.
 
 Event semantics of `LegacySeatSession.start_turn`:
 
@@ -39,7 +41,6 @@ from concile.claude_adapter import ClaudeCodeAdapter, find_claude_bin, resolve_c
 from concile.codex_adapter import CodexAdapter, find_codex_bin, resolve_codex_access_policy
 from concile.hermes_adapter import HermesAdapter, find_hermes_bin, resolve_hermes_access_policy
 from concile.log import get_logger
-from concile.pi_adapter import PiAdapter, find_pi_bin, resolve_pi_access_policy
 from concile.proc_utils import run_probe
 from concile.providers.base import (
     Capabilities,
@@ -65,6 +66,8 @@ from concile.providers.base import (
 from concile.providers.compat import CompatTable, rate
 from concile.providers.drivers import AcpDriver, DriverSpec
 from concile.providers.failure import classify_failure, failure_message
+from concile.providers.pi.driver import PiProviderDriver
+from concile.providers.pi.driver import create_adapter as create_pi_adapter
 from concile.providers.usage import normalize_usage
 from concile.providers.timeouts import TurnTimeoutError
 from concile.redaction import SessionResumeError, TurnCancelledError, TurnExecutionError, redact_text
@@ -81,7 +84,6 @@ _EXTRAS: Mapping[str, FrozenSet[str]] = {
                         "on_mutating_send"}),
     "claude": frozenset({"json_schema", "fork_session", "max_budget_usd", "add_dirs"}),
     "hermes": frozenset({"profile", "hermes_provider"}),
-    "pi": frozenset(),
     "acp": frozenset({"required_command", "strict_resume"}),
     # `sidecar`: stateless read-only `/btw` sidecar; `warm`: stream-json warm follow-up process.
     "antigravity": frozenset({"agent", "allow_slash_commands", "fork_session", "strict_resume", "warm", "sidecar"}),
@@ -91,7 +93,6 @@ _BINARY_FINDERS: Mapping[str, Callable[[], Optional[str]]] = {
     "codex": find_codex_bin,
     "claude": find_claude_bin,
     "antigravity": find_agy_bin,
-    "pi": find_pi_bin,
     "hermes": find_hermes_bin,
 }
 
@@ -182,8 +183,8 @@ def create_adapter(
         return ClaudeCodeAdapter(approval_bridge_enabled=approval_bridge_enabled)
     if spec.kind == "hermes":
         return HermesAdapter()
-    if spec.kind == "pi":
-        return PiAdapter(session_dir=str(data_dir / "pi_sessions"), **({"env": env} if env else {}))
+    if spec.kind == PiProviderDriver.kind:
+        return create_pi_adapter(inst, data_dir=data_dir, overlay=env)
     if isinstance(spec, AcpDriver):
         command = [inst.config["command"], *inst.config.get("args", [])] if inst.config.get("command") else None
         return AcpAdapter(spec.adapter_id(inst.config, inst.instance_id),
@@ -208,8 +209,6 @@ def legacy_access_policy(spec: DriverSpec, inst: InstanceSpec, adapter: Any, acc
         return resolve_claude_access_policy(access_mode, approval_bridge_enabled=approval_bridge_enabled)
     if spec.kind == "hermes":
         return resolve_hermes_access_policy(access_mode)
-    if spec.kind == "pi":
-        return resolve_pi_access_policy(access_mode)
     return resolve_acp_access_policy(spec.adapter_id(inst.config, inst.instance_id), access_mode,
                                      approval_bridge_enabled=approval_bridge_enabled)
 
@@ -616,8 +615,6 @@ class LegacySeatSession:
                                     **kwargs, **extras)
         if kind == "hermes":
             return adapter.run_turn(inp.prompt, session_id=sid, effort=inp.effort, **kwargs, **extras)
-        if kind == "pi":
-            return adapter.run_turn(inp.prompt, session_id=sid, effort=inp.effort, **kwargs)
         if kind == "acp":
             return adapter.run_turn(inp.prompt, session_id=sid, on_permission_request=bridge, **kwargs, **extras)
         return self._invoke_antigravity(inp, kwargs, extras, bridge)

@@ -1,14 +1,18 @@
-"""Pi Coding Agent (`pi --mode rpc`) stdio JSONL adapter for Concile.
+"""Pi Coding Agent (`pi --mode rpc`) adapter for Concile.
 
 Verified against `pi 1.6.0` RPC protocol (`docs/rpc.md`, `docs/rpc-commands.md`, `docs/json.md`):
 - True verified `read-only` mode via `--tools read,grep,find,ls --no-mcp --no-extensions`.
 - `workspace-edit` is unavailable because tool selection cannot confine writes to the workspace.
-- Persistent stdio JSONL framing (binary LF-only splitting so Unicode U+2028/U+2029 inside
-  JSON strings never break records).
+- Transport: the shared `providers.transport.JsonRpcConnection` with the Pi codec
+  (`providers.pi.protocol.PiRpcCodec`): binary LF-only framing (U+2028/U+2029 inside JSON strings never
+  break records), one FIFO writer, a bounded redacted stderr tail, exactly-once termination. Every agent
+  event runs in ONE dispatch lane, and every command is sent keyed to that lane, so a command's answer
+  (e.g. a settlement probe) is only delivered after every event Pi wrote before it has been handled.
 - Native mid-turn steering, cancellation (`abort`), session persistence
   (`--session-dir`, `--session`, `--fork`), thinking level (`--thinking` / `set_thinking_level`),
   and live model catalog (`get_available_models`).
-- Honest error propagation preserving partial output on error/cancel/timeout.
+- Honest error propagation preserving partial output and usage on error/cancel/timeout.
+- Usage: the sum over every assistant message of the turn (`providers.pi.protocol.PiTurnUsage`).
 
 Turn settlement (`docs/rpc.md` "Run lifecycle", `docs/json.md`): `agent_end` only closes one
 low-level run; auto-retry, overflow recovery, compaction and queued steering/follow-up messages can
@@ -24,7 +28,7 @@ Steering uses `prompt` with `streamingBehavior: "steer"` (`docs/rpc-commands.md`
 expands skill commands and prompt templates, reports a `disposition`, and starts a run when Pi is
 already idle instead of erroring like a bare `prompt` during streaming.
 
-No version gating: Concile's supported minimum is pi 1.6.0 (`slash_commands._PROVIDER_MIN_VERSIONS`).
+No version gating: Concile's supported minimum is pi 1.6.0 (`providers/compat.json`).
 Every RPC feature used here predates it (pi 1.6.0 `CHANGELOG.md`): `prompt.streamingBehavior` 0.32.2,
 `agent_settled` 0.80.4, `prompt` `disposition` 0.99.0, `agent_settled.aborted` 1.1.0. An older Pi
 without `agent_settled` never settles a turn here; it fails closed via the idle/total deadline.
@@ -38,18 +42,39 @@ Pure Python 3.9+ standard library — zero external runtime dependencies.
 from __future__ import annotations
 
 import collections
-import json
-import os
-import shutil
 import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from concile.i18n import current_locale, t
 from concile.log import RateLimiter, get_logger
-from concile.proc_utils import child_seat_env, popen_group_kwargs, terminate_tree, validate_resume_id
+from concile.proc_utils import child_seat_env, popen_group_kwargs, validate_resume_id
+from concile.providers.pi.protocol import (
+    DRIVER,
+    EXTENSION_UI_REQUEST,
+    LABEL,
+    PI_THINKING_LEVELS,
+    TRANSPORT,
+    PiRpcCodec,
+    PiTurnUsage,
+    extract_message_blocks,
+    fallback_models,
+    find_pi_bin,
+    normalize_pi_models,
+    normalize_thinking_level,
+    pi_state_is_idle,
+    resolve_pi_access_policy,
+)
+from concile.providers.transport.rpc_connection import (
+    DEFAULT_LANE,
+    JsonRpcConnection,
+    Notification,
+    RpcConnectionClosed,
+    RpcRemoteError,
+    ServerRequest,
+)
 from concile.redaction import (
     ProgressDeadline,
     SessionResumeError,
@@ -67,37 +92,17 @@ DeltaCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
 logger = get_logger(__name__)
 _LOG_LIMITER = RateLimiter(30.0)
-_DRIVER = "pi"  # credential-table driver for child_seat_env()
-
-PI_READ_ONLY_TOOLS = "read,grep,find,ls"
-PI_WORKSPACE_EDIT_TOOLS = "read,edit,write,grep,find,ls"
-PI_THINKING_LEVELS: Tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
 # Settlement probe budget per generation (t3code: SETTLE_PROBE_MAX_ATTEMPTS / SETTLE_PROBE_RETRY_DELAY).
 _SETTLE_PROBE_MAX_ATTEMPTS = 3
 _SETTLE_PROBE_TIMEOUT_S = 5.0
 _SETTLE_PROBE_RETRY_DELAY_S = 0.1
-
-_FALLBACK_PI_MODELS: List[Dict[str, Any]] = [
-    {
-        "id": "anthropic/claude-sonnet-4-5",
-        "modelId": "claude-sonnet-4-5",
-        "provider": "anthropic",
-        "displayName": "Claude Sonnet 4.5 (Pi fallback)",
-        "defaultEffort": "medium",
-        "efforts": ["off", "low", "medium", "high"],
-        "reasoning": True,
-    },
-    {
-        "id": "openai/gpt-5",
-        "modelId": "gpt-5",
-        "provider": "openai",
-        "displayName": "GPT-5 (Pi fallback)",
-        "defaultEffort": "medium",
-        "efforts": ["off", "low", "medium", "high", "xhigh"],
-        "reasoning": True,
-    },
-]
+# Grace for `pi` to exit on stdin EOF before the process group is terminated.
+_CLOSE_GRACE_S = 1.5
+# Bound for handling the events read before a connection terminated (they still belong into the turn).
+_DRAIN_TIMEOUT_S = 2.0
+_MAX_TEXT_CHARS = 120_000
+_MAX_THINKING_CHARS = 16_000
 
 
 class PiRpcError(RuntimeError):
@@ -110,149 +115,27 @@ class PiRpcError(RuntimeError):
         self.rpc_message = clean
 
 
-def _pi_state_is_idle(data: Dict[str, Any]) -> bool:
-    pending = data.get("pendingMessageCount")
-    try:
-        pending_count = int(pending) if pending is not None else 0
-    except (TypeError, ValueError):
-        pending_count = 0
-    return data.get("isStreaming") is not True and data.get("isCompacting") is not True and pending_count == 0
+class _InboundBarrier:
+    """Counts the events of one connection read (codec, reader thread) vs. handled (dispatch lane)."""
 
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._decoded = 0
+        self._handled = 0
 
-def find_pi_bin() -> Optional[str]:
-    override = (os.environ.get("CONCILE_PI_BIN") or "").strip()
-    if override and Path(override).is_file():
-        return override
-    found = shutil.which("pi")
-    if found:
-        return found
-    for candidate in (
-        Path("/opt/homebrew/bin/pi"),
-        Path("/usr/local/bin/pi"),
-        Path.home() / ".local" / "bin" / "pi",
-    ):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return None
+    def decoded(self) -> None:
+        with self._cond:
+            self._decoded += 1
 
+    def handled(self) -> None:
+        with self._cond:
+            self._handled += 1
+            self._cond.notify_all()
 
-def resolve_pi_access_policy(access_mode: str) -> Dict[str, Any]:
-    """Return configured vs. effective access policy for Pi (`pi --mode rpc`).
-
-    - `read-only`: Verified via `--tools read,grep,find,ls --no-mcp --no-extensions`
-      (`blocks_file_writes=True`, `blocks_shell=True`, `blocks_mcp_mutations=True`).
-    - `workspace-edit`: unavailable until Pi can enforce the workspace boundary.
-    - `full-access` / `turbo`: Default full Pi toolset.
-    """
-    norm = (access_mode or "read-only").strip().lower()
-    if norm == "read-only":
-        return {
-            "configured_access_mode": "read-only",
-            "effective_access_mode": "read-only",
-            "enforceable": True,
-            "blocked": False,
-            "enforcement": "pi_tools_read_only_no_mcp_no_ext",
-            "blocks_file_writes": True,
-            "blocks_shell": True,
-            "blocks_mcp_mutations": True,
-            "reason_key": "",
-            "cli_flags": ["--tools", PI_READ_ONLY_TOOLS, "--no-mcp", "--no-extensions"],
-        }
-    if norm in ("full-access", "turbo", "danger-full-access"):
-        return {
-            "configured_access_mode": norm,
-            "effective_access_mode": "full-access",
-            "enforceable": True,
-            "blocked": False,
-            "enforcement": "pi_full_tools",
-            "blocks_file_writes": False,
-            "blocks_shell": False,
-            "blocks_mcp_mutations": False,
-            "reason_key": "",
-            "cli_flags": [],
-        }
-    return {
-        "configured_access_mode": norm,
-        "effective_access_mode": "unavailable",
-        "enforceable": False,
-        "blocked": True,
-        "enforcement": "pi_workspace_boundary_unverified",
-        "blocks_file_writes": False,
-        "blocks_shell": False,
-        "blocks_mcp_mutations": False,
-        "reason_key": "policy.unverified_tool_boundary",
-        "cli_flags": [],
-    }
-
-
-def _normalize_thinking_level(raw: Optional[str]) -> str:
-    val = (raw or "").strip().lower()
-    if val in PI_THINKING_LEVELS:
-        return val
-    return ""
-
-
-def _extract_message_blocks(message: Any) -> Tuple[str, str]:
-    """Return `(text, thinking)` extracted from a Pi assistant message object."""
-    if not isinstance(message, dict):
-        return "", ""
-    content = message.get("content")
-    if isinstance(content, str):
-        return content, ""
-    if not isinstance(content, list):
-        return "", ""
-    text_parts: List[str] = []
-    think_parts: List[str] = []
-    for block in content:
-        if not isinstance(block, dict):
-            continue
-        btype = str(block.get("type") or "").strip().lower()
-        if btype == "text" and isinstance(block.get("text"), str):
-            text_parts.append(block["text"])
-        elif btype in ("thinking", "reasoning"):
-            val = block.get("thinking") if isinstance(block.get("thinking"), str) else block.get("text")
-            if isinstance(val, str) and val:
-                think_parts.append(val)
-    return "".join(text_parts), "".join(think_parts)
-
-
-def _normalize_pi_models(raw_models: Any) -> List[Dict[str, Any]]:
-    if not isinstance(raw_models, list):
-        return []
-    out: List[Dict[str, Any]] = []
-    seen = set()
-    for item in raw_models:
-        if not isinstance(item, dict):
-            continue
-        mid = str(item.get("id") or "").strip()
-        if not mid:
-            continue
-        provider = str(item.get("provider") or "").strip()
-        full_id = f"{provider}/{mid}" if provider else mid
-        if full_id in seen:
-            continue
-        seen.add(full_id)
-        reasoning = bool(item.get("reasoning", False))
-        tmap = item.get("thinkingLevelMap") if isinstance(item.get("thinkingLevelMap"), dict) else {}
-        if reasoning:
-            efforts = [lvl for lvl in PI_THINKING_LEVELS if (not tmap) or (lvl in tmap)]
-            if not efforts:
-                efforts = ["off", "low", "medium", "high"]
-        else:
-            efforts = ["off"]
-        out.append(
-            {
-                "id": full_id,
-                "modelId": mid,
-                "provider": provider,
-                "displayName": str(item.get("name") or full_id),
-                "defaultEffort": "medium" if "medium" in efforts else efforts[0],
-                "efforts": efforts,
-                "reasoning": reasoning,
-                "contextWindow": item.get("contextWindow"),
-            }
-        )
-    return out
+    def wait_drained(self, timeout: float) -> bool:
+        """Wait until every event read so far was handled (the connection's lane keeps dispatching them)."""
+        with self._cond:
+            return self._cond.wait_for(lambda: self._handled >= self._decoded, timeout)
 
 
 class _PiTurnTracker:
@@ -271,13 +154,13 @@ class _PiTurnTracker:
         self.final_message_text: str = ""
         self.final_message_thinking: str = ""
         self.tool_calls: List[Dict[str, Any]] = []
-        self.usage: Dict[str, Any] = {}
-        self.cost: Dict[str, Any] = {}
+        self.usage = PiTurnUsage()
         self.error: str = ""
         self.aborted: bool = False
         self.cancelled: bool = False
         self.stop_reason: str = ""
         self.turns_completed: int = 0
+        self.exit_code: Optional[int] = None
         # `agent_end(willRetry != true)` seen and no later run/retry/compaction started.
         self.agent_ended: bool = False
         # Settlement state (see module docstring). `settled` is set only once the turn is over:
@@ -369,7 +252,7 @@ class _PiTurnTracker:
         with self.settle_lock:
             if generation != self.generation:
                 return "stale"
-            if self.compacting or not _pi_state_is_idle(data):
+            if self.compacting or not pi_state_is_idle(data):
                 return "busy"
             self.settle_wanted = False
             self.idle_confirmed = True
@@ -379,6 +262,22 @@ class _PiTurnTracker:
         self.settled.set()
         self.wake.set()
 
+    def transport_closed(self, error: RpcConnectionClosed) -> None:
+        """The `pi` process exited (or its pipes broke) while this turn was open."""
+        if self.settled.is_set():
+            return
+        self.exit_code = error.exit_code
+        if not self.cancelled and not self.aborted and (error.exit_code not in (0, None) or not self.agent_ended):
+            message = "Pi RPC process exited unexpectedly"
+            if error.exit_code is not None:
+                message = f"{message} (code {error.exit_code})"
+            tail = error.stderr_tail.strip()
+            if tail:
+                message = f"{message}: {tail[-300:]}"
+            self.error = self.error or message
+        self.finish()
+
+    # ---------------------------------------------------------------- text
     def current_text(self) -> str:
         if self.text_blocks:
             ordered = ["".join(self.text_blocks[idx]) for idx in sorted(self.text_blocks)]
@@ -395,21 +294,28 @@ class _PiTurnTracker:
                 return joined
         return self.final_message_thinking
 
+    def _callback(self, fn: Optional[Callable[..., None]], what: str, *args: Any) -> None:
+        if fn is None:
+            return
+        try:
+            fn(*args)
+        except Exception:
+            if _LOG_LIMITER.allow(f"Pi {what} callback failed"):
+                logger.debug("Pi %s callback failed", what, exc_info=True)
+
+    def status(self, text: str) -> None:
+        self._callback(self.on_status, "status", text)
+
     def append_text_delta(self, content_index: int, delta: str) -> None:
         if not delta:
             return
         self.text_blocks.setdefault(content_index, []).append(delta)
-        if self.on_delta is not None:
-            now = time.monotonic()
-            if now - self._last_delta_cb >= 0.1:
-                self._last_delta_cb = now
-                full = self.current_text()
-                self._last_emitted_text = full
-                try:
-                    self.on_delta(full, delta)
-                except Exception:
-                    if _LOG_LIMITER.allow("Pi on_delta callback failed"):
-                        logger.debug("Pi on_delta callback failed", exc_info=True)
+        now = time.monotonic()
+        if self.on_delta is not None and now - self._last_delta_cb >= 0.1:
+            self._last_delta_cb = now
+            full = self.current_text()
+            self._last_emitted_text = full
+            self._callback(self.on_delta, "on_delta", full, delta)
 
     def set_text_block(self, content_index: int, content: str) -> None:
         if content:
@@ -419,51 +325,26 @@ class _PiTurnTracker:
         if not delta:
             return
         self.think_blocks.setdefault(content_index, []).append(delta)
-        if self.on_thinking is not None:
-            now = time.monotonic()
-            if now - self._last_think_cb >= 0.15:
-                self._last_think_cb = now
-                full = self.current_thinking()
-                self._last_emitted_thinking = full
-                try:
-                    self.on_thinking(full, delta)
-                except Exception:
-                    if _LOG_LIMITER.allow("Pi on_thinking callback failed"):
-                        logger.debug("Pi on_thinking callback failed", exc_info=True)
+        now = time.monotonic()
+        if self.on_thinking is not None and now - self._last_think_cb >= 0.15:
+            self._last_think_cb = now
+            full = self.current_thinking()
+            self._last_emitted_thinking = full
+            self._callback(self.on_thinking, "on_thinking", full, delta)
 
     def set_thinking_block(self, content_index: int, content: str) -> None:
         if content:
             self.think_blocks[content_index] = [content]
 
-    def record_usage(self, usage: Any) -> None:
-        if not isinstance(usage, dict) or not usage:
-            return
-        self.usage.update(usage)
-        if "input" in usage and "input_tokens" not in self.usage:
-            self.usage["input_tokens"] = usage["input"]
-        if "output" in usage and "output_tokens" not in self.usage:
-            self.usage["output_tokens"] = usage["output"]
-        cost_obj = usage.get("cost")
-        if isinstance(cost_obj, dict):
-            self.cost.update(cost_obj)
-
     def flush_callbacks(self) -> None:
         full_text = self.current_text()
         if self.on_delta is not None and full_text and full_text != self._last_emitted_text:
             self._last_emitted_text = full_text
-            try:
-                self.on_delta(full_text, "")
-            except Exception:
-                if _LOG_LIMITER.allow("Pi final on_delta flush failed"):
-                    logger.debug("Pi final on_delta flush failed", exc_info=True)
+            self._callback(self.on_delta, "final on_delta", full_text, "")
         full_think = self.current_thinking()
         if self.on_thinking is not None and full_think and full_think != self._last_emitted_thinking:
             self._last_emitted_thinking = full_think
-            try:
-                self.on_thinking(full_think, "")
-            except Exception:
-                if _LOG_LIMITER.allow("Pi final on_thinking flush failed"):
-                    logger.debug("Pi final on_thinking flush failed", exc_info=True)
+            self._callback(self.on_thinking, "final on_thinking", full_think, "")
 
     def final_text(self) -> str:
         return (self.final_message_text or self.current_text()).strip()
@@ -471,9 +352,179 @@ class _PiTurnTracker:
     def final_thinking(self) -> str:
         return (self.final_message_thinking or self.current_thinking()).strip()
 
+    def partials(self) -> Dict[str, str]:
+        """Flushed, redacted and truncated `partial_text` / `partial_thinking` of the turn so far."""
+        self.flush_callbacks()
+        text, thinking = self.final_text(), self.final_thinking()
+        return {
+            "partial_text": truncate_text(redact_text(text), _MAX_TEXT_CHARS) if text else "",
+            "partial_thinking": truncate_text(redact_text(thinking), _MAX_THINKING_CHARS) if thinking else "",
+        }
+
+    # ---------------------------------------------------------------- agent events
+    def handle(self, rtype: str, rec: Dict[str, Any]) -> None:
+        """Apply one Pi agent event (`docs/json.md`); unknown event types only count as activity."""
+        handler = _RECORD_HANDLERS.get(rtype)
+        if handler is not None:
+            handler(self, rec)
+
+    def _on_agent_start(self, rec: Dict[str, Any]) -> None:
+        self.agent_ended = False
+        self.usage.run_started()
+        self.note_activity()
+
+    def _on_message_update(self, rec: Dict[str, Any]) -> None:
+        self.usage.snapshot(rec.get("usage"))
+        ev = rec.get("assistantMessageEvent")
+        if not isinstance(ev, dict):
+            return
+        ev_type = str(ev.get("type") or "").strip()
+        try:
+            cidx = int(ev.get("contentIndex") or 0)
+        except (TypeError, ValueError):
+            cidx = 0
+        if ev_type == "text_delta":
+            self.append_text_delta(cidx, str(ev.get("delta") or ""))
+        elif ev_type == "text_end":
+            self.set_text_block(cidx, str(ev.get("content") or ""))
+        elif ev_type == "thinking_delta":
+            self.append_thinking_delta(cidx, str(ev.get("delta") or ""))
+        elif ev_type == "thinking_end":
+            self.set_thinking_block(cidx, str(ev.get("content") or ""))
+        elif ev_type == "toolcall_start":
+            self.status(f"Pi: calling {ev.get('toolName') or ev.get('name') or 'tool'}")
+        elif ev_type == "error":
+            reason = str(ev.get("reason") or "").strip().lower()
+            err_obj = ev.get("error")
+            if reason == "aborted":
+                self.aborted = True
+            else:
+                msg = (
+                    err_obj.get("errorMessage") or err_obj.get("message")
+                    if isinstance(err_obj, dict)
+                    else str(err_obj or reason or "provider stream error")
+                )
+                self.error = redact_text(str(msg))
+
+    def _on_tool_start(self, rec: Dict[str, Any]) -> None:
+        tc = {
+            "tool_call_id": str(rec.get("toolCallId") or ""),
+            "tool_name": str(rec.get("toolName") or "tool"),
+            "status": "running",
+        }
+        self.tool_calls.append(tc)
+        self.status(f"Pi: {tc['tool_name']}")
+
+    def _on_tool_end(self, rec: Dict[str, Any]) -> None:
+        tc_id = str(rec.get("toolCallId") or "")
+        duration_ms = rec.get("durationMs")
+        for tc in reversed(self.tool_calls):
+            if tc_id and tc.get("tool_call_id") == tc_id:
+                tc["status"] = "error" if bool(rec.get("isError", False)) else "completed"
+                if duration_ms is not None:
+                    tc["duration_ms"] = duration_ms
+                break
+
+    def _note_stop(self, msg: Dict[str, Any], default_error: str) -> None:
+        stop_reason = str(msg.get("stopReason") or "").strip().lower()
+        if stop_reason:
+            self.stop_reason = stop_reason
+        if stop_reason == "aborted":
+            self.aborted = True
+        elif stop_reason == "error" or msg.get("errorMessage"):
+            self.error = redact_text(str(msg.get("errorMessage") or default_error))
+
+    def _on_message(self, rec: Dict[str, Any], *, turn_end: bool) -> None:
+        msg = rec.get("message")
+        if isinstance(msg, dict) and str(msg.get("role") or "") == "assistant":
+            text_out, think_out = extract_message_blocks(msg)
+            if text_out:
+                self.final_message_text = text_out
+            if think_out:
+                self.final_message_thinking = think_out
+            (self.usage.turn_end if turn_end else self.usage.message_end)(msg.get("usage"))
+            self._note_stop(msg, "Pi turn error")
+
+    def _on_message_end(self, rec: Dict[str, Any]) -> None:
+        self._on_message(rec, turn_end=False)
+
+    def _on_turn_end(self, rec: Dict[str, Any]) -> None:
+        self._on_message(rec, turn_end=True)
+        self.turns_completed += 1
+
+    def _on_auto_retry_start(self, rec: Dict[str, Any]) -> None:
+        self.agent_ended = False
+        self.note_activity()
+        # The failed attempt is superseded; its streamed blocks must not prefix the retried answer.
+        self.text_blocks.clear()
+        self.think_blocks.clear()
+        self.final_message_text = ""
+        self.final_message_thinking = ""
+        self.status(f"Pi: retrying (attempt {rec.get('attempt', '?')})")
+
+    def _on_auto_retry_end(self, rec: Dict[str, Any]) -> None:
+        if rec.get("success") is False:
+            self.error = redact_text(str(rec.get("finalError") or "Pi auto-retry failed"))
+        elif rec.get("success") is True:
+            # A successful retry supersedes the failure recorded for the earlier attempt.
+            self.error = ""
+        self.rearm_probe()
+
+    def _on_compaction_start(self, rec: Dict[str, Any]) -> None:
+        self.agent_ended = False
+        with self.settle_lock:
+            self.compacting = True
+        # Compaction can follow `agent_settled` (extension-started); keep the pending settlement.
+        self.note_activity(clears_settle=False)
+
+    def _on_compaction_end(self, rec: Dict[str, Any]) -> None:
+        with self.settle_lock:
+            self.compacting = False
+        self.rearm_probe()
+
+    def _on_agent_end(self, rec: Dict[str, Any]) -> None:
+        msgs = rec.get("messages")
+        last = next((m for m in reversed(msgs) if isinstance(m, dict) and str(m.get("role") or "") == "assistant"),
+                    None) if isinstance(msgs, list) else None
+        if last is not None:
+            text_out, think_out = extract_message_blocks(last)
+            if text_out and not self.final_message_text:
+                self.final_message_text = text_out
+            if think_out and not self.final_message_thinking:
+                self.final_message_thinking = think_out
+            self._note_stop(last, "Pi agent error")
+        self.usage.agent_end(last.get("usage") if last is not None else None)
+        if rec.get("willRetry") is not True:
+            self.agent_ended = True
+
+    def _on_agent_settled(self, rec: Dict[str, Any]) -> None:
+        if rec.get("aborted") is True:
+            self.aborted = True
+        self.request_settle()
+
+    def _on_extension_error(self, rec: Dict[str, Any]) -> None:
+        self.status(f"Pi extension error: {redact_text(str(rec.get('error') or 'Pi extension error'))[:120]}")
+
+
+_RECORD_HANDLERS: Dict[str, Callable[[_PiTurnTracker, Dict[str, Any]], None]] = {
+    "agent_start": _PiTurnTracker._on_agent_start,
+    "message_update": _PiTurnTracker._on_message_update,
+    "tool_execution_start": _PiTurnTracker._on_tool_start,
+    "tool_execution_end": _PiTurnTracker._on_tool_end,
+    "message_end": _PiTurnTracker._on_message_end,
+    "turn_end": _PiTurnTracker._on_turn_end,
+    "auto_retry_start": _PiTurnTracker._on_auto_retry_start,
+    "auto_retry_end": _PiTurnTracker._on_auto_retry_end,
+    "compaction_start": _PiTurnTracker._on_compaction_start,
+    "compaction_end": _PiTurnTracker._on_compaction_end,
+    "agent_end": _PiTurnTracker._on_agent_end,
+    "agent_settled": _PiTurnTracker._on_agent_settled,
+    "extension_error": _PiTurnTracker._on_extension_error,
+}
+
 
 class PiRpcClient:
-    """Thread-safe stdio JSONL client for a single `pi --mode rpc` subprocess."""
+    """One `pi --mode rpc` subprocess on a `JsonRpcConnection` with the Pi codec (one turn at a time)."""
 
     def __init__(
         self,
@@ -497,17 +548,15 @@ class PiRpcClient:
         self._fork_session = bool(fork_session)
         self._no_session = bool(no_session)
         self._initial_model = str(model).strip() if model else ""
-        self._initial_thinking = _normalize_thinking_level(thinking)
+        self._initial_thinking = normalize_thinking_level(thinking)
         self._env = dict(env) if env else None
 
         self._state_lock = threading.Lock()
-        self._write_lock = threading.Lock()
-        self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._start_lock = threading.Lock()
+        self._conn: Optional[JsonRpcConnection] = None  # the live connection; None once closed or exited
+        self._last_conn: Optional[JsonRpcConnection] = None  # keeps the stderr tail after an exit
         self._spawned_cmd: List[str] = []
-        self._next_id = 1
-        self._pending: Dict[str, Tuple[threading.Event, Dict[str, Any]]] = {}
         self._active_tracker: Optional[_PiTurnTracker] = None
-        self._stderr_tail: Deque[str] = collections.deque(maxlen=80)
         self._session_id: str = self._initial_session_id
         self._session_file: str = ""
         self._current_model: str = self._initial_model
@@ -535,10 +584,13 @@ class PiRpcClient:
 
     def is_alive(self) -> bool:
         with self._state_lock:
-            return self._proc is not None and self._proc.poll() is None
+            conn = self._conn
+        return conn is not None and conn.is_alive()
 
     def stderr_tail(self) -> str:
-        return redact_text("".join(self._stderr_tail))[-2000:]
+        with self._state_lock:
+            conn = self._last_conn
+        return conn.stderr_tail()[-2000:] if conn is not None else ""
 
     def build_command(self) -> List[str]:
         binary = self._pi_bin or find_pi_bin()
@@ -565,341 +617,85 @@ class PiRpcClient:
             cmd.extend(["--thinking", self._initial_thinking])
         return cmd
 
+    # ------------------------------------------------------------------ connection
     def start(self) -> None:
-        with self._state_lock:
-            if self._proc is not None and self._proc.poll() is None:
+        with self._start_lock:
+            if self.is_alive():
                 return
-        cmd = self.build_command()
-        cwd = self._workspace_path if self._workspace_path and Path(self._workspace_path).is_dir() else None
-        proc_env = child_seat_env(_DRIVER, self._env)
-        proc = subprocess.Popen(
-            cmd,
-            cwd=cwd,
-            env=proc_env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            **popen_group_kwargs(),
-        )
-        with self._state_lock:
-            self._proc = proc
-            self._spawned_cmd = list(cmd)
-        threading.Thread(
-            target=self._reader_loop,
-            args=(proc,),
-            daemon=True,
-            name="concile-pi-rpc-reader",
-        ).start()
-        threading.Thread(
-            target=self._stderr_loop,
-            args=(proc,),
-            daemon=True,
-            name="concile-pi-rpc-stderr",
-        ).start()
+            cmd = self.build_command()
+            cwd = self._workspace_path if self._workspace_path and Path(self._workspace_path).is_dir() else None
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                env=child_seat_env(DRIVER, self._env),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                **popen_group_kwargs(),
+            )
+            barrier = _InboundBarrier()
+            conn = JsonRpcConnection(proc, name=DRIVER, codec=PiRpcCodec(on_notification=barrier.decoded),
+                                     close_grace=_CLOSE_GRACE_S)
+            conn.on_notification(None, lambda note: self._on_event(note, barrier))
+            conn.on_request(EXTENSION_UI_REQUEST, self._on_extension_ui)
+            conn.on_close(lambda error: self._on_closed(conn, barrier, error))
+            with self._state_lock:
+                self._conn, self._last_conn, self._spawned_cmd = conn, conn, list(cmd)
+            conn.start()
 
     def close(self) -> None:
         with self._state_lock:
-            proc = self._proc
-            self._proc = None
-            for ev, box in list(self._pending.values()):
-                box["transport_error"] = "Pi RPC connection closed"
-                ev.set()
-            self._pending.clear()
+            conn, self._conn = self._conn, None
             tracker = self._active_tracker
             if tracker is not None and not tracker.settled.is_set():
                 if not tracker.error and not tracker.cancelled:
                     tracker.error = "Pi RPC connection closed"
                 tracker.finish()
-        if proc is not None:
-            try:
-                if proc.stdin:
-                    proc.stdin.close()
-            except OSError:
-                logger.debug("could not close Pi stdin", exc_info=True)
-            terminate_tree(proc, grace=1.5, wait=True)
+        if conn is not None:
+            conn.close()
 
-    def _write_json(self, obj: Dict[str, Any]) -> None:
-        payload = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        with self._write_lock:
+    def _on_event(self, note: Notification, barrier: _InboundBarrier) -> None:
+        """Every Pi agent event, in order, on the connection's single dispatch lane."""
+        try:
             with self._state_lock:
-                proc = self._proc
-            if proc is None or proc.stdin is None or proc.poll() is not None:
-                raise RuntimeError("Pi RPC process is not running.")
-            try:
-                proc.stdin.write(payload)
-                proc.stdin.flush()
-            except (BrokenPipeError, OSError) as exc:
-                raise RuntimeError(f"Pi RPC write failed: {exc}") from exc
+                tracker = self._active_tracker
+            if tracker is not None and isinstance(note.params, dict):
+                tracker.touch()
+                tracker.handle(note.method, note.params)
+        finally:
+            barrier.handled()
+
+    @staticmethod
+    def _on_extension_ui(request: ServerRequest) -> Dict[str, Any]:
+        # Fail closed: a headless seat answers every extension dialog with `cancelled` so Pi never deadlocks.
+        return {"cancelled": True}
+
+    def _on_closed(self, conn: JsonRpcConnection, barrier: _InboundBarrier, error: RpcConnectionClosed) -> None:
+        with self._state_lock:
+            unexpected = self._conn is conn  # `close()` detaches the connection before closing it
+            if unexpected:
+                self._conn = None
+            tracker = self._active_tracker
+        if not unexpected or tracker is None:
+            return
+        # Events read before the exit (final text, `agent_end`) still belong into the turn.
+        if not barrier.wait_drained(_DRAIN_TIMEOUT_S):
+            logger.warning("Pi RPC events were still being handled %.1fs after the process exited", _DRAIN_TIMEOUT_S)
+        tracker.transport_closed(error)
 
     def _command(self, cmd_type: str, extra: Optional[Dict[str, Any]] = None, *, timeout: float = 20.0) -> Dict[str, Any]:
-        ev = threading.Event()
-        box: Dict[str, Any] = {}
+        """Send one command and wait for its `response` (keyed to the event lane, see module docstring)."""
         with self._state_lock:
-            req_id = f"pi-{self._next_id}"
-            self._next_id += 1
-            self._pending[req_id] = (ev, box)
-        payload: Dict[str, Any] = {"id": req_id, "type": cmd_type}
-        if extra:
-            payload.update(extra)
+            conn = self._conn
+        if conn is None or not conn.is_alive():
+            raise RuntimeError("Pi RPC process is not running.")
         try:
-            self._write_json(payload)
-        except Exception:
-            with self._state_lock:
-                self._pending.pop(req_id, None)
-            raise
-        if not ev.wait(timeout=max(0.1, float(timeout))):
-            with self._state_lock:
-                self._pending.pop(req_id, None)
-            raise TimeoutError(f"Pi RPC `{cmd_type}` timed out after {timeout}s")
-        if "transport_error" in box:
-            raise RuntimeError(str(box["transport_error"]))
-        resp = box.get("response") or {}
-        if not resp.get("success", False):
-            err_msg = str(resp.get("error") or f"command `{cmd_type}` failed")
-            raise PiRpcError(cmd_type, err_msg)
-        data = resp.get("data")
+            data = conn.request(cmd_type, extra or None, timeout=max(0.1, float(timeout)), key=DEFAULT_LANE)
+        except RpcRemoteError as exc:
+            raise PiRpcError(cmd_type, exc.rpc_message) from exc
         return data if isinstance(data, dict) else {"value": data}
 
-    def _stderr_loop(self, proc: "subprocess.Popen[bytes]") -> None:
-        if proc.stderr is None:
-            return
-        try:
-            while True:
-                raw = proc.stderr.readline()
-                if not raw:
-                    break
-                self._stderr_tail.append(raw.decode("utf-8", errors="replace"))
-        except Exception:
-            logger.debug("Pi stderr reader stopped on error", exc_info=True)
-
-    def _reader_loop(self, proc: "subprocess.Popen[bytes]") -> None:
-        try:
-            assert proc.stdout is not None
-            while True:
-                # Strict LF-only framing per Pi `docs/rpc.md` (never split on U+2028/U+2029).
-                raw = proc.stdout.readline()
-                if not raw:
-                    break
-                line = raw.decode("utf-8", errors="replace").rstrip("\r\n").strip()
-                if not line or not line.startswith("{"):
-                    continue
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    if _LOG_LIMITER.allow("Pi emitted a non-JSON line; skipping it"):
-                        logger.debug("Pi emitted a non-JSON line; skipping it", exc_info=True)
-                    continue
-                if isinstance(record, dict):
-                    try:
-                        self._handle_record(record)
-                    except Exception:
-                        if _LOG_LIMITER.allow("Pi failed to handle an RPC record"):
-                            logger.warning("Pi failed to handle an RPC record", exc_info=True)
-        except Exception:
-            logger.warning("Pi stdout reader loop failed", exc_info=True)
-        finally:
-            if proc.poll() is None:
-                terminate_tree(proc, grace=0.5, wait=False)
-            try:
-                exit_code = proc.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                exit_code = proc.poll()
-            with self._state_lock:
-                if self._proc is proc:
-                    self._proc = None
-                    tail = self.stderr_tail().strip()
-                    err_msg = f"Pi RPC process exited unexpectedly (code {exit_code})" if exit_code is not None else "Pi RPC process exited unexpectedly"
-                    if tail:
-                        err_msg = f"{err_msg}: {tail[-300:]}"
-                    for ev, box in list(self._pending.values()):
-                        box["transport_error"] = err_msg
-                        box["exit_code"] = exit_code
-                        ev.set()
-                    self._pending.clear()
-                    tracker = self._active_tracker
-                    if tracker is not None and not tracker.settled.is_set():
-                        tracker.exit_code = exit_code
-                        if not tracker.cancelled and not tracker.aborted:
-                            if exit_code not in (0, None) or not tracker.agent_ended:
-                                tracker.error = tracker.error or err_msg
-                        tracker.finish()
-
-    def _handle_record(self, rec: Dict[str, Any]) -> None:
-        rtype = str(rec.get("type") or "").strip()
-
-        if rtype == "response":
-            req_id = rec.get("id")
-            if req_id is not None:
-                with self._state_lock:
-                    pair = self._pending.pop(str(req_id), None)
-                if pair is not None:
-                    ev, box = pair
-                    box["response"] = rec
-                    ev.set()
-            return
-
-        # Fail-closed response to any extension UI prompt so Pi never deadlocks headlessly
-        if rtype == "extension_ui_request":
-            req_id = rec.get("id")
-            if req_id is not None:
-                try:
-                    self._write_json({"type": "extension_ui_response", "id": req_id, "cancelled": True})
-                except Exception:
-                    logger.debug("could not send the extension-UI cancel reply to Pi", exc_info=True)
-            return
-
-        with self._state_lock:
-            tracker = self._active_tracker
-        if tracker is None:
-            return
-        tracker.touch()
-
-        if rtype == "agent_start":
-            tracker.agent_ended = False
-            tracker.note_activity()
-        elif rtype == "message_update":
-            tracker.record_usage(rec.get("usage"))
-            ev = rec.get("assistantMessageEvent")
-            if isinstance(ev, dict):
-                ev_type = str(ev.get("type") or "").strip()
-                try:
-                    cidx = int(ev.get("contentIndex") or 0)
-                except (TypeError, ValueError):
-                    cidx = 0
-                if ev_type == "text_delta":
-                    tracker.append_text_delta(cidx, str(ev.get("delta") or ""))
-                elif ev_type == "text_end":
-                    tracker.set_text_block(cidx, str(ev.get("content") or ""))
-                elif ev_type == "thinking_delta":
-                    tracker.append_thinking_delta(cidx, str(ev.get("delta") or ""))
-                elif ev_type == "thinking_end":
-                    tracker.set_thinking_block(cidx, str(ev.get("content") or ""))
-                elif ev_type == "toolcall_start":
-                    tname = str(ev.get("toolName") or ev.get("name") or "tool")
-                    if tracker.on_status is not None:
-                        try:
-                            tracker.on_status(f"Pi: calling {tname}")
-                        except Exception:
-                            if _LOG_LIMITER.allow("Pi tool status callback failed"):
-                                logger.debug("Pi tool status callback failed", exc_info=True)
-                elif ev_type == "error":
-                    reason = str(ev.get("reason") or "").strip().lower()
-                    err_obj = ev.get("error")
-                    if reason == "aborted":
-                        tracker.aborted = True
-                    else:
-                        msg = (
-                            err_obj.get("errorMessage") or err_obj.get("message")
-                            if isinstance(err_obj, dict)
-                            else str(err_obj or reason or "provider stream error")
-                        )
-                        tracker.error = redact_text(str(msg))
-        elif rtype == "tool_execution_start":
-            tc = {
-                "tool_call_id": str(rec.get("toolCallId") or ""),
-                "tool_name": str(rec.get("toolName") or "tool"),
-                "status": "running",
-            }
-            tracker.tool_calls.append(tc)
-            if tracker.on_status is not None:
-                try:
-                    tracker.on_status(f"Pi: {tc['tool_name']}")
-                except Exception:
-                    if _LOG_LIMITER.allow("Pi tool status callback failed"):
-                        logger.debug("Pi tool status callback failed", exc_info=True)
-        elif rtype == "tool_execution_end":
-            tc_id = str(rec.get("toolCallId") or "")
-            is_err = bool(rec.get("isError", False))
-            duration_ms = rec.get("durationMs")
-            for tc in reversed(tracker.tool_calls):
-                if tc_id and tc.get("tool_call_id") == tc_id:
-                    tc["status"] = "error" if is_err else "completed"
-                    if duration_ms is not None:
-                        tc["duration_ms"] = duration_ms
-                    break
-        elif rtype in ("message_end", "turn_end"):
-            msg = rec.get("message")
-            if isinstance(msg, dict) and str(msg.get("role") or "") == "assistant":
-                text_out, think_out = _extract_message_blocks(msg)
-                if text_out:
-                    tracker.final_message_text = text_out
-                if think_out:
-                    tracker.final_message_thinking = think_out
-                tracker.record_usage(msg.get("usage"))
-                stop_reason = str(msg.get("stopReason") or "").strip().lower()
-                if stop_reason:
-                    tracker.stop_reason = stop_reason
-                if stop_reason == "aborted":
-                    tracker.aborted = True
-                elif stop_reason == "error" or msg.get("errorMessage"):
-                    tracker.error = redact_text(str(msg.get("errorMessage") or "Pi turn error"))
-            if rtype == "turn_end":
-                tracker.turns_completed += 1
-        elif rtype == "auto_retry_start":
-            tracker.agent_ended = False
-            tracker.note_activity()
-            # The failed attempt is superseded; its streamed blocks must not prefix the retried answer.
-            tracker.text_blocks.clear()
-            tracker.think_blocks.clear()
-            tracker.final_message_text = ""
-            tracker.final_message_thinking = ""
-            if tracker.on_status is not None:
-                try:
-                    tracker.on_status(f"Pi: retrying (attempt {rec.get('attempt', '?')})")
-                except Exception:
-                    if _LOG_LIMITER.allow("Pi retry status callback failed"):
-                        logger.debug("Pi retry status callback failed", exc_info=True)
-        elif rtype == "auto_retry_end":
-            if rec.get("success") is False:
-                tracker.error = redact_text(str(rec.get("finalError") or "Pi auto-retry failed"))
-            elif rec.get("success") is True:
-                # A successful retry supersedes the failure recorded for the earlier attempt.
-                tracker.error = ""
-            tracker.rearm_probe()
-        elif rtype == "compaction_start":
-            tracker.agent_ended = False
-            with tracker.settle_lock:
-                tracker.compacting = True
-            # Compaction can follow `agent_settled` (extension-started); keep the pending settlement.
-            tracker.note_activity(clears_settle=False)
-        elif rtype == "compaction_end":
-            with tracker.settle_lock:
-                tracker.compacting = False
-            tracker.rearm_probe()
-        elif rtype == "agent_end":
-            msgs = rec.get("messages")
-            if isinstance(msgs, list):
-                for m in reversed(msgs):
-                    if isinstance(m, dict) and str(m.get("role") or "") == "assistant":
-                        text_out, think_out = _extract_message_blocks(m)
-                        if text_out and not tracker.final_message_text:
-                            tracker.final_message_text = text_out
-                        if think_out and not tracker.final_message_thinking:
-                            tracker.final_message_thinking = think_out
-                        tracker.record_usage(m.get("usage"))
-                        sr = str(m.get("stopReason") or "").strip().lower()
-                        if sr:
-                            tracker.stop_reason = sr
-                        if sr == "aborted":
-                            tracker.aborted = True
-                        elif sr == "error" or m.get("errorMessage"):
-                            tracker.error = redact_text(str(m.get("errorMessage") or "Pi agent error"))
-                        break
-            if rec.get("willRetry") is not True:
-                tracker.agent_ended = True
-        elif rtype == "agent_settled":
-            if rec.get("aborted") is True:
-                tracker.aborted = True
-            tracker.request_settle()
-        elif rtype == "extension_error":
-            err_msg = redact_text(str(rec.get("error") or "Pi extension error"))
-            if tracker.on_status is not None:
-                try:
-                    tracker.on_status(f"Pi extension error: {err_msg[:120]}")
-                except Exception:
-                    if _LOG_LIMITER.allow("Pi extension-error status callback failed"):
-                        logger.debug("Pi extension-error status callback failed", exc_info=True)
-
+    # ------------------------------------------------------------------ commands
     def get_state(self, *, timeout: float = 15.0) -> Dict[str, Any]:
         self.start()
         data = self._command("get_state", timeout=timeout)
@@ -933,7 +729,7 @@ class PiRpcClient:
             if not force_refresh and snap is not None and (now - snap[0]) < 300.0:
                 return [dict(m) for m in snap[1]]
         data = self._command("get_available_models", timeout=timeout)
-        models = _normalize_pi_models(data.get("models"))
+        models = normalize_pi_models(data.get("models"))
         with self._state_lock:
             self._models_snapshot = (time.monotonic(), models)
         return [dict(m) for m in models]
@@ -969,7 +765,7 @@ class PiRpcClient:
 
     def set_thinking_level(self, level: str, *, timeout: float = 15.0) -> Dict[str, Any]:
         self.start()
-        norm = _normalize_thinking_level(level)
+        norm = normalize_thinking_level(level)
         if not norm:
             raise ValueError(f"Unsupported Pi thinking level: {level!r}")
         data = self._command("set_thinking_level", {"level": norm}, timeout=timeout)
@@ -1056,6 +852,104 @@ class PiRpcClient:
             self.close()
             return True
 
+    # ------------------------------------------------------------------ turns
+    def _open_turn(self, timeout: int, turn_locale: str, cancel_msg: str) -> Dict[str, Any]:
+        """Start the process and read its state; maps a missing resumed session to `SessionResumeError`."""
+        try:
+            if self._cancel_requested:
+                raise TurnCancelledError(cancel_msg)
+            self.start()
+            state = self.get_state(timeout=min(20.0, float(max(5, int(timeout)))))
+            if self._cancel_requested:
+                raise TurnCancelledError(cancel_msg, thread_id=self.session_id)
+            return state
+        except TurnCancelledError:
+            raise
+        except Exception as exc:
+            if self._cancel_requested:
+                raise TurnCancelledError(cancel_msg, thread_id=self.session_id) from exc
+            detail = f"{exc} {self.stderr_tail()}"
+            if self._initial_session_id and is_session_not_found_error(detail, expected_session_id=self._initial_session_id):
+                raise SessionResumeError(t(
+                    "error.session_not_found", turn_locale,
+                    provider=LABEL, id=self._initial_session_id, detail=redact_text(str(exc)),
+                )) from exc
+            raise
+
+    def _apply_turn_settings(self, model: Optional[str], thinking: Optional[str]) -> str:
+        want_model = (model or "").strip()
+        if want_model and want_model != self._current_model:
+            self.set_model(want_model, timeout=15.0)
+        want_thinking = normalize_thinking_level(thinking)
+        if want_thinking and want_thinking != self._current_thinking:
+            try:
+                self.set_thinking_level(want_thinking, timeout=15.0)
+            except PiRpcError:
+                logger.debug("Pi rejected the thinking level; keeping its default", exc_info=True)
+        return want_model
+
+    def _await_settlement(self, tracker: _PiTurnTracker, deadline: ProgressDeadline, *, turn_locale: str,
+                          sid: str) -> None:
+        """Run settle probes until the turn settles; enforce cancel grace and the progress deadline."""
+        cancel_grace_started: Optional[float] = None
+        tracker.touch()
+        while True:
+            # Clear before inspecting state so a wake-up raised meanwhile is never lost.
+            tracker.wake.clear()
+            if tracker.settled.is_set():
+                return
+            probe_generation = tracker.take_probe_request()
+            if probe_generation is not None:
+                self._settle_probe(tracker, probe_generation)
+                continue
+            now = time.monotonic()
+            if tracker.cancelled or self._cancel_requested:
+                tracker.cancelled = True
+                if cancel_grace_started is None:
+                    cancel_grace_started = now
+                elif (now - cancel_grace_started) >= self._abort_grace_seconds:
+                    self.close()
+                    return
+            # The turn now spans Pi's silent compaction (it waits for settlement): count it as active work.
+            active_work = tracker.has_active_tools() or tracker.compacting
+            t_kind, t_lim, ext_info = deadline.check(now, tracker.last_activity, active_work=active_work)
+            if ext_info is not None:
+                tracker.status(ProgressDeadline.format_extension(LABEL, ext_info))
+            if t_kind:
+                self.abort(timeout=2.0)
+                reason = (
+                    t("provider.timeout_total", turn_locale, provider=LABEL, timeout=t_lim)
+                    if t_kind == "total"
+                    else t("provider.timeout_idle", turn_locale, provider=LABEL, idle=t_lim)
+                )
+                raise TurnTimeoutError(reason, **tracker.partials(), thread_id=sid, outcome_unknown=True,
+                                       usage=tracker.usage.as_dict())
+            # Wakes early on settlement signals; the bound only paces the timeout/cancel checks.
+            tracker.wake.wait(timeout=0.05)
+
+    def _settled_outcome(self, tracker: _PiTurnTracker, *, cancel_msg: str, sid: str) -> Dict[str, str]:
+        """The partial output of a settled turn; raises when it was cancelled, unconfirmed or failed."""
+        partials = tracker.partials()
+        usage = tracker.usage.as_dict()
+        if tracker.cancelled or tracker.aborted:
+            raise TurnCancelledError(cancel_msg, **partials, thread_id=sid, usage=usage)
+        if tracker.settle_unconfirmed:
+            raise TurnExecutionError(
+                f"Pi turn settlement not confirmed after {_SETTLE_PROBE_MAX_ATTEMPTS} get_state probes; "
+                "the Pi RPC process was replaced",
+                **partials, thread_id=sid, terminal_status="error", outcome_unknown=True, usage=usage,
+            )
+        if tracker.error:
+            with self._state_lock:
+                conn = self._conn
+            proc_code = conn.process.poll() if conn is not None else None
+            raise TurnExecutionError(
+                f"Pi turn failed: {tracker.error}",
+                **partials, thread_id=sid, terminal_status="error",
+                exit_code=proc_code if proc_code is not None else tracker.exit_code, usage=usage,
+            )
+        return partials
+
     def run_turn(
         self,
         prompt: str,
@@ -1072,176 +966,50 @@ class PiRpcClient:
         on_context_delivered: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         turn_locale = current_locale()
-        cancel_msg = t("provider.cancelled", turn_locale, provider="Pi")
-        try:
-            if self._cancel_requested:
-                raise TurnCancelledError(cancel_msg)
-            self.start()
-            state = self.get_state(timeout=min(20.0, float(max(5, int(timeout)))))
-            if self._cancel_requested:
-                raise TurnCancelledError(cancel_msg, thread_id=self.session_id)
-        except TurnCancelledError:
-            raise
-        except Exception as exc:
-            if self._cancel_requested:
-                raise TurnCancelledError(cancel_msg, thread_id=self.session_id) from exc
-            tail = self.stderr_tail()
-            if self._initial_session_id and is_session_not_found_error(f"{exc} {tail}", expected_session_id=self._initial_session_id):
-                raise SessionResumeError(t(
-                    "error.session_not_found", turn_locale,
-                    provider="Pi", id=self._initial_session_id, detail=redact_text(str(exc)),
-                )) from exc
-            raise
-
+        cancel_msg = t("provider.cancelled", turn_locale, provider=LABEL)
+        state = self._open_turn(timeout, turn_locale, cancel_msg)
         sid = self.session_id or str(state.get("sessionId") or "")
         sfile = self.session_file or str(state.get("sessionFile") or "")
-        transport = "pi_rpc_stdio"
-
         if sid and on_session_bound is not None:
-            on_session_bound(sid, transport)
-
-        want_model = (model or "").strip()
-        if want_model and want_model != self._current_model:
-            self.set_model(want_model, timeout=15.0)
-
-        want_thinking = _normalize_thinking_level(thinking)
-        if want_thinking and want_thinking != self._current_thinking:
-            try:
-                self.set_thinking_level(want_thinking, timeout=15.0)
-            except PiRpcError:
-                logger.debug("Pi rejected the thinking level; keeping its default", exc_info=True)
+            on_session_bound(sid, TRANSPORT)
+        want_model = self._apply_turn_settings(model, thinking)
 
         tracker = _PiTurnTracker(on_delta=on_delta, on_thinking=on_thinking, on_status=on_status)
         with self._state_lock:
             self._active_tracker = tracker
-
-        delivered = False
         try:
             prompt_res = self._command(
                 "prompt",
                 {"message": redact_text(prompt)},
                 timeout=min(30.0, float(max(5, int(timeout)))),
             )
-            delivered = True
             if on_context_delivered is not None:
                 on_context_delivered()
-
-            disposition = str(prompt_res.get("disposition") or "started").strip().lower()
-            if disposition != "handled":
-                pd = ProgressDeadline(timeout, idle_timeout, max_timeout)
-                cancel_grace_started: Optional[float] = None
-                tracker.touch()
-                while True:
-                    # Clear before inspecting state so a wake-up raised meanwhile is never lost.
-                    tracker.wake.clear()
-                    if tracker.settled.is_set():
-                        break
-                    probe_generation = tracker.take_probe_request()
-                    if probe_generation is not None:
-                        self._settle_probe(tracker, probe_generation)
-                        continue
-                    now = time.monotonic()
-                    if tracker.cancelled or self._cancel_requested:
-                        tracker.cancelled = True
-                        if cancel_grace_started is None:
-                            cancel_grace_started = now
-                        elif (now - cancel_grace_started) >= self._abort_grace_seconds:
-                            self.close()
-                            break
-                    # The turn now spans Pi's silent compaction (it waits for settlement): count it as active work.
-                    active_work = tracker.has_active_tools() or tracker.compacting
-                    t_kind, t_lim, ext_info = pd.check(now, tracker.last_activity, active_work=active_work)
-                    if ext_info is not None and on_status is not None:
-                        try:
-                            on_status(ProgressDeadline.format_extension("Pi", ext_info))
-                        except Exception:
-                            if _LOG_LIMITER.allow("Pi deadline status callback failed"):
-                                logger.debug("Pi deadline status callback failed", exc_info=True)
-                    if t_kind:
-                        self.abort(timeout=2.0)
-                        tracker.flush_callbacks()
-                        partial_text = truncate_text(redact_text(tracker.final_text()), 120_000) if tracker.final_text() else ""
-                        partial_think = truncate_text(redact_text(tracker.final_thinking()), 16_000) if tracker.final_thinking() else ""
-                        reason = (
-                            t("provider.timeout_total", turn_locale, provider="Pi", timeout=t_lim)
-                            if t_kind == "total"
-                            else t("provider.timeout_idle", turn_locale, provider="Pi", idle=t_lim)
-                        )
-                        raise TurnTimeoutError(
-                            reason,
-                            partial_text=partial_text,
-                            partial_thinking=partial_think,
-                            thread_id=sid,
-                            outcome_unknown=True,
-                        )
-                    # Wakes early on settlement signals; the bound only paces the timeout/cancel checks.
-                    tracker.wake.wait(timeout=0.05)
-
-            tracker.flush_callbacks()
-            raw_text = tracker.final_text()
-            raw_thinking = tracker.final_thinking()
-            redacted_text = truncate_text(redact_text(raw_text), 120_000) if raw_text else ""
-            redacted_thinking = truncate_text(redact_text(raw_thinking), 16_000) if raw_thinking else ""
-
-            if tracker.cancelled or tracker.aborted:
-                raise TurnCancelledError(
-                    cancel_msg,
-                    partial_text=redacted_text,
-                    partial_thinking=redacted_thinking,
-                    thread_id=sid,
-                )
-            if tracker.settle_unconfirmed:
-                raise TurnExecutionError(
-                    f"Pi turn settlement not confirmed after {_SETTLE_PROBE_MAX_ATTEMPTS} get_state probes; "
-                    "the Pi RPC process was replaced",
-                    partial_text=redacted_text,
-                    partial_thinking=redacted_thinking,
-                    thread_id=sid,
-                    terminal_status="error",
-                    outcome_unknown=True,
-                )
-            if tracker.error:
-                with self._state_lock:
-                    proc = self._proc
-                    exit_code = proc.poll() if proc is not None else getattr(tracker, "exit_code", None)
-                raise TurnExecutionError(
-                    f"Pi turn failed: {tracker.error}",
-                    partial_text=redacted_text,
-                    partial_thinking=redacted_thinking,
-                    thread_id=sid,
-                    terminal_status="error",
-                    exit_code=exit_code,
-                )
-
+            if str(prompt_res.get("disposition") or "started").strip().lower() != "handled":
+                self._await_settlement(tracker, ProgressDeadline(timeout, idle_timeout, max_timeout),
+                                       turn_locale=turn_locale, sid=sid)
+            partials = self._settled_outcome(tracker, cancel_msg=cancel_msg, sid=sid)
             return {
-                "transport": transport,
+                "transport": TRANSPORT,
                 "session_id": sid,
                 "session_file": self.session_file or sfile,
                 "thread_id": sid,
                 "turn_id": "",
-                "turns_completed": tracker.turns_completed or (1 if redacted_text else 0),
-                "model": self._current_model or want_model or "pi",
+                "turns_completed": tracker.turns_completed or (1 if partials["partial_text"] else 0),
+                "model": self._current_model or want_model or DRIVER,
                 "effort": self._current_thinking,
                 "thinking_level": self._current_thinking,
-                "thinking": redacted_thinking,
-                "response": redacted_text,
+                "thinking": partials["partial_thinking"],
+                "response": partials["partial_text"],
                 "stop_reason": tracker.stop_reason or "stop",
-                "usage": dict(tracker.usage),
-                "cost": dict(tracker.cost),
+                "usage": tracker.usage.as_dict(),
+                "cost": tracker.usage.cost(),
                 "tool_calls": list(tracker.tool_calls),
-                "prompt_delivered": delivered,
+                "prompt_delivered": True,
             }
         except PiRpcError as exc:
-            tracker.flush_callbacks()
-            partial_text = truncate_text(redact_text(tracker.final_text()), 120_000) if tracker.final_text() else ""
-            partial_think = truncate_text(redact_text(tracker.final_thinking()), 16_000) if tracker.final_thinking() else ""
-            raise TurnExecutionError(
-                str(exc),
-                partial_text=partial_text,
-                partial_thinking=partial_think,
-                thread_id=sid,
-                terminal_status="error",
-            ) from exc
+            raise TurnExecutionError(str(exc), **tracker.partials(), thread_id=sid, terminal_status="error",
+                                     usage=tracker.usage.as_dict()) from exc
         finally:
             with self._state_lock:
                 if self._active_tracker is tracker:
@@ -1252,8 +1020,8 @@ class PiAdapter:
     """High-level Concile adapter for Pi Coding Agent (`pi --mode rpc`)."""
 
     supports_daemon_reattach: bool = False
-    supports_warm_followup: bool = True
-    supports_mid_turn_steering: bool = True
+    # Capabilities come from the native driver (`providers.pi.driver`); this flag only documents the
+    # `max_timeout` parameter of `run_turn` like the other adapters do.
     supports_progress_timeout: bool = True
 
     def __init__(
@@ -1291,7 +1059,7 @@ class PiAdapter:
 
     def capabilities(self) -> Dict[str, Any]:
         return {
-            "provider_id": "pi",
+            "provider_id": DRIVER,
             "supports_warm_followup": True,
             "supports_mid_turn_steering": True,
             "supports_session_resume": True,
@@ -1368,7 +1136,7 @@ class PiAdapter:
                     models = []
                 finally:
                     probe.close()
-            result = models or [dict(m, efforts=list(m["efforts"])) for m in _FALLBACK_PI_MODELS]
+            result = models or fallback_models()
             with self._cache_lock:
                 self._models_cache = (time.monotonic(), result)
                 self._models_cache_ok = bool(models)
@@ -1437,14 +1205,14 @@ class PiAdapter:
         if policy.get("blocked"):
             reason_key = str(policy.get("reason_key") or "")
             raise PermissionError(t(
-                "policy.blocked_mode", turn_locale, provider="Pi", mode=mode_norm,
+                "policy.blocked_mode", turn_locale, provider=LABEL, mode=mode_norm,
                 reason=t(reason_key, turn_locale) if reason_key else "unavailable",
             ))
 
         norm_ws = normalize_workspace_path(workspace_path) or workspace_path
         eff_session_dir = str(session_dir if session_dir is not None else self._default_session_dir).strip()
-        eff_thinking = _normalize_thinking_level(thinking or effort)
-        want_sid = validate_resume_id(session_id, "Pi", locale=turn_locale)
+        eff_thinking = normalize_thinking_level(thinking or effort)
+        want_sid = validate_resume_id(session_id, LABEL, locale=turn_locale)
         clean_key = str(run_key or "").strip()
 
         client: Optional[PiRpcClient] = None
@@ -1455,11 +1223,11 @@ class PiAdapter:
                 # the same session would steal the first turn's tracker. Reject like ACP does.
                 busy = self._active_by_session.get(want_sid)
                 if busy is not None and busy.is_alive() and self._in_use_counts.get(id(busy), 0) > 0:
-                    raise RuntimeError(t("provider.turn_already_active", turn_locale, provider="Pi"))
+                    raise RuntimeError(t("provider.turn_already_active", turn_locale, provider=LABEL))
                 cand = self._warm_clients.get(warm_key)
                 if cand is not None and cand.is_alive():
                     if self._in_use_counts.get(id(cand), 0) > 0:
-                        raise RuntimeError(t("provider.turn_already_active", turn_locale, provider="Pi"))
+                        raise RuntimeError(t("provider.turn_already_active", turn_locale, provider=LABEL))
                     cand._last_used = time.monotonic()
                     self._warm_clients.move_to_end(warm_key)
                     self._in_use_counts[id(cand)] = self._in_use_counts.get(id(cand), 0) + 1
