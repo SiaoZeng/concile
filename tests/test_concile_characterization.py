@@ -59,7 +59,8 @@ class Harness:
         room = self.log.create_room(
             title="Characterization",
             workspace_path=self.workspace,
-            seat_configs=seats or [_seat("codex", "codex", "gpt-6.2-sol"), _seat("pi", "pi", "anthropic/claude-sonnet-4-5")],
+            seat_configs=seats
+            or [_seat("codex", "codex", "gpt-6.2-sol"), _seat("pi", "pi", "anthropic/claude-sonnet-4-5")],
             default_access_mode="read-only",
             serial_writers=serial_writers,
         )

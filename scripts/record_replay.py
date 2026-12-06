@@ -470,7 +470,7 @@ def run_scenario(adapter: Any, provider: str, scenario: str, *, prompt: str, wor
     def _turn() -> None:
         try:
             box["result"] = adapter.run_turn(prompt, **kwargs)
-        except Exception as exc:  # recorded sessions may legitimately end in cancel/errors
+        except Exception as exc:  # noqa: BLE001 - recorded sessions may legitimately end in cancel/errors
             box["error"] = f"{type(exc).__name__}: {redact_text(str(exc))[:300]}"
 
     worker = threading.Thread(target=_turn, daemon=True)
@@ -480,7 +480,8 @@ def run_scenario(adapter: Any, provider: str, scenario: str, *, prompt: str, wor
             raise SystemExit("no streamed delta arrived; cannot perform the scenario action")
         if scenario == "cancel_during_streaming":
             cancel_flag.set()
-            box["action"] = bool(adapter.cancel(run_key) if provider != "codex" else adapter.cancel("room_record:codex"))
+            cancel_key = run_key if provider != "codex" else "room_record:codex"
+            box["action"] = bool(adapter.cancel(cancel_key))
         elif provider == "codex":
             box["action"] = adapter.steer_turn(room_id="room_record", text=steer_text, seat_handle="codex",
                                                run_id="run_record").get("ok")

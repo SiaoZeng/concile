@@ -89,30 +89,36 @@ def test_every_fixture_parses_and_is_well_formed():
     assert {"codex", "pi", "opencode", "hermes_acp", "claude", "agy", "hermes"} <= providers
 
 
+_START = (
+    '{"type": "transcript_start", "format": 1, "provider": "x", "protocol": "stream-json", '
+    '"scenario": "s", "version": "v"}'
+)
+
+
 @pytest.mark.parametrize(
     "text, fragment",
     [
         ('{"type": "expect_outbound", "frame": {}}', "first record must be transcript_start"),
-        ('{"type": "transcript_start", "format": 1, "provider": "x", "protocol": "stream-json", "scenario": "s", "version": "v"}',
+        (_START,
          "last record must be runtime_exit"),
-        ('{"type": "transcript_start", "format": 2, "provider": "x", "protocol": "stream-json", "scenario": "s", "version": "v"}',
+        (_START.replace('"format": 1', '"format": 2'),
          "unsupported format"),
-        ('{"type": "transcript_start", "format": 1, "provider": "x", "protocol": "stream-json", "scenario": "s", "version": "v"}\n'
+        (_START + '\n'
          '{"type": "emit_inbound", "frame": {"id": {"$ref": "nope"}}}\n{"type": "runtime_exit"}',
          "$ref 'nope' used before any $capture"),
-        ('{"type": "transcript_start", "format": 1, "provider": "x", "protocol": "stream-json", "scenario": "s", "version": "v"}\n'
+        (_START + '\n'
          '{"type": "emit_inbound", "frame": {}, "extra": 1}\n{"type": "runtime_exit"}',
          "unknown keys for emit_inbound"),
-        ('{"type": "transcript_start", "format": 1, "provider": "x", "protocol": "stream-json", "scenario": "s", "version": "v", "stdin_framing": "none"}\n'
+        (_START[:-1] + ', "stdin_framing": "none"}\n'
          '{"type": "expect_outbound", "eof": true}\n{"type": "runtime_exit"}',
          "impossible with stdin_framing 'none'"),
-        ('{"type": "transcript_start", "format": 1, "provider": "x", "protocol": "stream-json", "scenario": "s", "version": "v"}\n'
+        (_START + '\n'
          '{"type": "runtime_exit"}\n{"type": "runtime_exit"}',
          "no record may follow runtime_exit"),
-        ('{"type": "transcript_start", "format": 1, "provider": "x", "protocol": "stream-json", "scenario": "s", "version": "v"}\n'
+        (_START + '\n'
          '{"type": "runtime_exit", "trigger": "signal", "signal": "SIGNOPE"}',
          "unknown signal name"),
-        ('{"type": "transcript_start", "format": 1, "provider": "x", "protocol": "stream-json", "scenario": "s", "version": "v"}\nnot json',
+        (_START + '\nnot json',
          "invalid JSON"),
     ],
 )
@@ -567,7 +573,10 @@ def test_recorder_round_trip_jsonrpc_rewrites_ids(tmp_path, monkeypatch, workspa
     assert outbound[0]["frame"] == {"id": {"$capture": "req_1"}, "type": "get_state"}
     assert outbound[1]["frame"] == {"id": {"$capture": "req_2"}, "type": "prompt", "message": "Say hello"}
     assert len(outbound) == 2
-    responses = [e["frame"] for e in recorded.entries if e["type"] == "emit_inbound" and e["frame"].get("type") == "response"]
+    responses = [
+        e["frame"] for e in recorded.entries
+        if e["type"] == "emit_inbound" and e["frame"].get("type") == "response"
+    ]
     assert [r["id"] for r in responses] == [{"$ref": "req_1"}, {"$ref": "req_2"}]
     assert recorded.entries[-1] == {"type": "runtime_exit", "trigger": "stdin_eof", "code": 0}
 

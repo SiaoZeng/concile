@@ -208,7 +208,10 @@ class FakePopen:
         self.wait()
 
     def __repr__(self) -> str:
-        return f"<FakePopen pid={self.pid} provider={self.transcript.provider} scenario={self.transcript.scenario} rc={self.returncode}>"
+        return (
+            f"<FakePopen pid={self.pid} provider={self.transcript.provider} "
+            f"scenario={self.transcript.scenario} rc={self.returncode}>"
+        )
 
     # ------------------------------------------------------------------ child side
     def _push(self, kind: str, value: Any, text: str) -> None:
@@ -414,7 +417,7 @@ class FakePopen:
                 self._gates.mark(entry.get("label"))
             self.cursor = len(entries)
             self.completed = True
-        except Exception as exc:  # harness bug: surface it instead of hanging the adapter
+        except Exception as exc:  # noqa: BLE001 - harness bug: surface it instead of hanging the adapter
             self._fail(f"{self.transcript.source}: replay driver crashed: {exc!r}")
         finally:
             if self.returncode is None:
@@ -505,15 +508,17 @@ class ReplayProcessFactory:
                 out.append(f"{proc.transcript.source}: stopped at entry #{proc.cursor + 1} of "
                            f"{len(proc.transcript.entries)} (rc={proc.returncode})")
         with self._lock:
-            out.extend(f"{t.source}: transcript was never used (adapter spawned fewer processes)" for t in self._pending)
+            out.extend(
+                f"{t.source}: transcript was never used (adapter spawned fewer processes)" for t in self._pending
+            )
         return out
 
     def assert_complete(self, timeout: float = DEFAULT_TIMEOUT) -> None:
         """Every transcript was used and replayed to its end without mismatches."""
         for proc in list(self.processes):
             if not proc._exited.wait(timeout):
-                raise AssertionError(f"{proc!r} did not exit; stuck at entry #{proc.cursor + 1} "
-                                     f"({proc.transcript.describe(min(proc.cursor, len(proc.transcript.entries) - 1))})")
+                stuck = proc.transcript.describe(min(proc.cursor, len(proc.transcript.entries) - 1))
+                raise AssertionError(f"{proc!r} did not exit; stuck at entry #{proc.cursor + 1} ({stuck})")
         problems = self.problems()
         if problems:
             raise AssertionError("replay incomplete:\n- " + "\n- ".join(problems))

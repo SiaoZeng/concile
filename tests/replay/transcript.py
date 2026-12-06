@@ -431,7 +431,9 @@ def _match(expected: Any, actual: Any, path: str, mode: str, placeholders: Optio
             ref_val = new_caps[name] if name in new_caps else captures.get(name, _MISSING)
             if ref_val is _MISSING:
                 return f"{path}: $ref {name!r} has no captured value"
-            return None if ref_val == actual else f"{path}: expected captured {name}={_short(ref_val)}, got {_short(actual)}"
+            if ref_val == actual:
+                return None
+            return f"{path}: expected captured {name}={_short(ref_val)}, got {_short(actual)}"
         if tok == "$contains":
             needle = substitute_placeholders(str(arg), placeholders)
             if not isinstance(actual, str):
