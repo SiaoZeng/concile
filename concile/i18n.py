@@ -392,6 +392,7 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "goal.reconcile_resumed_note": "[Recovery Confirmed · {seat}] `{goal_id}` unlocked from checkpoint (`paused`, ready for `/goal resume`).",
         "goal.reconcile_discarded_note": "[Goal Discarded · {seat}] `{goal_id}` cancelled; workspace files left untouched.",
         "interaction.resolved_note": "[Interaction {kind} · {seat}] Decision recorded: `{decision}`.",
+        "db.newer_than_app": "The database {db_path} has schema version {db_version}, but this Concile version supports at most version {supported_version}: the database is newer than this Concile version. Nothing was changed. Upgrade Concile, or restore a backup from {backup_dir}.",
     },
     "zh-TW": {
         "dispatch.syntax": "用法：`{command}`。",
@@ -714,6 +715,7 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "goal.reconcile_resumed_note": "[已確認恢復 · {seat}] `{goal_id}` 已從檢查點解鎖（`paused`，可使用 `/goal resume` 繼續）。",
         "goal.reconcile_discarded_note": "[已放棄目標 · {seat}] `{goal_id}` 已取消；工作區檔案完全未更動。",
         "interaction.resolved_note": "[互動確認 {kind} · {seat}] 已記錄決定：`{decision}`。",
+        "db.newer_than_app": "資料庫 {db_path} 的結構描述版本為 {db_version}，但此 Concile 版本最高只支援版本 {supported_version}：資料庫比此 Concile 版本更新。未做任何變更。請升級 Concile，或從 {backup_dir} 還原備份。",
     },
     "de": {
         "dispatch.syntax": "Aufruf: `{command}`.",
@@ -1038,6 +1040,7 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "goal.reconcile_resumed_note": "[Recovery bestätigt · {seat}] `{goal_id}` ab Checkpoint freigegeben (`paused`, bereit für `/goal resume`).",
         "goal.reconcile_discarded_note": "[Ziel verworfen · {seat}] `{goal_id}` abgebrochen; Workspace-Dateien blieben unverändert.",
         "interaction.resolved_note": "[Interaktion {kind} · {seat}] Entscheidung gespeichert: `{decision}`.",
+        "db.newer_than_app": "Die Datenbank {db_path} hat Schemaversion {db_version}, diese Concile-Version unterstützt höchstens Version {supported_version}: Die Datenbank ist neuer als diese Concile-Version. Es wurde nichts geändert. Concile aktualisieren oder ein Backup aus {backup_dir} zurückspielen.",
     },
 }
 

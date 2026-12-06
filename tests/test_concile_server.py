@@ -769,6 +769,11 @@ def test_old_rejected_chat_receipt_can_be_retried_without_replaying_uncertain_tu
         ledger.reserve_request(key, scope_room_id=rid, action=action, payload={})
         ledger.update_request(key, scope_room_id=rid, status="outcome_unknown", run_id=run_id, result={"error": error})
     log.close()
+    # These receipts only exist in pre-versioning (<= 1.2.0) databases; baseline migration 001 fixes them once.
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("PRAGMA user_version = 0")
 
     for _ in range(2):
         log = EventLog(db)

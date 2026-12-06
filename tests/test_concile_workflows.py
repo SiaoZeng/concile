@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from concile.db_schema import migrate_database
 from concile.event_log import EventLog
 from concile.execution_ledger import ExecutionLedger, StaleInteractionError
 from concile.workflows import (
@@ -18,7 +19,6 @@ from concile.workflows import (
     WorkflowDisabledError,
     WorkflowEngine,
     WorkflowSchemaError,
-    ensure_workflow_schema,
 )
 
 
@@ -33,9 +33,9 @@ def _setup_engine(tmp_path: Path):
 def test_supported_workflow_kinds_and_idempotent_schema(tmp_path):
     log, ledger, rid, engine = _setup_engine(tmp_path)
     try:
-        # Calling ensure_workflow_schema repeatedly must be idempotent
-        ensure_workflow_schema(log)
-        ensure_workflow_schema(log)
+        # The workflow tables belong to the versioned schema; re-running the migrations is a no-op.
+        assert migrate_database(log.db_path).applied == ()
+        assert migrate_database(log.db_path).applied == ()
 
         expected = ("teamwork", "swarm", "research", "review", "brainstorm", "learn", "alien-science")
         assert WORKFLOW_KINDS == expected

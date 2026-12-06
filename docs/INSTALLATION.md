@@ -149,11 +149,30 @@ uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnh
 3. Back up `~/.concile/concile.db` via SQLite online backup (`sqlite3 ~/.concile/concile.db ".backup ~/.concile/concile.db.bak"`).
 4. Pull the new Concile version and re-run `./scripts/install.sh --all --no-build`.
 5. Restart the worker (or let your MCP host spawn it automatically on next open).
-6. **Rollback:** Follow the same drain procedure, restore the previous code commit + SQLite backup together.
+6. **Rollback:** Follow the same drain procedure, restore the previous code commit + SQLite backup together (see [§8](#8-database-upgrades--backups) for the automatic pre-migration backups).
 
 ---
 
-## 8. Troubleshooting
+## 8. Database Upgrades & Backups
+
+The database schema is versioned (`PRAGMA user_version`). When an updated worker starts and finds an older schema, it upgrades the database automatically while holding the data directory's owner lock (`run/worker.lock`); other processes wait and then use the upgraded database.
+
+- **Automatic backup first.** Before the first pending migration, the worker copies the database to `<data_dir>/backups/concile-<UTC timestamp>-v<old version>.db` (directory `0700`, file `0600`, a single self-contained file). Each migration then runs in its own transaction; a failed migration is rolled back and the worker does not start.
+- **Backups are never deleted automatically.** Remove old files from `<data_dir>/backups/` yourself once you no longer need them.
+- **Restore a backup** (always together with the Concile version that wrote it; `v<version>` in the file name is the schema version the backup holds, `v0` = written by 1.2.0 or older):
+  ```bash
+  /usr/bin/python3 concile_server.py --shutdown --data-dir ~/.concile   # drains, then stops once idle
+  /usr/bin/python3 concile_server.py --status --data-dir ~/.concile     # repeat until it fails: worker stopped
+  cp ~/.concile/backups/concile-<timestamp>-v<version>.db ~/.concile/concile.db
+  rm -f ~/.concile/concile.db-wal ~/.concile/concile.db-shm
+  ```
+  Remove the `-wal`/`-shm` files: they belong to the replaced database and must not be applied to the restored one. Then install the matching Concile version (§7) and let your MCP host start the worker again.
+- **Downgrade guard.** A Concile version refuses to open a database that a newer version has already upgraded, and changes nothing (no write, no backup). The worker exits with status 2 and the message (in the configured language): `The database <path> has schema version <n>, but this Concile version supports at most version <m>: the database is newer than this Concile version. Nothing was changed. Upgrade Concile, or restore a backup from <data_dir>/backups.` Either run the newer Concile version again, or restore the backup taken before the upgrade (see above).
+- **Columns from another Concile code line** are kept: the upgrade only adds missing columns to such a table, logs a warning and never drops data.
+
+---
+
+## 9. Troubleshooting
 
 | Symptom | Cause & Fix |
 |---|---|

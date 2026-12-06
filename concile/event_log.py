@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import sqlite3
 import threading
@@ -22,14 +21,10 @@ from concile.db_schema import (  # noqa: F401 (re-exported)
     VALID_CHAT_MODES,
     VALID_LAYOUTS,
     VALID_PROVIDERS,
-    _POST_MIGRATION_INDEXES,
-    _ROOM_COLUMN_MIGRATIONS,
-    _RUN_COLUMN_MIGRATIONS,
-    _SCHEMA_SQL,
-    _SEAT_SESSION_COLUMN_MIGRATIONS,
     _allocate_event_caps,
     default_data_dir,
     default_seat_configs,
+    migrate_database,
     sanitize_seat_configs,
 )
 from concile.event_log_rooms import EventLogRoomsMixin
@@ -302,51 +297,17 @@ class EventLog(EventLogRoomsMixin, EventLogRunsMixin):
             self._change_cond.notify_all()
 
     def _ensure_schema(self) -> None:
+        # `db_schema` owns the schema: versioned migrations under the data directory's owner flock.
+        # A database already at the current version is only read here.
+        migrate_database(self.db_path)
         with self._lock:
             conn = self._new_conn()
             try:
+                # WAL is a per-database setting; a restored backup may come back in rollback-journal mode.
                 try:
                     conn.execute("PRAGMA journal_mode = WAL")
                 except sqlite3.OperationalError:
-                    logger.debug("could not enable SQLite WAL mode", exc_info=True)
-                # executescript implicitly commits an existing transaction under Python's
-                # legacy sqlite3 transaction control. Begin inside the script instead.
-                conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA_SQL)
-                for table, migrations in (
-                    ("rooms", _ROOM_COLUMN_MIGRATIONS),
-                    ("seat_sessions", _SEAT_SESSION_COLUMN_MIGRATIONS),
-                    ("runs", _RUN_COLUMN_MIGRATIONS),
-                    ("goals", (("provider_goal_created_at", "INTEGER"),
-                               ("objective_sha256", "TEXT NOT NULL DEFAULT ''"))),
-                ):
-                    existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-                    for col, decl in migrations:
-                        if col in existing:
-                            continue
-                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
-                conn.execute("INSERT OR IGNORE INTO room_worktree_bindings "
-                             "SELECT room_id, seat_handle, worktree_path FROM seat_sessions WHERE worktree_path<>''")
-                for ddl in _POST_MIGRATION_INDEXES:
-                    conn.execute(ddl)
-                # These legacy replies came from the writer guard before any turn was submitted.
-                # Keep the old request as a receipt; a new chat requires a new request ID.
-                for message in (
-                    "Choose a primary writer or provision per-seat worktrees before dispatching multiple writers.",
-                    "請先指定主要寫入席位或建立各席位的 Git 工作樹，再派送多個寫入工作。",
-                    "Vor einem gemeinsamen Schreibauftrag einen Writer auswählen oder Worktrees je Seat anlegen.",
-                ):
-                    conn.execute(
-                        "UPDATE request_dedup SET status='failed', result_json=?, updated_at=? "
-                        "WHERE action IN ('send','discuss') AND status='outcome_unknown' "
-                        "AND run_id='' AND attempt_id='' AND result_json=?",
-                        (json.dumps({"error": message, "reason": "legacy_writer_rejection"}, ensure_ascii=False),
-                         time.time(), json.dumps({"error": message}, ensure_ascii=False)),
-                    )
-                conn.execute("COMMIT")
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
+                    logger.warning("could not enable SQLite WAL mode for %s", self.db_path, exc_info=True)
             finally:
                 conn.close()
         try:

@@ -9,7 +9,7 @@ import threading
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from concile import event_log
+from concile import db_schema
 from concile.codex_adapter import CodexAdapter
 from concile.event_log import EventLog
 from concile.execution_ledger import ExecutionLedger, StaleInteractionError
@@ -29,9 +29,14 @@ def test_schema_error_rolls_back_all_ddl_and_retries(tmp_path, monkeypatch, lega
                 INSERT INTO rooms VALUES ('room_old','Preserved','','','[]',1,1);
             """)
         before = conn.execute(schema).fetchall()
+    (number, name, baseline), = db_schema.MIGRATIONS
+
+    def broken_baseline(conn):
+        baseline(conn)  # every baseline DDL runs, then the migration fails inside its transaction
+        conn.execute("CREATE INDEX broken ON missing(column)")
+
     with monkeypatch.context() as patch:
-        indexes = event_log._POST_MIGRATION_INDEXES + ("CREATE INDEX broken ON missing(column)",)
-        patch.setattr(event_log, "_POST_MIGRATION_INDEXES", indexes)
+        patch.setattr(db_schema, "MIGRATIONS", [(number, name, broken_baseline)])
         with pytest.raises(sqlite3.OperationalError, match="missing"):
             EventLog(db)
     with closing(sqlite3.connect(db)) as conn:

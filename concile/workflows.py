@@ -2,8 +2,8 @@
 
 Implements Spec v2 P2-E2 & D4 (Plan Slice E.2) using pure Python 3.9+ stdlib:
 - Persists structured group workflows (`teamwork`, `swarm`, `research`, `review`,
-  `brainstorm`, `learn`, `alien-science`) in an additive idempotent SQLite table
-  `workflows` via `EventLog`'s `BEGIN IMMEDIATE` WAL transactions.
+  `brainstorm`, `learn`, `alien-science`) in the SQLite table `workflows` (schema owned by
+  `concile.db_schema` migrations) via `EventLog`'s `BEGIN IMMEDIATE` WAL transactions.
 - Supports structured JSON step output validation, clean mid-workflow interruption,
   and deterministic resume from the exact interrupted step without repeating
   already-completed steps.
@@ -128,45 +128,6 @@ _DEFAULT_STEP_TEMPLATES: Dict[str, Tuple[Tuple[str, str, str], ...]] = {
     ),
 }
 
-_WORKFLOW_SCHEMA_STATEMENTS: Tuple[str, ...] = (
-    """
-    CREATE TABLE IF NOT EXISTS workflows (
-        workflow_id TEXT PRIMARY KEY,
-        room_id TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        objective TEXT NOT NULL,
-        acceptance_criteria TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL,
-        current_step_index INTEGER NOT NULL DEFAULT 0,
-        steps_json TEXT NOT NULL DEFAULT '[]',
-        artifacts_json TEXT NOT NULL DEFAULT '{}',
-        verifier_seat TEXT NOT NULL DEFAULT '',
-        verifier_budget_json TEXT NOT NULL DEFAULT '{}',
-        verifier_result_json TEXT NOT NULL DEFAULT '{}',
-        builder_seat TEXT NOT NULL DEFAULT '',
-        revision INTEGER NOT NULL DEFAULT 1,
-        created_at REAL NOT NULL,
-        updated_at REAL NOT NULL,
-        FOREIGN KEY(room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS workflow_handovers (
-        interaction_id TEXT PRIMARY KEY REFERENCES pending_interactions(interaction_id) ON DELETE CASCADE,
-        workspace_payload TEXT NOT NULL
-    )
-    """,
-    """
-    CREATE INDEX IF NOT EXISTS idx_workflows_room_status
-        ON workflows(room_id, status, updated_at DESC)
-    """,
-    """
-    CREATE INDEX IF NOT EXISTS idx_workflows_room_updated
-        ON workflows(room_id, updated_at DESC, workflow_id)
-    """,
-)
-
-
 class WorkflowError(RuntimeError):
     """Base error for workflow lifecycle and execution violations."""
 
@@ -189,26 +150,6 @@ class HandoverPolicyError(PermissionError):
 
 class HandoverUnauthorizedError(PermissionError):
     """Raised when requesting a handover bundle without a confirmed, non-drifted `handover_confirm`."""
-
-
-def ensure_workflow_schema(event_log: EventLog) -> None:
-    """Create the additive `workflows` table and index idempotently on `EventLog`'s SQLite DB."""
-    with event_log._write() as conn:
-        for stmt in _WORKFLOW_SCHEMA_STATEMENTS:
-            conn.execute(stmt)
-
-        if "driver_run_id" not in {row[1] for row in conn.execute("PRAGMA table_info(workflows)")}:
-            conn.execute("ALTER TABLE workflows ADD COLUMN driver_run_id TEXT NOT NULL DEFAULT ''")
-        for row in conn.execute("SELECT workflow_id, artifacts_json FROM workflows WHERE artifacts_json LIKE '%_staged_workspace_payload%'"):
-            artifacts = json.loads(row["artifacts_json"])
-            for iid, record in artifacts.get("handovers", {}).items():
-                if "_staged_workspace_payload" in record:
-                    payload = record.pop("_staged_workspace_payload")
-                    conn.execute(
-                        "INSERT OR IGNORE INTO workflow_handovers SELECT interaction_id, ? FROM pending_interactions WHERE interaction_id = ?",
-                        (json.dumps(payload, ensure_ascii=False), iid),
-                    )
-            conn.execute("UPDATE workflows SET artifacts_json = ? WHERE workflow_id = ?", (json.dumps(artifacts, ensure_ascii=False), row["workflow_id"]))
 
 
 def _safe_json_loads(raw: Any, default: Any) -> Any:
@@ -333,7 +274,6 @@ class WorkflowEngine:
         self.log = event_log
         self.ledger = ledger
         self._enabled = bool(enabled)
-        ensure_workflow_schema(self.log)
 
     # ------------------------------------------------------------------ feature flag / rollback
 
