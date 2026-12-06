@@ -208,6 +208,11 @@ while True:
     elif ctype == "set_thinking_level":
         current_thinking = cmd.get("level", current_thinking)
         send({"id": cid, "type": "response", "command": "set_thinking_level", "success": True})
+    elif ctype == "prompt" and cmd.get("streamingBehavior") == "steer":
+        # Pi >= 0.32.2: `prompt` + streamingBehavior "steer" queues a steering message mid-run.
+        steered_messages.append(cmd.get("message", ""))
+        steer_event.set()
+        send({"id": cid, "type": "response", "command": "prompt", "success": True, "data": {"disposition": "queued"}})
     elif ctype == "prompt":
         msg_text = cmd.get("message", "")
         if "REJECT_PROMPT" in msg_text:
@@ -348,7 +353,7 @@ def test_pi_rpc_steer_and_abort(tmp_path):
     fake_pi = _write_fake_pi(tmp_path, "fake_pi_ctrl", FAKE_PI_RPC_SCRIPT)
     adapter = PiAdapter(pi_bin=str(fake_pi))
     try:
-        # 1. Mid-turn steering via `steer`
+        # 1. Mid-turn steering via `prompt` + streamingBehavior "steer"
         started_ev = threading.Event()
         res_box: List[Dict[str, Any]] = []
         err_box: List[BaseException] = []

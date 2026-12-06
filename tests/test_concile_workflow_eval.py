@@ -321,6 +321,11 @@ while True:
     cid = cmd.get("id")
     if ctype == "get_state":
         send({"type": "response", "id": cid, "command": "get_state", "success": True, "data": {"sessionId": "pi_eval_1", "sessionFile": "/tmp/pi_eval_1.jsonl"}})
+    elif ctype == "prompt" and cmd.get("streamingBehavior") == "steer":
+        # Pi >= 0.32.2: `prompt` + streamingBehavior "steer" queues a steering message mid-run.
+        steered_messages.append(str(cmd.get("message") or ""))
+        steer_event.set()
+        send({"type": "response", "id": cid, "command": "prompt", "success": True, "data": {"disposition": "queued"}})
     elif ctype == "prompt":
         send({"type": "response", "id": cid, "command": "prompt", "success": True, "data": {}})
         threading.Thread(target=run_prompt_bg, args=(str(cmd.get("message") or ""),), daemon=True).start()
