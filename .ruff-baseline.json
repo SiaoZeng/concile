@@ -75,10 +75,6 @@
     "concile/scheduler.py": {
       "BLE001": 7
     },
-    "concile/server_dispatch.py": {
-      "BLE001": 2,
-      "S110": 2
-    },
     "concile/worker.py": {
       "BLE001": 10,
       "S110": 5
@@ -169,7 +165,7 @@
   ],
   "schema": 1,
   "totals": {
-    "BLE001": 267,
-    "S110": 157
+    "BLE001": 265,
+    "S110": 155
   }
 }
