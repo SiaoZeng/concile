@@ -1,0 +1,202 @@
+{
+  "details": {
+    "idle_timed_waiters": [
+      [
+        "concile-db-flusher:2s",
+        "concile-lease-hb:10s"
+      ],
+      [
+        "concile-db-flusher:2s",
+        "concile-lease-hb:10s"
+      ],
+      [
+        "concile-db-flusher:2s",
+        "concile-lease-hb:10s"
+      ]
+    ],
+    "idle_wakeup_threads": [
+      [],
+      [],
+      []
+    ],
+    "turn_2seat_write_txns_min_max": [
+      [
+        25,
+        25
+      ],
+      [
+        25,
+        25
+      ],
+      [
+        25,
+        25
+      ]
+    ],
+    "turn_4seat_write_txns_min_max": [
+      [
+        45,
+        47
+      ],
+      [
+        44,
+        47
+      ],
+      [
+        45,
+        47
+      ]
+    ]
+  },
+  "metadata": {
+    "cpu_count": 18,
+    "cpu_model": "Apple M5 Max",
+    "date": "2026-12-06T08:42:23+00:00",
+    "git_commit": "0d767bfe95b0458b5fcb3b7c28cef7dafc578f87",
+    "implementation": "CPython",
+    "machine": "arm64",
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "production_code_dirty": false,
+    "python": "3.14.7",
+    "rules": {
+      "bytes": "fail if current > baseline + max(0.01 * baseline, 16 B)",
+      "counter": "fail if current > baseline + tolerance (0, or 1 for turn_4seat_write_txns)",
+      "info": "not gated",
+      "timing": "fail if current > baseline + max(0.1 * baseline, 0.02 ms)"
+    },
+    "runs": 3
+  },
+  "metrics": {
+    "catalog_warm_ms": {
+      "kind": "timing",
+      "runs": [
+        0.2263,
+        0.2027,
+        0.1993
+      ],
+      "unit": "ms",
+      "value": 0.2027
+    },
+    "idle_timed_waiters": {
+      "kind": "counter",
+      "runs": [
+        2.0,
+        2.0,
+        2.0
+      ],
+      "unit": "threads",
+      "value": 2.0
+    },
+    "idle_wakeups": {
+      "kind": "counter",
+      "runs": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "unit": "wakeups",
+      "value": 0.0
+    },
+    "poll_incremental_bytes": {
+      "kind": "bytes",
+      "runs": [
+        14203.0,
+        14204.0,
+        14203.0
+      ],
+      "unit": "B",
+      "value": 14203.0
+    },
+    "poll_incremental_ms": {
+      "kind": "timing",
+      "runs": [
+        0.5676,
+        0.5501,
+        0.5521
+      ],
+      "unit": "ms",
+      "value": 0.5521
+    },
+    "poll_unchanged_bytes": {
+      "kind": "bytes",
+      "runs": [
+        278.0,
+        278.0,
+        278.0
+      ],
+      "unit": "B",
+      "value": 278.0
+    },
+    "poll_unchanged_ms": {
+      "kind": "timing",
+      "runs": [
+        0.0048,
+        0.0048,
+        0.0048
+      ],
+      "unit": "ms",
+      "value": 0.0048
+    },
+    "turn_2seat_flusher_txns": {
+      "kind": "info",
+      "runs": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "unit": "txns",
+      "value": 0.0
+    },
+    "turn_2seat_overhead_ms": {
+      "kind": "timing",
+      "runs": [
+        2.0621,
+        2.2064,
+        2.0849
+      ],
+      "unit": "ms",
+      "value": 2.0849
+    },
+    "turn_2seat_write_txns": {
+      "kind": "counter",
+      "runs": [
+        25.0,
+        25.0,
+        25.0
+      ],
+      "unit": "txns",
+      "value": 25.0
+    },
+    "turn_4seat_flusher_txns": {
+      "kind": "info",
+      "runs": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "unit": "txns",
+      "value": 0.0
+    },
+    "turn_4seat_overhead_ms": {
+      "kind": "timing",
+      "runs": [
+        4.5337,
+        4.3997,
+        4.4792
+      ],
+      "unit": "ms",
+      "value": 4.4792
+    },
+    "turn_4seat_write_txns": {
+      "kind": "counter",
+      "runs": [
+        45.0,
+        46.0,
+        46.0
+      ],
+      "unit": "txns",
+      "value": 46.0
+    }
+  },
+  "schema": 1
+}
