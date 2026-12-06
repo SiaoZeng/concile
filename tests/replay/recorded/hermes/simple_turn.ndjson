@@ -1,0 +1,14 @@
+{"type": "transcript_start", "format": 1, "provider": "hermes", "protocol": "stream-json", "scenario": "simple_turn", "version": "Hermes Agent v0.23.0+14676.gd8601da (2026.9.24) · stable · local d8601da3ef46", "argv": ["<bin>/hermes", "chat", "--query-file", "-", "-Q", "--format", "stream-json", "--in", "<workspace>", "--provider", "openai-codex", "--model=gpt-6.2-sol", "--yolo"], "stdin_framing": "eof", "metadata": {"recorded_by": "scripts/record_replay.py", "recorded_at": "2026-12-06", "minimized": {}, "driver": {"prompt": "Reply with exactly one short sentence: hello from the replay recorder.", "model": "gpt-6.2-sol", "access_mode": "full-access", "steer_text": "Stop the list now and answer with the single word: steered.", "provider_options": {"hermes_provider": "openai-codex"}}}, "summary": {"ok": true, "error": "", "action": null}}
+{"type": "expect_outbound", "raw": "Reply with exactly one short sentence: hello from the replay recorder."}
+{"type": "expect_outbound", "eof": true}
+{"type": "emit_inbound", "frame": {"type": "system", "subtype": "init", "model": "gpt-6.2-sol", "session_id": "", "timestamp": 1796567851604}}
+{"type": "emit_inbound", "stream": "stderr", "raw": "Session: local-45b625b8dadac23a1d3dbb76b06867f710ca696296d9156918a753de24383633"}
+{"type": "emit_inbound", "frame": {"type": "text", "text": "hello", "timestamp": 1796567854491}}
+{"type": "emit_inbound", "frame": {"type": "text", "text": " from", "timestamp": 1796567854629}}
+{"type": "emit_inbound", "frame": {"type": "text", "text": " the", "timestamp": 1796567854632}}
+{"type": "emit_inbound", "frame": {"type": "text", "text": " replay", "timestamp": 1796567854633}}
+{"type": "emit_inbound", "frame": {"type": "text", "text": " recorder", "timestamp": 1796567854633}}
+{"type": "emit_inbound", "frame": {"type": "text", "text": ".", "timestamp": 1796567854634}}
+{"type": "emit_inbound", "frame": {"type": "result", "session_id": "local-45b625b8dadac23a1d3dbb76b06867f710ca696296d9156918a753de24383633", "exit_code": 0, "text": "hello from the replay recorder.", "tokens": {"input": 18553, "output": 10, "total": 18563, "cache_read": 0, "cache_write": 0}, "duration_ms": 3241, "timestamp": 1796567854846}}
+{"type": "emit_inbound", "stream": "stderr", "raw": "session_id: local-45b625b8dadac23a1d3dbb76b06867f710ca696296d9156918a753de24383633"}
+{"type": "runtime_exit", "trigger": "self", "code": 0}

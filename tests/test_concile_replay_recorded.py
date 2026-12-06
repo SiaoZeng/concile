@@ -74,6 +74,10 @@ EXPECTED_RECORDINGS = {
     "opencode": {"simple_turn", "cancel_during_streaming", "steer", "opencode_question"},
     # Re-recorded 2026-12-06 through the native path (AgyAdapter(prefer_acp=True), lean GEMINI_HOME).
     "agy_acp": {"simple_turn", "cancel_during_streaming", "hermes_continuation"},
+    # Recorded 2026-12-06 after fresh CLI logins (pi/hermes via openai-codex gpt-6.2-sol).
+    "pi": {"simple_turn", "cancel_during_streaming", "steer"},
+    "claude": {"simple_turn", "cancel_during_streaming"},
+    "hermes": {"simple_turn", "cancel_during_streaming"},
 }
 # Real ACP recordings that do not represent a current Concile path are parked in recorded_pending/
 # instead of being edited (see module doc), each with its reason here. None are parked right now.
@@ -128,7 +132,7 @@ def _replay(path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict
             adapter, primary.provider, primary.scenario,
             prompt=driver["prompt"].replace("<workspace>", workspace), workspace=workspace,
             model=driver["model"], access_mode=driver["access_mode"], timeout=GUARD_TIMEOUT,
-            steer_text=driver["steer_text"],
+            steer_text=driver["steer_text"], provider_options=driver.get("provider_options") or {},
             settle=(lambda: _settle(factory, label)) if label else None,
         )
         factory.assert_complete()
@@ -150,8 +154,12 @@ def test_recorded_fixture_inventory_and_metadata():
         assert tr.provider == path.parent.name and tr.scenario == path.stem, path
         assert tr.summary is not None, f"{path}: header summary missing"
         meta = tr.header["metadata"]
-        assert set(meta["driver"]) == {"prompt", "model", "access_mode", "steer_text"}, path
-        assert meta["minimized"], f"{path}: not processed by the recorder's minimization"
+        base = {"prompt", "model", "access_mode", "steer_text"}
+        # `provider_options` (e.g. Hermes `hermes_provider`) exists only in recordings made after it was added.
+        assert set(meta["driver"]) in (base, base | {"provider_options"}), path
+        assert isinstance(meta["driver"].get("provider_options", {}), dict), path
+        # The recorder always writes `minimized` (rule -> count); it is empty when nothing needed replacing.
+        assert isinstance(meta.get("minimized"), dict), f"{path}: not processed by the recorder's minimization"
         found.setdefault(tr.provider, set()).add(tr.scenario)
     for provider, scenarios in EXPECTED_RECORDINGS.items():
         assert scenarios <= found.get(provider, set()), (provider, found.get(provider))

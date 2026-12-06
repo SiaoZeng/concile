@@ -318,6 +318,15 @@ MINIMIZE_RULES: Tuple[MinimizeRule, ...] = (
                  on=("event:system",), providers=("claude",)),
     *(MinimizeRule("catalog.extensions", "inbound", ("empty_like",), (key,), on=("event:system",),
                    providers=("claude",)) for key in ("agents", "skills", "plugins")),
+    MinimizeRule("catalog.commands", "inbound", ("synthetic_commands",), ("commands",), providers=("claude",),
+                 reason="installed slash commands incl. user skills (control/init frames); claude_adapter reads none"),
+    MinimizeRule("claude.socket_path", "inbound", ("const", "<socket>"), ("**", "messaging_socket_path"),
+                 providers=("claude",),
+                 reason="local IPC socket path of the CLI session; never read by claude_adapter"),
+    # ---- Pi RPC: the echoed system prompt (skills, context files) is environment-specific.
+    MinimizeRule("pi.prompt_sections", "inbound", ("empty_like",), ("**", "sections"), providers=("pi",),
+                 reason="system-prompt sections (installed skills, context files); pi_adapter reads only "
+                        "assistant messages (text, usage, stopReason)"),
     # ---- ACP: installed slash commands / skills and model / mode catalogs.
     *(MinimizeRule("acp.available_commands", "inbound", ("synthetic_commands",), ("params", "update", key),
                    on=("method:session/update",), providers=_ALL_ACP,
@@ -1130,15 +1139,29 @@ def _acp_args(provider: str) -> List[str]:
 
 
 def driver_params(scenario: str, *, prompt: Optional[str] = None, model: Optional[str] = None,
-                  access_mode: str = DEFAULT_ACCESS_MODE, steer_text: str = STEER_TEXT) -> Dict[str, Any]:
-    """Scenario driver inputs stored in ``metadata.driver`` so a replay calls `run_scenario` identically."""
+                  access_mode: str = DEFAULT_ACCESS_MODE, steer_text: str = STEER_TEXT,
+                  provider_options: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Scenario driver inputs stored in ``metadata.driver`` so a replay calls `run_scenario` identically.
+
+    ``provider_options`` are extra provider-specific ``run_turn`` keyword arguments (e.g. Hermes
+    ``hermes_provider``); recordings made before they existed carry none.
+    """
     return {"prompt": prompt or SCENARIO_PROMPTS.get(scenario) or SCENARIO_PROMPTS["simple_turn"],
-            "model": model, "access_mode": access_mode, "steer_text": steer_text}
+            "model": model, "access_mode": access_mode, "steer_text": steer_text,
+            "provider_options": dict(provider_options or {})}
+
+
+def _provider_options(args: argparse.Namespace) -> Dict[str, str]:
+    """Provider-specific `run_turn` options from the CLI (only for the provider they belong to)."""
+    if getattr(args, "hermes_provider", None) and getattr(args, "provider", None) == "hermes":
+        return {"hermes_provider": str(args.hermes_provider)}
+    return {}
 
 
 def run_scenario(adapter: Any, provider: str, scenario: str, *, prompt: str, workspace: str, model: Optional[str],
                  access_mode: str, timeout: int, steer_text: str,
-                 settle: Optional[Callable[[], None]] = None) -> Dict[str, Any]:
+                 settle: Optional[Callable[[], None]] = None,
+                 provider_options: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Drive one turn (plus cancel/steer) through the adapter and close it; returns the summary.
 
     `settle` runs after the turn and before `adapter.close()`: the live recorder lingers there for
@@ -1160,6 +1183,7 @@ def run_scenario(adapter: Any, provider: str, scenario: str, *, prompt: str, wor
     kwargs: Dict[str, Any] = dict(workspace_path=workspace, timeout=timeout, idle_timeout=timeout, on_delta=on_delta)
     if model:
         kwargs["model"] = model
+    kwargs.update(provider_options or {})
     if provider == "codex":
         kwargs.update(room_id="room_record", seat_handle="codex", run_id="run_record", access_mode=access_mode,
                       on_turn_started=on_turn_started, cancellation_requested=cancel_flag.is_set)
@@ -1229,7 +1253,7 @@ def _main_reprocess(args: argparse.Namespace, audit: LeakAudit) -> int:
         summary_log = Path(args.summary_log) if args.summary_log else in_path.with_suffix(".log")
         summary = read_summary_log(summary_log)
         driver = driver_params(scenario, prompt=args.prompt, model=args.model, access_mode=args.access_mode,
-                               steer_text=args.steer_text)
+                               steer_text=args.steer_text, provider_options=_provider_options(args))
         text, applied, findings = reprocess(in_path, summary=summary, driver=driver, audit=audit,
                                             out_source=str(out_path), scrub_terms=args.scrub,
                                             expect_signal_after=args.expect_signal_after)
@@ -1262,6 +1286,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--prompt", default=None, help="prompt text (defaults per scenario)")
     parser.add_argument("--bin", default=None, help="provider binary (default: PATH lookup)")
     parser.add_argument("--model", default=None)
+    parser.add_argument("--hermes-provider", default=None,
+                        help="hermes: inference provider passed to `hermes chat --provider` (e.g. openai-codex)")
     parser.add_argument("--access-mode", default=DEFAULT_ACCESS_MODE)
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--linger", type=float, default=None,
@@ -1290,7 +1316,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"provider binary for {args.provider!r} not found", file=sys.stderr)
         return 2
     driver = driver_params(args.scenario, prompt=args.prompt, model=args.model, access_mode=args.access_mode,
-                           steer_text=args.steer_text)
+                           steer_text=args.steer_text, provider_options=_provider_options(args))
     linger = args.linger if args.linger is not None else (20.0 if args.scenario == "hermes_continuation" else 0.0)
 
     import importlib
@@ -1307,7 +1333,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             summary = run_scenario(adapter, args.provider, args.scenario, prompt=driver["prompt"],
                                    workspace=workspace_str, model=driver["model"], access_mode=driver["access_mode"],
                                    timeout=args.timeout, steer_text=driver["steer_text"],
-                                   settle=(lambda: time.sleep(linger)) if linger > 0 else None)
+                                   settle=(lambda: time.sleep(linger)) if linger > 0 else None,
+                                   provider_options=driver["provider_options"])
         except ScenarioError as exc:
             print(f"scenario failed: {exc}", file=sys.stderr)
             return EXIT_SCENARIO_FAILED
