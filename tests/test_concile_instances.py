@@ -27,7 +27,6 @@ from concile.mcp_protocol import TOOLS
 from concile.orchestrator import ConcileOrchestrator
 from concile.orchestrator_catalog import InstanceBusyError
 from concile.pi_adapter import PiAdapter
-from concile.providers import instances as instances_mod
 from concile.providers.drivers import CONFIG_FIELD_KINDS, DEFAULT_INSTANCES, DRIVER_SPECS, driver_catalog
 from concile.providers.instances import REASON_CODES, SecretLiteralError, validate_instance
 from concile.providers.registry import Instance, Unavailable, create_adapter
@@ -410,8 +409,12 @@ def test_unavailable_reasons_are_codes_with_localized_messages(rig, monkeypatch)
         "antigravity": "default_modified", "codex": None}
     assert "TEST_INSTANCE_ABSENT" in by_id["pi-ref"]["reason"]  # English detail for logs and diagnosis
     assert by_id["pi-bad"]["config"] == {}  # unknown keys of an invalid row are not shown (nor saved back)
-    # The registry's reason prefix the classification relies on (pinned until the registry carries codes).
-    assert orch._instance("pi-ref").reason.startswith(instances_mod.REGISTRY_SECRET_UNRESOLVED_PREFIX)
+    # The registry sets the code where it decides; the catalog shows it unchanged (no message parsing).
+    assert {iid: orch._instance(iid).code for iid in ("pi-ref", "pi-off", "pi-bad", "antigravity")} == {
+        "pi-ref": "secret_unresolved", "pi-off": "disabled", "pi-bad": "invalid_config",
+        "antigravity": "default_modified"}
+    assert orch._instance("nope").code == "unknown_instance"
+    assert orch._seat_instance({"provider": "codex", "instance": "pi-ref"}).code == "secret_unresolved"
 
     # Seat policies render the code's message in the user's locale.
     seat = _pi_seat("r", "pi-ref")

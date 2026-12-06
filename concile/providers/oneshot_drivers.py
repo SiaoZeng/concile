@@ -438,26 +438,21 @@ class AntigravitySeatSession(OneShotSeatSession):
 
     def compact(self, inp: TurnInput, callbacks: TurnCallbacks, *, before_send: Callable[[str], None],
                 slash_payload: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
-        """`/compact` in the seat's session: strict ACP resume, or a fresh stream-json process around it.
+        """`/compact` in the seat's ACP session (strict resume); only the ACP transport has native compaction.
 
         `before_send(method)` runs before the compaction is sent (it may raise to abort, e.g. on Stop or a lost
         lease). A resumed ACP session that comes back different raises `SessionResumeError`.
         """
         if not self.caps.native_compact:
             raise ValueError(f"`{self._inst.instance_id}` has no native context compaction")
-        turn = dataclasses.replace(inp, prompt="/compact", attachments=())
+        turn = dataclasses.replace(inp, prompt="/compact", attachments=(),
+                                   extras={"strict_resume": True, "allow_slash_commands": True})
         before_send("agy/compact")
-        if self.caps.transport == "acp":
-            out = run_turn(self, dataclasses.replace(turn, extras={"strict_resume": True, "allow_slash_commands": True}),
-                           callbacks)
-            new_sid = str(out.get("thread_id") or "").strip()
-            if new_sid and new_sid != (inp.native_session_id or ""):
-                raise SessionResumeError(
-                    f"AGY auto-compact returned unexpected session {new_sid!r} != {inp.native_session_id!r}")
-            return out
-        self.reset_warm_session(inp.run_key)
-        out = run_turn(self, dataclasses.replace(turn, extras={"allow_slash_commands": True}), callbacks)
-        self.reset_warm_session(inp.run_key)
+        out = run_turn(self, turn, callbacks)
+        new_sid = str(out.get("thread_id") or "").strip()
+        if new_sid and new_sid != (inp.native_session_id or ""):
+            raise SessionResumeError(
+                f"AGY auto-compact returned unexpected session {new_sid!r} != {inp.native_session_id!r}")
         return out
 
     def reset_warm_session(self, run_key: str) -> None:

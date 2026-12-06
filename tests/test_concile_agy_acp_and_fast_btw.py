@@ -779,7 +779,7 @@ def test_should_auto_compact_agy_200k_active_context_cap():
     ok_codex, _ = should_auto_compact(provider="codex", last_usage=u_over, last_projected_seq=10)
     assert ok_codex is False
 
-    # Legacy `stream-json` fallback: `last_turn_input_tokens >= 200k` -> True; cleared by `with_compact_baseline`
+    # Per-turn delta without a context window: `last_turn_input_tokens >= 200k` -> True; cleared by `with_compact_baseline`
     u_legacy = {"input_tokens": 900_000, "last_turn_input_tokens": 230_000, "total_tokens": 910_000}
     ok_leg, reason_leg = should_auto_compact(provider="antigravity", last_usage=u_legacy, last_projected_seq=10)
     assert ok_leg is True and "230k" in reason_leg

@@ -10,7 +10,9 @@ egress and round-trips through the editor verbatim. A legacy row that breaks the
 (`REASON_SECRET_LITERAL`) instead of being silently rewritten with redacted text.
 
 Unavailable instances carry a reason code (`REASON_CODES`, rendered by the UI as `instance.reason.<code>` in
-EN/DE/zh-TW) plus an English detail for logs (`InstanceReason`).
+EN/DE/zh-TW) plus an English detail for logs (`InstanceReason`). The registry sets the code where it decides
+(`registry.Unavailable.code`); this module owns the vocabulary and the pure checks it reuses
+(`is_builtin_default`).
 
 Imported by migration 004 (and therefore by `db_schema`): it must not import `db_schema`, the registry or
 any adapter.
@@ -60,10 +62,6 @@ REASON_MODELS_UNAVAILABLE = "models_unavailable"
 REASON_CODES = (REASON_DISABLED, REASON_INVALID_CONFIG, REASON_SECRET_LITERAL, REASON_DEFAULT_MODIFIED,
                 REASON_SECRET_UNRESOLVED, REASON_DRIVER_MISMATCH, REASON_UNKNOWN_INSTANCE, REASON_BIND_FAILED,
                 REASON_MODELS_UNAVAILABLE)
-# Prefix of the registry's `Unavailable.reason` for an unresolvable secret reference (`registry.bind_instance`,
-# `registry.build_instance`). The registry carries no code yet, so a bind-time failure that the pure row checks
-# (`row_problem`) do not explain is classified by this one documented prefix; a test pins it.
-REGISTRY_SECRET_UNRESOLVED_PREFIX = "secret reference not resolvable"
 MAX_REASON_DETAIL_CHARS = 300
 
 
@@ -205,35 +203,6 @@ def is_builtin_default(spec: InstanceSpec) -> bool:
     default = DEFAULT_INSTANCE_BY_ID.get(spec.instance_id)
     return (default is not None and not spec.env
             and dict(spec.config) == DRIVER_SPECS[default.driver].validate_config(default.config))
-
-
-def row_problem(row: Mapping[str, Any]) -> Optional[InstanceReason]:
-    """Why a stored row cannot be bound, from pure checks (no I/O): None when only binding can tell.
-
-    Same order as `registry.bind_instance`: validation (secret-looking literals first-class), enabled flag,
-    built-in default config.
-    """
-    try:
-        spec = spec_from_row(row)
-    except SecretLiteralError as exc:
-        return InstanceReason.of(REASON_SECRET_LITERAL, exc)
-    except ValueError as exc:
-        return InstanceReason.of(REASON_INVALID_CONFIG, exc)
-    if not spec.enabled:
-        return InstanceReason.of(REASON_DISABLED, "instance is disabled")
-    if spec.instance_id in DEFAULT_INSTANCE_BY_ID and not is_builtin_default(spec):
-        return InstanceReason.of(REASON_DEFAULT_MODIFIED, "a default instance keeps its built-in config and env")
-    return None
-
-
-def bind_failure_reason(row: Mapping[str, Any], registry_reason: str) -> InstanceReason:
-    """Reason of a row the registry could not bind: the pure row checks first, then the registry's reason."""
-    problem = row_problem(row)
-    if problem is not None:
-        return problem
-    text = str(registry_reason or "")
-    code = REASON_SECRET_UNRESOLVED if text.startswith(REGISTRY_SECRET_UNRESOLVED_PREFIX) else REASON_BIND_FAILED
-    return InstanceReason.of(code, text)
 
 
 def _shown(value: Any) -> bool:
