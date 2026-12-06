@@ -1,6 +1,6 @@
 {
   "name": "concile",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Standalone Multi-Provider Chat (Antigravity + ChatGPT/Codex + Claude Code + Hermes) with shared workspace access and synchronized history.",
   "author": {
     "name": "Jan"
@@ -12,7 +12,11 @@
     "shortDescription": "Multi-Provider Chat (Antigravity, Codex, Claude, Hermes)",
     "longDescription": "Run Antigravity, ChatGPT/Codex, Claude Code, and Hermes side by side on your local repository with per-model thinking effort, @mentions, and synchronized SQLite WAL chat history.",
     "category": "Productivity",
-    "capabilities": ["Interactive", "Read", "Write"],
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
     "defaultPrompt": [
       "Open Concile for the current workspace",
       "開啟 Concile 多模型協作對話",

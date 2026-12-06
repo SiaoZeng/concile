@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [1.2.0] — 2026-12-06
+
 Toyota-style RCA remediation for Antigravity access policies, Turbo-first room defaults, durable `/goal` workspace lease fencing, and actionable cross-room recovery UX.
 
 ### Security

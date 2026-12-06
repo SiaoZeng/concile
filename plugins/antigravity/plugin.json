@@ -1,7 +1,7 @@
 {
   "name": "concile",
   "displayName": "Concile",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Run Antigravity, Codex, Claude Code, Pi, OpenCode/ACP and Hermes side by side as seats in one local multi-agent group chat: parallel answers, @mentions, /discuss peer review, consensus autopilot and per-seat Git worktrees (EN / DE / 繁體中文).",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
@@ -16,5 +16,13 @@
   "homepage": "https://github.com/SiaoZeng/concile",
   "repository": "https://github.com/SiaoZeng/concile",
   "license": "MIT",
-  "keywords": ["mcp-apps", "multi-agent", "group-chat", "codex", "claude-code", "antigravity", "consensus"]
+  "keywords": [
+    "mcp-apps",
+    "multi-agent",
+    "group-chat",
+    "codex",
+    "claude-code",
+    "antigravity",
+    "consensus"
+  ]
 }
