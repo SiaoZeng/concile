@@ -1,0 +1,4 @@
+{"type": "transcript_start", "format": 1, "provider": "pi", "protocol": "pi-rpc", "scenario": "unbound_client_closed", "version": "hand-authored", "argv": ["<bin>/pi", "--mode", "rpc"], "note": "P1-5 / task 1E. The initial get_state fails, so the client never binds a session and never enters the warm pool. PiAdapter.run_turn must close it in `finally` (stdin EOF) instead of leaking the process."}
+{"type": "expect_outbound", "label": "get_state", "frame": {"id": {"$capture": "state_id"}, "type": "get_state"}}
+{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "state_id"}, "command": "get_state", "success": false, "error": "Failed to load session"}}
+{"type": "runtime_exit", "trigger": "stdin_eof", "code": 0, "note": "Exits only when the adapter closes stdin; teardown kills would be a leak."}

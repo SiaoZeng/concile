@@ -13,4 +13,6 @@
 {"type": "emit_inbound", "frame": {"type": "turn_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Hello from Pi."}], "stopReason": "stop"}, "toolResults": []}}
 {"type": "emit_inbound", "frame": {"type": "agent_end", "messages": [{"role": "user", "content": "Say hello"}, {"role": "assistant", "content": [{"type": "text", "text": "Hello from Pi."}], "stopReason": "stop"}]}}
 {"type": "emit_inbound", "label": "settled", "frame": {"type": "agent_settled"}}
+{"type": "expect_outbound", "label": "settle_probe", "frame": {"id": {"$capture": "probe_id"}, "type": "get_state"}}
+{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "probe_id"}, "command": "get_state", "success": true, "data": {"sessionId": "ses_pi_01", "sessionFile": "<home>/.pi/agent/sessions/ses_pi_01.jsonl", "model": {"id": "claude-sonnet-4-5", "provider": "anthropic"}, "thinkingLevel": "medium", "isStreaming": false, "isCompacting": false, "pendingMessageCount": 0}}}
 {"type": "runtime_exit", "trigger": "stdin_eof", "code": 0, "note": "Warm RPC process lives until PiRpcClient.close() closes stdin."}

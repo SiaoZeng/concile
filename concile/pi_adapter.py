@@ -5,10 +5,32 @@ Verified against `pi 1.6.0` RPC protocol (`docs/rpc.md`, `docs/rpc-commands.md`,
 - `workspace-edit` is unavailable because tool selection cannot confine writes to the workspace.
 - Persistent stdio JSONL framing (binary LF-only splitting so Unicode U+2028/U+2029 inside
   JSON strings never break records).
-- Native mid-turn steering (`steer`), cancellation (`abort`), session persistence
+- Native mid-turn steering, cancellation (`abort`), session persistence
   (`--session-dir`, `--session`, `--fork`), thinking level (`--thinking` / `set_thinking_level`),
   and live model catalog (`get_available_models`).
 - Honest error propagation preserving partial output on error/cancel/timeout.
+
+Turn settlement (`docs/rpc.md` "Run lifecycle", `docs/json.md`): `agent_end` only closes one
+low-level run; auto-retry, overflow recovery, compaction and queued steering/follow-up messages can
+still follow. A turn therefore ends only when Pi emits `agent_settled` AND a `get_state` probe
+confirms `!isStreaming && !isCompacting && pendingMessageCount == 0`. Every agent activity
+(`agent_start`, `auto_retry_start`, `compaction_start`, `agent_settled`, an outgoing steer) bumps a
+per-turn generation counter, so a probe answered for an older generation is ignored. At most
+`_SETTLE_PROBE_MAX_ATTEMPTS` probes are spent per generation; when they cannot confirm settlement
+the process is replaced (terminated and evicted from the warm pool, so the next turn resumes the
+session in a fresh process) and the turn fails with an explicit `outcome_unknown` terminal status.
+
+Steering uses `prompt` with `streamingBehavior: "steer"` (`docs/rpc-commands.md` "prompt"): it
+expands skill commands and prompt templates, reports a `disposition`, and starts a run when Pi is
+already idle instead of erroring like a bare `prompt` during streaming.
+
+No version gating: Concile's supported minimum is pi 1.6.0 (`slash_commands._PROVIDER_MIN_VERSIONS`).
+Every RPC feature used here predates it (pi 1.6.0 `CHANGELOG.md`): `prompt.streamingBehavior` 0.32.2,
+`agent_settled` 0.80.4, `prompt` `disposition` 0.99.0, `agent_settled.aborted` 1.1.0. An older Pi
+without `agent_settled` never settles a turn here; it fails closed via the idle/total deadline.
+
+Settlement design adapted from t3code (MIT License, Copyright (c) 2026 T3 Tools Inc.),
+`packages/provider-pi/src/server/adapter.ts` (`scheduleSettleProbe`, `settleProbeGeneration`).
 
 Pure Python 3.9+ standard library — zero external runtime dependencies.
 """
@@ -49,6 +71,11 @@ PI_READ_ONLY_TOOLS = "read,grep,find,ls"
 PI_WORKSPACE_EDIT_TOOLS = "read,edit,write,grep,find,ls"
 PI_THINKING_LEVELS: Tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
+# Settlement probe budget per generation (t3code: SETTLE_PROBE_MAX_ATTEMPTS / SETTLE_PROBE_RETRY_DELAY).
+_SETTLE_PROBE_MAX_ATTEMPTS = 3
+_SETTLE_PROBE_TIMEOUT_S = 5.0
+_SETTLE_PROBE_RETRY_DELAY_S = 0.1
+
 _FALLBACK_PI_MODELS: List[Dict[str, Any]] = [
     {
         "id": "anthropic/claude-sonnet-4-5",
@@ -79,6 +106,15 @@ class PiRpcError(RuntimeError):
         super().__init__(f"Pi RPC `{command}` failed: {clean}")
         self.command = str(command)
         self.rpc_message = clean
+
+
+def _pi_state_is_idle(data: Dict[str, Any]) -> bool:
+    pending = data.get("pendingMessageCount")
+    try:
+        pending_count = int(pending) if pending is not None else 0
+    except (TypeError, ValueError):
+        pending_count = 0
+    return data.get("isStreaming") is not True and data.get("isCompacting") is not True and pending_count == 0
 
 
 def find_pi_bin() -> Optional[str]:
@@ -240,7 +276,20 @@ class _PiTurnTracker:
         self.cancelled: bool = False
         self.stop_reason: str = ""
         self.turns_completed: int = 0
-        self.agent_end_ts: Optional[float] = None
+        # `agent_end(willRetry != true)` seen and no later run/retry/compaction started.
+        self.agent_ended: bool = False
+        # Settlement state (see module docstring). `settled` is set only once the turn is over:
+        # confirmed by a probe, or ended by close/cancel/process exit.
+        self.settle_lock = threading.Lock()
+        self.generation: int = 0
+        self.settle_wanted: bool = False
+        self.compacting: bool = False
+        self.probe_request: Optional[int] = None
+        self.probe_attempts: int = 0
+        self.settle_unconfirmed: bool = False
+        # Set under `settle_lock` by the probe that confirms idleness; from then on no steer may join this turn.
+        self.idle_confirmed: bool = False
+        self.wake = threading.Event()
         self.settled = threading.Event()
         self.last_activity: float = time.monotonic()
         self._last_delta_cb: float = 0.0
@@ -256,6 +305,77 @@ class _PiTurnTracker:
             str(tc.get("status") or "").strip().lower() == "running"
             for tc in list(self.tool_calls)
         )
+
+    # ---------------------------------------------------------------- settlement
+    def _bump_locked(self) -> None:
+        self.generation += 1
+        self.probe_attempts = 0
+        self.probe_request = None
+
+    def note_activity(self, *, clears_settle: bool = True) -> None:
+        """Agent activity: probes answered for an older generation become stale."""
+        with self.settle_lock:
+            self._bump_locked()
+            if clears_settle:
+                self.settle_wanted = False
+
+    def request_settle(self) -> None:
+        """Settlement signal (`agent_settled`): Pi reports no remaining automatic work; a probe must confirm."""
+        with self.settle_lock:
+            self._bump_locked()
+            self.settle_wanted = True
+            self.probe_request = self.generation
+        self.wake.set()
+
+    def claim_steer(self) -> bool:
+        """Admit a steer into this turn unless settlement is already confirmed.
+
+        Atomic with `probe_verdict`: either the steer bumps the generation first (an in-flight probe
+        turns stale and the turn waits for the steered work) or the probe confirmed idleness first
+        (the steer is refused instead of starting an orphan Pi run outside any Concile turn).
+        """
+        with self.settle_lock:
+            if self.idle_confirmed or self.settled.is_set():
+                return False
+            self._bump_locked()
+            return True
+
+    def rearm_probe(self) -> None:
+        """Re-probe the current generation when settlement is pending (compaction/retry/steer done)."""
+        with self.settle_lock:
+            if not self.settle_wanted or self.compacting:
+                return
+            self.probe_request = self.generation
+        self.wake.set()
+
+    def take_probe_request(self) -> Optional[int]:
+        with self.settle_lock:
+            gen = self.probe_request
+            self.probe_request = None
+            return gen
+
+    def begin_probe(self, generation: int) -> int:
+        """Count one probe for `generation`; returns its attempt number, or 0 when the generation is stale."""
+        with self.settle_lock:
+            if generation != self.generation:
+                return 0
+            self.probe_attempts += 1
+            return self.probe_attempts
+
+    def probe_verdict(self, generation: int, data: Dict[str, Any]) -> str:
+        """`stale` (newer activity since the probe), `busy` (Pi still works) or `idle` (turn settled)."""
+        with self.settle_lock:
+            if generation != self.generation:
+                return "stale"
+            if self.compacting or not _pi_state_is_idle(data):
+                return "busy"
+            self.settle_wanted = False
+            self.idle_confirmed = True
+            return "idle"
+
+    def finish(self) -> None:
+        self.settled.set()
+        self.wake.set()
 
     def current_text(self) -> str:
         if self.text_blocks:
@@ -483,7 +603,7 @@ class PiRpcClient:
             if tracker is not None and not tracker.settled.is_set():
                 if not tracker.error and not tracker.cancelled:
                     tracker.error = "Pi RPC connection closed"
-                tracker.settled.set()
+                tracker.finish()
         if proc is not None:
             try:
                 if proc.stdin:
@@ -591,9 +711,9 @@ class PiRpcClient:
                     if tracker is not None and not tracker.settled.is_set():
                         tracker.exit_code = exit_code
                         if not tracker.cancelled and not tracker.aborted:
-                            if exit_code not in (0, None) or tracker.agent_end_ts is None:
+                            if exit_code not in (0, None) or not tracker.agent_ended:
                                 tracker.error = tracker.error or err_msg
-                        tracker.settled.set()
+                        tracker.finish()
 
     def _handle_record(self, rec: Dict[str, Any]) -> None:
         rtype = str(rec.get("type") or "").strip()
@@ -626,7 +746,8 @@ class PiRpcClient:
         tracker.touch()
 
         if rtype == "agent_start":
-            tracker.agent_end_ts = None
+            tracker.agent_ended = False
+            tracker.note_activity()
         elif rtype == "message_update":
             tracker.record_usage(rec.get("usage"))
             ev = rec.get("assistantMessageEvent")
@@ -704,7 +825,13 @@ class PiRpcClient:
             if rtype == "turn_end":
                 tracker.turns_completed += 1
         elif rtype == "auto_retry_start":
-            tracker.agent_end_ts = None
+            tracker.agent_ended = False
+            tracker.note_activity()
+            # The failed attempt is superseded; its streamed blocks must not prefix the retried answer.
+            tracker.text_blocks.clear()
+            tracker.think_blocks.clear()
+            tracker.final_message_text = ""
+            tracker.final_message_thinking = ""
             if tracker.on_status is not None:
                 try:
                     tracker.on_status(f"Pi: retrying (attempt {rec.get('attempt', '?')})")
@@ -713,8 +840,20 @@ class PiRpcClient:
         elif rtype == "auto_retry_end":
             if rec.get("success") is False:
                 tracker.error = redact_text(str(rec.get("finalError") or "Pi auto-retry failed"))
+            elif rec.get("success") is True:
+                # A successful retry supersedes the failure recorded for the earlier attempt.
+                tracker.error = ""
+            tracker.rearm_probe()
         elif rtype == "compaction_start":
-            tracker.agent_end_ts = None
+            tracker.agent_ended = False
+            with tracker.settle_lock:
+                tracker.compacting = True
+            # Compaction can follow `agent_settled` (extension-started); keep the pending settlement.
+            tracker.note_activity(clears_settle=False)
+        elif rtype == "compaction_end":
+            with tracker.settle_lock:
+                tracker.compacting = False
+            tracker.rearm_probe()
         elif rtype == "agent_end":
             msgs = rec.get("messages")
             if isinstance(msgs, list):
@@ -734,12 +873,12 @@ class PiRpcClient:
                         elif sr == "error" or m.get("errorMessage"):
                             tracker.error = redact_text(str(m.get("errorMessage") or "Pi agent error"))
                         break
-            if not rec.get("willRetry", False):
-                tracker.agent_end_ts = time.monotonic()
+            if rec.get("willRetry") is not True:
+                tracker.agent_ended = True
         elif rtype == "agent_settled":
             if rec.get("aborted") is True:
                 tracker.aborted = True
-            tracker.settled.set()
+            tracker.request_settle()
         elif rtype == "extension_error":
             err_msg = redact_text(str(rec.get("error") or "Pi extension error"))
             if tracker.on_status is not None:
@@ -751,6 +890,10 @@ class PiRpcClient:
     def get_state(self, *, timeout: float = 15.0) -> Dict[str, Any]:
         self.start()
         data = self._command("get_state", timeout=timeout)
+        self._adopt_state(data)
+        return data
+
+    def _adopt_state(self, data: Dict[str, Any]) -> None:
         with self._state_lock:
             sid = str(data.get("sessionId") or "").strip()
             sfile = str(data.get("sessionFile") or "").strip()
@@ -768,7 +911,6 @@ class PiRpcClient:
             tl = str(data.get("thinkingLevel") or "").strip().lower()
             if tl:
                 self._current_thinking = tl
-        return data
 
     def get_available_models(self, *, timeout: float = 15.0, force_refresh: bool = False) -> List[Dict[str, Any]]:
         self.start()
@@ -823,10 +965,64 @@ class PiRpcClient:
         return data
 
     def steer(self, message: str, *, timeout: float = 15.0) -> Dict[str, Any]:
+        """Steer the running turn via `prompt` + `streamingBehavior: "steer"` (see module docstring)."""
         if not self.is_alive():
             raise RuntimeError("Pi RPC process is not running.")
-        data = self._command("steer", {"message": redact_text(message)}, timeout=timeout)
+        with self._state_lock:
+            tracker = self._active_tracker
+        # Claiming makes a probe already in flight stale: it answered for the state before this steer.
+        if tracker is None or not tracker.claim_steer():
+            # RuntimeError is the orchestrator's "turn ended" signal: it starts a regular turn instead.
+            raise RuntimeError("Pi turn already settled; nothing to steer.")
+        data = self._command(
+            "prompt",
+            {"message": redact_text(message), "streamingBehavior": "steer"},
+            timeout=timeout,
+        )
+        # Pi may have settled meanwhile and handled the steer without a new run: confirm again.
+        tracker.rearm_probe()
         return {"ok": True, "session_id": self.session_id, "data": data}
+
+    def _settle_probe(self, tracker: _PiTurnTracker, generation: int) -> None:
+        """Confirm settlement of `generation` with `get_state`; ends the turn when Pi is idle."""
+        while not tracker.settled.is_set():
+            attempt = tracker.begin_probe(generation)
+            if attempt == 0:
+                _log.debug("Pi settle probe for generation %d skipped: newer activity", generation)
+                return
+            if attempt > _SETTLE_PROBE_MAX_ATTEMPTS:
+                self._replace_unsettled_process(tracker)
+                return
+            try:
+                data = self._command("get_state", timeout=_SETTLE_PROBE_TIMEOUT_S)
+            except (TimeoutError, PiRpcError, RuntimeError) as exc:
+                if tracker.settled.is_set():
+                    return
+                _log.info("Pi settle probe %d/%d failed: %s", attempt, _SETTLE_PROBE_MAX_ATTEMPTS, exc)
+                # Interruptible back-off; new activity makes the generation stale and stops the retries.
+                tracker.settled.wait(_SETTLE_PROBE_RETRY_DELAY_S)
+                continue
+            verdict = tracker.probe_verdict(generation, data)
+            if verdict == "idle":
+                self._adopt_state(data)
+                tracker.finish()
+                return
+            # `busy`: Pi keeps working; its next settlement signal (or compaction/retry end) re-arms a probe.
+            # `stale`: newer activity superseded this probe.
+            # A re-armed probe for the same generation counts against the same budget.
+            _log.debug("Pi settle probe %d for generation %d: %s", attempt, generation, verdict)
+            return
+
+    def _replace_unsettled_process(self, tracker: _PiTurnTracker) -> None:
+        _log.warning(
+            "Pi settlement for session %s not confirmed after %d get_state probes; replacing the Pi RPC process",
+            self.session_id or "-",
+            _SETTLE_PROBE_MAX_ATTEMPTS,
+        )
+        tracker.settle_unconfirmed = True
+        # Terminates the process and ends the turn; the dead client leaves the warm pool and the next
+        # turn resumes the session in a fresh `pi --mode rpc` process.
+        self.close()
 
     def abort(self, *, timeout: float = 5.0) -> bool:
         with self._state_lock:
@@ -921,7 +1117,15 @@ class PiRpcClient:
                 pd = ProgressDeadline(timeout, idle_timeout, max_timeout)
                 cancel_grace_started: Optional[float] = None
                 tracker.touch()
-                while not tracker.settled.wait(timeout=0.05):
+                while True:
+                    # Clear before inspecting state so a wake-up raised meanwhile is never lost.
+                    tracker.wake.clear()
+                    if tracker.settled.is_set():
+                        break
+                    probe_generation = tracker.take_probe_request()
+                    if probe_generation is not None:
+                        self._settle_probe(tracker, probe_generation)
+                        continue
                     now = time.monotonic()
                     if tracker.cancelled or self._cancel_requested:
                         tracker.cancelled = True
@@ -930,11 +1134,9 @@ class PiRpcClient:
                         elif (now - cancel_grace_started) >= self._abort_grace_seconds:
                             self.close()
                             break
-                    # Gracefully complete if server emitted `agent_end(willRetry=false)` without `agent_settled`.
-                    if tracker.agent_end_ts is not None and (now - tracker.agent_end_ts) >= 0.08:
-                        tracker.settled.set()
-                        break
-                    t_kind, t_lim, ext_info = pd.check(now, tracker.last_activity, active_work=tracker.has_active_tools())
+                    # The turn now spans Pi's silent compaction (it waits for settlement): count it as active work.
+                    active_work = tracker.has_active_tools() or tracker.compacting
+                    t_kind, t_lim, ext_info = pd.check(now, tracker.last_activity, active_work=active_work)
                     if ext_info is not None and on_status is not None:
                         try:
                             on_status(ProgressDeadline.format_extension("Pi", ext_info))
@@ -957,6 +1159,8 @@ class PiRpcClient:
                             thread_id=sid,
                             outcome_unknown=True,
                         )
+                    # Wakes early on settlement signals; the bound only paces the timeout/cancel checks.
+                    tracker.wake.wait(timeout=0.05)
 
             tracker.flush_callbacks()
             raw_text = tracker.final_text()
@@ -970,6 +1174,16 @@ class PiRpcClient:
                     partial_text=redacted_text,
                     partial_thinking=redacted_thinking,
                     thread_id=sid,
+                )
+            if tracker.settle_unconfirmed:
+                raise TurnExecutionError(
+                    f"Pi turn settlement not confirmed after {_SETTLE_PROBE_MAX_ATTEMPTS} get_state probes; "
+                    "the Pi RPC process was replaced",
+                    partial_text=redacted_text,
+                    partial_thinking=redacted_thinking,
+                    thread_id=sid,
+                    terminal_status="error",
+                    outcome_unknown=True,
                 )
             if tracker.error:
                 with self._state_lock:
@@ -987,7 +1201,7 @@ class PiRpcClient:
             return {
                 "transport": transport,
                 "session_id": sid,
-                "session_file": sfile,
+                "session_file": self.session_file or sfile,
                 "thread_id": sid,
                 "turn_id": "",
                 "turns_completed": tracker.turns_completed or (1 if redacted_text else 0),
@@ -1324,7 +1538,7 @@ class PiAdapter:
                     _log.warning("pi: closing an unbound RPC client failed", exc_info=True)
 
     def steer(self, message: str, *, run_key: str = "", session_id: str = "") -> Dict[str, Any]:
-        """Send a live mid-turn steering message via Pi RPC `steer`."""
+        """Send a live mid-turn steering message via Pi RPC `prompt` + `streamingBehavior: "steer"`."""
         clean_key = str(run_key or "").strip()
         clean_sid = str(session_id or "").strip()
         client: Optional[PiRpcClient] = None

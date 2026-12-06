@@ -1,0 +1,27 @@
+{"type": "transcript_start", "format": 1, "provider": "pi", "protocol": "pi-rpc", "scenario": "steer_during_compaction", "version": "hand-authored", "argv": ["<bin>/pi", "--mode", "rpc"], "note": "Task 1E. Threshold compaction runs after the first agent_end; the user steers while Pi compacts. The adapter steers with `prompt` + streamingBehavior 'steer' (Pi >= 0.32.2; Concile requires >= 1.6.0, no version probe); Pi queues the message, delivers it after compaction_end as a new run, and only the second run's agent_settled plus an idle get_state probe end the turn."}
+{"type": "expect_outbound", "label": "get_state", "frame": {"id": {"$capture": "state_id"}, "type": "get_state"}}
+{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "state_id"}, "command": "get_state", "success": true, "data": {"sessionId": "ses_pi_compact", "sessionFile": "<home>/.pi/agent/sessions/ses_pi_compact.jsonl", "model": {"id": "claude-sonnet-4-5", "provider": "anthropic"}, "thinkingLevel": "medium", "isStreaming": false, "isCompacting": false, "pendingMessageCount": 0}}}
+{"type": "expect_outbound", "label": "prompt", "frame": {"id": {"$capture": "prompt_id"}, "type": "prompt", "message": "Review the parser"}}
+{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "prompt_id"}, "command": "prompt", "success": true, "data": {"disposition": "started"}}}
+{"type": "emit_inbound", "frame": {"type": "agent_start"}}
+{"type": "emit_inbound", "frame": {"type": "turn_start"}}
+{"type": "emit_inbound", "frame": {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "Parser reviewed."}}}
+{"type": "emit_inbound", "frame": {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Parser reviewed."}], "stopReason": "stop"}}}
+{"type": "emit_inbound", "frame": {"type": "turn_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Parser reviewed."}], "stopReason": "stop"}, "toolResults": []}}
+{"type": "emit_inbound", "frame": {"type": "agent_end", "messages": [{"role": "assistant", "content": [{"type": "text", "text": "Parser reviewed."}], "stopReason": "stop"}], "willRetry": false}}
+{"type": "emit_inbound", "frame": {"type": "compaction_start", "reason": "threshold"}, "label": "compaction_start"}
+{"type": "expect_outbound", "label": "steer", "frame": {"id": {"$capture": "steer_id"}, "type": "prompt", "message": "Also cover the tests", "streamingBehavior": "steer"}}
+{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "steer_id"}, "command": "prompt", "success": true, "data": {"disposition": "queued"}}}
+{"type": "emit_inbound", "frame": {"type": "queue_update", "steering": ["Also cover the tests"], "followUp": []}}
+{"type": "emit_inbound", "frame": {"type": "compaction_end", "reason": "threshold", "aborted": false, "willRetry": false, "result": {"summary": "Reviewed the parser.", "tokensBefore": 180000, "estimatedTokensAfter": 12000}}}
+{"type": "emit_inbound", "frame": {"type": "queue_update", "steering": [], "followUp": []}}
+{"type": "emit_inbound", "frame": {"type": "agent_start"}}
+{"type": "emit_inbound", "frame": {"type": "turn_start"}}
+{"type": "emit_inbound", "frame": {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "Parser and tests reviewed."}}}
+{"type": "emit_inbound", "frame": {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Parser and tests reviewed."}], "stopReason": "stop"}}}
+{"type": "emit_inbound", "frame": {"type": "turn_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Parser and tests reviewed."}], "stopReason": "stop"}, "toolResults": []}}
+{"type": "emit_inbound", "frame": {"type": "agent_end", "messages": [{"role": "assistant", "content": [{"type": "text", "text": "Parser and tests reviewed."}], "stopReason": "stop"}], "willRetry": false}}
+{"type": "emit_inbound", "frame": {"type": "agent_settled", "aborted": false}, "label": "settled"}
+{"type": "expect_outbound", "label": "settle_probe", "frame": {"id": {"$capture": "probe_id"}, "type": "get_state"}}
+{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "probe_id"}, "command": "get_state", "success": true, "data": {"sessionId": "ses_pi_compact", "sessionFile": "<home>/.pi/agent/sessions/ses_pi_compact.jsonl", "model": {"id": "claude-sonnet-4-5", "provider": "anthropic"}, "thinkingLevel": "medium", "isStreaming": false, "isCompacting": false, "pendingMessageCount": 0}}}
+{"type": "runtime_exit", "trigger": "stdin_eof", "code": 0}

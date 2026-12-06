@@ -1,0 +1,32 @@
+{"type": "transcript_start", "format": 1, "provider": "pi", "protocol": "pi-rpc", "scenario": "stale_settle_probe", "version": "hand-authored", "argv": ["<bin>/pi", "--mode", "rpc"], "note": "Task 1E. After the first agent_settled the adapter probes get_state; before the answer arrives an extension starts a follow-up run (agent_start), so the idle answer belongs to an older generation and must be ignored. The second settlement probe reports a queued message (busy); the turn ends only after the third run settles and its probe confirms idle."}
+{"type": "expect_outbound", "label": "get_state", "frame": {"id": {"$capture": "state_id"}, "type": "get_state"}}
+{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "state_id"}, "command": "get_state", "success": true, "data": {"sessionId": "ses_pi_stale", "sessionFile": "<home>/.pi/agent/sessions/ses_pi_stale.jsonl", "model": {"id": "claude-sonnet-4-5", "provider": "anthropic"}, "thinkingLevel": "medium", "isStreaming": false, "isCompacting": false, "pendingMessageCount": 0}}}
+{"type": "expect_outbound", "label": "prompt", "frame": {"id": {"$capture": "prompt_id"}, "type": "prompt", "message": "Explain the cache"}}
+{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "prompt_id"}, "command": "prompt", "success": true, "data": {"disposition": "started"}}}
+{"type": "emit_inbound", "frame": {"type": "agent_start"}}
+{"type": "emit_inbound", "frame": {"type": "turn_start"}}
+{"type": "emit_inbound", "frame": {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "First pass."}}}
+{"type": "emit_inbound", "frame": {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "First pass."}], "stopReason": "stop"}}}
+{"type": "emit_inbound", "frame": {"type": "turn_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "First pass."}], "stopReason": "stop"}, "toolResults": []}}
+{"type": "emit_inbound", "frame": {"type": "agent_end", "messages": [{"role": "assistant", "content": [{"type": "text", "text": "First pass."}], "stopReason": "stop"}], "willRetry": false}}
+{"type": "emit_inbound", "frame": {"type": "agent_settled", "aborted": false}, "label": "first_settled"}
+{"type": "expect_outbound", "label": "stale_probe", "frame": {"id": {"$capture": "probe1"}, "type": "get_state"}}
+{"type": "emit_inbound", "frame": {"type": "agent_start"}}
+{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "probe1"}, "command": "get_state", "success": true, "data": {"sessionId": "ses_pi_stale", "sessionFile": "<home>/.pi/agent/sessions/ses_pi_stale.jsonl", "model": {"id": "claude-sonnet-4-5", "provider": "anthropic"}, "thinkingLevel": "medium", "isStreaming": false, "isCompacting": false, "pendingMessageCount": 0}}}
+{"type": "emit_inbound", "frame": {"type": "turn_start"}}
+{"type": "emit_inbound", "frame": {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "Second pass."}}}
+{"type": "emit_inbound", "frame": {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Second pass."}], "stopReason": "stop"}}}
+{"type": "emit_inbound", "frame": {"type": "agent_end", "messages": [], "willRetry": false}}
+{"type": "emit_inbound", "frame": {"type": "agent_settled", "aborted": false}, "label": "second_settled"}
+{"type": "expect_outbound", "label": "busy_probe", "frame": {"id": {"$capture": "probe2"}, "type": "get_state"}}
+{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "probe2"}, "command": "get_state", "success": true, "data": {"sessionId": "ses_pi_stale", "sessionFile": "<home>/.pi/agent/sessions/ses_pi_stale.jsonl", "model": {"id": "claude-sonnet-4-5", "provider": "anthropic"}, "thinkingLevel": "medium", "isStreaming": false, "isCompacting": false, "pendingMessageCount": 1}}}
+{"type": "emit_inbound", "frame": {"type": "agent_start"}}
+{"type": "emit_inbound", "frame": {"type": "turn_start"}}
+{"type": "emit_inbound", "frame": {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "Final pass."}}}
+{"type": "emit_inbound", "frame": {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Final pass."}], "stopReason": "stop"}}}
+{"type": "emit_inbound", "frame": {"type": "turn_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Final pass."}], "stopReason": "stop"}, "toolResults": []}}
+{"type": "emit_inbound", "frame": {"type": "agent_end", "messages": [{"role": "assistant", "content": [{"type": "text", "text": "Final pass."}], "stopReason": "stop"}], "willRetry": false}}
+{"type": "emit_inbound", "frame": {"type": "agent_settled", "aborted": false}, "label": "settled"}
+{"type": "expect_outbound", "label": "settle_probe", "frame": {"id": {"$capture": "probe3"}, "type": "get_state"}}
+{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "probe3"}, "command": "get_state", "success": true, "data": {"sessionId": "ses_pi_stale", "sessionFile": "<home>/.pi/agent/sessions/ses_pi_stale.jsonl", "model": {"id": "claude-sonnet-4-5", "provider": "anthropic"}, "thinkingLevel": "medium", "isStreaming": false, "isCompacting": false, "pendingMessageCount": 0}}}
+{"type": "runtime_exit", "trigger": "stdin_eof", "code": 0}
