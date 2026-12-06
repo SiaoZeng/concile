@@ -73,3 +73,21 @@ class OpenAIHttpDriver:
         if not isinstance(runtime, OpenAIHttpRuntime):
             raise RuntimeError(f"instance `{inst.spec.instance_id}` has no bound HTTP runtime")
         return [ModelInfo(m["id"], m["label"], dict(m)) for m in runtime.list_models(force_refresh=refresh)]
+
+    # Driver operations of the registry (task 3D mechanism): HTTP endpoints take no extras, steer or fork.
+
+    def turn_extras(self, caps: Capabilities, facts: Mapping[str, Any]) -> Dict[str, Any]:
+        return {}
+
+    def access_policy(self, inst: InstanceSpec, adapter: Any, access_mode: str, *,
+                      approval_bridge_enabled: bool) -> Dict[str, Any]:
+        return OpenAIHttpRuntime.resolve_access_policy(access_mode)
+
+    def steer(self, adapter: Any, text: str, **_turn: Any) -> Dict[str, Any]:
+        raise ValueError(f"driver `{self.kind}` cannot steer a running turn")
+
+    def can_fork_session(self, adapter: Any) -> bool:
+        return False
+
+    def fork_session(self, adapter: Any, native_session_id: str) -> str:
+        raise ValueError(f"driver `{self.kind}` cannot fork a session immediately")

@@ -208,8 +208,8 @@ def test_claude_native_seat_session_reports_usage_and_fork_extras(tmp_path):
     """3G: the native Claude session declares its capabilities and normalizes the stream-json usage."""
     from concile.providers.base import SeatRef, TurnInput, TurnTerminal, Usage, UsageReport
     from concile.providers.instances import default_instance_spec
-    from concile.providers.legacy_wrappers import ClaudeSeatSession
-    from concile.providers.registry import Instance, build_instance, capabilities_for, turn_extras
+    from concile.providers.oneshot_drivers import ClaudeProviderDriver, ClaudeSeatSession
+    from concile.providers.registry import Instance, access_policy, build_instance, capabilities_for, turn_extras
 
     script = f"""#!{sys.executable}
 import json, sys
@@ -230,6 +230,8 @@ print(json.dumps({{"type": "result", "session_id": "cl_fork" if fork else "cl_pa
     assert isinstance(inst, Instance)
     session = inst.open_session(SeatRef("room", "claude"))
     assert isinstance(session, ClaudeSeatSession) and session.caps == capabilities_for("claude")
+    assert isinstance(inst.driver, ClaudeProviderDriver)
+    assert access_policy(inst, "read-only", approval_bridge_enabled=False)["enforcement"] == "claude_restricted_plan_strict_no_mcp"
     assert session.caps.timeout_policy.progress_deadline is True
     extras = turn_extras(inst, session.caps, {"fork_pending": True, "output_schema": {"type": "object"}})
     assert extras["fork_session"] is True and extras["json_schema"] == {"type": "object"}

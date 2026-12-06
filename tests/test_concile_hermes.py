@@ -175,7 +175,7 @@ def test_hermes_native_seat_session_leaves_usage_unknown_and_classifies_failures
     """3G: `Instance.open_session` runs the native Hermes session (no token report -> no UsageReport)."""
     from concile.providers.base import SeatRef, TurnInput, TurnTerminal, UsageReport
     from concile.providers.instances import default_instance_spec
-    from concile.providers.legacy_wrappers import HermesSeatSession
+    from concile.providers.oneshot_drivers import HermesProviderDriver, HermesSeatSession
     from concile.providers.registry import Instance, build_instance, capabilities_for, turn_extras
 
     script = f"""#!{sys.executable}
@@ -195,6 +195,7 @@ print(json.dumps({{"type": "result", "session_id": "hm_native", "status": "succe
     assert isinstance(inst, Instance)
     session = inst.open_session(SeatRef("room", "hermes"))
     assert isinstance(session, HermesSeatSession) and session.caps == capabilities_for("hermes")
+    assert isinstance(inst.driver, HermesProviderDriver)
     extras = turn_extras(inst, session.caps, {"seat": {"profile": "work", "hermes_provider": " openrouter "}})
     assert extras == {"profile": "work", "hermes_provider": "openrouter"}
 

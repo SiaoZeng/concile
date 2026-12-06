@@ -399,7 +399,7 @@ def test_agy_native_seat_session_one_driver_two_transports(tmp_path):
 
     from concile.providers.base import SeatRef, TurnInput, TurnTerminal, UsageReport
     from concile.providers.instances import default_instance_spec
-    from concile.providers.legacy_wrappers import AntigravitySeatSession
+    from concile.providers.oneshot_drivers import AntigravityProviderDriver, AntigravitySeatSession
     from concile.providers.registry import Instance, build_instance, turn_extras
 
     script = f"""#!{sys.executable}
@@ -423,7 +423,7 @@ print(json.dumps({{"event": "result", "result": result}}), flush=True)
     inst = build_instance(default_instance_spec("antigravity"), adapter=stream_adapter)
     assert isinstance(inst, Instance)
     session = inst.open_session(SeatRef("room", "antigravity"))
-    assert isinstance(session, AntigravitySeatSession)
+    assert isinstance(session, AntigravitySeatSession) and isinstance(inst.driver, AntigravityProviderDriver)
     assert (session.caps.transport, session.caps.mid_turn_steering, session.caps.warm_followup) == (
         "stream-json", "never", True)
     assert turn_extras(inst, session.caps, {"warm": True, "native_slash": False}) == {

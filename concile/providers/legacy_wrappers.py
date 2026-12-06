@@ -6,11 +6,10 @@ version probe, model listing and seat sessions. `LegacySeatSession` drives one *
 keyword arguments and the adapter callbacks become typed events.
 
 Since 3B the turn engine runs every seat turn as `instance.open_session(seat)` + `run_turn()` (a blocking
-`start_turn` that maps the events back to its callbacks) and reaches the other adapter operations through
-the module functions below (`create_adapter`, `legacy_access_policy`, `legacy_steer`, `legacy_fork_session`,
-`legacy_turn_extras`, `LegacySeatSession.compact`); the adapters move behind native sessions in 3D-3G.
-Native sessions so far (3G): `ClaudeSeatSession`, `HermesSeatSession` and `AntigravitySeatSession` (both AGY
-transports) own their capabilities, turn extras and turn call; `LegacyDriver.open_session` picks them.
+`start_turn` that maps the events back to its callbacks) and reaches the other adapter operations through the
+driver (`bound_capabilities`, `access_policy`, `steer`, `can_fork_session`, `fork_session`, `turn_extras`) and
+`LegacySeatSession.compact`; the adapters move behind native sessions in 3D-3G (Claude, Hermes, Antigravity:
+`providers.oneshot_drivers`).
 
 Event semantics of `LegacySeatSession.start_turn`:
 
@@ -33,13 +32,13 @@ import dataclasses
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple, Type
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 from concile.acp_adapter import AcpAdapter, find_acp_command, resolve_acp_access_policy
-from concile.agy_adapter import AgyAdapter, find_agy_bin, resolve_agy_access_policy
-from concile.claude_adapter import ClaudeCodeAdapter, find_claude_bin, resolve_claude_access_policy
+from concile.agy_adapter import AgyAdapter, find_agy_bin
+from concile.claude_adapter import ClaudeCodeAdapter, find_claude_bin
 from concile.codex_adapter import CodexAdapter, find_codex_bin, resolve_codex_access_policy
-from concile.hermes_adapter import HermesAdapter, find_hermes_bin, resolve_hermes_access_policy
+from concile.hermes_adapter import HermesAdapter, find_hermes_bin
 from concile.log import get_logger
 from concile.pi_adapter import PiAdapter, find_pi_bin, resolve_pi_access_policy
 from concile.proc_utils import run_probe
@@ -97,15 +96,12 @@ _BINARY_FINDERS: Mapping[str, Callable[[], Optional[str]]] = {
 def adapter_capabilities(spec: DriverSpec, inst: InstanceSpec, adapter: Any) -> Capabilities:
     """Instance capabilities as the bound adapter really runs them.
 
-    Drivers with a native seat session declare them (`_NativeSeatSession.bound_capabilities`); for the
-    others the legacy adapter flags still override the declaration (strangler phase).
+    Native drivers declare them (`bound_capabilities`); for the legacy drivers the adapter flags still override
+    the declaration (strangler phase).
     """
     config = dict(inst.config)
     if adapter is None:
         return spec.capabilities(config)
-    native = _NATIVE_SESSIONS.get(spec.kind)
-    if native is not None:
-        return native.bound_capabilities(spec, inst, adapter)
     caps = spec.capabilities(config)
     # Strangler phase: the flags the legacy turn engine read from the adapter object stay authoritative for
     # the bound adapter (they equal the declared capabilities for the real adapters).
@@ -192,46 +188,12 @@ def legacy_access_policy(spec: DriverSpec, inst: InstanceSpec, adapter: Any, acc
     resolver = getattr(adapter, "resolve_access_policy", None)
     if callable(resolver):
         return dict(resolver(access_mode))
-    if spec.kind == "antigravity":
-        return resolve_agy_access_policy(access_mode)
     if spec.kind == "codex":
         return resolve_codex_access_policy(access_mode)
-    if spec.kind == "claude":
-        return resolve_claude_access_policy(access_mode, approval_bridge_enabled=approval_bridge_enabled)
-    if spec.kind == "hermes":
-        return resolve_hermes_access_policy(access_mode)
     if spec.kind == "pi":
         return resolve_pi_access_policy(access_mode)
     return resolve_acp_access_policy(spec.adapter_id(inst.config, inst.instance_id), access_mode,
                                      approval_bridge_enabled=approval_bridge_enabled)
-
-
-def legacy_steer(spec: DriverSpec, adapter: Any, text: str, *, room_id: str, seat: str, run_id: str, run_key: str,
-                 session_id: str, expected_turn_id: str = "") -> Dict[str, Any]:
-    """Native live steering through the adapter: room-steer drivers resolve the seat themselves."""
-    if spec.kind == "codex":
-        steer_fn = getattr(adapter, "steer_turn", None)
-        if callable(steer_fn):
-            return steer_fn(room_id=room_id, text=text, seat_handle=seat, run_id=run_id,
-                            expected_turn_id=expected_turn_id)
-        return adapter.steer_room(room_id, text)
-    return adapter.steer_turn(text, run_key=run_key, session_id=session_id)
-
-
-def legacy_fork_session(spec: DriverSpec, adapter: Any, thread_id: str) -> str:
-    """Fork a native session right away (`room_fork == "immediate"`); returns the new session id."""
-    if spec.kind != "codex":
-        raise ValueError(f"driver `{spec.kind}` cannot fork a session immediately")
-    result = adapter.fork_thread(thread_id)
-    thread = result.get("thread") or result
-    new_tid = str(thread.get("id") or result.get("thread_id") or "").strip()
-    if not new_tid or new_tid == thread_id:
-        raise ValueError("Provider did not return a new thread ID.")
-    return new_tid
-
-
-def can_fork_session(spec: DriverSpec, adapter: Any) -> bool:
-    return spec.kind == "codex" and callable(getattr(adapter, "fork_thread", None))
 
 
 def schedule_adapter_id(spec: DriverSpec, inst: InstanceSpec) -> str:
@@ -250,9 +212,6 @@ def legacy_turn_extras(kind: str, caps: Capabilities, facts: Mapping[str, Any]) 
     `add_dirs`, `seat` (the seat config), `session_command` (ACP command wire name), `sidecar`, `btw_fork`,
     `native_slash`, `agent`, `warm`.
     """
-    native = _NATIVE_SESSIONS.get(kind)
-    if native is not None:
-        return native.turn_extras(caps, facts)
     if kind == "codex":
         out: Dict[str, Any] = {"slash_command": facts.get("slash"), "goal_mode": bool(facts.get("goal_mode")),
                                "budget_tokens": facts.get("budget_tokens"),
@@ -347,6 +306,42 @@ class LegacyDriver:
     def capabilities(self, inst: InstanceSpec) -> Capabilities:
         return self.spec.capabilities(inst.config)
 
+    def bound_capabilities(self, inst: InstanceSpec, adapter: Any) -> Capabilities:
+        """Capabilities of `inst` as its bound adapter runs them (`adapter_capabilities`)."""
+        return adapter_capabilities(self.spec, inst, adapter)
+
+    def turn_extras(self, caps: Capabilities, facts: Mapping[str, Any]) -> Dict[str, Any]:
+        return legacy_turn_extras(self.kind, caps, facts)
+
+    def access_policy(self, inst: InstanceSpec, adapter: Any, access_mode: str, *,
+                      approval_bridge_enabled: bool) -> Dict[str, Any]:
+        return legacy_access_policy(self.spec, inst, adapter, access_mode, approval_bridge_enabled=approval_bridge_enabled)
+
+    def steer(self, adapter: Any, text: str, *, room_id: str, seat: str, run_id: str, run_key: str,
+              session_id: str, expected_turn_id: str = "") -> Dict[str, Any]:
+        """Native live steering of the seat's turn through the adapter (`run_key` + native session)."""
+        if self.kind == "codex":
+            steer_fn = getattr(adapter, "steer_turn", None)
+            if callable(steer_fn):
+                return steer_fn(room_id=room_id, text=text, seat_handle=seat, run_id=run_id,
+                                expected_turn_id=expected_turn_id)
+            return adapter.steer_room(room_id, text)
+        return adapter.steer_turn(text, run_key=run_key, session_id=session_id)
+
+    def can_fork_session(self, adapter: Any) -> bool:
+        return self.kind == "codex" and callable(getattr(adapter, "fork_thread", None))
+
+    def fork_session(self, adapter: Any, native_session_id: str) -> str:
+        """Fork a native session right away (`room_fork == "immediate"`); returns the new session id."""
+        if self.kind != "codex":
+            raise ValueError(f"driver `{self.kind}` cannot fork a session immediately")
+        result = adapter.fork_thread(native_session_id)
+        thread = result.get("thread") or result
+        new_tid = str(thread.get("id") or result.get("thread_id") or "").strip()
+        if not new_tid or new_tid == native_session_id:
+            raise ValueError("Provider did not return a new thread ID.")
+        return new_tid
+
     def _binary(self, inst: InstanceSpec) -> Optional[str]:
         if isinstance(self.spec, AcpDriver):
             flavor = self.spec.flavor(inst.config)
@@ -378,7 +373,7 @@ class LegacyDriver:
         adapter = getattr(inst, "adapter", None)
         if adapter is None:
             raise RuntimeError(f"instance `{inst.spec.instance_id}` has no bound adapter")
-        return _NATIVE_SESSIONS.get(self.kind, LegacySeatSession)(self.spec, inst.spec, seat, adapter)
+        return LegacySeatSession(self.spec, inst.spec, seat, adapter)
 
     def list_models(self, inst: Any, *, refresh: bool = False) -> List[ModelInfo]:
         adapter = getattr(inst, "adapter", None)
@@ -403,12 +398,13 @@ class _PendingRequest:
 class LegacySeatSession:
     """`SeatSession` driving one existing adapter for one seat (one turn at a time)."""
 
-    def __init__(self, spec: DriverSpec, inst: InstanceSpec, seat: SeatRef, adapter: Any) -> None:
+    def __init__(self, spec: DriverSpec, inst: InstanceSpec, seat: SeatRef, adapter: Any,
+                 caps: Optional[Capabilities] = None) -> None:
         self._spec = spec
         self._inst = inst
         self._seat = seat
         self._adapter = adapter
-        self.caps = adapter_capabilities(spec, inst, adapter)
+        self.caps = caps if caps is not None else adapter_capabilities(spec, inst, adapter)
         self._lock = threading.Lock()
         self._closed = False
         self._active: Optional[TurnInput] = None
@@ -696,178 +692,3 @@ class LegacySeatSession:
         if active:
             self.interrupt()
 
-
-# --------------------------------------------------------------------------- native one-shot sessions (3G)
-
-
-class _NativeSeatSession(LegacySeatSession):
-    """A driver's own seat session (task 3G): its capabilities, turn extras and turn call, no kind switches.
-
-    The turn lifecycle (TurnStarted, request bridge, Stop, exactly one TurnTerminal with a classified
-    `ProviderFailure`) is the shared one of `LegacySeatSession`. Capabilities are the driver's declaration,
-    never duck-typed adapter flags. Usage is reported only when the provider reported token counts or a
-    cost: a provider without usage data leaves it unknown (no `UsageReport`), never zero.
-    """
-
-    EXTRAS: FrozenSet[str] = frozenset()
-
-    @classmethod
-    def bound_capabilities(cls, spec: DriverSpec, inst: InstanceSpec, adapter: Any) -> Capabilities:
-        return spec.capabilities(inst.config)
-
-    @staticmethod
-    def turn_extras(caps: Capabilities, facts: Mapping[str, Any]) -> Dict[str, Any]:
-        return {}
-
-    def _allowed_extras(self) -> FrozenSet[str]:
-        return self.EXTRAS
-
-    def _report_usage(self, raw: Any, cost_usd: Any = None) -> None:
-        emit = self._emit
-        if emit is None:
-            return
-        usage = normalize_usage(raw, cost_usd=cost_usd)
-        if usage.cost_usd is None and not any((usage.input_tokens, usage.output_tokens, usage.total_tokens,
-                                               usage.cache_read_tokens, usage.cache_write_tokens,
-                                               usage.reasoning_tokens)):
-            return
-        emit(UsageReport(usage))
-
-
-class ClaudeSeatSession(_NativeSeatSession):
-    """Claude Code (`claude -p` stream-json, one process per turn; `--resume` / `--fork-session`)."""
-
-    EXTRAS = frozenset({"json_schema", "fork_session", "max_budget_usd", "add_dirs"})
-
-    @staticmethod
-    def turn_extras(caps: Capabilities, facts: Mapping[str, Any]) -> Dict[str, Any]:
-        out: Dict[str, Any] = {"max_budget_usd": facts.get("max_budget_usd"), "add_dirs": facts.get("add_dirs")}
-        if facts.get("fork_pending"):
-            out["fork_session"] = True
-        if facts.get("output_schema"):
-            out["json_schema"] = facts["output_schema"]
-        return out
-
-    def _invoke(self, inp: TurnInput) -> Any:
-        return self._adapter.run_turn(inp.prompt, session_id=inp.native_session_id, effort=inp.effort,
-                                      on_permission_request=self._request_bridge(inp), **self._common_kwargs(inp),
-                                      **dict(inp.extras))
-
-
-class HermesSeatSession(_NativeSeatSession):
-    """Hermes Agent (`hermes chat` stream-json, one process per turn; profiles and provider per seat)."""
-
-    EXTRAS = frozenset({"profile", "hermes_provider"})
-
-    @staticmethod
-    def turn_extras(caps: Capabilities, facts: Mapping[str, Any]) -> Dict[str, Any]:
-        seat = facts.get("seat") or {}
-        out: Dict[str, Any] = {"profile": seat.get("profile") or None}
-        provider = str(seat.get("hermes_provider") or "").strip()
-        if provider:
-            out["hermes_provider"] = provider
-        return out
-
-    def _invoke(self, inp: TurnInput) -> Any:
-        return self._adapter.run_turn(inp.prompt, session_id=inp.native_session_id, effort=inp.effort,
-                                      **self._common_kwargs(inp), **dict(inp.extras))
-
-
-class AntigravitySeatSession(_NativeSeatSession):
-    """Antigravity: one driver, two transports (native `agy acp` by default, stream-json as the fallback).
-
-    The bound adapter chose its transport at construction (`supports_acp_transport`); everything else is the
-    driver's declaration for that transport. Extras: `sidecar` (stateless read-only `/btw` sidecar, ACP only),
-    `fork_session` / `strict_resume` (ACP only), `agent` (a named agent runs on the stream-json path),
-    `warm` (stream-json warm follow-up process), `allow_slash_commands` (authorized native slash command).
-    """
-
-    EXTRAS = frozenset({"agent", "allow_slash_commands", "fork_session", "strict_resume", "warm", "sidecar"})
-
-    @classmethod
-    def bound_capabilities(cls, spec: DriverSpec, inst: InstanceSpec, adapter: Any) -> Capabilities:
-        transport = "acp" if bool(getattr(adapter, "supports_acp_transport", False)) else "stream-json"
-        caps = spec.capabilities({**dict(inst.config), "transport": transport})
-        if caps.warm_followup and not callable(getattr(adapter, "run_warm_turn", None)):
-            # A bound adapter without the warm stream-json route runs every follow-up as a one-shot turn.
-            caps = dataclasses.replace(caps, warm_followup=False)
-        return caps
-
-    @staticmethod
-    def turn_extras(caps: Capabilities, facts: Mapping[str, Any]) -> Dict[str, Any]:
-        if facts.get("sidecar") and caps.transport == "acp":
-            return {"sidecar": True}
-        out: Dict[str, Any] = {"allow_slash_commands": bool(facts.get("native_slash"))}
-        if caps.transport == "acp":
-            out["fork_session"] = bool(facts.get("btw_fork"))
-        if facts.get("agent"):
-            out["agent"] = facts["agent"]
-        elif facts.get("warm") and caps.warm_followup and not facts.get("sidecar"):
-            out["warm"] = True
-        return out
-
-    def _validate_extras(self, inp: TurnInput) -> None:
-        super()._validate_extras(inp)
-        extras = inp.extras
-        acp_route = self.caps.transport == "acp" and not extras.get("agent")
-        if extras.get("sidecar") and (self.caps.transport != "acp" or len(extras) > 1):
-            raise ValueError("antigravity: the stateless sidecar needs the ACP transport and takes no other extras")
-        if not acp_route and (extras.get("fork_session") or extras.get("strict_resume")):
-            raise ValueError("antigravity: `fork_session` / `strict_resume` need the ACP transport without `agent`")
-
-    def _invoke(self, inp: TurnInput) -> Any:
-        adapter, sid, extras = self._adapter, inp.native_session_id, dict(inp.extras)
-        kwargs = self._common_kwargs(inp)
-        if extras.pop("sidecar", False):
-            for key in ("access_mode", "mcp_profile", "on_session_bound", "on_context_delivered"):
-                kwargs.pop(key, None)
-            return adapter.run_acp_stateless_sidecar(inp.prompt, effort=inp.effort or "medium", **kwargs)
-        agent = str(extras.pop("agent", "") or "")
-        warm = bool(extras.pop("warm", False))
-        if self.caps.transport == "acp" and not agent:
-            # Same precedence as the turn engine: native ACP first, `warm` only applies to stream-json.
-            return adapter.run_acp_turn(inp.prompt, conversation_id=sid, effort=inp.effort,
-                                        on_permission_request=self._request_bridge(inp), **kwargs, **extras)
-        extras.pop("fork_session", None)
-        extras.pop("strict_resume", None)
-        if warm:
-            return adapter.run_warm_turn(inp.prompt, session_key=inp.run_key, conversation_id=sid,
-                                         fresh_session=not sid, effort=inp.effort, **kwargs, **extras)
-        return adapter.run_turn(inp.prompt, conversation_id=sid, effort=inp.effort,
-                                **({"agent": agent} if agent else {}), **kwargs, **extras)
-
-    def compact(self, inp: TurnInput, callbacks: TurnCallbacks, *, before_send: Callable[[str], None],
-                slash_payload: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
-        """`/compact` in the seat's session: strict ACP resume, or a fresh stream-json process around it."""
-        if not self.caps.native_compact:
-            raise ValueError(f"`{self._inst.instance_id}` has no native context compaction")
-        turn = dataclasses.replace(inp, prompt="/compact", attachments=())
-        before_send("agy/compact")
-        if self.caps.transport == "acp":
-            out = run_turn(self, dataclasses.replace(turn, extras={"strict_resume": True, "allow_slash_commands": True}),
-                           callbacks)
-            new_sid = str(out.get("thread_id") or "").strip()
-            if new_sid and new_sid != (inp.native_session_id or ""):
-                raise SessionResumeError(
-                    f"AGY auto-compact returned unexpected session {new_sid!r} != {inp.native_session_id!r}")
-            return out
-        self.reset_warm_session(inp.run_key)
-        out = run_turn(self, dataclasses.replace(turn, extras={"allow_slash_commands": True}), callbacks)
-        self.reset_warm_session(inp.run_key)
-        return out
-
-    def reset_warm_session(self, run_key: str) -> None:
-        """Drop the warm stream-json follow-up process (after a compaction the next turn must start fresh)."""
-        if self.caps.transport != "stream-json":
-            return
-        reset = getattr(self._adapter, "reset_warm_session", None)
-        if callable(reset):
-            reset(run_key)
-
-
-# Drivers whose seats run a native session; the others still go through `LegacySeatSession._invoke`.
-_NATIVE_SESSIONS: Mapping[str, Type[_NativeSeatSession]] = {
-    "claude": ClaudeSeatSession,
-    "hermes": HermesSeatSession,
-    "antigravity": AntigravitySeatSession,
-}
