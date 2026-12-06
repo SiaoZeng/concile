@@ -29,7 +29,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import concile_server as srv
-from concile.acp_adapter import AcpAdapter, AcpClient
+from concile.providers.acp.adapter import AcpAdapter, AcpClient
 from concile.agy_adapter import AgyAdapter
 from concile.claude_adapter import ClaudeCodeAdapter
 from concile.codex_adapter import CodexAdapter, CodexAppServerClient

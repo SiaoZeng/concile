@@ -22,8 +22,9 @@ for _p in (ROOT, ROOT / "tests"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from concile import acp_adapter, agy_adapter, claude_adapter, codex_adapter, hermes_adapter, pi_adapter
-from concile.acp_adapter import AcpAdapter
+from concile import agy_adapter, claude_adapter, codex_adapter, hermes_adapter, pi_adapter
+from concile.providers.acp import adapter as acp_adapter
+from concile.providers.acp.adapter import AcpAdapter
 from concile.agy_adapter import AgyAdapter
 from concile.claude_adapter import ClaudeCodeAdapter
 from concile.codex_adapter import CodexAdapter
@@ -436,8 +437,9 @@ def test_agy_simple_turn_replay(tmp_path, replay_env, workspace):
     assert rec.of("session_bound") == [("conv_agy_01", "agy_stream_json")]
     assert rec.names().count("context_delivered") == 1
     proc = factory.processes[0]
-    assert proc.stdin is None
-    assert proc.argv[-1] == "--print=Say hello" and "--disable-slash-commands" in proc.argv
+    # P2-10: the prompt travels as a stdin frame (the fixture's `expect_outbound`), never on argv.
+    assert not any("Say hello" in arg for arg in proc.argv)
+    assert proc.argv[1:3] == ["--input-format", "stream-json"] and proc.argv[-1] == "--disable-slash-commands"
     # Model resolution shells out to `agy models` via subprocess.run (unscripted -> fallback catalog).
     assert any(call[1:] == ["models"] for call in factory.run_calls)
 
@@ -459,7 +461,7 @@ def _assert_lean_launch(tmp_path: Path, factory: ReplayProcessFactory, workspace
 
 
 def test_agy_native_acp_simple_turn_replay(tmp_path, replay_env, workspace):
-    # The AcpClient spawns from `concile.acp_adapter`; patching `agy_adapter.subprocess` would miss it.
+    # The AcpClient spawns from `concile.providers.acp.adapter`; patching `agy_adapter.subprocess` would miss it.
     factory = replay_env(acp_adapter, "simple_turn", provider="agy_acp")
     adapter = _agy_native_acp(tmp_path)
     rec = CallbackRecorder()

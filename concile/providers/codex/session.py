@@ -41,15 +41,16 @@ from concile.providers.base import (
     SteerUpdated,
     TextSnapshot,
     ToolActivity,
+    TurnCallbacks,
     TurnInput,
     TurnStarted,
     TurnTerminal,
     UsageReport,
     resolve_negotiable,
+    run_turn,
 )
 from concile.providers.codex.protocol import USAGE_LIMIT_ERROR_INFOS
 from concile.providers.failure import classify_failure, failure_message
-from concile.providers.legacy_wrappers import TurnCallbacks, run_turn
 from concile.providers.timeouts import TurnTimeoutError
 from concile.providers.usage import normalize_usage
 from concile.redaction import SessionResumeError, TurnCancelledError, TurnExecutionError
@@ -62,7 +63,7 @@ TURN_EXTRAS: FrozenSet[str] = frozenset({"slash_command", "output_schema", "goal
 
 
 def turn_extras(facts: Mapping[str, Any]) -> Dict[str, Any]:
-    """Codex `TurnInput.extras` from the turn engine's provider-neutral facts (see `legacy_turn_extras`)."""
+    """Codex `TurnInput.extras` from the turn engine's provider-neutral facts."""
     out: Dict[str, Any] = {"slash_command": facts.get("slash"), "goal_mode": bool(facts.get("goal_mode")),
                            "budget_tokens": facts.get("budget_tokens"),
                            "on_mutating_send": facts.get("on_mutating_send")}

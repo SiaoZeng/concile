@@ -8,12 +8,12 @@ The registry reaches a driver only through these methods, never by its kind:
 * turn engine operations: `access_policy`, `turn_extras`, `steer`, `can_fork_session`, `fork_session`;
 * instances: `probe`, `open_session`, `list_models`.
 
-The defaults are those of a native driver (`registry._NATIVE_DRIVERS`: codex, pi, acp, openai_http) over the
-adapter its kind gets from the adapter factory: declared capabilities (never adapter-flag overrides), the
-adapter's own access-policy resolver before the driver's (`default_access_policy`), no turn extras, live
-steering through the adapter's `steer_turn`, no immediate fork, the passive `--version` probe of `binary()`
-and the adapter's model listing. `legacy_wrappers.LegacyDriver` overrides them for the kinds that still run
-on `LegacySeatSession`.
+Every driver kind has its native subclass in `registry._NATIVE_DRIVERS` (codex, claude, pi, antigravity, hermes,
+acp, openai_http). The defaults are those over the adapter its kind gets from the adapter factory
+(`registry.create_adapter`): declared capabilities (never adapter-flag overrides), the adapter's own
+access-policy resolver before the driver's (`default_access_policy`), no turn extras, live steering through the
+adapter's `steer_turn`, no immediate fork, the passive `--version` probe of `binary()` and the adapter's model
+listing.
 """
 
 from __future__ import annotations

@@ -21,7 +21,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from concile.acp_adapter import AcpAdapter
+from concile.providers.acp.adapter import AcpAdapter
 from concile.agy_adapter import AgyAdapter, _AgyBrainMonitor
 from concile.claude_adapter import ClaudeCodeAdapter
 from concile.codex_adapter import CodexAppServerClient, run_codex_exec_fallback
@@ -388,17 +388,6 @@ def test_agy_run_acp_turn_rejects_second_turn_on_same_key(tmp_path):
     assert adapter._acp_active_sessions["room:agy"] == "sess_running"
 
 
-def test_agy_cold_path_refuses_oversized_argv_prompt(tmp_path):
-    marker = tmp_path / "spawned"
-    fake = _write_exec(tmp_path / "fake_agy", f"open({str(marker)!r}, 'w').write('x')\n")
-    adapter = AgyAdapter(agy_bin=str(fake), brain_root=tmp_path / "brain")
-    with pytest.raises(TurnExecutionError) as exc_info:
-        adapter.run_turn("x" * (101 * 1024), workspace_path=str(tmp_path), access_mode="read-only", timeout=5)
-    assert exc_info.value.outcome_unknown is False
-    assert "KiB" in str(exc_info.value)
-    assert not marker.exists(), "oversized prompt must be rejected before any agy subprocess starts"
-
-
 # ---------------------------------------------------------------------------------------------
 # F23: ACP timeout teardown is serialized with connect()
 # ---------------------------------------------------------------------------------------------
@@ -467,7 +456,7 @@ def test_new_adapter_i18n_keys_exist_in_all_locales_with_same_placeholders():
     keys = [
         "error.session_not_found", "error.session_id_invalid", "provider.timeout_total",
         "provider.timeout_idle", "provider.cancelled", "provider.turn_already_active",
-        "provider.transports_busy", "policy.blocked_mode", "agy.prompt_too_large",
+        "provider.transports_busy", "policy.blocked_mode",
     ]
 
     def fields(s: str) -> set:
@@ -480,9 +469,10 @@ def test_new_adapter_i18n_keys_exist_in_all_locales_with_same_placeholders():
 
 
 def test_no_hardcoded_german_session_errors_left():
-    for name in ("agy_adapter", "claude_adapter", "codex_adapter", "hermes_adapter", "pi_adapter", "acp_adapter"):
-        src = (REPO_ROOT / "concile" / f"{name}.py").read_text(encoding="utf-8")
-        assert "nicht mehr auffindbar" not in src, name
+    for rel in ("agy_adapter.py", "claude_adapter.py", "codex_adapter.py", "hermes_adapter.py", "pi_adapter.py",
+                "providers/acp/adapter.py"):
+        src = (REPO_ROOT / "concile" / rel).read_text(encoding="utf-8")
+        assert "nicht mehr auffindbar" not in src, rel
 
 
 def test_session_not_found_message_is_localized():

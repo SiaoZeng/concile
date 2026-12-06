@@ -8,7 +8,7 @@
     text is split on non-alphanumeric characters and matched against the tokens codex, claude,
     pi, agy, hermes, opencode, acp; `antigravity` is the provider id of agy and is counted as
     `agy`. Together these cover every id in `concile.db_schema.VALID_PROVIDERS` and
-    `concile.acp_adapter.ACP_PROVIDER_PRESETS`. Counts are reported per file (literals) and per
+    the adapter ids of `concile.providers.drivers.ACP_FLAVORS`. Counts are reported per file (literals) and per
     provider (hits).
 (b) Function size budget: lines of code per function/method (AST `lineno`..`end_lineno`, the
     `def` line through the last body line; nested functions are reported on their own and are

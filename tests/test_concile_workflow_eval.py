@@ -30,7 +30,7 @@ from typing import Any, Dict, List, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import concile_server
-from concile.acp_adapter import AcpAdapter
+from concile.providers.acp.adapter import AcpAdapter
 from concile.codex_adapter import CodexAdapter
 from concile.event_log import EventLog
 from concile.execution_ledger import (
@@ -154,8 +154,8 @@ ALIEN_SCIENCE_ATOMS: Dict[str, Dict[str, Any]] = {
             "session/steering capabilities before dispatch or resume."
         ),
         "concile_components": [
-            "concile.acp_adapter.AcpAdapter",
-            "concile.acp_adapter.resolve_acp_access_policy",
+            "concile.providers.acp.adapter.AcpAdapter",
+            "concile.providers.acp.adapter.resolve_acp_access_policy",
         ],
         "failure_mode_mitigated": "Blindly calling unsupported provider resume/steering/edit capabilities.",
         "falsifiable_claim": (

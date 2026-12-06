@@ -65,7 +65,7 @@ RECORDED = list_recorded()
 PENDING = list_recorded(RECORDED_PENDING_DIR)
 EXPECTED_RECORDINGS = {
     "codex": {"simple_turn", "cancel_during_streaming", "steer"},
-    "agy": {"simple_turn", "cancel_during_streaming"},
+    # `agy` (stream-json one-shot) is parked in recorded_pending/ until re-recorded (PENDING_RECORDINGS).
     # Un-parked by port task 1Ha (initialize advertises `clientCapabilities.elicitation`, opencode
     # steers via `_session/steering`). The two cancelled recordings carry the sota-1.2 summary text:
     # the recorder derives `summary.error` from Concile's own `TurnCancelledError`, which sota-1.2
@@ -81,9 +81,15 @@ EXPECTED_RECORDINGS = {
     # Recorded 2026-12-06 with the configured Hermes default model (model id aliased by the recorder).
     "hermes_acp": {"simple_turn", "cancel_during_streaming", "hermes_continuation"},
 }
-# Real ACP recordings that do not represent a current Concile path are parked in recorded_pending/
-# instead of being edited (see module doc), each with its reason here. None are parked right now.
-PENDING_RECORDINGS: Dict[str, str] = {}
+# Real recordings that do not represent a current Concile path are parked in recorded_pending/
+# instead of being edited (see module doc), each with its reason here.
+_AGY_STDIN_PROMPT = ("task 3G (P2-10): the AGY stream-json one-shot sends the prompt as an NDJSON user frame on stdin "
+                     "(`--input-format stream-json`) instead of `--print=<prompt>` on argv; recorded with argv framing "
+                     "and stdin=DEVNULL, re-record with scripts/record_replay.py against agy >= 1.5.25")
+PENDING_RECORDINGS: Dict[str, str] = {
+    "agy/simple_turn": _AGY_STDIN_PROMPT,
+    "agy/cancel_during_streaming": _AGY_STDIN_PROMPT,
+}
 
 
 def _load_recorder() -> Any:
@@ -231,7 +237,7 @@ def test_recorder_builds_the_native_agy_acp_adapter(tmp_path: Path):
 
     adapter = rr.build_adapter("agy_acp", make_stub_bin(tmp_path / "bin", "agy"), data_dir=tmp_path / "data")
     assert isinstance(adapter, AgyAdapter) and adapter.supports_acp_transport
-    assert rr.MODULE_BY_PROVIDER["agy_acp"] == "concile.acp_adapter"  # AcpClient spawns there
+    assert rr.MODULE_BY_PROVIDER["agy_acp"] == "concile.providers.acp.adapter"  # AcpClient spawns there
     with pytest.raises(ValueError, match="data_dir"):
         rr.build_adapter("agy_acp", "agy")
 
@@ -418,10 +424,11 @@ def test_minimization_acp_keeps_parsed_shape_and_aliases_current_model():
     assert applied["acp.model_identity"] >= 2
     assert "m-b" not in json.dumps(res)
     # The adapter's own parsers see the same semantics on the minimized frame.
-    from concile.acp_adapter import AcpClient, _normalize_available_commands
+    from concile.providers.acp.adapter import AcpClient
+    from concile.providers.acp.wire import normalize_available_commands
 
     assert AcpClient._model_option(res) == ("model", "model-1")
-    assert [c["name"] for c in _normalize_available_commands(commands)] == ["compact", "review"]
+    assert [c["name"] for c in normalize_available_commands(commands)] == ["compact", "review"]
 
 
 def test_minimization_codex_account_mcp_and_config_echo():

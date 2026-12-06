@@ -169,3 +169,50 @@ sys.exit(1)
     with pytest.raises(RuntimeError):
         adapter.run_turn("hi", access_mode="full-access", on_session_bound=lambda tid, tr: bound.append((tid, tr)))
     assert bound == [("hermes_early_1", "hermes_stream_json")]
+
+
+def test_hermes_native_seat_session_leaves_usage_unknown_and_classifies_failures(tmp_path):
+    """3G: `Instance.open_session` runs the native Hermes session (no token report -> no UsageReport)."""
+    from concile.providers.base import SeatRef, TurnInput, TurnTerminal, UsageReport
+    from concile.providers.instances import default_instance_spec
+    from concile.providers.oneshot_drivers import HermesProviderDriver, HermesSeatSession
+    from concile.providers.registry import Instance, build_instance, capabilities_for, turn_extras
+
+    script = f"""#!{sys.executable}
+import json, sys
+prompt = sys.stdin.read()
+args = sys.argv[1:]
+if "quota" in prompt:
+    sys.stderr.write("HTTP 429 Too Many Requests: usage limit reached\\n")
+    sys.exit(1)
+print(json.dumps({{"type": "text", "session_id": "hm_native", "text": "profile=" + args[args.index("-p") + 1]}}), flush=True)
+print(json.dumps({{"type": "result", "session_id": "hm_native", "status": "success"}}), flush=True)
+"""
+    fake_bin = tmp_path / "fake_hermes_native"
+    fake_bin.write_text(script, encoding="utf-8")
+    fake_bin.chmod(0o755)
+    inst = build_instance(default_instance_spec("hermes"), adapter=HermesAdapter(hermes_bin=str(fake_bin)))
+    assert isinstance(inst, Instance)
+    session = inst.open_session(SeatRef("room", "hermes"))
+    assert isinstance(session, HermesSeatSession) and session.caps == capabilities_for("hermes")
+    assert isinstance(inst.driver, HermesProviderDriver)
+    extras = turn_extras(inst, session.caps, {"seat": {"profile": "work", "hermes_provider": " openrouter "}})
+    assert extras == {"profile": "work", "hermes_provider": "openrouter"}
+
+    def turn(prompt: str) -> list:
+        events: list = []
+        session.start_turn(TurnInput(room_id="room", seat="hermes", run_id="run", run_key="room:hermes",
+                                     prompt=prompt, workspace_path=str(tmp_path), access_mode="full-access",
+                                     extras={"profile": "work"}), events.append)
+        assert sum(isinstance(e, TurnTerminal) for e in events) == 1 and isinstance(events[-1], TurnTerminal)
+        return events
+
+    ok = turn("hello")
+    assert ok[-1].status == "completed" and ok[-1].details["response"] == "profile=work"
+    assert not any(isinstance(e, UsageReport) for e in ok), "Hermes reports no tokens: usage stays unknown"
+    failed = turn("quota please")[-1]
+    assert failed.status == "failed" and failed.failure.cls == "usage_limit" and failed.failure.retryable
+    with pytest.raises(ValueError, match="unsupported turn extras"):
+        session.start_turn(TurnInput(room_id="room", seat="hermes", run_id="run", run_key="room:hermes", prompt="x",
+                                     workspace_path=str(tmp_path), access_mode="full-access",
+                                     extras={"json_schema": {}}), lambda _e: None)

@@ -25,7 +25,8 @@ for _p in (ROOT, ROOT / "tests"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from concile import acp_adapter, agy_adapter, codex_adapter, pi_adapter, proc_utils
+from concile import agy_adapter, codex_adapter, pi_adapter, proc_utils
+from concile.providers.acp import adapter as acp_adapter
 from concile.proc_utils import (
     CREDENTIAL_ENV,
     child_seat_env,

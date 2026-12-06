@@ -2,7 +2,7 @@
 driver run side by side in a room, and the `instance_action` dispatch (list / save / delete / enable).
 
 Fake adapters stand in for every provider; the orchestrator builds the adapters of non-default instances
-through `providers.legacy_wrappers.create_adapter`, which the tests replace to observe the env overlay.
+through `providers.registry.create_adapter`, which the tests replace to observe the env overlay.
 """
 
 from __future__ import annotations
@@ -26,8 +26,7 @@ from concile.orchestrator_catalog import InstanceBusyError
 from concile.pi_adapter import PiAdapter
 from concile.providers.drivers import DEFAULT_INSTANCES, DRIVER_SPECS
 from concile.providers.instances import validate_instance
-from concile.providers.legacy_wrappers import create_adapter
-from concile.providers.registry import Instance, Unavailable
+from concile.providers.registry import Instance, Unavailable, create_adapter
 
 _SECRET = "sk-test-instance-0123456789abcdef"
 

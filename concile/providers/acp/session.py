@@ -1,8 +1,8 @@
 """The ACP driver behind `Instance.open_session`: `AcpProviderDriver` and the native `AcpSeatSession`.
 
 Every ACP instance (`opencode`, `acp` = flavor agy, `hermes_acp`, and custom agents configured with `command`,
-`args`, `flavor=generic`) runs through this driver: no `LegacySeatSession`, no `legacy_turn_extras`, no
-adapter-flag overrides of the capabilities (they are the flavor's declared ones).
+`args`, `flavor=generic`) runs through this driver, with no adapter-flag overrides of the capabilities (they are
+the flavor's declared ones).
 
 `AcpSeatSession` drives the instance's bound `AcpAdapter` (which keeps one `AcpClient` per seat until the
 SessionPool of task 3J) and maps its callbacks onto the provider events:

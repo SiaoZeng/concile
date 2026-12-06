@@ -27,7 +27,7 @@ for _p in (ROOT, ROOT / "tests"):
 from concile import pi_adapter
 from concile.log import RateLimiter
 from concile.pi_adapter import PiAdapter
-from concile.providers import legacy_wrappers, registry
+from concile.providers import registry
 from concile.providers.base import (
     ProviderFailure,
     SeatRef,
@@ -416,8 +416,7 @@ class _FlaglessPi:
 
 def test_pi_runs_on_its_native_driver(workspace):
     driver = registry.DRIVERS["pi"]
-    assert isinstance(driver, PiProviderDriver) and not isinstance(driver, legacy_wrappers.LegacyDriver)
-    assert "pi" not in legacy_wrappers._EXTRAS and "pi" not in legacy_wrappers._BINARY_FINDERS
+    assert type(driver) is PiProviderDriver
     adapter = _FlaglessPi()
     inst = registry.build_instance(default_instance_spec("pi"), adapter=adapter)
     # Capabilities are declared by the driver, never derived from adapter flags.

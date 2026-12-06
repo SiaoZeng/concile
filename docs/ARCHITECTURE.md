@@ -52,7 +52,7 @@ Every major subsystem is decomposed into focused, circular-import-free modules b
 | **Scheduler** | [scheduler.py](../concile/scheduler.py) (`861 LOC`) | [cron_expr.py](../concile/cron_expr.py), [scheduler_admission.py](../concile/scheduler_admission.py) |
 | **Workspace & Git** | [worktree_manager.py](../concile/worktree_manager.py), [workspace_evidence.py](../concile/workspace_evidence.py) | [git_utils.py](../concile/git_utils.py) (shared Git subprocess & SHA-256 helpers) |
 | **Autopilot, Workflows, Slash, I18N & Security** | — | [autopilot.py](../concile/autopilot.py), [workflows.py](../concile/workflows.py), [slash_commands.py](../concile/slash_commands.py), [catalog_service.py](../concile/catalog_service.py), [attachments.py](../concile/attachments.py), [i18n.py](../concile/i18n.py), [redaction.py](../concile/redaction.py), [proc_utils.py](../concile/proc_utils.py) |
-| **Provider Adapters** | — | [agy_adapter.py](../concile/agy_adapter.py), [codex_adapter.py](../concile/codex_adapter.py), [codex_recovery.py](../concile/codex_recovery.py), [claude_adapter.py](../concile/claude_adapter.py), [pi_adapter.py](../concile/pi_adapter.py), [acp_adapter.py](../concile/acp_adapter.py), [hermes_adapter.py](../concile/hermes_adapter.py) |
+| **Provider Adapters** | — | [agy_adapter.py](../concile/agy_adapter.py), [codex_adapter.py](../concile/codex_adapter.py), [codex_recovery.py](../concile/codex_recovery.py), [claude_adapter.py](../concile/claude_adapter.py), [pi_adapter.py](../concile/pi_adapter.py), [providers/acp/adapter.py](../concile/providers/acp/adapter.py), [hermes_adapter.py](../concile/hermes_adapter.py) |
 
 ---
 

@@ -16,7 +16,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import concile
 from concile.providers.acp.adapter import (
     ACP_PROTOCOL_VERSION,
-    ACP_PROVIDER_PRESETS,
     AcpAdapter,
     AcpClient,
     find_acp_command,
@@ -303,10 +302,9 @@ def test_explicit_model_requires_provider_confirmation_before_prompt(tmp_path):
 
 
 def test_acp_access_policy_matrix_and_presets(tmp_path):
-    assert ACP_PROVIDER_PRESETS["agy_acp"]["command"] == ["agy", "acp", "--stdio"]
-    assert ACP_PROVIDER_PRESETS["agy_acp"]["supports_sandbox"] is True
-    assert ACP_PROVIDER_PRESETS["opencode"]["command"] == ["opencode", "acp"]
-    assert ACP_PROVIDER_PRESETS["hermes_acp"]["command"] == ["hermes", "acp"]
+    assert ACP_FLAVORS["agy"].command == ("agy", "acp", "--stdio") and ACP_FLAVORS["agy"].sandbox_flag
+    assert ACP_FLAVORS["opencode"].command == ("opencode", "acp")
+    assert ACP_FLAVORS["hermes"].command == ("hermes", "acp")
 
     for provider in ("agy_acp", "opencode", "hermes_acp"):
         for mode in ("read-only", "workspace-edit"):
@@ -856,8 +854,8 @@ def test_flavor_table_hooks_and_detection_live_in_one_place():
     assert acp_flavors.negotiate_steering(generic, meta, {}) == "extension"
     assert acp_flavors.negotiate_steering(hermes, {}, meta) == "extension"
     assert acp_flavors.negotiate_steering(generic, {"agentInfo": {"name": "Antigravity", "version": "9.0.0"}}, {}) == ""
-    # The former provider-id flag tables are views of the flavors.
-    assert POST_SETTLE_CONTINUATION_PROVIDERS_VIEW() == {"agy_acp", "hermes_acp"}
+    # Post-settle continuations are a flavor flag (the former provider-id table).
+    assert {f.adapter_id for f in ACP_FLAVORS.values() if f.post_settle_continuation} == {"agy_acp", "hermes_acp"}
     assert agy.resume_methods == ("session/resume", "session/load") and generic.resume_methods[0] == "session/load"
     assert acp_flavors.split_model_effort(agy, "gemini-4-neon-high", None) == ("gemini-4-neon", "high")
     assert acp_flavors.split_model_effort(generic, "my-model-high", "max") == ("my-model-high", "xhigh")
@@ -866,12 +864,6 @@ def test_flavor_table_hooks_and_detection_live_in_one_place():
         acp_flavors.AcpFlavor("x", "X", "", "", frozenset(), "", "never", False, False, False, False, steering="carrier")
     with pytest.raises(ValueError, match="reply_end_updates"):
         acp_flavors.AcpFlavor("x", "X", "", "", frozenset(), "", "never", False, True, False, False)
-
-
-def POST_SETTLE_CONTINUATION_PROVIDERS_VIEW() -> set:
-    from concile.providers.acp.adapter import POST_SETTLE_CONTINUATION_PROVIDERS
-
-    return set(POST_SETTLE_CONTINUATION_PROVIDERS)
 
 
 def test_initialize_detection_gives_a_generic_hermes_agent_its_continuations(tmp_path):

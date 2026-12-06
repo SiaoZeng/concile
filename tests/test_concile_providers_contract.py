@@ -24,12 +24,12 @@ from typing import Any, Dict, List, Optional
 import pytest
 
 from concile import proc_utils, redaction, slash_commands
-from concile.acp_adapter import POST_SETTLE_CONTINUATION_PROVIDERS
 from concile.db_schema import VALID_ACCESS_MODES, VALID_PROVIDERS
 from concile.event_log import EventLog
 from concile.log import ROOT_LOGGER_NAME
 from concile.orchestrator import ConcileOrchestrator
 from concile.providers import compat, registry, timeouts
+from concile.providers.acp.flavors import flavor_for_adapter_id
 from concile.providers.base import (
     Capabilities,
     ContextDelivered,
@@ -61,7 +61,6 @@ from concile.providers.env import SecretRefError, parse_ref, resolve_ref
 from concile.providers.failure import MAX_FAILURE_MESSAGE, ProviderFailure, classify_failure
 from concile.providers.instances import InstanceStore, default_instance_spec, validate_instance
 from concile.providers.driver_base import DriverBase
-from concile.providers.legacy_wrappers import LegacyDriver
 from concile.providers.registry import Instance, Unavailable, build_instance
 from concile.providers.usage import Usage, normalize_usage, turn_token_counts
 from concile.redaction import SessionResumeError, TurnCancelledError, TurnExecutionError
@@ -175,13 +174,12 @@ def test_one_driver_per_kind_and_complete_capabilities():
 
 
 def test_every_driver_runs_on_the_one_driver_base_mechanism():
-    """One native-driver mechanism (3D-3F): every driver is a `DriverBase`; the native kinds are in
-    `_NATIVE_DRIVERS` and never wrap `LegacyDriver`, which only the not yet migrated kinds still use."""
+    """One native-driver mechanism (3D-3G): every kind runs on its own `DriverBase` subclass of `_NATIVE_DRIVERS`;
+    no legacy (strangler) driver kinds remain."""
     assert all(isinstance(driver, DriverBase) for driver in registry.DRIVERS.values())
-    native = {kind for kind, driver in registry.DRIVERS.items() if type(driver) is not LegacyDriver}
-    assert native == set(registry._NATIVE_DRIVERS) == {"codex", "pi", "acp", "openai_http"}
-    assert not any(isinstance(registry.DRIVERS[kind], LegacyDriver) for kind in native)
-    assert set(registry.DRIVERS) - native == {"claude", "hermes", "antigravity"}
+    native = set(registry._NATIVE_DRIVERS)
+    assert all(type(registry.DRIVERS[kind]) is registry._NATIVE_DRIVERS[kind] for kind in native)
+    assert set(registry.DRIVERS) - native == set()  # legacy kinds: none left after 3G
 
 
 def test_default_instances_are_the_legacy_provider_ids():
@@ -286,15 +284,6 @@ def _params(fn: Any) -> set:
     return set(inspect.signature(fn).parameters)
 
 
-def _caps_map(adapter: Any) -> Dict[str, Any]:
-    fn = getattr(adapter, "capabilities", None)
-    try:
-        res = fn() if callable(fn) else None
-    except Exception:  # noqa: BLE001 - a test stand-in for the catalog's `_safe_call`
-        return {}
-    return res if isinstance(res, dict) else {}
-
-
 @pytest.mark.parametrize("agy_transport", [None, "stream-json"])
 def test_capabilities_match_what_the_orchestrator_derives_today(orch_factory, agy_transport):
     """Registry capabilities == the orchestrator's adapters, policies and provider sets, for every provider."""
@@ -316,13 +305,6 @@ def test_capabilities_match_what_the_orchestrator_derives_today(orch_factory, ag
                     (prov, mode, bridge)
         ro = orch.resolve_seat_access_policy(prov, "read-only")
         assert caps.read_only_enforced is (not ro["blocked"] and bool(ro["blocks_file_writes"])), prov
-        # Adapter flags the legacy turn engine read with getattr (orchestrator_turns.py); a native driver
-        # (3D-3G) declares them itself and its adapter carries no such flags.
-        if type(registry.DRIVERS[registry.driver_for(prov)]) is LegacyDriver:
-            assert caps.timeout_policy.progress_deadline is bool(getattr(adapter, "supports_progress_timeout", False)), prov
-            assert caps.mcp_profile is bool(getattr(adapter, "supports_mcp_profile", False)), prov
-            assert caps.warm_followup is bool(getattr(adapter, "supports_warm_followup", False)
-                                              or _caps_map(adapter).get("supports_warm_followup")), prov
         assert caps.timeout_policy.idle_timeout is ("idle_timeout" in params), prov
         assert (caps.transport == "acp") is ((prov == "antigravity" and agy_acp) or prov in _LEGACY_ACP_PROVIDERS), prov
         assert caps.emits_turn_started is ("on_turn_started" in params), prov
@@ -340,9 +322,9 @@ def test_capabilities_match_what_the_orchestrator_derives_today(orch_factory, ag
         sched_adapter = orch.hermes if prov == "hermes_acp" else adapter
         assert caps.native_schedules is bool(callable(getattr(sched_adapter, "list_native_schedules", None))
                                              or getattr(sched_adapter, "supports_native_scheduler", False)), prov
-        # Post-settle continuations: ACP presets in acp_adapter, plus AgyAdapter's embedded `agy_acp` client.
-        expected_post = (registry.adapter_id_for(prov) in POST_SETTLE_CONTINUATION_PROVIDERS if prov in _LEGACY_ACP_PROVIDERS
-                         else prov == "antigravity" and agy_acp)
+        # Post-settle continuations: the ACP flavor of the instance, plus AgyAdapter's embedded `agy_acp` client.
+        expected_post = (flavor_for_adapter_id(ACP_FLAVORS, registry.adapter_id_for(prov)).post_settle_continuation
+                         if prov in _LEGACY_ACP_PROVIDERS else prov == "antigravity" and agy_acp)
         assert caps.post_settle_continuation is expected_post, prov
         assert caps.background_activity is (prov == "antigravity" and not agy_acp), prov
     # Live steering of antigravity follows its transport (orchestrator_cancel.py:304-307, catalog caps map).
@@ -679,7 +661,7 @@ def test_usage_normalization_variants():
                     + int(raw.get("output_tokens") or raw.get("outputTokens") or 0))))
 
 
-# --------------------------------------------------------------------------- legacy seat sessions
+# --------------------------------------------------------------------------- seat sessions
 
 
 class _FakeAdapter:
