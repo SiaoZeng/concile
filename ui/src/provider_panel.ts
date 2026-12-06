@@ -61,7 +61,8 @@ function findActiveModelEntry(cfg: SeatConfig, models: ModelEntry[]): ModelEntry
 export const SECRET_NAME_RE = /(key|token|secret|password|passwd|credential)/i;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SECRET_REF_RE = /^(?:env:[A-Za-z_][A-Za-z0-9_]*|keychain:[^\x00-\x1f:]{1,255}:[^\x00-\x1f:]{1,255})$/;
-const SECRET_HEADER_RE = /^(?:authorization|proxy-authorization|cookie)$/i;
+/** Mirrors `concile/providers/openai_http/config.py` `_SECRET_HEADER_RE` (server stays authoritative). */
+const SECRET_HEADER_RE = /(auth|cookie|key|token|secret|password|passwd|credential|session|signature)/i;
 export const INSTANCE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const MAX_ENV_ROWS = 64;
 const REF_PLACEHOLDER = 'env:NAME | keychain:SERVICE:ACCOUNT';
@@ -99,7 +100,7 @@ export const DRIVER_FORMS: Record<string, DriverForm> = {
   openai_http: {
     fields: [
       { key: 'base_url', kind: 'url', label: 'instance.field.base_url', required: true },
-      { key: 'api_key', kind: 'ref', label: 'instance.field.api_key' },
+      { key: 'api_key_ref', kind: 'ref', label: 'instance.field.api_key' },
       { key: 'default_model', kind: 'text', label: 'instance.field.default_model' },
       { key: 'headers', kind: 'headers', label: 'instance.field.headers' },
     ],
@@ -169,7 +170,8 @@ export type InstanceSaveResult = { args: InstanceActionArgs } | { error: string;
 
 /**
  * The `instance_action` `save` arguments of a draft, or the first validation error (`focus` names the field).
- * Secret-like env names and header names, and `ref` fields, accept only `env:` / `keychain:` references;
+ * Secret-like env names and `ref` fields accept only `env:` / `keychain:` references; credential-like
+ * header names are refused (secrets go through `api_key_ref`);
  * error messages name fields and env names only, never a value.
  */
 export function buildInstanceSave(d: InstanceDraft, existingIds: readonly string[]): InstanceSaveResult {
@@ -207,8 +209,10 @@ export function buildInstanceSave(d: InstanceDraft, existingIds: readonly string
         const name = at > 0 ? line.slice(0, at).trim() : '';
         const value = line.slice(at + 1).trim();
         if (!/^[A-Za-z0-9-]+$/.test(name)) return fail(t('instance.err.header'), focus);
-        if ((isSecretName(name) || SECRET_HEADER_RE.test(name)) && !isSecretRef(value)) {
-          return fail(t('instance.err.secretRef', { name }), focus);
+        // Mirrors the openai_http driver: credential-like headers are refused outright, the only secret
+        // channel is the `api_key_ref` reference (sent as `Authorization: Bearer`).
+        if (isSecretName(name) || SECRET_HEADER_RE.test(name)) {
+          return fail(t('instance.err.secretHeader', { name }), focus);
         }
         headers[name] = value;
       }

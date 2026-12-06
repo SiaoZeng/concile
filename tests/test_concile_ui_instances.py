@@ -113,7 +113,7 @@ acp.fields = { flavor: 'generic', command: '/usr/local/bin/gemini', args: '--exp
 args = ok(ui.buildInstanceSave(acp, []));
 assert.deepEqual(args.config, { flavor: 'generic', command: '/usr/local/bin/gemini', args: ['--experimental-acp', '--yolo'] });
 
-// openai_http (task 3H): base_url required, api_key only as reference, secret headers only as reference.
+// openai_http (task 3H): base_url required, api_key_ref only as reference, credential-like headers refused.
 const KEY_REF = 'keychain:llm:local';  // a reference, never a key
 const oh = ui.newInstanceDraft('openai_http');
 oh.instance_id = 'local-llm';
@@ -121,15 +121,17 @@ err(ui.buildInstanceSave(oh, []), 'f:base_url');
 oh.fields = { base_url: 'ftp://x' };
 err(ui.buildInstanceSave(oh, []), 'f:base_url');
 oh.fields = { base_url: 'http://127.0.0.1:8013/v1' };
-oh.fields.api_key = PLAIN;
-assert.ok(!err(ui.buildInstanceSave(oh, []), 'f:api_key').includes('__PLAIN__'));
-oh.fields = { base_url: 'http://127.0.0.1:8013/v1', api_key: KEY_REF, headers: `Authorization: Bearer ${PLAIN}` };
+oh.fields.api_key_ref = PLAIN;
+assert.ok(!err(ui.buildInstanceSave(oh, []), 'f:api_key_ref').includes('__PLAIN__'));
+oh.fields = { base_url: 'http://127.0.0.1:8013/v1', api_key_ref: KEY_REF, headers: `Authorization: Bearer ${PLAIN}` };
 assert.ok(!err(ui.buildInstanceSave(oh, []), 'f:headers').includes('__PLAIN__'));
-oh.fields = { base_url: 'http://127.0.0.1:8013/v1', api_key: KEY_REF, default_model: 'ornith',
-              headers: 'X-Api-Key: env:LLM_KEY\nX-Org: acme' };
+oh.fields = { base_url: 'http://127.0.0.1:8013/v1', api_key_ref: KEY_REF, headers: 'X-Api-Key: env:LLM_KEY' };
+err(ui.buildInstanceSave(oh, []), 'f:headers');  // credential-like header names are refused, even as references
+oh.fields = { base_url: 'http://127.0.0.1:8013/v1', api_key_ref: KEY_REF, default_model: 'ornith',
+              headers: 'X-Org: acme' };
 args = ok(ui.buildInstanceSave(oh, []));
-assert.deepEqual(args.config, { base_url: 'http://127.0.0.1:8013/v1', api_key: KEY_REF, default_model: 'ornith',
-                                headers: { 'X-Api-Key': 'env:LLM_KEY', 'X-Org': 'acme' } });
+assert.deepEqual(args.config, { base_url: 'http://127.0.0.1:8013/v1', api_key_ref: KEY_REF, default_model: 'ornith',
+                                headers: { 'X-Org': 'acme' } });
 assert.equal(args.env, undefined, 'openai_http takes no env overlay');
 
 // Default instances: label / enabled only (built-in config, no env).
