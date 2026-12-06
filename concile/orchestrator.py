@@ -18,7 +18,7 @@ from concile.event_log import EventLog
 from concile.execution_ledger import ExecutionLedger
 from concile.hermes_adapter import HermesAdapter
 from concile.i18n import t
-from concile.log import RateLimiter, get_logger
+from concile.log import CRITICAL_LEASE_HEARTBEAT, RateLimiter, get_logger, warn_critical
 from concile.pi_adapter import PiAdapter
 from concile.redaction import normalize_seat_handle
 from concile.scheduler import ConcileScheduler
@@ -272,8 +272,8 @@ class ConcileOrchestrator(
                             self._hb_slots.pop(slot_id, None)
                     except Exception:
                         # A failing heartbeat lets 45 s leases expire mid-turn: make it visible.
-                        if _hb_limiter.allow(slot_id):
-                            _log.warning("lease heartbeat failed for slot %s", slot_id, exc_info=True)
+                        warn_critical(_log, CRITICAL_LEASE_HEARTBEAT, "lease heartbeat failed for slot %s", slot_id,
+                                      limiter=_hb_limiter, key=slot_id)
                         continue
         finally:
             with self._hb_lock:

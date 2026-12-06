@@ -24,7 +24,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from concile import __version__
 from concile.i18n import current_locale, t
-from concile.log import RateLimiter, get_logger
+from concile.log import CRITICAL_CODEX_READER, RateLimiter, get_logger, warn_critical
 from concile.proc_utils import child_seat_env, popen_group_kwargs, terminate_tree, validate_resume_id
 from concile.redaction import (
     SessionResumeError,
@@ -583,14 +583,16 @@ class CodexAppServerClient:
                     try:
                         self._handle_incoming(msg)
                     except Exception:
-                        if _READER_LOG_LIMIT.allow("codex-incoming"):
-                            _log.warning(
-                                "codex app-server: dropped malformed message (method=%r)",
-                                str(msg.get("method") or "")[:80],
-                                exc_info=True,
-                            )
+                        warn_critical(
+                            _log,
+                            CRITICAL_CODEX_READER,
+                            "codex app-server: dropped malformed message (method=%r)",
+                            str(msg.get("method") or "")[:80],
+                            limiter=_READER_LOG_LIMIT,
+                            key="codex-incoming",
+                        )
         except Exception:
-            _log.warning("codex app-server reader stopped unexpectedly", exc_info=True)
+            warn_critical(_log, CRITICAL_CODEX_READER, "codex app-server reader stopped unexpectedly")
         finally:
             with self._state_lock:
                 if self._proc is proc:

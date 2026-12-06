@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -48,7 +49,7 @@ from concile.scheduler_admission import (
     provider_scheduler_conflict_check,
     DispatchAdmission,
 )
-from concile.log import RateLimiter, get_logger
+from concile.log import CRITICAL_SCHEDULER_TICK, RateLimiter, get_logger, warn_critical
 
 _log = get_logger(__name__)
 _LIMITER = RateLimiter(30.0)
@@ -905,9 +906,9 @@ class ConcileScheduler:
                 if self.is_enabled():
                     self.tick()
             except Exception:
-                # Never die silently: a persistent failure must be visible (rate-limited).
-                if _LIMITER.allow("run_loop"):
-                    _log.exception("scheduler tick failed")
+                # Never die silently: a persistent failure must be visible (rate-limited, always counted).
+                warn_critical(_log, CRITICAL_SCHEDULER_TICK, "scheduler tick failed",
+                              limiter=_LIMITER, key="run_loop", level=logging.ERROR)
             self._stop_event.wait(self.poll_interval)
 
     def start(self) -> None:
