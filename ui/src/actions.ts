@@ -598,10 +598,16 @@ export async function dispatch(args: Record<string, any>): Promise<any> {
   return sc;
 }
 
-/** Global `instance_action` (no room): resolves to the server's instance list after the subaction. */
+/**
+ * Global `instance_action` (no room): resolves to the server's instance list after the subaction. The catalog
+ * carries the instances (`providerInstances`); the reply's list is applied to it at once, and the snapshot's
+ * changed `catalog_revision` refetches the rest of the catalog.
+ */
 export async function instanceAction(args: InstanceActionArgs): Promise<ProviderInstance[]> {
   const sc = await dispatch({ action: 'instance_action', ...args });
-  return Array.isArray(sc?.instances) ? sc.instances : [];
+  const list: ProviderInstance[] = Array.isArray(sc?.instances) ? sc.instances : [];
+  if (S.catalog) S.catalog.providerInstances = list;
+  return list;
 }
 
 export async function saveSeats(nextSeats: SeatConfig[]): Promise<void> {

@@ -29,8 +29,21 @@ from urllib.parse import urlsplit, urlunsplit
 from concile.redaction import redact_text
 
 DRIVER_KIND = "openai_http"
-CONFIG_KEYS: Tuple[str, ...] = ("base_url", "api_key_ref", "default_model", "headers", "allow_insecure_http",
-                                "connect_timeout_s")
+# Declarative config schema (`drivers.ConfigField` keyword arguments; plain data because `providers.drivers`
+# imports this module): the single source of `CONFIG_KEYS` and of the instance editor form.
+CONFIG_SCHEMA: Tuple[Mapping[str, Any], ...] = (
+    {"name": "base_url", "kind": "url", "required": True, "label_key": "instance.field.base_url",
+     "help_key": "instance.help.base_url"},
+    {"name": "api_key_ref", "kind": "ref", "label_key": "instance.field.api_key", "help_key": "instance.help.api_key_ref"},
+    {"name": "default_model", "kind": "text", "label_key": "instance.field.default_model",
+     "help_key": "instance.help.default_model"},
+    {"name": "headers", "kind": "headers", "label_key": "instance.field.headers", "help_key": "instance.help.headers"},
+    {"name": "allow_insecure_http", "kind": "bool", "label_key": "instance.field.allow_insecure_http",
+     "help_key": "instance.help.allow_insecure_http"},
+    {"name": "connect_timeout_s", "kind": "int", "label_key": "instance.field.connect_timeout_s",
+     "help_key": "instance.help.connect_timeout_s"},
+)
+CONFIG_KEYS: Tuple[str, ...] = tuple(str(field["name"]) for field in CONFIG_SCHEMA)
 DEFAULT_CONNECT_TIMEOUT_S = 10.0
 MIN_CONNECT_TIMEOUT_S = 1.0
 MAX_CONNECT_TIMEOUT_S = 120.0

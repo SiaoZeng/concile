@@ -4,6 +4,8 @@ import { escapeHtml } from './markdown';
 import { D, H, S } from './state';
 import {
   ALL_PROVIDERS,
+  type DriverConfigField,
+  type DriverDescriptor,
   type InstanceActionArgs,
   type InstanceEnvEntry,
   type ModelEntry,
@@ -13,7 +15,6 @@ import {
 } from './types';
 import {
   confirmDialog,
-  deferPanelRefreshOnBlur,
   deriveModelHandleBase,
   isAutoDerivedHandle,
   isSeatHandleLocked,
@@ -55,7 +56,7 @@ function findActiveModelEntry(cfg: SeatConfig, models: ModelEntry[]): ModelEntry
   return undefined;
 }
 
-// ------------------------------------------------------------ provider instances (plan A.1 / A.2, task 3I)
+// ------------------------------------------------------------ provider instances (plan A.1 / A.2, tasks 3I / 3K)
 
 /** Mirrors `concile/providers/env.py` (`SECRET_NAME_RE`, `ENV_NAME_RE`, `parse_ref`); the server stays authoritative. */
 export const SECRET_NAME_RE = /(key|token|secret|password|passwd|credential)/i;
@@ -70,50 +71,56 @@ const REF_PLACEHOLDER = 'env:NAME | keychain:SERVICE:ACCOUNT';
 export const isSecretName = (name: string): boolean => SECRET_NAME_RE.test(name);
 export const isSecretRef = (ref: string): boolean => SECRET_REF_RE.test(ref);
 
-type FieldKind = 'text' | 'url' | 'ref' | 'select' | 'lines' | 'headers';
-interface DriverField {
-  key: string;
-  kind: FieldKind;
-  label: MessageKey;
-  options?: string[];
-  required?: boolean;
-}
-interface DriverForm {
-  fields: DriverField[];
-  env: boolean;
+/**
+ * Editor description of `driver` from the catalog's driver schemas (`providerDrivers`, declared next to the
+ * validators in `concile/providers/drivers.py`). An unknown driver gets no config fields (its stored config is
+ * saved back unchanged) and leaves the env overlay to the server.
+ */
+export function driverForm(driver: string, drivers: readonly DriverDescriptor[] | undefined): DriverDescriptor {
+  return drivers?.find((d) => d.driver === driver) || { driver, label: driver, multi_instance: false, env_overlay: true, fields: [] };
 }
 
 /**
- * Config fields of the drivers that take custom instances (`DriverSpec.multi_instance`). The backend exposes
- * no driver config schema, so the field sets mirror `concile/providers/drivers.py` (and `openai_http`, 3H).
+ * The message keys the server may name (driver schema `label_key` / `help_key`, `instance.reason.<code>` of
+ * `concile/providers/instances.py` `REASON_CODES`): only these vetted strings render, anything else falls back
+ * to the field name or the server's English detail.
  */
-export const DRIVER_FORMS: Record<string, DriverForm> = {
-  pi: { fields: [], env: true },
-  acp: {
-    fields: [
-      { key: 'flavor', kind: 'select', label: 'instance.field.flavor', options: ['generic', 'opencode', 'agy', 'hermes'] },
-      { key: 'command', kind: 'text', label: 'instance.field.command' },
-      { key: 'args', kind: 'lines', label: 'instance.field.args' },
-    ],
-    env: true,
-  },
-  openai_http: {
-    fields: [
-      { key: 'base_url', kind: 'url', label: 'instance.field.base_url', required: true },
-      { key: 'api_key_ref', kind: 'ref', label: 'instance.field.api_key' },
-      { key: 'default_model', kind: 'text', label: 'instance.field.default_model' },
-      { key: 'headers', kind: 'headers', label: 'instance.field.headers' },
-    ],
-    env: false,
-  },
-};
-// Unknown drivers: no config fields (the stored config is kept as is), env overlay left to the server.
-const formFor = (driver: string): DriverForm => DRIVER_FORMS[driver] || { fields: [], env: true };
+const SERVER_TEXT_KEYS: ReadonlySet<string> = new Set<MessageKey>([
+  'instance.field.transport', 'instance.field.flavor', 'instance.field.command', 'instance.field.args',
+  'instance.field.base_url', 'instance.field.api_key', 'instance.field.default_model', 'instance.field.headers',
+  'instance.field.allow_insecure_http', 'instance.field.connect_timeout_s',
+  'instance.help.transport', 'instance.help.flavor', 'instance.help.command', 'instance.help.base_url',
+  'instance.help.api_key_ref', 'instance.help.default_model', 'instance.help.headers',
+  'instance.help.allow_insecure_http', 'instance.help.connect_timeout_s',
+  'instance.reason.disabled', 'instance.reason.invalid_config', 'instance.reason.secret_literal',
+  'instance.reason.default_modified', 'instance.reason.secret_unresolved', 'instance.reason.driver_mismatch',
+  'instance.reason.unknown_instance', 'instance.reason.bind_failed', 'instance.reason.models_unavailable',
+]);
+const serverText = (key: string | undefined, fallback: string): string =>
+  key && SERVER_TEXT_KEYS.has(key) ? t(key as MessageKey) : fallback;
+
+export const fieldLabel = (f: DriverConfigField): string => serverText(f.label_key, f.name);
+
+/** Localized text of a server reason code (`instance.reason.<code>`), else the server's English detail. */
+export const reasonText = (code: string | undefined, detail: string | undefined): string =>
+  serverText(`instance.reason.${code || ''}`, detail || '');
+
+/** Editable text of a stored config value for the field's control. */
+function fieldText(f: DriverConfigField, v: any): string {
+  if (f.kind === 'bool') return v === true ? 'true' : 'false';
+  if (f.kind === 'lines') return Array.isArray(v) ? v.join('\n') : '';
+  if (f.kind === 'headers') {
+    return v && typeof v === 'object' ? Object.entries(v).map(([k, x]) => `${k}: ${String(x)}`).join('\n') : '';
+  }
+  return v == null ? '' : String(v);
+}
 
 export interface EnvRow {
   name: string;
   ref: boolean;
   text: string;
+  /** The stored value looked like a secret and was withheld: saving needs a reference (or removing the row). */
+  redacted?: boolean;
 }
 
 export interface InstanceDraft {
@@ -121,6 +128,7 @@ export interface InstanceDraft {
   isDefault: boolean;
   instance_id: string;
   driver: string;
+  form: DriverDescriptor;
   label: string;
   enabled: boolean;
   /** Stored config; keys the form does not edit are saved unchanged. */
@@ -129,40 +137,42 @@ export interface InstanceDraft {
   env: EnvRow[];
 }
 
-export function newInstanceDraft(driver: string, prev?: InstanceDraft): InstanceDraft {
+export function newInstanceDraft(form: DriverDescriptor, prev?: InstanceDraft): InstanceDraft {
+  const fields: Record<string, string> = {};
+  for (const f of form.fields) fields[f.name] = fieldText(f, f.default);
   return {
     isNew: true,
     isDefault: false,
     instance_id: prev?.instance_id || '',
-    driver,
+    driver: form.driver,
+    form,
     label: prev?.label || '',
     enabled: true,
     base: {},
-    fields: driver === 'acp' ? { flavor: 'generic' } : {},
+    fields,
     env: [],
   };
 }
 
-export function draftFromInstance(inst: ProviderInstance): InstanceDraft {
+export function draftFromInstance(inst: ProviderInstance, form: DriverDescriptor): InstanceDraft {
   const base: Record<string, any> = { ...(inst.config || {}) };
   const fields: Record<string, string> = {};
-  for (const f of formFor(inst.driver).fields) {
-    const v = base[f.key];
-    if (f.kind === 'lines') fields[f.key] = Array.isArray(v) ? v.join('\n') : '';
-    else if (f.kind === 'headers') {
-      fields[f.key] = v && typeof v === 'object' ? Object.entries(v).map(([k, x]) => `${k}: ${String(x)}`).join('\n') : '';
-    } else fields[f.key] = v == null ? '' : String(v);
-  }
+  for (const f of form.fields) fields[f.name] = fieldText(f, base[f.name]);
   return {
     isNew: false,
     isDefault: inst.default,
     instance_id: inst.instance_id,
     driver: inst.driver,
+    form,
     label: inst.label,
     enabled: inst.enabled,
     base,
     fields,
-    env: (inst.env || []).map((e) => ({ name: e.name, ref: e.ref !== undefined, text: e.ref ?? e.value ?? '' })),
+    env: (inst.env || []).map((e) =>
+      e.redacted
+        ? { name: e.name, ref: true, text: '', redacted: true }
+        : { name: e.name, ref: e.ref !== undefined, text: e.ref ?? e.value ?? '' },
+    ),
   };
 }
 
@@ -170,9 +180,10 @@ export type InstanceSaveResult = { args: InstanceActionArgs } | { error: string;
 
 /**
  * The `instance_action` `save` arguments of a draft, or the first validation error (`focus` names the field).
- * Secret-like env names and `ref` fields accept only `env:` / `keychain:` references; credential-like
- * header names are refused (secrets go through `api_key_ref`);
- * error messages name fields and env names only, never a value.
+ * The form follows the driver's config schema; secret-like env names and `ref` fields accept only `env:` /
+ * `keychain:` references, credential-like header names are refused (secrets go through `api_key_ref`), and a
+ * withheld secret-looking value must be replaced by a reference. Error messages name fields and env names
+ * only, never a value.
  */
 export function buildInstanceSave(d: InstanceDraft, existingIds: readonly string[]): InstanceSaveResult {
   const fail = (error: string, focus: string): InstanceSaveResult => ({ error, focus });
@@ -187,20 +198,28 @@ export function buildInstanceSave(d: InstanceDraft, existingIds: readonly string
     enabled: d.enabled,
   };
   if (d.isDefault) return { args }; // default instances: label / enabled only (built-in config, no env)
-  const form = formFor(d.driver);
   const config: Record<string, any> = { ...d.base };
-  for (const f of form.fields) {
-    const raw = (d.fields[f.key] || '').trim();
-    const focus = `f:${f.key}`;
-    delete config[f.key];
-    if (!raw) {
-      if (f.required) return fail(t('instance.err.required', { field: t(f.label) }), focus);
+  for (const f of d.form.fields) {
+    const raw = (d.fields[f.name] || '').trim();
+    const focus = `f:${f.name}`;
+    const label = fieldLabel(f);
+    delete config[f.name];
+    if (f.kind === 'bool') {
+      config[f.name] = raw === 'true';
       continue;
     }
-    if (f.kind === 'url' && !/^https?:\/\/\S+$/i.test(raw)) return fail(t('instance.err.url', { field: t(f.label) }), focus);
-    if (f.kind === 'ref' && !isSecretRef(raw)) return fail(t('instance.err.secretRef', { name: t(f.label) }), focus);
-    if (f.kind === 'lines') {
-      config[f.key] = raw.split('\n').map((x) => x.trim()).filter(Boolean);
+    if (!raw) {
+      if (f.required) return fail(t('instance.err.required', { field: label }), focus);
+      continue; // omitted: the server fills in the driver default
+    }
+    if (f.kind === 'url' && !/^https?:\/\/\S+$/i.test(raw)) return fail(t('instance.err.url', { field: label }), focus);
+    if (f.kind === 'ref' && !isSecretRef(raw)) return fail(t('instance.err.secretRef', { name: label }), focus);
+    if (f.kind === 'int') {
+      const n = Number(raw);
+      if (!Number.isFinite(n)) return fail(t('instance.err.number', { field: label }), focus);
+      config[f.name] = n;
+    } else if (f.kind === 'lines') {
+      config[f.name] = raw.split('\n').map((x) => x.trim()).filter(Boolean);
     } else if (f.kind === 'headers') {
       const headers: Record<string, string> = {};
       for (const line of raw.split('\n')) {
@@ -216,13 +235,13 @@ export function buildInstanceSave(d: InstanceDraft, existingIds: readonly string
         }
         headers[name] = value;
       }
-      config[f.key] = headers;
+      config[f.name] = headers;
     } else {
-      config[f.key] = raw;
+      config[f.name] = raw;
     }
   }
   args.config = config;
-  if (!form.env) return { args };
+  if (!d.form.env_overlay) return { args };
   const env: InstanceEnvEntry[] = [];
   const seen = new Set<string>();
   for (let i = 0; i < d.env.length; i++) {
@@ -235,6 +254,7 @@ export function buildInstanceSave(d: InstanceDraft, existingIds: readonly string
     if (name.toUpperCase().startsWith('CONCILE_')) return fail(t('instance.err.envInternal', { name }), `envn:${i}`);
     if (seen.has(name)) return fail(t('instance.err.envDup', { name }), `envn:${i}`);
     seen.add(name);
+    if (row.redacted && !text) return fail(t('instance.err.redacted', { name }), `env:${i}`);
     if (row.ref || isSecretName(name)) {
       if (!isSecretRef(text)) return fail(t(isSecretName(name) ? 'instance.err.secretRef' : 'instance.err.ref', { name }), `env:${i}`);
       env.push({ name, ref: text });
@@ -253,18 +273,30 @@ export function seatInstanceChoices(provider: string, list: readonly ProviderIns
   return def ? [def, ...list.filter((i) => !i.default && i.driver === def.driver)] : [];
 }
 
+/** Models of a seat: its non-default instance's own listing when it has one, else the provider's catalog models. */
+export function seatModels(cfg: Pick<SeatConfig, 'provider' | 'instance'>, providerModels: ModelEntry[],
+                           list: readonly ProviderInstance[]): ModelEntry[] {
+  const iid = cfg.instance || '';
+  const inst = iid && iid !== cfg.provider ? list.find((i) => i.instance_id === iid && !i.default) : undefined;
+  return inst?.models?.length ? inst.models : providerModels;
+}
+
 const instanceUsable = (i: ProviderInstance): boolean => i.enabled && i.available;
 
 function instanceProblem(i: ProviderInstance): string {
-  return i.enabled ? t('instance.status.unavailable', { reason: i.reason || '' }) : t('instance.status.disabled');
+  return i.enabled
+    ? t('instance.status.unavailable', { reason: reasonText(i.reason_code, i.reason) })
+    : t('instance.status.disabled');
 }
 
 const driverLabel = (driver: string): string =>
   driver === 'openai_http' ? t('instance.driver.openai_http') : localizedProviderLabel(driver);
 
-// Panel-local state: the server list (null = not loaded), the open editor draft and the error / focus to restore.
-let instances: ProviderInstance[] | null = null;
-let instLoading = false;
+/** The catalog's instances (`providerInstances`, null until the catalog is loaded) and driver schemas. */
+const catalogInstances = (): ProviderInstance[] | null => (S.catalog ? S.catalog.providerInstances || [] : null);
+const catalogDrivers = (): DriverDescriptor[] => S.catalog?.providerDrivers || [];
+
+// Panel-local state: the open editor draft and the error / focus to restore.
 let instError = '';
 let instErrorField = '';
 let instDraft: InstanceDraft | null = null;
@@ -292,47 +324,30 @@ function rerenderInstances(): void {
   updateProviderPanel();
 }
 
-function refreshInstancesLater(): void {
-  instRev++;
-  if (!deferPanelRefreshOnBlur(D.elProviderSlot, () => { S.lastProviderKey = ''; updateProviderPanel(); })) {
-    updateProviderPanel();
-  }
-}
-
+/** Run a mutating `instance_action`; its reply refreshes the catalog's instance list at once. */
 async function runInstanceAction(args: InstanceActionArgs, onOk?: () => void): Promise<void> {
-  if (args.subaction === 'list') instLoading = true;
   try {
-    instances = await instanceAction(args);
+    await instanceAction(args);
     instError = '';
     instErrorField = '';
     onOk?.();
   } catch (err: any) {
-    instances = instances || [];
     instError = String(err?.message || err);
     instErrorField = '';
-  }
-  if (args.subaction === 'list') {
-    instLoading = false;
-    refreshInstancesLater(); // background load: never re-render under a field being edited
-    return;
   }
   rerenderInstances(); // the user's own button / checkbox: show the result at once
   // Seat policies follow the instance state (enabled / available): pull a fresh snapshot.
   if (S.currentRoom) void H.fetchState(S.currentRoom.room_id);
 }
 
-/** Reload the instance list (first panel render, catalog reload). */
-function reloadProviderInstances(): void {
-  if (!instLoading) void runInstanceAction({ subaction: 'list' });
-}
-
 function buildSeatInstanceField(cfg: SeatConfig, locked: boolean, onPick: (instanceId: string) => void): HTMLElement | null {
+  const instances = catalogInstances();
   if (!instances) return null;
   const cur = cfg.instance || cfg.provider;
   const choices = seatInstanceChoices(cfg.provider, instances);
   if (choices.length < 2 && cur === cfg.provider) return null;
   if (!choices.some((c) => c.instance_id === cur)) {
-    choices.push({ instance_id: cur, driver: '', label: cur, enabled: true, default: false, available: false, reason: t('instance.unknown') });
+    choices.push({ instance_id: cur, driver: '', label: cur, enabled: true, default: false, available: false, reason_code: 'unknown_instance' });
   }
   const field = mk('label', 'seat-cfg-field');
   field.style.gridColumn = '1 / -1';
@@ -379,15 +394,14 @@ function buildInstanceRow(inst: ProviderInstance): HTMLLIElement {
   );
   status.dataset.status = !inst.enabled ? 'disabled' : inst.available ? 'ready' : 'unavailable';
   li.append(cb, name, id, status);
-  const editable = inst.default || Boolean(inst.config);
+  // Every state is editable (3K): a disabled or broken instance comes with its displayable config and env.
   const edit = mk('button', 'btn btn-xs', t('instance.edit'));
   edit.style.marginLeft = 'auto';
-  edit.disabled = !editable;
   edit.dataset.ifocus = `ed:${inst.instance_id}`;
-  edit.title = editable ? t('instance.editTitle', { id: inst.instance_id }) : t('instance.noEdit');
+  edit.title = t('instance.editTitle', { id: inst.instance_id });
   edit.setAttribute('aria-label', t('instance.editTitle', { id: inst.instance_id }));
   edit.onclick = () => {
-    instDraft = draftFromInstance(inst);
+    instDraft = draftFromInstance(inst, driverForm(inst.driver, catalogDrivers()));
     instError = '';
     instFocus = 'label';
     rerenderInstances();
@@ -412,10 +426,19 @@ function buildInstanceRow(inst: ProviderInstance): HTMLLIElement {
     };
     li.appendChild(del);
   }
-  if (inst.enabled && !inst.available) {
-    const why = mk('div', 'seat-policy-warn', t('instance.status.unavailable', { reason: inst.reason || '' }));
+  const warn = (text: string, detail: string | undefined, kind: string) => {
+    const why = mk('div', 'seat-policy-warn', text);
     why.style.flexBasis = '100%';
+    why.dataset.reason = kind;
+    if (detail) why.title = detail; // the server's English detail, for diagnosis
     li.appendChild(why);
+  };
+  if (inst.reason_code && inst.reason_code !== 'disabled') {
+    warn(t('instance.status.unavailable', { reason: reasonText(inst.reason_code, inst.reason) }), inst.reason, inst.reason_code);
+  }
+  if (inst.models_reason_code) {
+    warn(t('instance.modelsProblem', { reason: reasonText(inst.models_reason_code, inst.models_reason) }),
+      inst.models_reason, inst.models_reason_code);
   }
   return li;
 }
@@ -437,15 +460,27 @@ function buildInstanceEditor(d: InstanceDraft, errEl: HTMLElement): HTMLFormElem
     }
   };
   const grid = mk('div', 'seat-cfg-grid');
-  const field = (label: string, ctl: HTMLElement, focus: string, wide = false) => {
-    const wrap = mk('label', 'seat-cfg-field');
+  // A field is `label > span + control`; a schema help text sits next to the label (not inside it, so it
+  // stays out of the control's accessible name) and is linked with `aria-describedby`.
+  const field = (label: string, ctl: HTMLElement, focus: string, wide = false, help = '') => {
+    const lab = mk('label', 'seat-cfg-field');
+    const wrap: HTMLElement = help ? mk('div', 'seat-cfg-field') : lab;
     if (wide) wrap.style.gridColumn = '1 / -1';
     ctl.dataset.ifocus = focus;
+    const described: string[] = [];
     if (instError && instErrorField === focus) {
       ctl.setAttribute('aria-invalid', 'true');
-      ctl.setAttribute('aria-describedby', 'inst-error');
+      described.push('inst-error');
     }
-    wrap.append(mk('span', '', label), ctl);
+    lab.append(mk('span', '', label), ctl);
+    if (help) {
+      lab.style.display = 'contents';
+      const hint = mk('div', 'seat-policy-note', help);
+      hint.id = `inst-help-${focus.replace(/[^a-z0-9_-]/gi, '_')}`;
+      wrap.append(lab, hint);
+      described.push(hint.id);
+    }
+    if (described.length) ctl.setAttribute('aria-describedby', described.join(' '));
     grid.appendChild(wrap);
   };
   const textInput = (value: string, onInput: (v: string) => void) => {
@@ -463,14 +498,14 @@ function buildInstanceEditor(d: InstanceDraft, errEl: HTMLElement): HTMLFormElem
     id.required = true;
     field(t('instance.field.id'), id, 'id');
     const drv = mk('select', 'cfg-select');
-    for (const k of Object.keys(DRIVER_FORMS)) {
-      const opt = mk('option', '', driverLabel(k));
-      opt.value = k;
-      opt.selected = k === d.driver;
+    for (const k of catalogDrivers().filter((x) => x.multi_instance)) {
+      const opt = mk('option', '', driverLabel(k.driver));
+      opt.value = k.driver;
+      opt.selected = k.driver === d.driver;
       drv.appendChild(opt);
     }
     drv.onchange = () => {
-      instDraft = newInstanceDraft(drv.value, d);
+      instDraft = newInstanceDraft(driverForm(drv.value, catalogDrivers()), d);
       instFocus = 'driver';
       rerenderInstances();
     };
@@ -483,14 +518,14 @@ function buildInstanceEditor(d: InstanceDraft, errEl: HTMLElement): HTMLFormElem
   if (d.isDefault) {
     form.appendChild(mk('div', 'seat-policy-note', t('instance.defaultLocked')));
   } else {
-    const spec = formFor(d.driver);
-    for (const f of spec.fields) {
-      const val = d.fields[f.key] || '';
-      const set = (v: string) => { d.fields[f.key] = v; };
+    // One control per schema field (`providerDrivers[].fields`, declared in concile/providers/drivers.py).
+    for (const f of d.form.fields) {
+      const val = d.fields[f.name] || '';
+      const set = (v: string) => { d.fields[f.name] = v; };
       let ctl: HTMLElement;
       if (f.kind === 'select') {
         const sel = mk('select', 'cfg-select');
-        for (const o of f.options || []) {
+        for (const o of f.enum || []) {
           const opt = mk('option', '', o);
           opt.value = o;
           opt.selected = o === val;
@@ -505,16 +540,28 @@ function buildInstanceEditor(d: InstanceDraft, errEl: HTMLElement): HTMLFormElem
         ta.spellcheck = false;
         ta.oninput = () => set(ta.value);
         ctl = ta;
+      } else if (f.kind === 'bool') {
+        const cb = mk('input');
+        cb.type = 'checkbox';
+        cb.checked = val === 'true';
+        cb.style.alignSelf = 'flex-start';
+        cb.onchange = () => set(cb.checked ? 'true' : 'false');
+        ctl = cb;
       } else {
         const inp = textInput(val, set);
         if (f.kind === 'url') inp.type = 'url';
+        if (f.kind === 'int') {
+          inp.type = 'number';
+          inp.inputMode = 'numeric';
+        }
         if (f.kind === 'ref') inp.placeholder = REF_PLACEHOLDER;
         inp.required = Boolean(f.required);
         ctl = inp;
       }
-      field(t(f.label), ctl, `f:${f.key}`, f.kind === 'lines' || f.kind === 'headers');
+      const help = serverText(f.help_key, '');
+      field(fieldLabel(f), ctl, `f:${f.name}`, f.kind === 'lines' || f.kind === 'headers', help);
     }
-    if (spec.env) form.appendChild(buildEnvEditor(d));
+    if (d.form.env_overlay) form.appendChild(buildEnvEditor(d));
   }
   form.appendChild(errEl);
   const actions = mk('div', 'seat-cfg-top');
@@ -526,7 +573,8 @@ function buildInstanceEditor(d: InstanceDraft, errEl: HTMLElement): HTMLFormElem
   form.appendChild(actions);
   form.onsubmit = (e) => {
     e.preventDefault();
-    const res = buildInstanceSave(d, (instances || []).map((i) => i.instance_id));
+    const list = catalogInstances() || [];
+    const res = buildInstanceSave(d, list.map((i) => i.instance_id));
     if ('error' in res) {
       instError = res.error;
       instErrorField = res.focus;
@@ -535,7 +583,7 @@ function buildInstanceEditor(d: InstanceDraft, errEl: HTMLElement): HTMLFormElem
       return;
     }
     // The enabled toggle may have changed since the editor opened: keep the server's current state.
-    res.args.enabled = (instances || []).find((i) => i.instance_id === res.args.instance_id)?.enabled ?? res.args.enabled;
+    res.args.enabled = list.find((i) => i.instance_id === res.args.instance_id)?.enabled ?? res.args.enabled;
     const savedId = res.args.instance_id || '';
     void runInstanceAction(res.args, () => {
       instDraft = null;
@@ -591,7 +639,7 @@ function buildEnvEditor(d: InstanceDraft): HTMLFieldSetElement {
       plain.disabled = secret;
       mode.value = row.ref ? 'ref' : 'value';
       text.placeholder = row.ref ? REF_PLACEHOLDER : '';
-      const wrong = row.ref && row.text.trim() !== '' && !isSecretRef(row.text.trim());
+      const wrong = (row.ref && row.text.trim() !== '' && !isSecretRef(row.text.trim())) || Boolean(row.redacted && !row.text.trim());
       text.setAttribute('aria-invalid', String(wrong || errAt(`env:${i}`)));
     };
     name.oninput = () => { row.name = name.value; sync(); };
@@ -633,6 +681,7 @@ function buildInstancesSection(): HTMLDetailsElement {
   sec.addEventListener('toggle', () => {
     instOpen = sec.open;
   });
+  const instances = catalogInstances();
   const list = instances || [];
   const summary = mk('summary', '', t('instance.section', { count: list.length }));
   summary.style.cursor = 'pointer';
@@ -660,8 +709,11 @@ function buildInstancesSection(): HTMLDetailsElement {
     sec.appendChild(errEl);
     const add = mk('button', 'btn btn-xs', t('instance.new'));
     add.dataset.ifocus = 'new';
+    const firstDriver = catalogDrivers().find((x) => x.multi_instance);
+    add.disabled = !firstDriver;
     add.onclick = () => {
-      instDraft = newInstanceDraft(Object.keys(DRIVER_FORMS)[0] || 'pi');
+      if (!firstDriver) return;
+      instDraft = newInstanceDraft(firstDriver);
       instError = '';
       instFocus = 'id';
       rerenderInstances();
@@ -681,7 +733,6 @@ export function updateProviderPanel(): void {
     return;
   }
   const room = S.currentRoom;
-  if (instances === null && !instLoading) reloadProviderInstances();
   const lockedSeats = room.seat_configs.map((c) => isSeatHandleLocked(c.handle));
   if (S.editingSeatHandle && isSeatHandleLocked(S.editingSeatHandle)) {
     S.editingSeatHandle = null;
@@ -702,7 +753,7 @@ export function updateProviderPanel(): void {
     catModelsFp,
     editing: S.editingSeatHandle || '',
     lockedSeats,
-    instances,
+    instances: S.catalog?.providerInstances || null,
     instError,
     instRev,
   });
@@ -833,7 +884,7 @@ export function updateProviderPanel(): void {
 
   room.seat_configs.forEach((cfg, idx) => {
     const provCat = S.catalog?.providers?.[cfg.provider];
-    const models = provCat?.models || [];
+    const models = seatModels(cfg, provCat?.models || [], S.catalog?.providerInstances || []);
     const activeModel = findActiveModelEntry(cfg, models);
     const locked = lockedSeats[idx];
 
@@ -1333,8 +1384,7 @@ export function updateProviderPanel(): void {
   refreshCatBtn.className = 'btn';
   refreshCatBtn.textContent = t('provider.reloadCatalog');
   refreshCatBtn.onclick = () => {
-    reloadProviderInstances();
-    void H.fetchCatalog(true);
+    void H.fetchCatalog(true); // also refreshes the provider instances and their model listings
   };
   addTile.append(addBtn, refreshCatBtn);
   pbar.appendChild(addTile);

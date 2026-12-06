@@ -21,11 +21,28 @@ from concile.event_log_rooms import RoomNotFoundError
 from concile.i18n import resolve_locale, t
 from concile.orchestrator_common import CATALOG_TTL_SECONDS, _CATALOG_PROVIDER_TIMEOUT
 from concile.providers import registry
-from concile.providers.drivers import DEFAULT_INSTANCE_BY_ID, DRIVER_SPECS, LEGACY_ADAPTER_ATTRS, resolve_instance_id
-from concile.providers.instances import InstanceStore, default_instance_spec, validate_instance
+from concile.providers.drivers import (
+    DEFAULT_INSTANCE_BY_ID,
+    DRIVER_SPECS,
+    LEGACY_ADAPTER_ATTRS,
+    driver_catalog,
+    resolve_instance_id,
+)
+from concile.providers.instances import (
+    REASON_DRIVER_MISMATCH,
+    REASON_MODELS_UNAVAILABLE,
+    REASON_UNKNOWN_INSTANCE,
+    InstanceReason,
+    InstanceStore,
+    bind_failure_reason,
+    default_instance_spec,
+    is_builtin_default,
+    public_instance,
+    validate_instance,
+)
 from concile.providers.registry import Instance, Unavailable, create_adapter
 from concile.providers.slash_modes import SESSION_COMMANDS_REVISION_KEY
-from concile.redaction import normalize_workspace_path, redact_text
+from concile.redaction import normalize_workspace_path
 from concile.slash_commands import build_capability_catalog
 from concile.workspace_evidence import detect_git_root
 from concile.log import get_logger
@@ -66,11 +83,20 @@ def _row_matches(row: Mapping[str, Any], spec: Any) -> bool:
         return False
 
 
-def _public_env_entry(entry: Any) -> Dict[str, str]:
-    """An env overlay entry for display: references as-is, literal values redacted."""
-    if entry.ref is not None:
-        return {"name": entry.name, "ref": entry.ref}
-    return {"name": entry.name, "value": redact_text(entry.value or "")}
+def _model_entries(infos: Any) -> List[Dict[str, Any]]:
+    """`DriverBase.list_models` results as catalog model entries (`{"id", "displayName", ...details}`)."""
+    out: List[Dict[str, Any]] = []
+    for info in infos or []:
+        entry = dict(info.details)
+        entry["id"] = info.id
+        entry.setdefault("displayName", info.label)
+        out.append(entry)
+    return out
+
+
+def _revision(payload: Any) -> str:
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 def _opt(option: Any, key: str) -> str:
@@ -107,6 +133,14 @@ class OrchestratorCatalogMixin:
         self._instances_lock = threading.RLock()
         self._instances: Dict[str, Any] = {}
         self._instance_adapters: Dict[str, Any] = {}  # adapters this orchestrator created for other instances
+        # Display state of the stored instances (catalog `providerInstances`), rebuilt with every (re)bind: the
+        # public rows, the reasons of the unavailable ones, the model listings of the non-default instances
+        # (`{"models": [...]}` or `{"error": InstanceReason}`) and a revision token mixed into `catalog_revision`.
+        self._instance_views: List[Dict[str, Any]] = []
+        self._instance_reasons: Dict[str, InstanceReason] = {}
+        self._instance_models: Dict[str, Dict[str, Any]] = {}
+        self._instance_models_pending: set = set()
+        self._instances_rev = ""
         for iid, attr in LEGACY_ADAPTER_ATTRS.items():
             adapter = injected.get(attr) or self._create_instance_adapter(default_instance_spec(iid))
             setattr(self, attr, adapter)
@@ -134,12 +168,15 @@ class OrchestratorCatalogMixin:
             previous, old_adapters = dict(self._instances), dict(self._instance_adapters)
             built: Dict[str, Any] = {}
             created: Dict[str, Any] = {}
+            reasons: Dict[str, InstanceReason] = {}
+            views: List[Dict[str, Any]] = []
             for row in rows:
                 iid = str(row.get("instance_id") or "")
                 old = previous.get(iid)
                 if (isinstance(old, Instance) and iid in old_adapters
                         and _row_matches(row, old.spec)):
                     built[iid], created[iid] = old, old_adapters[iid]
+                    views.append({**public_instance(row), "available": True})
                     continue
                 result, adapter = registry.bind_instance(
                     row, default_adapters=defaults, data_dir=self._data_dir,
@@ -149,11 +186,21 @@ class OrchestratorCatalogMixin:
                 if adapter is not None:
                     created[iid] = adapter
                     self._register_adapter_hooks(adapter)
+                view = {**public_instance(row), "available": isinstance(result, Instance)}
+                if isinstance(result, Unavailable):
+                    reasons[iid] = bind_failure_reason(row, result.reason)
+                    view.update(reason_code=reasons[iid].code, reason=reasons[iid].detail)
+                views.append(view)
             for iid in DEFAULT_INSTANCE_BY_ID:  # never without a default instance (rows are ensured at start)
                 if iid not in built:
                     built[iid] = registry.build_instance(default_instance_spec(iid), adapter=defaults[iid])
             self._instances, self._instance_adapters = built, created
+            self._instance_reasons, self._instance_views = reasons, views
+            # A rebound or removed instance lists its models again (`_load_instance_models`).
+            for iid in [i for i in self._instance_models if built.get(i) is not previous.get(i)]:
+                del self._instance_models[iid]
             self._catalog_signature_fns = self._signature_hooks(built)
+            self._refresh_instances_revision()
         if first:
             for adapter in defaults.values():
                 self._register_adapter_hooks(adapter)
@@ -258,22 +305,92 @@ class OrchestratorCatalogMixin:
             return any(info.get("instance") == iid for info in self._active_seats.values())
 
     def list_provider_instances(self) -> List[Dict[str, Any]]:
-        """Stored instances with status; env overlays are shown as names and references only."""
+        """Stored instances in every state, as of the last (re)bind: status, reason code + English detail,
+        config and env (references, and literals that are never secret-looking), and the model listing of
+        non-default instances. Served by the catalog (`providerInstances`) and `instance_action`; no I/O."""
+        with self._instances_lock:
+            views, models = self._instance_views, dict(self._instance_models)
         out: List[Dict[str, Any]] = []
-        for row in self._instance_store.rows():
-            iid = str(row.get("instance_id") or "")
-            result = self._instance(iid)
-            item: Dict[str, Any] = {"instance_id": iid, "driver": str(row.get("driver") or ""),
-                                    "label": str(row.get("label") or ""), "enabled": bool(row.get("enabled")),
-                                    "default": iid in DEFAULT_INSTANCE_BY_ID,
-                                    "available": isinstance(result, Instance)}
-            if isinstance(result, Instance):
-                item["config"] = dict(result.spec.config)
-                item["env"] = [_public_env_entry(e) for e in result.spec.env]
-            else:
-                item["reason"] = redact_text(result.reason)[:300]
+        for view in views:
+            item = dict(view)
+            listing = models.get(item["instance_id"])
+            if listing is not None and "error" in listing:
+                item.update(models=[], models_reason_code=listing["error"].code, models_reason=listing["error"].detail)
+            elif listing is not None:
+                item["models"] = listing["models"]
             out.append(item)
         return out
+
+    def instance_catalog(self) -> Dict[str, Any]:
+        """Catalog part of the provider instances: every instance (`providerInstances`) and the drivers' config
+        schemas (`providerDrivers`, the UI renders the instance editor from them). `catalog_revision` changes with
+        the instances, so snapshots stay unchanged otherwise. Starts (never waits for) the model listing of newly
+        bound non-default instances; their results arrive with a later revision."""
+        self._load_instance_models(False, missing_only=True)
+        return {"providerInstances": self.list_provider_instances(), "providerDrivers": driver_catalog()}
+
+    def _refresh_instances_revision(self) -> None:
+        """Revision of `list_provider_instances()`; it changes `catalog_revision` (call under `_instances_lock`)."""
+        self._instances_rev = _revision(self.list_provider_instances())
+
+    def _unavailable_reason(self, inst: Any) -> InstanceReason:
+        """Reason of an `Unavailable` from `_instance` / `_seat_instance` (stored, unknown or of another driver)."""
+        with self._instances_lock:
+            stored = self._instances.get(inst.instance_id)
+            reason = self._instance_reasons.get(inst.instance_id)
+        if stored is inst and reason is not None:
+            return reason
+        if stored is None:
+            return InstanceReason.of(REASON_UNKNOWN_INSTANCE, inst.reason)
+        return InstanceReason.of(REASON_DRIVER_MISMATCH, inst.reason)
+
+    # ------------------------------------------------------------------ model listings of non-default instances
+
+    def _load_instance_models(self, force_refresh: bool, *, missing_only: bool) -> None:
+        """Start the model listing of every bound non-default instance (one thread each, not waited for).
+
+        Results land in `_instance_models` through `_store_instance_models` whenever they arrive (a new
+        `catalog_revision` and a change notification), so a slow or failing endpoint never blocks the catalog:
+        a failure becomes the instance's `models_reason_code`. `missing_only` skips instances already listed.
+        """
+        with self._instances_lock:
+            todo = [inst for iid, inst in self._instances.items()
+                    if iid not in DEFAULT_INSTANCE_BY_ID and isinstance(inst, Instance)
+                    and iid not in self._instance_models_pending
+                    and not (missing_only and iid in self._instance_models)]
+            self._instance_models_pending.update(inst.instance_id for inst in todo)
+        if not todo:
+            return
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(todo), thread_name_prefix="concile-instance-models")
+        try:
+            for inst in todo:
+                fut = ex.submit(lambda inst=inst: _model_entries(inst.driver.list_models(inst, refresh=force_refresh)))
+                fut.add_done_callback(lambda f, inst=inst: self._store_instance_models(inst, f))
+        finally:
+            ex.shutdown(wait=False)
+
+    def _store_instance_models(self, inst: Any, fut: Any) -> None:
+        iid = inst.instance_id
+        try:
+            entry: Dict[str, Any] = {"models": fut.result()}
+        except Exception as exc:
+            logger.debug("model listing of provider instance %r failed", iid, exc_info=True)
+            entry = {"error": InstanceReason.of(REASON_MODELS_UNAVAILABLE, f"{type(exc).__name__}: {exc}")}
+        with self._instances_lock:
+            self._instance_models_pending.discard(iid)
+            stale = self._instances.get(iid) is not inst
+            if stale or self._instance_models.get(iid) == entry:
+                changed = False
+            else:
+                self._instance_models[iid] = entry
+                self._refresh_instances_revision()
+                changed = True
+        if self._closed:
+            return
+        if stale:  # rebound while listing: list the new binding (its own start was skipped as pending)
+            self._load_instance_models(False, missing_only=True)
+        elif changed:
+            self.log._notify_change()
 
     def save_provider_instance(self, *, instance_id: str, driver: str, label: str = "",
                                config: Optional[Mapping[str, Any]] = None, env: Optional[List[Any]] = None,
@@ -281,8 +398,7 @@ class OrchestratorCatalogMixin:
         """Create or update an instance (validated before any write; default instances: label/enabled only)."""
         spec = validate_instance(instance_id=instance_id, driver=driver, label=label, config=config, env=env,
                                  enabled=enabled)
-        default = DEFAULT_INSTANCE_BY_ID.get(spec.instance_id)
-        if default is not None and (spec.env or dict(spec.config) != DRIVER_SPECS[default.driver].validate_config(default.config)):
+        if spec.instance_id in DEFAULT_INSTANCE_BY_ID and not is_builtin_default(spec):
             raise InstanceRejected(t("instance.default_locked", self._effective_locale(), instance=spec.instance_id))
         self._reject_busy_instance(spec.instance_id)
         with _rejections():
@@ -293,13 +409,11 @@ class OrchestratorCatalogMixin:
         return self._instance_summary(saved.instance_id)
 
     def set_provider_instance_enabled(self, instance_id: str, enabled: bool) -> Dict[str, Any]:
+        """Toggle only `enabled`: an invalid stored row can still be disabled (its config is not rewritten)."""
         iid = resolve_instance_id(instance_id)
-        spec = self._instance_store.get(iid)
-        if spec is None:
-            raise InstanceRejected(t("instance.not_found", self._effective_locale(), instance=iid))
         self._reject_busy_instance(iid)
-        self._instance_store.save(instance_id=spec.instance_id, driver=spec.driver, label=spec.label,
-                                  config=dict(spec.config), env=[e.to_json() for e in spec.env], enabled=bool(enabled))
+        if not self._instance_store.set_enabled(iid, bool(enabled)):
+            raise InstanceRejected(t("instance.not_found", self._effective_locale(), instance=iid))
         self.reload_provider_instances()
         return self._instance_summary(iid)
 
@@ -360,13 +474,15 @@ class OrchestratorCatalogMixin:
         return sigs
 
     def catalog_revision(self) -> str:
-        """Compact revision token covering cached CLI models + live Hermes/Claude config + ACP model discovery."""
+        """Compact revision token covering cached CLI models + live Hermes/Claude config + ACP model discovery
+        + the provider instances (`list_provider_instances`), so snapshots carry instance changes as a 16-char
+        token and the UI refetches the catalog only when something moved. Empty until a catalog was loaded."""
         with self._catalog_lock:
             base = self._catalog_version
         sigs = self._fast_catalog_signatures()
         if not base and not sigs:
             return ""
-        raw = json.dumps({"v": base, "s": sigs}, sort_keys=True, separators=(",", ":"))
+        raw = json.dumps({"v": base, "s": sigs, "i": self._instances_rev}, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
     def _load_provider_entry(self, provider: str, force_refresh: bool) -> Dict[str, Any]:
@@ -388,6 +504,8 @@ class OrchestratorCatalogMixin:
         """Load all provider catalogs in PARALLEL (slow CLI subprocesses no longer add up)."""
         order = registry.DEFAULT_INSTANCE_IDS
         out: Dict[str, Any] = {}
+        # Model listings of the non-default instances run alongside, never waited for (`_store_instance_models`).
+        self._load_instance_models(force_refresh, missing_only=False)
         ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(order), thread_name_prefix="concile-catalog")
         try:
             futs = {p: ex.submit(self._load_provider_entry, p, force_refresh) for p in order}
@@ -572,11 +690,9 @@ class OrchestratorCatalogMixin:
         else:
             # Fail closed: an unknown or unavailable instance runs nothing.
             raw = {"configured_access_mode": mode, **_BLOCKED_POLICY}
-            with self._instances_lock:
-                known = inst.instance_id in self._instances
-            if known:
-                raw["reason"] = t("instance.unavailable", locale, instance=inst.instance_id,
-                                  reason=redact_text(inst.reason)[:300])
+            reason = self._unavailable_reason(inst)
+            if reason.code != REASON_UNKNOWN_INSTANCE:
+                raw["reason"] = t("instance.unavailable", locale, instance=inst.instance_id, reason=t(reason.key, locale))
         reason_key = str(raw.get("reason_key") or "")
         raw["reason"] = t(reason_key, locale) if reason_key else str(raw.get("reason") or "")
         return raw
@@ -740,6 +856,7 @@ class OrchestratorCatalogMixin:
         return {
             "locale": eff_loc,
             "providers": localized_providers,
+            **self.instance_catalog(),
             "workspaces": ws_list,
             "slashCommands": slash_catalog,
             "catalogRevision": self.catalog_revision(),

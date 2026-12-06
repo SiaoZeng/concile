@@ -1,5 +1,7 @@
-"""Provider instances on the orchestrator (plan task 3B): seats resolve `instance`, several instances of one
-driver run side by side in a room, and the `instance_action` dispatch (list / save / delete / enable).
+"""Provider instances on the orchestrator (plan tasks 3B / 3K): seats resolve `instance`, several instances of one
+driver run side by side in a room, the `instance_action` dispatch (list / save / delete / enable), and (3K) the
+instances in the catalog behind `catalog_revision`, reason codes, secret-looking literals and the drivers'
+declarative config schemas (validator and schema must not drift).
 
 Fake adapters stand in for every provider; the orchestrator builds the adapters of non-default instances
 through `providers.registry.create_adapter`, which the tests replace to observe the env overlay.
@@ -7,6 +9,7 @@ through `providers.registry.create_adapter`, which the tests replace to observe 
 
 from __future__ import annotations
 
+import json
 import sys
 import threading
 import time
@@ -24,8 +27,9 @@ from concile.mcp_protocol import TOOLS
 from concile.orchestrator import ConcileOrchestrator
 from concile.orchestrator_catalog import InstanceBusyError
 from concile.pi_adapter import PiAdapter
-from concile.providers.drivers import DEFAULT_INSTANCES, DRIVER_SPECS
-from concile.providers.instances import validate_instance
+from concile.providers import instances as instances_mod
+from concile.providers.drivers import CONFIG_FIELD_KINDS, DEFAULT_INSTANCES, DRIVER_SPECS, driver_catalog
+from concile.providers.instances import REASON_CODES, SecretLiteralError, validate_instance
 from concile.providers.registry import Instance, Unavailable, create_adapter
 
 _SECRET = "sk-test-instance-0123456789abcdef"
@@ -330,3 +334,187 @@ def test_instance_messages_exist_in_every_locale():
                 "dispatch.app.instance.delete", "dispatch.app.instance.enable", "dispatch.app.instance.subaction"):
         texts = {loc: t(key, loc, instance="x", reason="r", detail="d", subaction="s") for loc in ("en", "de", "zh-TW")}
         assert len(set(texts.values())) == 3 and all(key not in text for text in texts.values()), key
+
+
+
+# --------------------------------------------------------------------------- 3K: catalog, reasons, literals, schemas
+
+_REPO = Path(__file__).resolve().parents[1]
+_LEGACY_SECRET = "sk-legacy-0123456789abcdefABCDEF0123"  # `redact_text` alters it
+
+
+def _insert_row(log: EventLog, iid: str, driver: str, config: Any, env: Any, enabled: int = 1) -> None:
+    """A row as an older Concile (or a manual edit) may have written it, bypassing today's validation."""
+    with log._write() as conn:
+        conn.execute("INSERT INTO provider_instances (instance_id, driver, label, config_json, env_json, enabled, "
+                     "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                     (iid, driver, iid, json.dumps(config), json.dumps(env), enabled, time.time(), time.time()))
+
+
+def _state(srv, **arguments: Any) -> Dict[str, Any]:
+    res = srv.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "concile_app_state", "arguments": arguments}})
+    return res["result"]["structuredContent"]
+
+
+def _journal_rows(log: EventLog) -> int:
+    with log._read() as conn:
+        return conn.execute("SELECT COUNT(*) FROM request_dedup").fetchone()[0]
+
+
+def test_catalog_carries_every_instance_and_revision_moves_only_with_them(rig, monkeypatch, tmp_path):
+    srv, orch, log = rig["srv"], rig["orch"], rig["log"]
+    monkeypatch.setenv("HOME", str(tmp_path))  # workspace discovery reads ~/gh
+    _save_two_pi_instances(orch)
+    orch.save_provider_instance(instance_id="pi-off", driver="pi", label="Pi off", enabled=False,
+                                env=[{"name": "PI_TIER", "value": "off"}])
+    before = _journal_rows(log)
+    cat = orch.get_catalog()
+    by_id = {i["instance_id"]: i for i in cat["providerInstances"]}
+    assert set(by_id) == {d.instance_id for d in DEFAULT_INSTANCES} | {"pi-fast", "pi-deep", "pi-off"}
+    assert by_id["pi-deep"]["env"][1] == {"name": "OPENROUTER_API_KEY", "ref": "env:TEST_INSTANCE_OR_SECRET"}
+    # Gap 3: a disabled instance comes with its config and env (editable while disabled).
+    assert by_id["pi-off"] == {"instance_id": "pi-off", "driver": "pi", "label": "Pi off", "enabled": False,
+                               "default": False, "available": False, "config": {}, "reason_code": "disabled",
+                               "reason": "instance is disabled", "env": [{"name": "PI_TIER", "value": "off"}]}
+    assert [d["driver"] for d in cat["providerDrivers"]] == list(DRIVER_SPECS)
+    assert _SECRET not in json.dumps(cat)
+
+    # Gap 1: reading instances (catalog, snapshot polls) journals nothing; the snapshot carries only the token.
+    room = log.create_room(title="Rev", workspace_path=str(rig["workspace"]), seat_configs=[_pi_seat("plain")])
+    first = _state(srv, room_id=room["room_id"], compact=True)
+    rev = first["catalog_revision"]
+    assert rev and "providerInstances" not in first and "instances" not in first
+    again = _state(srv, room_id=room["room_id"], compact=True, known_version=first["state_version"])
+    assert again.get("unchanged") is True  # nothing moved: the cheap unchanged reply
+    orch.get_catalog()
+    assert orch.catalog_revision() == rev and _journal_rows(log) == before
+    orch.set_provider_instance_enabled("pi-off", True)
+    assert orch.catalog_revision() != rev
+    moved = _state(srv, room_id=room["room_id"], compact=True, known_version=first["state_version"])
+    assert not moved.get("unchanged") and moved["catalog_revision"] == orch.catalog_revision()
+
+
+def test_unavailable_reasons_are_codes_with_localized_messages(rig, monkeypatch):
+    orch, log = rig["orch"], rig["log"]
+    monkeypatch.delenv("TEST_INSTANCE_ABSENT", raising=False)
+    orch.save_provider_instance(instance_id="pi-ref", driver="pi", env=[{"name": "PI_API_KEY", "ref": "env:TEST_INSTANCE_ABSENT"}])
+    orch.save_provider_instance(instance_id="pi-off", driver="pi", enabled=False)
+    _insert_row(log, "pi-bad", "pi", {"unknown": 1}, [])
+    with log._write() as conn:  # a hand-edited default instance
+        conn.execute("UPDATE provider_instances SET config_json = ? WHERE instance_id = 'antigravity'",
+                     (json.dumps({"transport": "acp"}),))
+    orch.reload_provider_instances()
+    by_id = {i["instance_id"]: i for i in orch.list_provider_instances()}
+    assert {iid: by_id[iid].get("reason_code") for iid in ("pi-ref", "pi-off", "pi-bad", "antigravity", "codex")} == {
+        "pi-ref": "secret_unresolved", "pi-off": "disabled", "pi-bad": "invalid_config",
+        "antigravity": "default_modified", "codex": None}
+    assert "TEST_INSTANCE_ABSENT" in by_id["pi-ref"]["reason"]  # English detail for logs and diagnosis
+    assert by_id["pi-bad"]["config"] == {}  # unknown keys of an invalid row are not shown (nor saved back)
+    # The registry's reason prefix the classification relies on (pinned until the registry carries codes).
+    assert orch._instance("pi-ref").reason.startswith(instances_mod.REGISTRY_SECRET_UNRESOLVED_PREFIX)
+
+    # Seat policies render the code's message in the user's locale.
+    seat = _pi_seat("r", "pi-ref")
+    for loc, fragment in (("en", "cannot be resolved"), ("de", "lässt sich nicht auflösen"), ("zh-TW", "無法解析機密參照")):
+        assert fragment in orch._seat_access_policy(seat, "full-access", locale=loc)["reason"]
+    wrong = {"handle": "w", "provider": "codex", "instance": "pi-off", "enabled": True}
+    orch.set_provider_instance_enabled("pi-off", True)
+    assert "another provider" in orch._seat_access_policy(wrong, "full-access", locale="en")["reason"]
+
+
+def test_reason_codes_and_new_messages_exist_in_every_locale():
+    ui_i18n = (_REPO / "ui" / "src" / "i18n.ts").read_text(encoding="utf-8")
+    panel = (_REPO / "ui" / "src" / "provider_panel.ts").read_text(encoding="utf-8")
+    vetted = panel[panel.index("const SERVER_TEXT_KEYS"):panel.index("const serverText")]
+    for code in REASON_CODES:
+        key = f"instance.reason.{code}"
+        texts = {loc: t(key, loc) for loc in ("en", "de", "zh-TW")}
+        assert len(set(texts.values())) == 3 and all(key not in text for text in texts.values()), key
+        assert ui_i18n.count(f"'{key}':") == 3, key  # EN / zh-TW / DE catalogs of the UI
+        assert f"'{key}'" in vetted, key  # the UI renders only vetted server-named keys
+    for spec in DRIVER_SPECS.values():
+        for field in spec.config_schema:
+            for key in filter(None, (field.label_key, field.help_key)):
+                assert ui_i18n.count(f"'{key}':") == 3 and f"'{key}'" in vetted, key
+
+
+def test_secret_looking_literals_are_rejected_at_save_and_never_corrupted(rig):
+    srv, orch, log = rig["srv"], rig["orch"], rig["log"]
+    # Gap 4, save: a literal that egress redaction would alter is refused (journaled `failed`, no echo).
+    res = _dispatch(srv, action="instance_action", subaction="save", instance_id="pi-lit", driver="pi",
+                    env=[{"name": "PI_PROXY", "value": _LEGACY_SECRET}], client_request_id="inst-lit")
+    assert res["isError"] is True and "PI_PROXY" in res["structuredContent"]["error"]
+    assert _LEGACY_SECRET not in json.dumps(res)
+    record = orch.ledger.get_request("inst-lit", scope_room_id=concile_server.GLOBAL_REQUEST_SCOPE)
+    assert record["status"] == "failed"
+    with pytest.raises(SecretLiteralError, match="config `args`"):  # config strings follow the same rule
+        validate_instance(instance_id="acp-x", driver="acp",
+                          config={"flavor": "generic", "command": "agent", "args": [f"--key={_LEGACY_SECRET}"]})
+
+    # A plain literal round-trips verbatim: list -> save the listed payload -> identical stored row.
+    orch.save_provider_instance(instance_id="pi-plain", driver="pi", env=[{"name": "PI_HOME", "value": "/opt/pi home"}])
+    listed = next(i for i in orch.list_provider_instances() if i["instance_id"] == "pi-plain")
+    row_before = next(r for r in orch._instance_store.rows() if r["instance_id"] == "pi-plain")
+    orch.save_provider_instance(instance_id="pi-plain", driver="pi", label=listed["label"], config=listed["config"],
+                                env=listed["env"])
+    row_after = next(r for r in orch._instance_store.rows() if r["instance_id"] == "pi-plain")
+    assert (row_after["config_json"], row_after["env_json"]) == (row_before["config_json"], row_before["env_json"])
+
+    # Migration-free check of an existing row: unavailable with a clear reason, the value withheld.
+    _insert_row(log, "pi-old", "pi", {}, [{"name": "PI_HOME", "value": "/opt/pi"},
+                                          {"name": "PI_PROXY", "value": _LEGACY_SECRET}])
+    orch.reload_provider_instances()
+    old = next(i for i in orch.list_provider_instances() if i["instance_id"] == "pi-old")
+    assert old["available"] is False and old["reason_code"] == "secret_literal" and "PI_PROXY" in old["reason"]
+    assert old["env"] == [{"name": "PI_HOME", "value": "/opt/pi"}, {"name": "PI_PROXY", "redacted": True}]
+    assert _LEGACY_SECRET not in json.dumps(orch.list_provider_instances())
+    # Saving it back with the withheld entry as listed is refused, never stored redacted.
+    with pytest.raises(ValueError):
+        orch.save_provider_instance(instance_id="pi-old", driver="pi", env=old["env"])
+    # Toggling `enabled` works on the invalid row and leaves its env untouched.
+    orch.set_provider_instance_enabled("pi-old", False)
+    stored = next(r for r in orch._instance_store.rows() if r["instance_id"] == "pi-old")
+    assert stored["enabled"] == 0 and _LEGACY_SECRET in stored["env_json"]
+    orch.save_provider_instance(instance_id="pi-old", driver="pi", enabled=True,
+                                env=[{"name": "PI_HOME", "value": "/opt/pi"}, {"name": "PI_PROXY", "ref": "env:PI_PROXY_URL"}])
+    stored = next(r for r in orch._instance_store.rows() if r["instance_id"] == "pi-old")
+    assert _LEGACY_SECRET not in stored["env_json"] and "<REDACTED>" not in json.dumps(orch._instance_store.rows())
+
+
+# Sample values per kind: a valid one and one of the wrong type.
+_GOOD = {"text": "x", "url": "http://127.0.0.1:8013/v1", "ref": "env:SOME_REF", "lines": ["a"],
+         "headers": {"X-Org": "acme"}, "bool": True, "int": 5}
+_WRONG = {"text": 1, "url": 1, "ref": 1, "select": 1, "lines": "a", "headers": ["a"], "bool": "yes", "int": "5"}
+# A minimal valid config per driver (conditional rules such as the generic ACP flavor's command).
+_MINIMAL = {"acp": {"flavor": "generic", "command": "/usr/local/bin/agent"},
+            "openai_http": {"base_url": "http://127.0.0.1:8013/v1"}}
+
+
+@pytest.mark.parametrize("kind", sorted(DRIVER_SPECS))
+def test_driver_config_schema_and_validator_do_not_drift(kind):
+    spec = DRIVER_SPECS[kind]
+    names = [f.name for f in spec.config_schema]
+    assert spec.config_keys == tuple(names) and len(set(names)) == len(names)
+    assert all(f.kind in CONFIG_FIELD_KINDS for f in spec.config_schema)
+    base = dict(_MINIMAL.get(kind, {}))
+    # The normalized config has exactly the schema keys, and the catalog defaults validate.
+    assert set(spec.validate_config(base)) == set(names)
+    described = next(d for d in driver_catalog() if d["driver"] == kind)
+    assert [f["name"] for f in described["fields"]] == names
+    assert described["multi_instance"] is spec.multi_instance and described["env_overlay"] is spec.env_overlay
+    spec.validate_config({**{f["name"]: f["default"] for f in described["fields"] if "default" in f}, **base})
+    with pytest.raises(ValueError, match="unknown config keys"):
+        spec.validate_config({**base, "not_in_schema": "x"})
+    for field in spec.config_schema:
+        # Every declared option / kind is accepted, everything else refused: the validator enforces the schema.
+        for value in field.enum or (_GOOD[field.kind],):
+            spec.validate_config({**base, field.name: value})
+        if field.enum:
+            with pytest.raises(ValueError):
+                spec.validate_config({**base, field.name: "not-an-option"})
+        if field.required:
+            with pytest.raises(ValueError):
+                spec.validate_config({**base, field.name: ""})
+        with pytest.raises(ValueError):
+            spec.validate_config({**base, field.name: _WRONG[field.kind]})

@@ -4,7 +4,13 @@ An instance is a configured driver with its own id, label, config and env overla
 default instance whose id is the legacy provider id of `seat.provider` (`drivers.DEFAULT_INSTANCES`); they
 are inserted when missing (migration 004 and `InstanceStore.ensure_defaults()` at startup) and never
 overwritten. Overlay entries whose name looks like a secret must reference it (`env:` / `keychain:`) instead
-of storing a literal value.
+of storing a literal value, and no stored literal (env value or config string) may look like a secret by its
+content (`redact_text` would alter it, `SecretLiteralError`): stored instance data is therefore never redacted on
+egress and round-trips through the editor verbatim. A legacy row that breaks the rule is reported unavailable
+(`REASON_SECRET_LITERAL`) instead of being silently rewritten with redacted text.
+
+Unavailable instances carry a reason code (`REASON_CODES`, rendered by the UI as `instance.reason.<code>` in
+EN/DE/zh-TW) plus an English detail for logs (`InstanceReason`).
 
 Imported by migration 004 (and therefore by `db_schema`): it must not import `db_schema`, the registry or
 any adapter.
@@ -14,6 +20,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from dataclasses import dataclass
 import sqlite3
 import time
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Protocol, Sequence, Tuple
@@ -29,7 +36,7 @@ from concile.providers.drivers import (
     resolve_instance_id,
 )
 from concile.providers.env import ENV_NAME_RE, SECRET_NAME_RE, parse_ref
-from concile.redaction import redact_text
+from concile.redaction import redact_nested, redact_text
 
 logger = get_logger(__name__)
 
@@ -38,6 +45,54 @@ MAX_ENV_ENTRIES = 64
 MAX_ENV_VALUE_CHARS = 8192
 _INTERNAL_ENV_PREFIX = "CONCILE_"
 _COLUMNS = ("instance_id", "driver", "label", "config_json", "env_json", "enabled", "created_at", "updated_at")
+
+# --------------------------------------------------------------------------- reason codes (3K)
+
+REASON_DISABLED = "disabled"
+REASON_INVALID_CONFIG = "invalid_config"
+REASON_SECRET_LITERAL = "secret_literal"
+REASON_DEFAULT_MODIFIED = "default_modified"
+REASON_SECRET_UNRESOLVED = "secret_unresolved"
+REASON_DRIVER_MISMATCH = "driver_mismatch"
+REASON_UNKNOWN_INSTANCE = "unknown_instance"
+REASON_BIND_FAILED = "bind_failed"
+REASON_MODELS_UNAVAILABLE = "models_unavailable"
+REASON_CODES = (REASON_DISABLED, REASON_INVALID_CONFIG, REASON_SECRET_LITERAL, REASON_DEFAULT_MODIFIED,
+                REASON_SECRET_UNRESOLVED, REASON_DRIVER_MISMATCH, REASON_UNKNOWN_INSTANCE, REASON_BIND_FAILED,
+                REASON_MODELS_UNAVAILABLE)
+# Prefix of the registry's `Unavailable.reason` for an unresolvable secret reference (`registry.bind_instance`,
+# `registry.build_instance`). The registry carries no code yet, so a bind-time failure that the pure row checks
+# (`row_problem`) do not explain is classified by this one documented prefix; a test pins it.
+REGISTRY_SECRET_UNRESOLVED_PREFIX = "secret reference not resolvable"
+MAX_REASON_DETAIL_CHARS = 300
+
+
+@dataclass(frozen=True)
+class InstanceReason:
+    """Why an instance (or its model listing) is unavailable: a stable code and an English, redacted detail."""
+
+    code: str
+    detail: str
+
+    @property
+    def key(self) -> str:
+        """i18n key of the localized message (`concile/i18n.py`, `ui/src/i18n.ts`)."""
+        return f"instance.reason.{self.code}"
+
+    @classmethod
+    def of(cls, code: str, detail: Any) -> "InstanceReason":
+        if code not in REASON_CODES:
+            raise ValueError(f"unknown instance reason code {code!r}")
+        return cls(code, redact_text(str(detail or code))[:MAX_REASON_DETAIL_CHARS])
+
+
+class SecretLiteralError(ValueError):
+    """A literal (env value or config string) looks like a secret by its content; the message names the field only."""
+
+
+def _reject_secret_literal(what: str, value: Any) -> None:
+    if redact_nested(value) != value:
+        raise SecretLiteralError(f"{what} looks like a secret; store it as an `env:` / `keychain:` reference")
 
 
 def validate_env_entries(raw: Any) -> Tuple[EnvEntry, ...]:
@@ -73,6 +128,7 @@ def validate_env_entries(raw: Any) -> Tuple[EnvEntry, ...]:
         value = item["value"]
         if not isinstance(value, str) or len(value) > MAX_ENV_VALUE_CHARS or "\x00" in value:
             raise ValueError(f"env entry `{name}`: value must be a string of at most {MAX_ENV_VALUE_CHARS} characters")
+        _reject_secret_literal(f"env entry `{name}`", value)
         entries.append(EnvEntry(name=name, value=value))
     return tuple(entries)
 
@@ -109,6 +165,8 @@ def validate_instance(
     if spec is None:
         raise ValueError(f"unknown driver for instance `{instance_id}`")
     clean_config = spec.validate_config({} if config is None else config)
+    for key in sorted(clean_config):
+        _reject_secret_literal(f"config `{key}`", clean_config[key])
     _check_identity(instance_id, spec.kind, clean_config)
     default = DEFAULT_INSTANCE_BY_ID.get(instance_id)
     clean_label = redact_text(str(label or "").strip())[:MAX_LABEL_CHARS] or (default.label if default else spec.label)
@@ -140,6 +198,89 @@ def spec_from_row(row: Mapping[str, Any]) -> InstanceSpec:
         instance_id=row.get("instance_id"), driver=row.get("driver"), label=row.get("label"), config=config, env=env,
         enabled=row.get("enabled", 1), created_at=row.get("created_at") or 0.0, updated_at=row.get("updated_at") or 0.0,
     )
+
+
+def is_builtin_default(spec: InstanceSpec) -> bool:
+    """Whether `spec` is a default instance with its built-in config and no env overlay."""
+    default = DEFAULT_INSTANCE_BY_ID.get(spec.instance_id)
+    return (default is not None and not spec.env
+            and dict(spec.config) == DRIVER_SPECS[default.driver].validate_config(default.config))
+
+
+def row_problem(row: Mapping[str, Any]) -> Optional[InstanceReason]:
+    """Why a stored row cannot be bound, from pure checks (no I/O): None when only binding can tell.
+
+    Same order as `registry.bind_instance`: validation (secret-looking literals first-class), enabled flag,
+    built-in default config.
+    """
+    try:
+        spec = spec_from_row(row)
+    except SecretLiteralError as exc:
+        return InstanceReason.of(REASON_SECRET_LITERAL, exc)
+    except ValueError as exc:
+        return InstanceReason.of(REASON_INVALID_CONFIG, exc)
+    if not spec.enabled:
+        return InstanceReason.of(REASON_DISABLED, "instance is disabled")
+    if spec.instance_id in DEFAULT_INSTANCE_BY_ID and not is_builtin_default(spec):
+        return InstanceReason.of(REASON_DEFAULT_MODIFIED, "a default instance keeps its built-in config and env")
+    return None
+
+
+def bind_failure_reason(row: Mapping[str, Any], registry_reason: str) -> InstanceReason:
+    """Reason of a row the registry could not bind: the pure row checks first, then the registry's reason."""
+    problem = row_problem(row)
+    if problem is not None:
+        return problem
+    text = str(registry_reason or "")
+    code = REASON_SECRET_UNRESOLVED if text.startswith(REGISTRY_SECRET_UNRESOLVED_PREFIX) else REASON_BIND_FAILED
+    return InstanceReason.of(code, text)
+
+
+def _shown(value: Any) -> bool:
+    """A stored value may be shown (and later saved back) only when egress redaction leaves it unchanged."""
+    return redact_nested(value) == value
+
+
+def public_instance(row: Mapping[str, Any]) -> Dict[str, Any]:
+    """Display form of a stored row (any state, invalid rows included): config and env without secret material.
+
+    A valid row is returned verbatim (`validate_instance` refuses secret-looking literals). Of an invalid row only
+    the values egress redaction would leave unchanged are kept; an env entry whose value or reference would be
+    altered keeps its name with `"redacted": true`, so the editor asks for a reference instead of saving the
+    redacted text back.
+    """
+    iid = str(row.get("instance_id") or "")
+    driver = str(row.get("driver") or "")
+    out: Dict[str, Any] = {"instance_id": iid, "driver": driver, "label": redact_text(str(row.get("label") or "")),
+                           "enabled": bool(row.get("enabled")), "default": iid in DEFAULT_INSTANCE_BY_ID}
+    try:
+        spec = spec_from_row(row)
+    except ValueError:
+        logger.debug("provider instance %r is invalid; showing its displayable fields only", iid[:64], exc_info=True)
+    else:
+        out["config"] = dict(spec.config)
+        out["env"] = [e.to_json() for e in spec.env]
+        return out
+    try:
+        raw_config = json.loads(row.get("config_json") or "{}")
+        raw_env = json.loads(row.get("env_json") or "[]")
+    except (TypeError, ValueError):
+        logger.debug("provider instance %r has malformed JSON; no config shown", iid[:64], exc_info=True)
+        raw_config, raw_env = {}, []
+    spec_keys = DRIVER_SPECS[driver].config_keys if driver in DRIVER_SPECS else ()
+    out["config"] = ({k: v for k, v in raw_config.items() if k in spec_keys and _shown(v)}
+                     if isinstance(raw_config, Mapping) else {})
+    env: List[Dict[str, Any]] = []
+    for item in raw_env if isinstance(raw_env, list) else []:
+        name = item.get("name") if isinstance(item, Mapping) else None
+        if not isinstance(name, str) or not ENV_NAME_RE.fullmatch(name):
+            continue
+        field_name = "ref" if "ref" in item else "value"
+        value = item.get(field_name)
+        env.append({"name": name, field_name: value} if isinstance(value, str) and _shown(value)
+                   else {"name": name, "redacted": True})
+    out["env"] = env
+    return out
 
 
 def default_instance_specs(now: float = 0.0) -> List[InstanceSpec]:
@@ -252,6 +393,14 @@ class InstanceStore:
                 _row_values(spec),
             )
         return spec
+
+    def set_enabled(self, instance_id: str, enabled: bool) -> bool:
+        """Toggle `enabled` only (the stored config and env stay as they are, valid or not); False when missing."""
+        iid = resolve_instance_id(instance_id)
+        with self._log._write() as conn:
+            cur = conn.execute("UPDATE provider_instances SET enabled = ?, updated_at = ? WHERE instance_id = ?",
+                               (1 if enabled else 0, time.time(), iid))
+            return cur.rowcount > 0
 
     def delete(self, instance_id: str) -> bool:
         """Delete a non-default instance no seat references; returns False when it did not exist."""
