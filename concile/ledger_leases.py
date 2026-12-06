@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence
+from collections import deque
+from typing import Any, Callable, Deque, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 from concile.ledger_common import (
     Fence,
@@ -26,6 +29,158 @@ from concile.redaction import (
     validate_lease_key,
     validate_request_id,
 )
+from concile.log import RateLimiter, get_logger
+
+logger = get_logger(__name__)
+_LOG_LIMITER = RateLimiter(60.0)
+
+
+# --------------------------------------------------------------------------- sleep/wake detection
+
+
+class ClockJump(NamedTuple):
+    """A forward wall-clock jump: the machine slept (or the clock was stepped) between two samples."""
+
+    before_wall: float  # wall time of the last sample before the jump
+    after_wall: float  # wall time of the sample that detected it
+    seconds: float  # wall-clock advance the monotonic clock did not see
+
+
+class WallClockJumpDetector:
+    """Detect suspend/resume (laptop sleep) and forward wall-clock steps.
+
+    `time.monotonic()` stops while the machine sleeps (macOS `mach_absolute_time`, Linux
+    `CLOCK_MONOTONIC`); `time.time()` does not. While the machine is awake both advance equally, so
+    between two samples `(wall delta) - (monotonic delta)` is exactly the slept (or stepped) time,
+    however far apart the samples are. Differences up to `threshold` seconds are scheduling noise or
+    NTP slewing and are ignored; backward steps are ignored as well (leases only live longer then).
+
+    Lease writes and fence checks sample the detector *before* they read the wall clock, so a jump is
+    always recorded before any heartbeat written after it: a jump with `after_wall > heartbeat_at`
+    happened after that heartbeat.
+    """
+
+    def __init__(
+        self,
+        *,
+        wall: Callable[[], float] = time.time,
+        mono: Callable[[], float] = time.monotonic,
+        threshold: float = 2.0,
+        history: int = 64,
+    ) -> None:
+        self._wall = wall
+        self._mono = mono
+        self._threshold = max(0.0, float(threshold))
+        self._lock = threading.Lock()
+        self._last = (float(wall()), float(mono()))
+        self._jumps: Deque[ClockJump] = deque(maxlen=max(1, int(history)))
+
+    def observe(self) -> Tuple[float, Optional[ClockJump]]:
+        """Sample both clocks; return the wall time and the jump detected by this sample, if any."""
+        with self._lock:
+            wall, mono = float(self._wall()), float(self._mono())
+            last_wall, last_mono = self._last
+            self._last = (wall, mono)
+            gap = (wall - last_wall) - (mono - last_mono)
+            if gap <= self._threshold:
+                return wall, None
+            jump = ClockJump(last_wall, wall, gap)
+            self._jumps.append(jump)
+        logger.info("Wall clock jumped %.1fs ahead of the monotonic clock (sleep/wake or clock step).", gap)
+        return wall, jump
+
+    def jumps_after(self, wall_ts: float) -> List[ClockJump]:
+        """Jumps detected after the wall time `wall_ts` (samples the clocks first)."""
+        self.observe()
+        with self._lock:
+            return [jump for jump in self._jumps if jump.after_wall > wall_ts]
+
+    def slept_since(self, wall_ts: float) -> float:
+        """Seconds of detected sleep (and forward clock steps) after the wall time `wall_ts`."""
+        return sum(jump.seconds for jump in self.jumps_after(wall_ts))
+
+
+# Process-wide: every lease of this process and the scheduler tick share one view of sleeps.
+WALL_CLOCK = WallClockJumpDetector()
+
+
+def lease_is_current(lease_key: str, heartbeat_at: Any, expires_at: Any) -> bool:
+    """Whether the caller's own lease is still valid.
+
+    A lease whose wall-clock expiry passed only because the machine slept is still current: no
+    other process took it over (the caller checked owner and generation), the owner did not stop
+    heartbeating, it was suspended together with every other process of the host. Without this,
+    waking a laptop fenced every running goal although nothing went wrong. A lease that expired
+    without a sleep (a stuck heartbeat) stays expired.
+    """
+    now, _ = WALL_CLOCK.observe()
+    expiry = float(expires_at or 0.0)
+    if expiry > now:
+        return True
+    slept = WALL_CLOCK.slept_since(float(heartbeat_at or 0.0))
+    if slept > 0.0 and expiry + slept > now:
+        if _LOG_LIMITER.allow(f"slept:{lease_key}"):
+            logger.info("Lease %s expired only by %.0fs of detected sleep; still owned.", lease_key, slept)
+        return True
+    return False
+
+
+# --------------------------------------------------------------------------- owner (process) leases
+
+OWNER_LEASE_TTL_SECONDS = 45.0
+# Live-owner predicate for SQL; `{owner}` is the column/expression holding the owner id, `?` the wall clock.
+OWNER_LEASE_LIVE_SQL = (
+    "EXISTS (SELECT 1 FROM seat_leases ol WHERE ol.lease_key = 'owner:' || {owner} "
+    "AND ol.owner_id = {owner} AND ol.expires_at > ?)"
+)
+
+
+def owner_lease_key(owner_id: str) -> str:
+    """Lease key of an owner's process lease (`owner:<owner_id>`; no room, no seat)."""
+    clean = validate_request_id(owner_id, "owner_id")
+    if not clean:
+        raise ValueError("`owner_id` is required.")
+    return validate_lease_key(f"owner:{clean}")
+
+
+def renew_owner_lease_locked(
+    conn: sqlite3.Connection, owner_id: str, *, ttl_seconds: float = OWNER_LEASE_TTL_SECONDS,
+) -> float:
+    """Create or extend the owner's process lease in the caller's write transaction; returns the expiry.
+
+    Replaces PID probing for crash detection: a crashed owner stops renewing and its lease expires,
+    while a reused PID can never make a dead owner look alive. `release_owner_leases()` on a clean
+    shutdown releases it like every other lease of the owner.
+    """
+    key = owner_lease_key(owner_id)
+    now, _ = WALL_CLOCK.observe()
+    expires = now + max(0.05, float(ttl_seconds))
+    conn.execute(
+        """
+        INSERT INTO seat_leases (
+            lease_key, room_id, seat_handle, external_thread_id, owner_id,
+            owner_pid, generation, run_id, attempt_id, acquired_at, heartbeat_at, expires_at
+        )
+        VALUES (?, '', '', '', ?, ?, 1, '', '', ?, ?, ?)
+        ON CONFLICT(lease_key) DO UPDATE SET
+            generation = seat_leases.generation + (seat_leases.owner_id != excluded.owner_id),
+            acquired_at = CASE WHEN seat_leases.owner_id = excluded.owner_id
+                               THEN seat_leases.acquired_at ELSE excluded.acquired_at END,
+            owner_id = excluded.owner_id, owner_pid = excluded.owner_pid,
+            heartbeat_at = excluded.heartbeat_at, expires_at = excluded.expires_at
+        """,
+        (key, owner_id, os.getpid(), now, now, expires),
+    )
+    return expires
+
+
+def release_owner_lease_locked(conn: sqlite3.Connection, owner_id: str) -> int:
+    """Release the owner's process lease in the caller's write transaction."""
+    return int(conn.execute(
+        LedgerLeaseMixin._RELEASE_LEASE + "WHERE lease_key = ? AND owner_id = ?",
+        (owner_lease_key(owner_id), owner_id),
+    ).rowcount or 0)
+
 
 class LedgerLeaseMixin:
     """Seat/session/workspace lease fencing and daemon observation helpers."""
@@ -142,10 +297,11 @@ class LedgerLeaseMixin:
             return
         lease_key, owner_id, generation = fence
         row = conn.execute(
-            "SELECT owner_id, generation FROM seat_leases WHERE lease_key = ? AND expires_at > ?",
-            (lease_key, time.time()),
+            "SELECT owner_id, generation, heartbeat_at, expires_at FROM seat_leases WHERE lease_key = ?",
+            (lease_key,),
         ).fetchone()
-        if row is None or str(row["owner_id"]) != str(owner_id) or int(row["generation"]) != int(generation):
+        if (row is None or str(row["owner_id"]) != str(owner_id) or int(row["generation"]) != int(generation)
+                or not lease_is_current(lease_key, row["heartbeat_at"], row["expires_at"])):
             raise StaleLeaseOwnerError(
                 f"Fenced write rejected for lease {lease_key!r}: owner={owner_id!r}, generation={generation}."
             )
@@ -175,7 +331,7 @@ class LedgerLeaseMixin:
             raise ValueError("`owner_id` is required.")
         ttl = max(0.05, float(ttl_seconds))
         with self.log._write() as conn:
-            now = time.time()
+            now, _ = WALL_CLOCK.observe()
             expires = now + ttl
             candidates = conn.execute(
                 """SELECT goal_id, status, checkpoint_json FROM goals
@@ -428,7 +584,7 @@ class LedgerLeaseMixin:
         key = validate_lease_key(lease_key)
         with self.log._write_quiet() as conn:
             self._assert_fence_locked(conn, (key, owner_id, int(generation)))
-            now = time.time()
+            now, _ = WALL_CLOCK.observe()
             expires = now + max(0.05, float(ttl_seconds))
             conn.execute(
                 "UPDATE seat_leases SET heartbeat_at = ?, expires_at = ? WHERE lease_key = ? AND owner_id = ? AND generation = ?",
@@ -448,7 +604,7 @@ class LedgerLeaseMixin:
         if not active:
             return
         with self.log._write_quiet() as conn:
-            now = time.time()
+            now, _ = WALL_CLOCK.observe()
             expires = now + max(0.05, float(ttl_seconds))
             for key, owner_id, gen in active:
                 self._assert_fence_locked(conn, (key, owner_id, gen))

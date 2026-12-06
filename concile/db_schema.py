@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Se
 
 from concile.i18n import t
 from concile.log import get_logger
+from concile.migrations_003_schedules import migrate_003_schedules
 from concile.redaction import normalize_seat_handle, redact_text
 
 logger = get_logger(__name__)
@@ -853,6 +854,7 @@ def _migration_001_baseline(conn: sqlite3.Connection) -> None:
 
 MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "baseline v1.2", _migration_001_baseline),
+    (3, "schedule time zones, claims and history", migrate_003_schedules),
 ]
 
 

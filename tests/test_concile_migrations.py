@@ -19,7 +19,8 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
-from concile import db_schema
+from concile import db_schema, migrations_003_schedules
+from concile.cron_expr import DetectedTimeZone
 from concile.db_schema import (
     DatabaseNewerError,
     MigrationError,
@@ -39,6 +40,17 @@ BACKUP_NAME = re.compile(r"^concile-\d{8}T\d{6}Z-v0(-\d+)?\.db$")
 # Room columns older releases lack; migration 001 adds them with these column defaults.
 ROOM_COLUMN_DEFAULTS = {"serial_writers": 0, "mcp_profile": "lean", "auto_mode": "off", "auto_max_rounds": 12,
                         "auto_compact": 1}
+# Schedule columns migration 003 adds, with their values for a schedule that was never claimed or run.
+SCHEDULE_003_DEFAULTS = {"tz": "UTC", "claim_owner": "", "claim_slot": None, "claimed_at": None, "claim_missed": 0,
+                         "used_runs": 0, "used_tokens": 0, "used_usd": 0.0, "used_seconds": 0.0}
+ALL_MIGRATIONS = tuple(number for number, _, _ in db_schema.MIGRATIONS)
+LATEST = ALL_MIGRATIONS[-1]
+
+
+@pytest.fixture(autouse=True)
+def _utc_user_zone(monkeypatch):
+    """Migration 003 sets existing schedules to the detected user zone; pin it so results do not depend on the host."""
+    monkeypatch.setattr(migrations_003_schedules, "detect_user_tz", lambda: DetectedTimeZone("UTC", "fallback"))
 
 
 def _load_fixture(db_path: Path, name: str) -> Path:
@@ -94,8 +106,8 @@ def _mode(path: Path) -> int:
 
 def test_migrations_are_strictly_ascending_and_lock_matches_worker(tmp_path, monkeypatch):
     numbers = [n for n, _, _ in db_schema.MIGRATIONS]
-    assert numbers == sorted(set(numbers)) and numbers[0] == 1
-    assert latest_schema_version() == numbers[-1] == 1
+    assert numbers == sorted(set(numbers)) and numbers[0] == 1 and 3 in numbers
+    assert latest_schema_version() == numbers[-1] == LATEST
     assert owner_lock_path(tmp_path.resolve()) == worker_lock_path(tmp_path)
     baseline = db_schema.MIGRATIONS[0]
     for broken in ([], [baseline, baseline], [(2, "x", baseline[2]), baseline], [(0, "x", baseline[2])]):
@@ -108,11 +120,11 @@ def test_migrations_are_strictly_ascending_and_lock_matches_worker(tmp_path, mon
 def test_fresh_database_is_baseline_without_backup(tmp_path):
     db = tmp_path / "concile.db"
     result = migrate_database(db)
-    assert result.from_version == 0 and result.to_version == 1 and result.applied == (1,)
+    assert result.from_version == 0 and result.to_version == LATEST and result.applied == ALL_MIGRATIONS
     assert result.backup_path is None and not (tmp_path / "backups").exists()  # nothing to back up
     assert _mode(db) == 0o600
     with closing(sqlite3.connect(db)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == LATEST
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         rooms = {r[1]: r for r in conn.execute("PRAGMA table_info(rooms)")}
         assert rooms["default_access_mode"][4] == "'read-only'"  # fail-closed column default
@@ -151,7 +163,7 @@ def test_migrated_release_database_has_identical_schema_and_data(tmp_path, fixtu
     assert _signature(db) == _fresh_signature(tmp_path)
     after_rows = _rows(db)
     with closing(sqlite3.connect(db)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == LATEST
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert dict(conn.execute("SELECT room_id, default_access_mode FROM rooms").fetchall()) == {
@@ -161,6 +173,9 @@ def test_migrated_release_database_has_identical_schema_and_data(tmp_path, fixtu
     # Row counts and values are identical, except for exactly the documented one-time fixes.
     before_rows["rooms"] = sorted(({**ROOM_COLUMN_DEFAULTS, **r} for r in before_rows["rooms"]),
                                   key=lambda r: json.dumps(r, sort_keys=True))
+    before_rows["schedules"] = sorted(({**r, **SCHEDULE_003_DEFAULTS} for r in before_rows["schedules"]),
+                                      key=lambda r: json.dumps(r, sort_keys=True))
+    before_rows["schedule_runs"] = []  # migration 003: new, empty history table
     expected_changes = {"request_dedup", "room_worktree_bindings", "workflow_handovers", "workflows"}
     assert set(after_rows) == set(before_rows)
     for table, rows in before_rows.items():
@@ -215,13 +230,13 @@ def test_backup_is_written_first_with_pre_migration_schema_and_private_modes(tmp
     db = _load_fixture(tmp_path / "concile.db", "db_v1_2_0.sql")
     before_signature = _signature(db)
     before_rows = _rows(db)
-    (number, name, baseline), = db_schema.MIGRATIONS
+    (number, name, baseline), *later = db_schema.MIGRATIONS
 
     def failing(conn):
         baseline(conn)
         raise RuntimeError("injected failure after the baseline DDL")
 
-    monkeypatch.setattr(db_schema, "MIGRATIONS", [(number, name, failing)])
+    monkeypatch.setattr(db_schema, "MIGRATIONS", [(number, name, failing), *later])
     with pytest.raises(RuntimeError, match="injected"):
         migrate_database(db)
     # The failed migration rolled back completely, but the backup was already taken.
@@ -237,9 +252,9 @@ def test_backup_is_written_first_with_pre_migration_schema_and_private_modes(tmp
         assert schema_signature(conn) == before_signature
     assert _rows(first) == before_rows
 
-    monkeypatch.setattr(db_schema, "MIGRATIONS", [(number, name, baseline)])
+    monkeypatch.setattr(db_schema, "MIGRATIONS", [(number, name, baseline), *later])
     result = migrate_database(db)
-    assert result.applied == (1,) and result.backup_path is not None
+    assert result.applied == ALL_MIGRATIONS and result.backup_path is not None
     # Backups are never deleted automatically: both copies remain, with distinct names.
     assert sorted(backup_dir.iterdir()) == sorted([first, result.backup_path])
     assert all(BACKUP_NAME.match(p.name) for p in backup_dir.iterdir())
@@ -265,12 +280,12 @@ def test_second_start_runs_no_migration_and_no_one_time_fix(tmp_path, monkeypatc
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     rows = _rows(db)
     calls = []
-    (number, name, baseline), = db_schema.MIGRATIONS
-    monkeypatch.setattr(db_schema, "MIGRATIONS", [(number, name, lambda c: calls.append(c) or baseline(c))])
+    monkeypatch.setattr(db_schema, "MIGRATIONS", [(number, name, lambda c, step=step: calls.append(c) or step(c))
+                                                  for number, name, step in db_schema.MIGRATIONS])
 
     state = _file_state(db)
     for _ in range(3):
-        assert migrate_database(db) == (1, 1, (), None)
+        assert migrate_database(db) == (LATEST, LATEST, (), None)
     assert _file_state(db) == state  # the version check only reads
     with closing(EventLog(db)) as log:
         from concile.execution_ledger import ExecutionLedger
@@ -348,6 +363,7 @@ def test_obsolete_pre_release_indexes_are_dropped(tmp_path):
     migrate_database(db)
     assert _signature(db) == _fresh_signature(tmp_path)
     after = _rows(db)
+    after["schedules"] = [{k: v for k, v in r.items() if k not in SCHEDULE_003_DEFAULTS} for r in after["schedules"]]
     assert {table: after[table] for table in indexed} == before
     with closing(sqlite3.connect(db)) as conn:
         names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
@@ -365,7 +381,7 @@ def test_unknown_columns_are_kept_and_foreign_databases_are_refused(tmp_path, ca
     concile_root = logging.getLogger("concile")  # the `concile` tree does not propagate to the root logger
     concile_root.addHandler(caplog.handler)
     try:
-        assert migrate_database(db).applied == (1,)
+        assert migrate_database(db).applied == ALL_MIGRATIONS
     finally:
         concile_root.removeHandler(caplog.handler)
     assert any(r.levelno == logging.WARNING and "other_line_flag" in r.getMessage() for r in caplog.records)
@@ -474,7 +490,7 @@ def test_waiting_threads_find_the_database_migrated(tmp_path):
     time.sleep(0.3)
     assert results == [] and all(th.is_alive() for th in threads)  # all wait for the flock
     try:
-        assert migrate_database(db, owner_lock_held=True).applied == (1,)
+        assert migrate_database(db, owner_lock_held=True).applied == ALL_MIGRATIONS
     finally:
         os.close(holder)
     for th in threads:
@@ -500,10 +516,10 @@ def test_concurrent_processes_migrate_exactly_once(tmp_path):
         out, err = proc.communicate(timeout=60)
         assert proc.returncode == 0, err
         outputs.append(json.loads(out))
-    assert sorted(outputs) == [[], [1]]
+    assert sorted(outputs) == [[], list(ALL_MIGRATIONS)]
     assert len(list((tmp_path / "backups").iterdir())) == 1
     with closing(sqlite3.connect(db)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == LATEST
 
 
 def test_lock_wait_times_out_with_clear_error(tmp_path):
