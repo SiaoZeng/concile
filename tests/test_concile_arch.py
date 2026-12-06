@@ -34,13 +34,12 @@ _IDENTIFIER_LIKE = re.compile(r"\S+")
 # file -> number of identifier-like provider literals it may still contain. MAY ONLY SHRINK.
 PROVIDER_LITERAL_ALLOWLIST: Dict[str, int] = {
     # Legacy adapters (strangler phase): they move behind native sessions in 3D-3G (3D codex, 3E pi, 3F acp,
-    # 3G claude / hermes / agy). `codex_recovery.py` holds only prose and needs no entry.
-    "concile/acp_adapter.py": 41,
+    # 3G claude / hermes / agy). `codex_adapter.py` / `codex_recovery.py` need none (3D: names live in
+    # `concile/providers/codex/`); `pi_adapter.py` takes its names from `providers/pi/protocol.py` since 3E;
+    # `acp_adapter.py` is a temporary alias of `providers/acp/adapter.py` since 3F.
     "concile/agy_adapter.py": 59,
     "concile/claude_adapter.py": 26,
-    "concile/codex_adapter.py": 56,
     "concile/hermes_adapter.py": 37,
-    "concile/pi_adapter.py": 26,
     # i18n catalog keys (`provider.<id>` labels, provider-specific notices and errors).
     "concile/i18n.py": 182,
     # Schema owner: default seats of new rooms, legacy seat inference, the `rooms` column default.
@@ -58,7 +57,6 @@ PROVIDER_LITERAL_ALLOWLIST: Dict[str, int] = {
 
 # "file::qualname" -> LOC of the functions already over MAX_FUNCTION_LOC. MAY ONLY SHRINK.
 OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
-    "concile/acp_adapter.py::AcpClient.run_turn": 261,
     "concile/agy_adapter.py::AgyAdapter._run_warm_slot_turn": 431,
     "concile/agy_adapter.py::AgyAdapter.run_acp_turn": 184,
     "concile/agy_adapter.py::AgyAdapter.run_turn": 555,
@@ -67,8 +65,6 @@ OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
     "concile/autopilot.py::evaluate_autopilot_round": 582,
     "concile/claude_adapter.py::ClaudeCodeAdapter.run_turn": 479,
     "concile/codex_adapter.py::CodexAdapter.run_turn": 215,
-    "concile/codex_adapter.py::CodexAppServerClient._handle_incoming": 312,
-    "concile/codex_adapter.py::CodexAppServerClient.run_turn": 615,
     "concile/codex_adapter.py::run_codex_exec_fallback": 183,
     "concile/event_log_rooms.py::EventLogRoomsMixin.ensure_room": 229,
     "concile/event_log_runs.py::EventLogRunsMixin.build_projection": 169,
@@ -85,8 +81,6 @@ OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
     "concile/orchestrator_turns.py::OrchestratorTurnMixin.send_message.<locals>._execute": 2709,
     "concile/orchestrator_turns.py::OrchestratorTurnMixin.send_message.<locals>._execute.<locals>._run_seat": 1156,
     "concile/orchestrator_turns.py::OrchestratorTurnMixin.send_message.<locals>._execute.<locals>._submit_rolling_wave": 188,
-    "concile/pi_adapter.py::PiRpcClient._handle_record": 175,
-    "concile/pi_adapter.py::PiRpcClient.run_turn": 190,
     "concile/scheduler.py::ConcileScheduler._dispatch_claim": 230,
     "concile/server_dispatch.py::ServerDispatchMixin._execute_room_action": 430,
     "concile/slash_commands.py::build_capability_catalog": 152,

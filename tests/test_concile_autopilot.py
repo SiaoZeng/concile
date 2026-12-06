@@ -1441,14 +1441,16 @@ def test_all_six_harnesses_support_unlimited_progress_timeout_and_agy_warm_exten
     from concile.acp_adapter import AcpAdapter
     from concile.agy_adapter import AgyAdapter
     from concile.claude_adapter import ClaudeCodeAdapter
-    from concile.codex_adapter import CodexAdapter
     from concile.hermes_adapter import HermesAdapter
     from concile.pi_adapter import PiAdapter
     from concile.redaction import ProgressDeadline
 
-    # 1. All 6 adapter classes declare progress-timeout support.
-    for cls in (AgyAdapter, CodexAdapter, ClaudeCodeAdapter, HermesAdapter, AcpAdapter, PiAdapter):
+    # 1. All 6 harnesses support progress timeouts: legacy adapter classes by flag, native drivers (Codex, 3D)
+    #    by their declared capabilities.
+    for cls in (AgyAdapter, ClaudeCodeAdapter, HermesAdapter, AcpAdapter, PiAdapter):
         assert getattr(cls, "supports_progress_timeout", False) is True, f"{cls.__name__} missing supports_progress_timeout"
+    from concile.providers import registry
+    assert registry.capabilities_for("codex").timeout_policy.progress_deadline is True
 
     # 2. ProgressDeadline unit checks: fully unlimited (idle=0, max=0) survives multi-day silence; finite idle & caps still work.
     pd_full = ProgressDeadline(3600, 0, 0, now=1000.0)

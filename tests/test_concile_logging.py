@@ -39,8 +39,13 @@ from concile.log import (
     warn_critical,
 )
 from concile.orchestrator import ConcileOrchestrator
+from concile.providers.transport import rpc_connection
+from concile.providers.transport.rpc_connection import RpcConnectionClosed
 from concile.scheduler import ConcileScheduler
 from concile.worker import WorkerError, WorkerServer, _rotate_worker_log
+from replay.fake_popen import ReplayProcessFactory
+from replay.harness import isolate_env, make_stub_bin
+from replay.transcript import parse_transcript
 
 # Built at runtime so no credential-shaped literal sits in the repository.
 _FAKE_API_KEY = "sk-" + "a1B2c3D4" * 4
@@ -374,69 +379,92 @@ def test_warn_critical_counts_every_failure_but_respects_the_limiter(capture_con
     assert "probe x (critical_path=scheduler_tick, failures=" in records[0].getMessage()
 
 
-class _FakeCodexProc:
-    def __init__(self, stdout: Any) -> None:
-        self.stdout = stdout
+class _ExplodingCodexProc:
+    """`subprocess.Popen` stand-in whose stdout fails once the client sent its first frame (`initialize`)."""
 
-    def poll(self) -> int:
-        return 0
+    pid = 5_999_999  # above every PID limit: `terminate_tree` falls back to terminate()/kill()
 
+    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+        self._sent = threading.Event()
+        self.returncode: Optional[int] = None
+        self.stdin = self
+        self.stdout = self
+        self.stderr = None
 
-class _ExplodingStdout:
-    def __iter__(self) -> "_ExplodingStdout":
-        return self
+    def write(self, data: bytes) -> int:
+        self._sent.set()
+        return len(data)
 
-    def __next__(self) -> str:
+    def flush(self) -> None:
+        return None
+
+    def readline(self, *_args: Any) -> bytes:
+        self._sent.wait(5)
         raise RuntimeError("injected codex stdout failure")
 
+    def close(self) -> None:
+        return None
 
-def test_codex_reader_stream_failure_is_logged_counted_and_still_fails_pending(capture_concile_log: _ListHandler) -> None:
+    def poll(self) -> Optional[int]:
+        return self.returncode
+
+    def wait(self, timeout: Any = None) -> int:
+        self.returncode = 0
+        return 0
+
+    def terminate(self) -> None:
+        self.returncode = -15
+
+    kill = terminate
+
+
+def test_codex_reader_stream_failure_is_logged_counted_and_still_fails_pending(
+    monkeypatch: pytest.MonkeyPatch, capture_concile_log: _ListHandler
+) -> None:
+    import concile.codex_adapter as codex_mod
+
+    monkeypatch.setattr(codex_mod.subprocess, "Popen", _ExplodingCodexProc)
     client = CodexAppServerClient(codex_bin="/bin/true")
-    proc: Any = _FakeCodexProc(_ExplodingStdout())
-    pending_ev = threading.Event()
-    box: dict = {}
-    client._proc = proc
-    client._pending[1] = (pending_ev, box)
     before = critical_error_counts()[CRITICAL_CODEX_READER]
 
-    client._reader_loop(proc)
+    with pytest.raises(RuntimeError) as failed:
+        client.connect()
 
-    records = [r for r in capture_concile_log.records if r.name == "concile.codex_adapter" and r.levelno == logging.WARNING]
+    records = [r for r in capture_concile_log.records
+               if r.name == "concile.providers.transport.rpc_connection" and r.levelno == logging.WARNING]
     assert records and records[0].exc_info is not None
     assert "reader stopped unexpectedly" in records[0].getMessage()
     assert critical_error_counts()[CRITICAL_CODEX_READER] == before + 1
-    # Control flow unchanged: the finally block still fails in-flight requests and drops the process.
-    assert pending_ev.is_set() and box["error"]["code"] == -32001
-    assert client._proc is None
+    # The in-flight `initialize` request fails with the connection's termination and the client drops it.
+    assert "process exited" in str(failed.value)
+    assert client._conn is None and not client.is_connected()
 
 
 def test_codex_reader_isolates_bad_messages_counts_each_and_keeps_reading(
     monkeypatch: pytest.MonkeyPatch, capture_concile_log: _ListHandler
 ) -> None:
     import concile.codex_adapter as codex_mod
+    from concile.providers.transport import Notification
 
     monkeypatch.setattr(codex_mod, "_READER_LOG_LIMIT", _FirstPerKeyLimiter())
     client = CodexAppServerClient(codex_bin="/bin/true")
-    lines = [json.dumps({"method": "poison/a"}), json.dumps({"method": "poison/b"}), json.dumps({"method": "good"})]
-    proc: Any = _FakeCodexProc(iter(line + "\n" for line in lines))
-    client._proc = proc
     handled: List[str] = []
 
-    def _handle(msg: Dict[str, Any]) -> None:
-        if str(msg.get("method")).startswith("poison/"):
+    def _handle(method: str, params: Any) -> None:
+        if method.startswith("poison/"):
             raise KeyError("injected malformed frame")
-        handled.append(str(msg.get("method")))
+        handled.append(method)
 
-    monkeypatch.setattr(client, "_handle_incoming", _handle)
+    monkeypatch.setattr(client, "_handle_notification", _handle)
     before = critical_error_counts()[CRITICAL_CODEX_READER]
 
-    client._reader_loop(proc)
+    for method in ("poison/a", "poison/b", "turn/started"):
+        client._on_notification(Notification(method, {"threadId": "t"}, "t"))  # what a dispatch lane runs
 
-    assert handled == ["good"], "per-message isolation (F06) must keep the shared reader alive"
+    assert handled == ["turn/started"], "per-message isolation (F06) must keep dispatching"
     assert critical_error_counts()[CRITICAL_CODEX_READER] == before + 2
     records = [r for r in capture_concile_log.records if r.name == "concile.codex_adapter" and "dropped malformed message" in r.getMessage()]
     assert len(records) == 1 and records[0].exc_info is not None, "logging stays rate-limited"
-    assert not [r for r in capture_concile_log.records if "reader stopped unexpectedly" in r.getMessage()]
 
 
 def test_scheduler_tick_failure_is_logged_and_counted(tmp_path: Path, capture_concile_log: _ListHandler) -> None:
@@ -569,94 +597,220 @@ def test_owner_process_installs_and_removes_the_owner_sink(tmp_path: Path, monke
 # ------------------------------------------------------------------ swallow sweep: fault injection on newly logged paths
 
 
-class _FakeLineProc:
-    """Minimal `subprocess.Popen` stand-in for the byte-line JSON-RPC readers (ACP, Pi)."""
+# Successors of the hand-rolled reader tests: Pi and ACP run on `JsonRpcConnection` (3E/3F), so the guarantees
+# come from the shared transport and are checked end to end on a replayed process (`tests/replay`).
 
-    def __init__(self, lines: List[bytes], *, explode_after: bool = False) -> None:
-        self._lines = list(lines)
-        self._explode_after = explode_after
-        self.stdout = self
+_BREAK_STDOUT = "<<concile-test: stdout breaks here>>"
 
-    def readline(self) -> bytes:
-        if self._lines:
-            return self._lines.pop(0)
-        if self._explode_after:
-            raise RuntimeError("injected stdout failure")
-        return b""
 
-    def poll(self) -> int:
-        return 0
+class _StdoutBreaksAtMarker:
+    """Stdout of a replayed process that fails like a broken stream when the transcript emits `_BREAK_STDOUT`."""
 
-    def wait(self, timeout: Any = None) -> int:
-        return 0
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def readline(self, *args: Any) -> Any:
+        line = self._inner.readline(*args)
+        text = line.decode("utf-8", "replace") if isinstance(line, bytes) else line
+        if text.strip() == _BREAK_STDOUT:
+            raise OSError("injected stdout failure")
+        return line
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _transcript(provider: str, protocol: str, argv: List[str], scenario: str, entries: List[Dict[str, Any]]) -> Any:
+    header = {"type": "transcript_start", "format": 1, "provider": provider, "protocol": protocol,
+              "scenario": scenario, "version": "hand-authored", "argv": argv}
+    return parse_transcript("\n".join(json.dumps(e) for e in [header, *entries]), source=f"<{scenario}>")
+
+
+def _pi_transcript(scenario: str, entries: List[Dict[str, Any]]) -> Any:
+    return _transcript("pi", "pi-rpc", ["<bin>/pi", "--mode", "rpc"], scenario, entries)
+
+
+@pytest.fixture
+def replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """`replay(module, *transcripts, break_stdout=False)`: a process factory installed into an adapter module."""
+    isolate_env(monkeypatch, tmp_path)
+    factories: List[ReplayProcessFactory] = []
+
+    def _make(module: Any, *transcripts: Any, break_stdout: bool = False) -> ReplayProcessFactory:
+        factory = ReplayProcessFactory(list(transcripts))
+        if break_stdout:
+            replayed = factory.popen_class
+
+            class _BreakingPopen(replayed):  # type: ignore[misc, valid-type]
+                def __init__(self, *args: Any, **kwargs: Any) -> None:
+                    super().__init__(*args, **kwargs)
+                    self.stdout = _StdoutBreaksAtMarker(self.stdout)
+
+            factory.popen_class = _BreakingPopen
+        factory.install(monkeypatch, module)
+        factories.append(factory)
+        return factory
+
+    yield _make
+    for factory in factories:
+        factory.close()
+
+
+@pytest.fixture
+def settlements(monkeypatch: pytest.MonkeyPatch) -> List[Any]:
+    """Every `PendingRequest._settle` call as `(pending, won, error)` (`won`: this call settled it)."""
+    calls: List[Any] = []
+    real_settle = rpc_connection.PendingRequest._settle
+
+    def _settle(pending: Any, result: Any = None, error: Optional[BaseException] = None) -> bool:
+        won = real_settle(pending, result, error)
+        calls.append((pending, won, error))
+        return won
+
+    monkeypatch.setattr(rpc_connection.PendingRequest, "_settle", _settle)
+    return calls
+
+
+def _in_threads(*calls: Any) -> List[Any]:
+    """Run each call in its own thread; returns what each returned or raised (in call order)."""
+    outcomes: List[Any] = [None] * len(calls)
+
+    def _run(index: int) -> None:
+        try:
+            outcomes[index] = calls[index]()
+        except Exception as exc:  # noqa: BLE001 - the outcome under test is the raised error
+            outcomes[index] = exc
+
+    threads = [threading.Thread(target=_run, args=(i,), name=f"logging-test-call-{i}") for i in range(len(calls))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)  # failure guard only; the transcript orders the calls
+        assert not thread.is_alive(), f"{thread.name} did not finish"
+    return outcomes
+
+
+def _assert_each_pending_failed_exactly_once(settlements: List[Any], methods: List[str]) -> Any:
+    """Every pending request of `methods` lost exactly one settlement: the connection's termination error."""
+    pendings = [p for p, _won, _error in settlements if p.method in methods]
+    assert sorted(p.method for p in {id(p): p for p in pendings}.values()) == sorted(methods)
+    errors = []
+    for pending in {id(p): p for p in pendings}.values():
+        wins = [error for p, won, error in settlements if p is pending and won]
+        assert len(wins) == 1, f"{pending!r} settled {len(wins)} times"
+        errors.append(wins[0])
+    assert all(isinstance(e, RpcConnectionClosed) for e in errors) and len({id(e) for e in errors}) == 1
+    return errors[0]
 
 
 def test_pi_reader_isolates_a_failing_record_with_a_warning_and_keeps_reading(
-    monkeypatch: pytest.MonkeyPatch, capture_concile_log: _ListHandler
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replay: Any, capture_concile_log: _ListHandler
 ) -> None:
     import concile.pi_adapter as pi_mod
 
-    monkeypatch.setattr(pi_mod, "_LOG_LIMITER", _FirstPerKeyLimiter())
-    client = pi_mod.PiRpcClient(pi_bin="/bin/true")
-    proc: Any = _FakeLineProc([b'{"type": "poison"}\n', b'{"type": "poison"}\n', b'{"type": "good"}\n'])
-    client._proc = proc
+    monkeypatch.setattr(rpc_connection, "_LOG_LIMIT", _FirstPerKeyLimiter())
+    factory = replay(pi_mod, _pi_transcript("poison_records", [
+        {"type": "emit_inbound", "frame": {"type": "poison"}},
+        {"type": "emit_inbound", "frame": {"type": "poison"}},
+        {"type": "emit_inbound", "frame": {"type": "agent_start"}},
+        {"type": "expect_outbound", "frame": {"id": {"$capture": "state"}, "type": "get_state"}},
+        {"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "state"}, "command": "get_state",
+                                           "success": True, "data": {"sessionId": "ses_poison"}}},
+        {"type": "runtime_exit", "trigger": "stdin_eof", "code": 0},
+    ]))
+    client = pi_mod.PiRpcClient(pi_bin=make_stub_bin(tmp_path / "bin", "pi"))
+    tracker = pi_mod._PiTurnTracker(on_delta=None, on_thinking=None, on_status=None)
     handled: List[str] = []
 
-    def _handle(rec: Dict[str, Any]) -> None:
-        if rec["type"] == "poison":
+    def _handle(rtype: str, rec: Dict[str, Any]) -> None:
+        if rtype == "poison":
             raise KeyError("injected malformed record")
-        handled.append(rec["type"])
+        handled.append(rtype)
 
-    monkeypatch.setattr(client, "_handle_record", _handle)
-    client._reader_loop(proc)
+    monkeypatch.setattr(tracker, "handle", _handle)
+    client._active_tracker = tracker
+    try:
+        # Keyed to the event lane: answered only after the three earlier records went through the handler.
+        assert client.get_state(timeout=10)["sessionId"] == "ses_poison"
+    finally:
+        client.close()
+    factory.assert_complete()
 
-    assert handled == ["good"], "a failing record must not stop the reader"
-    records = [r for r in capture_concile_log.records if "Pi failed to handle an RPC record" in r.getMessage()]
+    assert handled == ["agent_start"], "a failing record must not stop the reader"
+    records = [r for r in capture_concile_log.records if "pi: handler for notification 'poison' failed" in r.getMessage()]
     assert len(records) == 1, "the per-record warning is rate-limited"
     assert records[0].levelno == logging.WARNING and records[0].exc_info is not None
-    assert not [r for r in capture_concile_log.records if "Pi stdout reader loop failed" in r.getMessage()]
-    assert client._proc is None
+    assert not [r for r in capture_concile_log.records if "stdout reader stopped unexpectedly" in r.getMessage()]
+    assert not client.is_alive()
 
 
-def test_pi_reader_stream_failure_is_a_warning_and_still_fails_pending_requests(capture_concile_log: _ListHandler) -> None:
-    from concile.pi_adapter import PiRpcClient
+def test_pi_reader_stream_failure_is_a_warning_and_still_fails_pending_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replay: Any, settlements: List[Any],
+    capture_concile_log: _ListHandler
+) -> None:
+    import concile.pi_adapter as pi_mod
 
-    client = PiRpcClient(pi_bin="/bin/true")
-    proc: Any = _FakeLineProc([], explode_after=True)
-    client._proc = proc
-    pending_ev = threading.Event()
-    box: Dict[str, Any] = {}
-    client._pending["req-1"] = (pending_ev, box)
+    monkeypatch.setattr(rpc_connection, "_LOG_LIMIT", _FirstPerKeyLimiter())
+    factory = replay(pi_mod, _pi_transcript("stdout_breaks_with_two_pending", [
+        {"type": "expect_outbound", "frame": {"id": {"$any": True}, "type": "get_state"}},
+        {"type": "expect_outbound", "frame": {"id": {"$any": True}, "type": "get_state"}},
+        {"type": "emit_inbound", "raw": _BREAK_STDOUT},
+        {"type": "runtime_exit", "trigger": "self", "code": 0},
+    ]), break_stdout=True)
+    client = pi_mod.PiRpcClient(pi_bin=make_stub_bin(tmp_path / "bin", "pi"))
+    try:
+        outcomes = _in_threads(lambda: client.get_state(timeout=10), lambda: client.get_state(timeout=10))
+    finally:
+        client.close()
+    factory.assert_complete()
 
-    client._reader_loop(proc)
-
-    records = [r for r in capture_concile_log.records if r.name == "concile.pi_adapter" and "reader loop failed" in r.getMessage()]
-    assert records and records[0].levelno == logging.WARNING and records[0].exc_info is not None
-    # Control flow unchanged: the finally block still fails in-flight requests and drops the process.
-    assert pending_ev.is_set() and "exited unexpectedly" in box["transport_error"]
-    assert client._proc is None
+    records = [r for r in capture_concile_log.records
+               if r.name == "concile.providers.transport.rpc_connection" and "pi: stdout reader stopped" in r.getMessage()]
+    assert len(records) == 1 and records[0].levelno == logging.WARNING and records[0].exc_info is not None
+    termination = _assert_each_pending_failed_exactly_once(settlements, ["get_state", "get_state"])
+    assert outcomes == [termination, termination] and "process exited" in str(termination)
+    assert not client.is_alive()
 
 
 def test_acp_reader_stream_failure_is_a_warning_and_still_fails_pending_requests(
-    monkeypatch: pytest.MonkeyPatch, capture_concile_log: _ListHandler
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replay: Any, settlements: List[Any],
+    capture_concile_log: _ListHandler
 ) -> None:
-    import concile.acp_adapter as acp_mod
+    import concile.providers.acp.adapter as acp_mod
 
-    monkeypatch.setattr(acp_mod, "_LOG_LIMITER", _FirstPerKeyLimiter())
-    client = acp_mod.AcpClient(provider_id="opencode", command=["/bin/true"])
-    proc: Any = _FakeLineProc([b"{not json\n"], explode_after=True)
-    client._proc = proc
-    pending_ev = threading.Event()
-    box: Dict[str, Any] = {}
-    client._pending[7] = (pending_ev, box)
+    monkeypatch.setattr(rpc_connection, "_LOG_LIMIT", _FirstPerKeyLimiter())
+    session_new = {"type": "expect_outbound", "match": "subset",
+                   "frame": {"jsonrpc": "2.0", "id": {"$any": True}, "method": "session/new"}}
+    factory = replay(acp_mod, _transcript("opencode", "jsonrpc-stdio", ["<bin>/opencode", "acp"],
+                                          "stdout_breaks_with_two_pending", [
+        {"type": "expect_outbound", "match": "subset",
+         "frame": {"jsonrpc": "2.0", "id": {"$capture": "init"}, "method": "initialize"}},
+        {"type": "emit_inbound", "frame": {"jsonrpc": "2.0", "id": {"$ref": "init"},
+                                           "result": {"protocolVersion": 1, "agentCapabilities": {},
+                                                      "authMethods": [], "agentInfo": {"name": "OpenCode"}}}},
+        {"type": "emit_inbound", "raw": "opencode: warming up (not JSON)"},
+        session_new,
+        session_new,
+        {"type": "emit_inbound", "raw": _BREAK_STDOUT},
+        {"type": "runtime_exit", "trigger": "self", "code": 0},
+    ]), break_stdout=True)
+    client = acp_mod.AcpClient(provider_id="opencode", command=[make_stub_bin(tmp_path / "bin", "opencode")])
+    try:
+        client.connect(access_mode="full-access", cwd=str(tmp_path), timeout=10)
+        # The client's request path of every session method; both requests are in flight when stdout breaks.
+        outcomes = _in_threads(lambda: client._request("session/new", {"cwd": str(tmp_path), "mcpServers": []}),
+                               lambda: client._request("session/new", {"cwd": str(tmp_path), "mcpServers": []}))
+    finally:
+        client.close()
+    factory.assert_complete()
 
-    client._reader_loop(proc)
-
-    records = [r for r in capture_concile_log.records if r.name == "concile.acp_adapter" and r.levelno == logging.WARNING]
-    assert records and "ACP stdout reader loop failed" in records[0].getMessage() and records[0].exc_info is not None
-    assert [r for r in capture_concile_log.records if r.levelno == logging.DEBUG and "non-JSON line" in r.getMessage()]
-    assert pending_ev.is_set() and box["error"]["code"] == -32001
-    assert client._proc is None
+    records = [r for r in capture_concile_log.records if r.name == "concile.providers.transport.rpc_connection"]
+    failures = [r for r in records if "ACP (opencode): stdout reader stopped unexpectedly" in r.getMessage()]
+    assert len(failures) == 1 and failures[0].levelno == logging.WARNING and failures[0].exc_info is not None
+    assert [r for r in records if r.levelno == logging.DEBUG and "non-JSON stdout line" in r.getMessage()]
+    termination = _assert_each_pending_failed_exactly_once(settlements, ["session/new", "session/new"])
+    assert outcomes == [termination, termination] and "process exited" in str(termination)
+    assert not client.is_connected()
 
 
 def test_cancel_watcher_logs_a_failing_cancel_lookup_and_keeps_watching(

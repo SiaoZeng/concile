@@ -221,13 +221,10 @@ def test_codex_compact_waits_for_context_compaction_item_and_turn_completed_befo
             return {"thread": {"id": params["threadId"]}, "model": "gpt-6.2-sol"}
         if method == "thread/compact/start":
             tid = params["threadId"]
-            client_fail._handle_incoming({"method": "turn/started", "params": {"threadId": tid, "turn": {"id": "cmp_t1"}}})
+            client_fail._handle_notification("turn/started", {"threadId": tid, "turn": {"id": "cmp_t1"}})
             threading.Timer(
                 0.05,
-                lambda: client_fail._handle_incoming({
-                    "method": "turn/completed",
-                    "params": {"threadId": tid, "turn": {"id": "cmp_t1", "status": "failed", "error": {"message": "compact failed"}, "items": []}},
-                }),
+                lambda: client_fail._handle_notification("turn/completed", {"threadId": tid, "turn": {"id": "cmp_t1", "status": "failed", "error": {"message": "compact failed"}, "items": []}}),
             ).start()
             return {}
         raise AssertionError(f"Unexpected RPC after failed compact: {method}")
@@ -256,27 +253,15 @@ def test_codex_compact_waits_for_context_compaction_item_and_turn_completed_befo
 
             def _emit():
                 # Foreign thread compaction event must be ignored
-                client_ok._handle_incoming({
-                    "method": "item/completed",
-                    "params": {"threadId": "thr_FOREIGN", "turnId": "cmp_foreign", "item": {"type": "contextCompaction", "id": "ic_f"}},
-                })
-                client_ok._handle_incoming({
-                    "method": "turn/completed",
-                    "params": {"threadId": "thr_FOREIGN", "turn": {"id": "cmp_foreign", "status": "completed", "items": []}},
-                })
-                client_ok._handle_incoming({"method": "turn/started", "params": {"threadId": tid, "turn": {"id": "cmp_t2"}}})
+                client_ok._handle_notification("item/completed", {"threadId": "thr_FOREIGN", "turnId": "cmp_foreign", "item": {"type": "contextCompaction", "id": "ic_f"}})
+                client_ok._handle_notification("turn/completed", {"threadId": "thr_FOREIGN", "turn": {"id": "cmp_foreign", "status": "completed", "items": []}})
+                client_ok._handle_notification("turn/started", {"threadId": tid, "turn": {"id": "cmp_t2"}})
                 # Real thread compaction item (including duplicate) followed by turn/completed
                 events_order.append("evt:contextCompaction")
                 for _ in range(2):
-                    client_ok._handle_incoming({
-                        "method": "item/completed",
-                        "params": {"threadId": tid, "turnId": "cmp_t2", "item": {"type": "contextCompaction", "id": "ic_1"}},
-                    })
+                    client_ok._handle_notification("item/completed", {"threadId": tid, "turnId": "cmp_t2", "item": {"type": "contextCompaction", "id": "ic_1"}})
                 events_order.append("evt:compact_turn_completed")
-                client_ok._handle_incoming({
-                    "method": "turn/completed",
-                    "params": {"threadId": tid, "turn": {"id": "cmp_t2", "status": "completed", "items": []}},
-                })
+                client_ok._handle_notification("turn/completed", {"threadId": tid, "turn": {"id": "cmp_t2", "status": "completed", "items": []}})
 
             threading.Timer(0.05, _emit).start()
             return {}
@@ -285,8 +270,8 @@ def test_codex_compact_waits_for_context_compaction_item_and_turn_completed_befo
             threading.Timer(
                 0.02,
                 lambda: (
-                    client_ok._handle_incoming({"method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": "focus_t1", "itemId": "m1", "delta": "Focus summary"}}),
-                    client_ok._handle_incoming({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": "focus_t1", "status": "completed", "items": []}}}),
+                    client_ok._handle_notification("item/agentMessage/delta", {"threadId": tid, "turnId": "focus_t1", "itemId": "m1", "delta": "Focus summary"}),
+                    client_ok._handle_notification("turn/completed", {"threadId": tid, "turn": {"id": "focus_t1", "status": "completed", "items": []}}),
                 ),
             ).start()
             return {"turn": {"id": "focus_t1"}}
@@ -410,19 +395,19 @@ def test_codex_early_session_bind_no_exec_fallback_on_goal_or_mutating_send_and_
 
             def _emit_two_turns():
                 # Foreign thread completion must be ignored
-                mt_client._handle_incoming({"method": "turn/completed", "params": {"threadId": "thr_FOREIGN", "turn": {"id": "tf", "status": "completed", "items": []}}})
+                mt_client._handle_notification("turn/completed", {"threadId": "thr_FOREIGN", "turn": {"id": "tf", "status": "completed", "items": []}})
                 # Turn 1 completes while goal stays active
-                mt_client._handle_incoming({"method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": "t1", "itemId": "m1", "delta": "Step 1 done."}})
-                mt_client._handle_incoming({"method": "thread/tokenUsage/updated", "params": {"threadId": tid, "tokenUsage": {"total": {"totalTokens": 1200}}}})
-                mt_client._handle_incoming({"method": "thread/goal/updated", "params": {"threadId": tid, "turnId": "t1", "goal": {"threadId": tid, "objective": "Multi-turn goal", "status": "active", "tokensUsed": 1200, "timeUsedSeconds": 3, "createdAt": 1, "updatedAt": 2}}})
-                mt_client._handle_incoming({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": "t1", "status": "completed", "items": []}}})
+                mt_client._handle_notification("item/agentMessage/delta", {"threadId": tid, "turnId": "t1", "itemId": "m1", "delta": "Step 1 done."})
+                mt_client._handle_notification("thread/tokenUsage/updated", {"threadId": tid, "tokenUsage": {"total": {"totalTokens": 1200}}})
+                mt_client._handle_notification("thread/goal/updated", {"threadId": tid, "turnId": "t1", "goal": {"threadId": tid, "objective": "Multi-turn goal", "status": "active", "tokensUsed": 1200, "timeUsedSeconds": 3, "createdAt": 1, "updatedAt": 2}})
+                mt_client._handle_notification("turn/completed", {"threadId": tid, "turn": {"id": "t1", "status": "completed", "items": []}})
                 # Turn 2 starts and completes the goal
-                mt_client._handle_incoming({"method": "turn/started", "params": {"threadId": tid, "turn": {"id": "t2"}}})
-                mt_client._handle_incoming({"method": "turn/plan/updated", "params": {"threadId": tid, "turnId": "t2", "plan": [{"step": "Verify", "status": "completed"}]}})
-                mt_client._handle_incoming({"method": "turn/diff/updated", "params": {"threadId": tid, "turnId": "t2", "diff": "+ok"}})
-                mt_client._handle_incoming({"method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": "t2", "itemId": "m2", "delta": "Step 2 verified."}})
-                mt_client._handle_incoming({"method": "thread/goal/updated", "params": {"threadId": tid, "turnId": "t2", "goal": {"threadId": tid, "objective": "Multi-turn goal", "status": "complete", "tokensUsed": 2500, "timeUsedSeconds": 6, "createdAt": 1, "updatedAt": 3}}})
-                mt_client._handle_incoming({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": "t2", "status": "completed", "items": []}}})
+                mt_client._handle_notification("turn/started", {"threadId": tid, "turn": {"id": "t2"}})
+                mt_client._handle_notification("turn/plan/updated", {"threadId": tid, "turnId": "t2", "plan": [{"step": "Verify", "status": "completed"}]})
+                mt_client._handle_notification("turn/diff/updated", {"threadId": tid, "turnId": "t2", "diff": "+ok"})
+                mt_client._handle_notification("item/agentMessage/delta", {"threadId": tid, "turnId": "t2", "itemId": "m2", "delta": "Step 2 verified."})
+                mt_client._handle_notification("thread/goal/updated", {"threadId": tid, "turnId": "t2", "goal": {"threadId": tid, "objective": "Multi-turn goal", "status": "complete", "tokensUsed": 2500, "timeUsedSeconds": 6, "createdAt": 1, "updatedAt": 3}})
+                mt_client._handle_notification("turn/completed", {"threadId": tid, "turn": {"id": "t2", "status": "completed", "items": []}})
 
             threading.Timer(0.05, _emit_two_turns).start()
             return {"turn": {"id": "t1"}}
@@ -457,7 +442,7 @@ def test_compact_requires_new_turn_and_two_independent_completion_frames(monkeyp
         comp = client._compactions_by_thread["thread"]
 
         def emit(method_name, **fields):
-            client._handle_incoming({"method": method_name, "params": {"threadId": "thread", **fields}})
+            client._handle_notification(method_name, {"threadId": "thread", **fields})
 
         emit("turn/started", turn={"id": "old"})
         emit("turn/completed", turn={"id": "old", "status": "completed", "items": [{"type": "contextCompaction"}]})
@@ -492,14 +477,13 @@ def test_cancel_registered_compaction_prevents_focus_turn(monkeypatch):
         if method == "thread/resume":
             return {"thread": {"id": "thread", "turns": []}}
         if method == "thread/compact/start":
-            client._handle_incoming({"method": "turn/started", "params": {"threadId": "thread", "turn": {"id": "active"}}})
+            client._handle_notification("turn/started", {"threadId": "thread", "turn": {"id": "active"}})
             if not stopped_before_registration:
                 assert adapter.cancel("room:codex")
             return {}
         assert method == "turn/interrupt"
         assert params == {"threadId": "thread", "turnId": "active"}
-        client._handle_incoming({"method": "turn/completed",
-                                 "params": {"threadId": "thread", "turn": {"id": "active", "status": "interrupted"}}})
+        client._handle_notification("turn/completed", {"threadId": "thread", "turn": {"id": "active", "status": "interrupted"}})
         return {}
 
     monkeypatch.setattr(client, "_request", request)
@@ -512,22 +496,24 @@ def test_cancel_registered_compaction_prevents_focus_turn(monkeypatch):
         assert calls == ["thread/resume", "thread/compact/start", "turn/interrupt"]
 
 
-def test_foreign_server_requests_never_attach_to_single_active_turn(monkeypatch):
+def test_foreign_server_requests_never_attach_to_single_active_turn():
+    import pytest
     from concile.codex_adapter import _TurnTracker
     from concile.acp_adapter import AcpClient
+    from concile.providers.transport import Inbound, RpcHandlerError, ServerRequest
 
     client = CodexAppServerClient(codex_bin="/bin/true")
-    replies = []
-    monkeypatch.setattr(client, "_write_json", replies.append)
     tracker = _TurnTracker("thread", None, None, None, on_server_request=lambda _: {"decision": "approve"})
     tracker.turn_id = "turn"
     client._turns_by_thread["thread"] = tracker
     client._turns_by_id["turn"] = tracker
     for thread, turn in (("foreign", "turn"), ("thread", "foreign"), ("foreign", "")):
-        client._handle_incoming({"method": "item/commandExecution/requestApproval", "id": 1,
-                                 "params": {"threadId": thread, "turnId": turn}})
-    assert len(replies) == 3
-    assert all("error" in reply for reply in replies)
+        inbound = Inbound("request", id=1, method="item/commandExecution/requestApproval",
+                          params={"threadId": thread, "turnId": turn})
+        with pytest.raises(RpcHandlerError) as refused:
+            client._on_server_request(ServerRequest(None, inbound, thread))  # type: ignore[arg-type]
+        assert refused.value.code == -32000
+    assert client._open_requests == {}
     acp = AcpClient(provider_id="agy_acp", command=["/bin/true"])
     acp._turns_by_session["session"] = object()
     assert acp._find_tracker("foreign") is None
@@ -543,10 +529,10 @@ def test_worktree_test_telemetry_requires_current_turn_and_observed_exit_code():
     client._turns_by_thread["thread"] = tracker
     client._turns_by_id["turn"] = tracker
     for turn, code in [("previous", 0), ("turn", None), ("turn", 2)]:
-        client._handle_incoming({"method": "item/completed", "params": {
+        client._handle_notification("item/completed", {
             "threadId": "thread", "turnId": turn, "item": {
                 "type": "commandExecution", "status": "failed", "command": "pytest",
-                "cwd": "/workspace", "exitCode": code}}})
+                "cwd": "/workspace", "exitCode": code}})
     assert events == [("commandExecution/completed", {"command": "pytest", "cwd": "/workspace", "exit_code": 2})]
 
 
@@ -601,7 +587,7 @@ def test_watchdog_targets_the_current_child_even_when_root_ack_arrives_late(monk
     interrupts, starts = [], []
 
     def incoming(method, **turn):
-        client._handle_incoming({"method": method, "params": {"threadId": "thread", "turn": turn}})
+        client._handle_notification(method, {"threadId": "thread", "turn": turn})
 
     def request(method, params, timeout):
         if method == "thread/resume":
@@ -638,7 +624,7 @@ def test_stop_requires_correlated_terminal_evidence(monkeypatch):
             calls = []
 
             def incoming(method, **payload):
-                client._handle_incoming({"method":method, "params":{"threadId":"thread", **payload}})
+                client._handle_notification(method, {"threadId":"thread", **payload})
 
             def request(method, params, timeout):
                 calls.append(method)

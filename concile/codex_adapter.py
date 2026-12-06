@@ -1,26 +1,34 @@
-"""Codex adapter: primary `codex app-server --stdio` JSON-RPC 2.0 client with `codex exec` fallback.
+"""Codex adapter: `codex app-server --stdio` client on the shared JSON-RPC transport, `codex exec` fallback.
 
-Verified against `codex-cli 0.171.0` v2 protocol schema:
+Protocol: checked against the digest generated from the installed CLI (`providers/codex/_generated`, built by
+`scripts/gen_codex_protocol.py` from `codex app-server generate-json-schema`):
 - Live model & reasoning effort catalog via `model/list`.
 - Native `model`, `effort` (`low|medium|high|xhigh|max|ultra`), `cwd`, and `sandbox`
   (`read-only`, `workspace-write`, `danger-full-access`) support.
 - Live streaming via `item/agentMessage/delta` + `item/reasoning/*Delta` notifications.
 - Mid-flight steering (`turn/steer`) and cancellation (`turn/interrupt`).
+
+Transport (task 3D): `CodexAppServerClient` runs on `providers.transport.JsonRpcConnection` with the Codex
+dialect (no `"jsonrpc"` member). Notifications and server requests are dispatched on one lane per `threadId`,
+never on the reader, so a slow delta consumer of one seat holds up neither another seat nor any response.
+`turn/start` / `review/start` acknowledgements bind the turn id in an `on_response` hook before the next frame
+is read; approvals and user input are answered later (`DEFERRED`), and `serverRequest/resolved` releases a
+request the server resolved itself. A failing message is dropped and counted on the `codex_reader` critical
+path (F06). Streamed text lives in an append-only buffer whose snapshots are paced by size, so a long stream
+costs linear time instead of one full join per delta.
 """
 
 from __future__ import annotations
 
-import collections
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from concile import __version__
 from concile.i18n import current_locale, t
@@ -32,6 +40,35 @@ from concile.proc_utils import (
     terminate_tree,
     validate_resume_id,
 )
+from concile.providers.codex.cli import (
+    DEFAULT_SEAT,
+    DRIVER,
+    EXEC_SEND_METHOD,
+    EXEC_TMP_PREFIX,
+    LABEL,
+    MCP_ALLOWLIST_ENV,
+    MODEL_FALLBACK,
+    RPC_NAME,
+    THREAD_PREFIX,
+    TRANSPORT_APP_SERVER,
+    TRANSPORT_EXEC,
+    TRANSPORT_EXEC_RESUME,
+    Msg,
+    find_codex_bin,
+)
+from concile.providers.codex.policy import map_access_to_sandbox, resolve_codex_access_policy
+from concile.providers.codex.protocol import USAGE_LIMIT_ERROR_INFOS, check_inbound, check_request
+from concile.providers.transport import (
+    DEFERRED,
+    JsonRpcCodec,
+    JsonRpcConnection,
+    Notification,
+    RpcConnectionClosed,
+    RpcHandlerError,
+    RpcRemoteError,
+    RpcTimeout,
+    ServerRequest,
+)
 from concile.redaction import (
     SessionResumeError,
     TurnCancelledError,
@@ -42,12 +79,10 @@ from concile.redaction import (
     truncate_text,
 )
 
-_DRIVER = "codex"  # credential-table driver for child_seat_env()
 
 DeltaCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
 
-_VALID_SANDBOXES = frozenset({"read-only", "workspace-write", "danger-full-access"})
 _VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
 _REAL_SUBPROCESS_RUN = subprocess.run
 logger = get_logger(__name__)
@@ -58,6 +93,23 @@ _MCP_SECTION_RE = re.compile(
     re.MULTILINE,
 )
 _BARE_TOML_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+# Server requests bridged to Concile's pending interactions; any other one is refused.
+_BRIDGED_REQUESTS = frozenset({
+    "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
+    "item/permissions/requestApproval", "item/tool/requestUserInput", "mcpServer/elicitation/request",
+})
+_NOT_AUTHORIZED = -32000  # JSON-RPC server error: a known server request nobody may answer for this turn
+_METHOD_NOT_FOUND = -32601
+# Thread items that run a tool; while one is active, a progress-aware turn may idle longer.
+_TOOL_ITEM_TYPES = frozenset({"commandExecution", "mcpToolCall", "fileChange"})
+_STOPPED_STATUSES = ("interrupted", "cancelled", "canceled")
+
+# Snapshot pacing of streamed text: at most one snapshot per interval, and snapshots of long texts are spaced
+# so that copying them stays within `_SNAPSHOT_CHARS_PER_S` (a long stream costs linear, not quadratic time).
+_DELTA_INTERVAL_S = 0.15
+_THINKING_INTERVAL_S = 0.2
+_SNAPSHOT_CHARS_PER_S = 262_144
 
 
 def _codex_config_path(config_path: Optional[Path] = None) -> Path:
@@ -128,7 +180,7 @@ def build_codex_mcp_override_args(
         args.extend(["-c", _format_codex_mcp_disable("concile")])
     if norm == "full":
         return args
-    raw_allow = (os.environ.get("CONCILE_CODEX_MCP_ALLOWLIST") or "").strip()
+    raw_allow = (os.environ.get(MCP_ALLOWLIST_ENV) or "").strip()
     allowlist = {tok.strip() for tok in raw_allow.split(",") if tok.strip()}
     allowlist.discard("concile")
     for name in configured:
@@ -159,81 +211,6 @@ _FALLBACK_MODELS: List[Dict[str, Any]] = [
 ]
 
 
-def map_access_to_sandbox(access_mode: str) -> str:
-    norm = (access_mode or "read-only").strip().lower()
-    if norm == "read-only":
-        return "read-only"
-    if norm in ("full-access", "turbo", "danger-full-access"):
-        return "danger-full-access"
-    return "workspace-write"
-
-
-def resolve_codex_access_policy(access_mode: str, *, approval_bridge_enabled: bool = True) -> Dict[str, Any]:
-    """Return configured vs. effective access policy for Codex (`codex app-server` / `exec`).
-
-    Honest transport audit (`codex-cli 0.171.0`, I11 Recheck & C.1):
-    - `sandbox="read-only"` enforces OS read-only filesystem sandboxing (`blocks_file_writes=True`),
-      but STILL permits read-only sandboxed shell commands (`blocks_shell=False`) and does NOT
-      disable external/plugin MCP servers loaded by `codex app-server` outside the OS sandbox
-      (`blocks_mcp_mutations=False`). Per Spec v2 P0-A3 / D3, strict `read-only` MUST block file,
-      shell, code-exec, and mutating MCP paths; because Codex cannot prove that today, `read-only`
-      is honestly reported as `unavailable` and blocked before dispatch/resume/fallback.
-    - `workspace-edit` cannot constrain external MCP tools loaded outside the workspace sandbox.
-    """
-    norm = (access_mode or "read-only").strip().lower()
-    if norm == "read-only":
-        return {
-            "configured_access_mode": "read-only",
-            "effective_access_mode": "unavailable",
-            "enforceable": False,
-            "blocked": True,
-            "enforcement": "codex_sandbox_read_only_fs_only",
-            "blocks_file_writes": True,
-            "blocks_shell": False,
-            "blocks_mcp_mutations": False,
-            "approval_bridged": False,
-            "reason_key": "policy.codex_read_only_unavailable",
-        }
-    if norm in ("full-access", "turbo", "danger-full-access"):
-        return {
-            "configured_access_mode": norm,
-            "effective_access_mode": "full-access",
-            "enforceable": True,
-            "blocked": False,
-            "enforcement": "codex_sandbox_danger_full_access",
-            "blocks_file_writes": False,
-            "blocks_shell": False,
-            "blocks_mcp_mutations": False,
-            "approval_bridged": False,
-            "reason_key": "",
-        }
-    return {
-        "configured_access_mode": norm,
-        "effective_access_mode": "unavailable",
-        "enforceable": False,
-        "blocked": True,
-        "enforcement": "codex_workspace_mcp_unconfined",
-        "blocks_file_writes": False,
-        "blocks_shell": False,
-        "blocks_mcp_mutations": False,
-        "approval_bridged": bool(approval_bridge_enabled),
-        "reason_key": "policy.codex_workspace_unavailable",
-    }
-
-
-def find_codex_bin() -> Optional[str]:
-    override = (os.environ.get("CONCILE_CODEX_BIN") or "").strip()
-    if override and Path(override).is_file():
-        return override
-    found = shutil.which("codex")
-    if found:
-        return found
-    for candidate in (Path("/opt/homebrew/bin/codex"), Path.home() / ".local" / "bin" / "codex"):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return None
-
-
 _HALTED_CODEX_GOAL_STATUSES = frozenset({
     "complete",
     "paused",
@@ -241,6 +218,40 @@ _HALTED_CODEX_GOAL_STATUSES = frozenset({
     "usagelimited",
     "budgetlimited",
 })
+
+
+def _snapshot_due(now: float, last: float, interval: float, size: int) -> bool:
+    return now - last >= max(interval, size / _SNAPSHOT_CHARS_PER_S)
+
+
+class _TextBuffer:
+    """Append-only text: O(1) appends; a snapshot joins only the chunks added since the previous one."""
+
+    __slots__ = ("_chunks", "_text", "_size", "_tail")
+
+    def __init__(self) -> None:
+        self._chunks: List[str] = []
+        self._text = ""
+        self._size = 0
+        self._tail = ""
+
+    def __len__(self) -> int:
+        return self._size
+
+    def append(self, chunk: str) -> None:
+        self._chunks.append(chunk)
+        self._size += len(chunk)
+        self._tail = (self._tail + chunk)[-2:]
+
+    def tail(self) -> str:
+        """The last two characters (item separators only need to know about trailing newlines)."""
+        return self._tail
+
+    def value(self) -> str:
+        if self._chunks:
+            self._text += "".join(self._chunks)
+            self._chunks.clear()
+        return self._text
 
 
 class _TurnTracker:
@@ -260,6 +271,7 @@ class _TurnTracker:
     ) -> None:
         self.thread_id = thread_id
         self.turn_id: str = ""
+        self.conn: Optional[JsonRpcConnection] = None  # connection the turn runs on (set at registration)
         self.on_delta = on_delta
         self.on_thinking = on_thinking
         self.on_status = on_status
@@ -272,10 +284,11 @@ class _TurnTracker:
         self.input_lock = threading.Lock()
         self.question_batches = 0
         self.answered_batches = 0
-        self.deltas: List[str] = []
-        self.thinking_deltas: List[str] = []
+        self.text = _TextBuffer()
+        self.thinking = _TextBuffer()
         self.completed_item_text: str = ""
         self.error: str = ""
+        self.error_info: Any = None  # `codexErrorInfo` of the turn error, when Codex reported one
         self.terminal_status: str = ""
         self.done = threading.Event()
         self._last_item_id: str = ""
@@ -311,6 +324,10 @@ class _TurnTracker:
             self.on_thinking = None
             self.on_status = None
 
+    def status_callback(self) -> Optional[StatusCallback]:
+        with self._cb_lock:
+            return None if self._callbacks_detached else self.on_status
+
     def begin_user_input(self) -> None:
         with self._cb_lock:
             self.awaiting_user_input += 1
@@ -326,26 +343,33 @@ class _TurnTracker:
             return {"total_tokens": self.total_tokens, **self.token_usage}
         return {}
 
+    def emit_goal_event(self, name: str, payload: Dict[str, Any]) -> None:
+        if self.on_goal_event is not None:
+            try:
+                self.on_goal_event(name, payload)
+            except Exception:
+                if _LOG_LIMITER.allow("Codex goal event callback failed"):
+                    logger.debug("Codex goal event callback failed", exc_info=True)
+
     def append_delta(self, delta: str, item_id: str = "") -> None:
         if not delta:
             return
         # Separate distinct streamed agentMessage items (e.g. commentary vs final reply) cleanly.
-        if item_id and self._last_item_id and item_id != self._last_item_id and self.deltas:
-            tail = "".join(self.deltas[-3:])
+        if item_id and self._last_item_id and item_id != self._last_item_id and len(self.text):
+            tail = self.text.tail()
             if not tail.endswith("\n\n"):
-                sep = "\n" if tail.endswith("\n") else "\n\n"
-                self.deltas.append(sep)
+                self.text.append("\n" if tail.endswith("\n") else "\n\n")
         if item_id:
             self._last_item_id = item_id
-        self.deltas.append(delta)
+        self.text.append(delta)
         with self._cb_lock:
             cb = None if self._callbacks_detached else self.on_delta
         if cb is not None:
             now = time.monotonic()
-            if now - self._last_cb >= 0.15:
+            if _snapshot_due(now, self._last_cb, _DELTA_INTERVAL_S, len(self.text)):
                 self._last_cb = now
                 try:
-                    cb("".join(self.deltas), delta)
+                    cb(self.text.value(), delta)
                 except Exception:
                     if _LOG_LIMITER.allow("Codex on_delta callback failed"):
                         logger.debug("Codex on_delta callback failed", exc_info=True)
@@ -353,25 +377,25 @@ class _TurnTracker:
     def append_thinking(self, delta: str) -> None:
         if not delta:
             return
-        self.thinking_deltas.append(delta)
+        self.thinking.append(delta)
         with self._cb_lock:
             cb = None if self._callbacks_detached else self.on_thinking
         if cb is not None:
             now = time.monotonic()
-            if now - self._last_think_cb >= 0.2:
+            if _snapshot_due(now, self._last_think_cb, _THINKING_INTERVAL_S, len(self.thinking)):
                 self._last_think_cb = now
                 try:
-                    cb("".join(self.thinking_deltas), delta)
+                    cb(self.thinking.value(), delta)
                 except Exception:
                     if _LOG_LIMITER.allow("Codex on_thinking callback failed"):
                         logger.debug("Codex on_thinking callback failed", exc_info=True)
 
     def final_text(self) -> str:
-        joined = "".join(self.deltas).strip()
+        joined = self.text.value().strip()
         return joined or self.completed_item_text.strip()
 
     def final_thinking(self) -> str:
-        return "".join(self.thinking_deltas).strip()
+        return self.thinking.value().strip()
 
 
 class _CompactionTracker:
@@ -379,6 +403,7 @@ class _CompactionTracker:
 
     def __init__(self, thread_id: str, previous_turns: set, on_started: Optional[Callable[[str, str], None]]) -> None:
         self.thread_id = thread_id
+        self.conn: Optional[JsonRpcConnection] = None
         self.previous_turns = previous_turns
         self.on_started = on_started
         self.stop_requested_turn = ""
@@ -404,8 +429,44 @@ class CodexRpcRejectedError(RuntimeError):
         self.rpc_message = redact_text(str(message))
 
 
+class CodexTurnError(TurnExecutionError):
+    """A Codex turn that ended failed: carries Codex's `codexErrorInfo` and the account's rate-limit snapshot,
+    so the seat session can classify usage limits and their reset time (`ProviderFailure.reset_at`)."""
+
+    def __init__(self, message: str, *, error_info: Any = None, rate_limits: Optional[Dict[str, Any]] = None,
+                 **kwargs: Any) -> None:
+        super().__init__(message, **kwargs)
+        self.error_info = error_info
+        self.rate_limits: Dict[str, Any] = dict(rate_limits or {})
+
+
+def _lane_key(_method: str, params: Any) -> Optional[str]:
+    """Dispatch lane of an inbound frame: its thread (frames of one thread keep their order)."""
+    if not isinstance(params, dict):
+        return None
+    tid = params.get("threadId")
+    if not tid and isinstance(params.get("thread"), dict):
+        tid = params["thread"].get("id")
+    return tid if isinstance(tid, str) and tid else None
+
+
+def _request_key(request_id: Any) -> str:
+    return json.dumps(request_id, sort_keys=True, default=str)
+
+
+def _error_message(error: Any) -> str:
+    """Text of a Codex `TurnError` object (or of a bare error value)."""
+    return str(error.get("message") if isinstance(error, dict) else error or "")
+
+
+def _note_result(transport: str, tid: str, turn_id: str, model: str, effort: str, note: str) -> Dict[str, Any]:
+    """Result of a native slash RPC that answered without a model turn (no prompt delivered)."""
+    return {"transport": transport, "thread_id": tid, "turn_id": turn_id, "model": model or MODEL_FALLBACK,
+            "effort": effort, "thinking": "", "response": note, "prompt_delivered": False}
+
+
 class CodexAppServerClient:
-    """Persistent, thread-safe JSON-RPC 2.0 client over stdio JSONL."""
+    """Persistent, thread-safe client of one `codex app-server --stdio` process (`JsonRpcConnection`)."""
 
     def __init__(self, codex_bin: Optional[str] = None, *, approval_bridge_enabled: bool = True,
                  mcp_profile: str = "lean") -> None:
@@ -415,49 +476,31 @@ class CodexAppServerClient:
         self._connect_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._interview_supported: Optional[bool] = None
-        self._write_lock = threading.Lock()
-        self._proc: Optional[subprocess.Popen[str]] = None
+        self._conn: Optional[JsonRpcConnection] = None
         self._transport_name: str = ""
-        self._next_id = 1
-        self._pending: Dict[int, Tuple[threading.Event, Dict[str, Any]]] = {}
         self._turns_by_thread: Dict[str, _TurnTracker] = {}
         self._turns_by_id: Dict[str, _TurnTracker] = {}
         self._compactions_by_thread: Dict[str, _CompactionTracker] = {}
-        self._reader_thread: Optional[threading.Thread] = None
-        self._stderr_tail: Deque[str] = collections.deque(maxlen=60)
+        self._open_requests: Dict[str, ServerRequest] = {}  # bridged server requests awaiting an answer
+        self._rate_limits: Dict[str, Any] = {}  # account rate-limit snapshot (merged sparse updates)
         self._stop_grace_seconds: float = 6.0
 
+    # ------------------------------------------------------------------ connection
     def is_connected(self) -> bool:
         with self._state_lock:
-            return self._proc is not None and self._proc.poll() is None
+            conn = self._conn
+        return conn is not None and conn.is_alive()
 
     def _teardown_proc(self) -> None:
+        """Close the app-server connection; every open turn and compaction fails right away."""
         with self._state_lock:
-            proc = self._proc
-            self._proc = None
+            conn = self._conn
+            self._conn = None
             self._transport_name = ""
-            for ev, box in list(self._pending.values()):
-                box["error"] = {"code": -32001, "message": "Codex app-server connection closed"}
-                ev.set()
-            self._pending.clear()
-            for tracker in list(self._turns_by_thread.values()):
-                if not tracker.done.is_set():
-                    tracker.error = tracker.error or "Codex app-server connection closed"
-                    tracker.done.set()
-            self._turns_by_thread.clear()
-            self._turns_by_id.clear()
-            for comp in list(self._compactions_by_thread.values()):
-                if not comp.done.is_set():
-                    comp.error = comp.error or "Codex app-server connection closed"
-                    comp.done.set()
-            self._compactions_by_thread.clear()
-        if proc is not None:
-            try:
-                if proc.stdin:
-                    proc.stdin.close()
-            except OSError:
-                logger.debug("could not close Codex app-server stdin", exc_info=True)
-            terminate_tree(proc, grace=2.0, wait=True)
+        self._fail_open_turns(None, "Codex app-server connection closed", "Codex app-server connection closed",
+                              clear=True)
+        if conn is not None:
+            conn.close()
 
     def close(self) -> None:
         with self._connect_lock:
@@ -471,32 +514,19 @@ class CodexAppServerClient:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            env=child_seat_env(_DRIVER),
+            env=child_seat_env(DRIVER),
             **popen_group_kwargs(),
         )
+        conn = JsonRpcConnection(proc, name=RPC_NAME, codec=JsonRpcCodec(include_version=False), key_fn=_lane_key,
+                                 critical_path=CRITICAL_CODEX_READER)
+        conn.on_notification(None, self._on_notification)
+        conn.on_request(None, self._on_server_request)
+        conn.on_close(lambda _error: self._retire_connection(conn))
         with self._state_lock:
-            self._proc = proc
+            self._conn = conn
             self._transport_name = transport_name
             self._interview_supported = None
-        self._reader_thread = threading.Thread(
-            target=self._reader_loop,
-            args=(proc,),
-            daemon=True,
-            name=f"concile-codex-reader-{transport_name}",
-        )
-        self._reader_thread.start()
-        # Drain stderr continuously: an unread 64 KiB pipe buffer would block the app-server
-        # (and with it every Codex turn) as soon as it logs enough diagnostics.
-        threading.Thread(
-            target=self._stderr_loop,
-            args=(proc,),
-            daemon=True,
-            name=f"concile-codex-stderr-{transport_name}",
-        ).start()
+        conn.start()
         self._initialize()
 
     def _initialize(self) -> None:
@@ -507,7 +537,7 @@ class CodexAppServerClient:
                  "capabilities": {"experimentalApi": True}},
                 timeout=12.0,
             )
-            self._notify("initialized", {})
+            self._live_connection().notify("initialized")
         except Exception:
             self._teardown_proc()
             raise
@@ -515,11 +545,14 @@ class CodexAppServerClient:
     def connect(self) -> str:
         with self._connect_lock:
             with self._state_lock:
-                if self._proc is not None and self._proc.poll() is None:
+                conn = self._conn
+                if conn is not None and conn.is_alive():
                     return self._transport_name
+            if conn is not None:
+                self._retire_connection(conn)  # exited, its close callback may not have run yet
             errors: List[str] = []
             mcp_args = build_codex_mcp_override_args(self._mcp_profile)
-            for args, name in ((["app-server", "--stdio", *mcp_args], "codex_app_server_stdio"),):
+            for args, name in ((["app-server", "--stdio", *mcp_args], TRANSPORT_APP_SERVER),):
                 try:
                     self._spawn(args, name)
                     return name
@@ -528,443 +561,416 @@ class CodexAppServerClient:
                     errors.append(f"{name}: {exc}")
             raise RuntimeError("Failed to connect to codex app-server: " + "; ".join(errors))
 
-    def _write_json(self, payload: Dict[str, Any]) -> None:
-        line = json.dumps(payload, ensure_ascii=False) + "\n"
-        with self._write_lock:
-            with self._state_lock:
-                proc = self._proc
-            if proc is None or proc.stdin is None or proc.poll() is not None:
-                raise RuntimeError("Codex app-server process is not running.")
-            proc.stdin.write(line)
-            proc.stdin.flush()
-
-    def _notify(self, method: str, params: Optional[Dict[str, Any]] = None) -> None:
-        msg: Dict[str, Any] = {"method": method}
-        if params:
-            msg["params"] = params
-        self._write_json(msg)
-
-    def _request(self, method: str, params: Dict[str, Any], timeout: float = 30.0) -> Dict[str, Any]:
-        ev = threading.Event()
-        box: Dict[str, Any] = {"method": method, "thread_id": params.get("threadId")}
+    def _retire_connection(self, conn: JsonRpcConnection) -> None:
+        """A connection terminated on its own: fail its open turns once its last frames were dispatched."""
         with self._state_lock:
-            req_id = self._next_id
-            self._next_id += 1
-            self._pending[req_id] = (ev, box)
+            if self._conn is not conn:
+                return  # replaced or torn down (`_teardown_proc` already failed the turns)
+            self._conn = None
+            self._transport_name = ""
+        threading.Thread(target=self._drain_and_fail, args=(conn,), daemon=True,
+                         name=f"{THREAD_PREFIX}-retire").start()
+
+    def _drain_and_fail(self, conn: JsonRpcConnection) -> None:
+        conn.close()  # joins the dispatch lanes: a final `turn/completed` of the exited process still counts
+        self._fail_open_turns(conn, "Codex app-server exited before turn completed",
+                              "Codex app-server exited before compaction completed")
+
+    def _fail_open_turns(self, conn: Optional[JsonRpcConnection], turn_error: str, compaction_error: str, *,
+                         clear: bool = False) -> None:
+        with self._state_lock:
+            trackers = [tr for tr in self._turns_by_thread.values() if conn is None or tr.conn is conn]
+            comps = [c for c in self._compactions_by_thread.values() if conn is None or c.conn is conn]
+            if clear:
+                self._turns_by_thread.clear()
+                self._turns_by_id.clear()
+                self._compactions_by_thread.clear()
+        for tracker in trackers:
+            if not tracker.done.is_set():
+                tracker.error = tracker.error or turn_error
+                tracker.done.set()
+        for comp in comps:
+            if not comp.done.is_set():
+                comp.error = comp.error or compaction_error
+                comp.done.set()
+
+    def _live_connection(self) -> JsonRpcConnection:
+        with self._state_lock:
+            conn = self._conn
+        if conn is None or not conn.is_alive():
+            raise RuntimeError("Codex app-server process is not running.")
+        return conn
+
+    def _request(self, method: str, params: Optional[Dict[str, Any]], timeout: float = 30.0) -> Dict[str, Any]:
+        """Send a request (`params=None`: a method without params) and wait for its result object."""
+        conn = self._live_connection()
+        check_request(method, params)
+        thread_id = str((params or {}).get("threadId") or "")
+        hook = self._bind_ack_hook(thread_id) if method in ("turn/start", "review/start") else None
         try:
-            self._write_json({"id": req_id, "method": method, "params": params})
-        except Exception:
-            with self._state_lock:
-                self._pending.pop(req_id, None)
-            raise
-        if not ev.wait(timeout=timeout):
-            with self._state_lock:
-                self._pending.pop(req_id, None)
-            raise TimeoutError(f"codex app-server `{method}` timed out after {timeout:.0f}s")
-        if "error" in box:
-            err = box["error"]
-            msg = err.get("message") if isinstance(err, dict) else str(err)
-            code = int(err.get("code") or -32000) if isinstance(err, dict) else -32000
-            if box.get("from_server"):
-                raise CodexRpcRejectedError(method, code, str(msg))
-            raise RuntimeError(f"codex app-server `{method}` transport error: {redact_text(str(msg))}")
-        res = box.get("result")
+            res = conn.request(method, params, timeout=timeout, on_response=hook)
+        except RpcRemoteError as exc:
+            raise CodexRpcRejectedError(method, exc.code, exc.rpc_message) from exc
+        except RpcTimeout as exc:
+            raise TimeoutError(f"codex app-server `{method}` timed out after {timeout:.0f}s") from exc
+        except RpcConnectionClosed as exc:
+            raise RuntimeError(f"codex app-server `{method}` transport error: {exc}") from exc
         return res if isinstance(res, dict) else {}
 
-    def _reader_loop(self, proc: subprocess.Popen[str]) -> None:
-        assert proc.stdout is not None
-        try:
-            for raw in proc.stdout:
-                line = raw.strip()
-                if not line:
-                    continue
-                try:
-                    msg = json.loads(line)
-                except json.JSONDecodeError:
-                    if _LOG_LIMITER.allow("Codex app-server emitted a non-JSON line; skipping it"):
-                        logger.debug("Codex app-server emitted a non-JSON line; skipping it", exc_info=True)
-                    continue
-                if isinstance(msg, dict):
-                    with self._state_lock:
-                        if self._proc is not proc:
-                            break
-                    # One malformed frame must never kill the shared app-server connection (and
-                    # with it every concurrent Codex seat): isolate failures per message (F06).
-                    try:
-                        self._handle_incoming(msg)
-                    except Exception:  # noqa: BLE001 - counted and logged with traceback by warn_critical
-                        warn_critical(
-                            logger,
-                            CRITICAL_CODEX_READER,
-                            "codex app-server: dropped malformed message (method=%r)",
-                            str(msg.get("method") or "")[:80],
-                            limiter=_READER_LOG_LIMIT,
-                            key="codex-incoming",
-                        )
-        except Exception:  # noqa: BLE001 - counted and logged with traceback by warn_critical
-            warn_critical(logger, CRITICAL_CODEX_READER, "codex app-server reader stopped unexpectedly")
-        finally:
-            with self._state_lock:
-                if self._proc is proc:
-                    self._proc = None
-                    self._transport_name = ""
-                    for ev, box in list(self._pending.values()):
-                        box["error"] = {"code": -32001, "message": "Codex app-server stream ended"}
-                        ev.set()
-                    self._pending.clear()
-                    for tracker in list(self._turns_by_thread.values()):
-                        if not tracker.done.is_set():
-                            tracker.error = tracker.error or "Codex app-server exited before turn completed"
-                            tracker.done.set()
-                    for comp in list(self._compactions_by_thread.values()):
-                        if not comp.done.is_set():
-                            comp.error = comp.error or "Codex app-server exited before compaction completed"
-                            comp.done.set()
-
-            if proc is not None and proc.poll() is None:
-                terminate_tree(proc, grace=1.0, wait=False)
-
-    def _stderr_loop(self, proc: "subprocess.Popen[str]") -> None:
-        if proc.stderr is None:
-            return
-        try:
-            for line in proc.stderr:
-                self._stderr_tail.append(line)
-        except Exception:
-            logger.debug("Codex app-server stderr reader stopped on error", exc_info=True)
-
-    def stderr_tail(self) -> str:
-        return redact_text("".join(self._stderr_tail))[-2000:]
-
-    def _handle_incoming(self, msg: Dict[str, Any]) -> None:
-        has_id = "id" in msg and msg["id"] is not None
-        has_method = "method" in msg and isinstance(msg["method"], str)
-
-        if has_id and not has_method:
-            req_id = msg["id"]
-            with self._state_lock:
-                pair = self._pending.pop(req_id, None)
-            if pair is not None:
-                ev, box = pair
-                if "error" in msg and msg["error"] is not None:
-                    box["error"] = msg["error"]
-                    box["from_server"] = True
-                else:
-                    box["result"] = msg.get("result")
-                    # The next frame may be a ServerRequest, before the sending thread wakes.
-                    result = box["result"]
-                    if box.get("method") in ("turn/start", "review/start") and isinstance(result, dict):
-                        ack_turn_obj = result.get("turn")
-                        acknowledged_turn = ack_turn_obj.get("id") if isinstance(ack_turn_obj, dict) else None
-                        with self._state_lock:
-                            tracker = self._turns_by_thread.get(str(box.get("thread_id") or ""))
-                            if tracker and acknowledged_turn and not tracker.turn_id:
-                                tracker.turn_id = str(acknowledged_turn)
-                                self._turns_by_id[tracker.turn_id] = tracker
-                ev.set()
-            return
-
-        if has_id and has_method:
-            req_id = msg["id"]
-            req_method = str(msg["method"])
-            req_params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-            req_tid = str(req_params.get("threadId") or "")
-            req_turn = str(req_params.get("turnId") or "")
-            with self._state_lock:
-                tr = self._turns_by_id.get(req_turn) if req_turn else self._turns_by_thread.get(req_tid)
-                if tr and (tr.done.is_set() or (req_tid and req_tid != tr.thread_id)
-                           or (req_turn and req_turn != tr.turn_id)):
-                    tr = None
-                if tr and tr.interview and req_method == "item/tool/requestUserInput" and not (req_tid and req_turn):
-                    tr = None
-            supported = req_method in {
-                "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
-                "item/permissions/requestApproval", "item/tool/requestUserInput", "mcpServer/elicitation/request",
-            }
-            if supported and self._approval_bridge_enabled and tr is not None and tr.on_server_request is not None:
-                if tr.interview and req_method == "item/tool/requestUserInput":
-                    with tr.input_lock:
-                        tr.question_batches += 1
-                threading.Thread(
-                    target=self._handle_server_request_async,
-                    args=(req_id, req_method, req_params, tr),
-                    daemon=True,
-                    name="concile-codex-srvreq",
-                ).start()
+    def _bind_ack_hook(self, thread_id: str) -> Callable[[Any, Optional[RpcRemoteError]], None]:
+        """`turn/start` ACK -> tracker turn id, on the reader before the next frame (it may be a server request)."""
+        def hook(result: Any, error: Optional[RpcRemoteError]) -> None:
+            if error is not None or not isinstance(result, dict):
                 return
-            try:
-                self._write_json(
-                    {
-                        "id": req_id,
-                        "error": {
-                            "code": -32000 if supported else -32601,
-                            "message": "No authorized handler for this server request.",
-                        },
-                    }
-                )
-            except Exception:
-                logger.debug("could not send the unsupported-method reply to Codex", exc_info=True)
-            return
+            turn = result.get("turn")
+            acknowledged = turn.get("id") if isinstance(turn, dict) else None
+            with self._state_lock:
+                tracker = self._turns_by_thread.get(thread_id)
+                if tracker and acknowledged and not tracker.turn_id:
+                    tracker.turn_id = str(acknowledged)
+                    self._turns_by_id[tracker.turn_id] = tracker
+        return hook
 
-        if not has_method:
-            return
-        method = str(msg["method"])
-        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    def _register(self, tracker: Any, table: Dict[str, Any]) -> None:
+        with self._state_lock:
+            tracker.conn = self._conn
+            table[tracker.thread_id] = tracker
+
+    def rate_limits(self) -> Dict[str, Any]:
+        """The account's latest rate-limit snapshot (`account/rateLimits/updated`, sparse updates merged)."""
+        with self._state_lock:
+            return dict(self._rate_limits)
+
+    def _read_rate_limits(self) -> Dict[str, Any]:
+        """The current snapshot from `account/rateLimits/read`: a usage-limit failure needs its reset time now,
+        while the threadless `account/rateLimits/updated` push may still wait on another dispatch lane."""
+        try:
+            self._merge_rate_limits(self._request("account/rateLimits/read", None, timeout=5.0))
+        except Exception:
+            logger.debug("codex `account/rateLimits/read` failed; using the last pushed snapshot", exc_info=True)
+        return self.rate_limits()
+
+    def _merge_rate_limits(self, params: Dict[str, Any]) -> None:
+        snapshot = params.get("rateLimits")
+        if isinstance(snapshot, dict):
+            with self._state_lock:
+                self._rate_limits.update({k: v for k, v in snapshot.items() if v is not None})
+
+    # ------------------------------------------------------------------ inbound notifications
+    def _on_notification(self, note: Notification) -> None:
+        # One malformed frame must never stall the shared app-server connection (and with it every
+        # concurrent Codex seat): isolate failures per message and count them (F06).
+        try:
+            check_inbound(note.method, request=False)
+            self._handle_notification(note.method, note.params)
+        except Exception:  # noqa: BLE001 - counted and logged with traceback by warn_critical
+            warn_critical(logger, CRITICAL_CODEX_READER, "codex app-server: dropped malformed message (method=%r)",
+                          str(note.method or "")[:80], limiter=_READER_LOG_LIMIT, key=f"{RPC_NAME}:incoming")
+
+    def _handle_notification(self, method: str, params: Any) -> None:
+        params = params if isinstance(params, dict) else {}
         thread_id = str(params.get("threadId") or "")
         turn_id = str(params.get("turnId") or "")
         if not turn_id and isinstance(params.get("turn"), dict):
             turn_id = str(params["turn"].get("id") or "")
-
+        if method == "account/rateLimits/updated":
+            self._merge_rate_limits(params)
+        elif method == "serverRequest/resolved":
+            self._release_server_request(params)
+            return
         with self._state_lock:
             comp = self._compactions_by_thread.get(thread_id) if thread_id else None
         if comp is not None:
-            comp.touch()
-            if method == "turn/started" and not comp.turn_id:
-                if turn_id and turn_id not in comp.previous_turns:
-                    comp.turn_id = turn_id
-                    if comp.on_started is not None:
-                        try:
-                            comp.on_started(thread_id, turn_id)
-                        except Exception as exc:
-                            logger.debug("Codex turn on_started callback failed; failing the turn", exc_info=True)
-                            comp.error = redact_text(str(exc))
-                            comp.done.set()
-                return
-            if not comp.turn_id or turn_id != comp.turn_id:
-                return
-            if method == "item/completed":
-                item = params.get("item")
-                if isinstance(item, dict) and item.get("type") == "contextCompaction":
-                    comp.compaction_item_completed = True
-            elif method == "turn/completed":
-                turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
-                comp.terminal_status = str(turn.get("status") or "").lower()
-                if comp.terminal_status != "completed" or turn.get("error"):
-                    error = turn.get("error")
-                    comp.error = redact_text(str(error.get("message") if isinstance(error, dict)
-                                                 else error or comp.terminal_status or "Missing turn status"))
-                else:
-                    items = turn.get("items")
-                    if isinstance(items, list) and not comp.compaction_item_completed:
-                        has_comp = any(isinstance(it, dict) and it.get("type") == "contextCompaction" for it in items)
-                        if not has_comp:
-                            comp.error = "Compaction turn completed without a contextCompaction item"
-                comp.turn_completed = True
-            elif method == "error" and not params.get("willRetry", False):
-                comp.error = redact_text(str(params.get("message") or params.get("error") or "Compaction failed"))
-            if comp.error or (comp.turn_completed and comp.compaction_item_completed):
-                comp.done.set()
+            self._handle_compaction(comp, method, params, thread_id, turn_id)
             return
+        tracker = self._tracker_for(method, thread_id, turn_id)
+        if tracker is None:
+            return
+        tracker.touch()
+        handler = _NOTIFICATION_HANDLERS.get(method)
+        if handler is not None:
+            handler(self, tracker, params, thread_id, turn_id)
 
+    def _tracker_for(self, method: str, thread_id: str, turn_id: str) -> Optional[_TurnTracker]:
         with self._state_lock:
             tracker = self._turns_by_id.get(turn_id) if turn_id else None
             if tracker is None and thread_id:
                 tracker = self._turns_by_thread.get(thread_id)
             elif tracker is None and method == "account/rateLimits/updated" and len(self._turns_by_thread) == 1:
                 tracker = next(iter(self._turns_by_thread.values()))
-
-        if tracker is None:
-            return
-        if thread_id and thread_id != tracker.thread_id:
-            return
+        if tracker is None or (thread_id and thread_id != tracker.thread_id):
+            return None
         if tracker.interview and (
             (turn_id and turn_id != tracker.turn_id)
             or (method in ("turn/started", "turn/completed") and not (thread_id and turn_id))
         ):
-            return
-        tracker.touch()
+            return None
+        return tracker
 
-        def _emit_goal_ev(ev_name: str, ev_payload: Dict[str, Any]) -> None:
-            if tracker.on_goal_event is not None:
-                try:
-                    tracker.on_goal_event(ev_name, ev_payload)
-                except Exception:
-                    if _LOG_LIMITER.allow("Codex goal event callback failed"):
-                        logger.debug("Codex goal event callback failed", exc_info=True)
-
-        if method == "turn/started":
-            turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
-            new_tid = str(turn.get("id") or turn_id or "")
-            tracker.turn_in_flight = True
-            tracker.terminal_turn_id = ""
-            tracker.terminal_status = ""
-            if new_tid:
-                tracker.turn_id = new_tid
-                if new_tid not in tracker.turn_ids:
-                    tracker.turn_ids.append(new_tid)
-                with self._state_lock:
-                    self._turns_by_id[new_tid] = tracker
-                if tracker.on_turn_started is not None:
+    def _handle_compaction(self, comp: _CompactionTracker, method: str, params: Dict[str, Any], thread_id: str,
+                           turn_id: str) -> None:
+        comp.touch()
+        if method == "turn/started" and not comp.turn_id:
+            if turn_id and turn_id not in comp.previous_turns:
+                comp.turn_id = turn_id
+                if comp.on_started is not None:
                     try:
-                        tracker.on_turn_started(tracker.thread_id, new_tid)
-                    except Exception:
-                        if _LOG_LIMITER.allow("Codex turn-started callback failed"):
-                            logger.debug("Codex turn-started callback failed", exc_info=True)
-            _emit_goal_ev("turn/started", {"thread_id": tracker.thread_id, "turn_id": new_tid})
-        elif method == "item/agentMessage/delta":
-            tracker.append_delta(str(params.get("delta") or ""), str(params.get("itemId") or ""))
-        elif method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
-            tracker.append_thinking(str(params.get("delta") or ""))
-        elif method == "item/started":
-            item = params.get("item") if isinstance(params.get("item"), dict) else {}
-            itype = str(item.get("type") or "")
-            if itype in ("commandExecution", "mcpToolCall", "fileChange", "toolCall"):
-                tracker.active_commands += 1
-            with tracker._cb_lock:
-                st_cb = None if tracker._callbacks_detached else tracker.on_status
-            if st_cb is not None and itype and itype not in ("userMessage", "agentMessage"):
-                try:
-                    st_cb(f"Codex: {itype}")
-                except Exception:
-                    if _LOG_LIMITER.allow("Codex item status callback failed"):
-                        logger.debug("Codex item status callback failed", exc_info=True)
-        elif method == "item/completed":
+                        comp.on_started(thread_id, turn_id)
+                    except Exception as exc:
+                        logger.debug("Codex turn on_started callback failed; failing the turn", exc_info=True)
+                        comp.error = redact_text(str(exc))
+                        comp.done.set()
+            return
+        if not comp.turn_id or turn_id != comp.turn_id:
+            return
+        if method == "item/completed":
             item = params.get("item")
-            if isinstance(item, dict) and item.get("type") in ("commandExecution", "mcpToolCall", "fileChange", "toolCall"):
-                tracker.active_commands = max(0, tracker.active_commands - 1)
-            if (isinstance(item, dict) and item.get("type") == "commandExecution"
-                    and tracker.turn_id and turn_id == tracker.turn_id and thread_id == tracker.thread_id
-                    and item.get("status") in ("completed", "failed") and type(item.get("exitCode")) is int):
-                _emit_goal_ev("commandExecution/completed", {
-                    "command": item.get("command"), "cwd": item.get("cwd"), "exit_code": item["exitCode"],
-                })
-            if isinstance(item, dict) and item.get("type") in ("agentMessage", "assistantMessage"):
-                extracted = _extract_item_text(item)
-                if extracted:
-                    tracker.completed_item_text = extracted
-        elif method == "thread/goal/updated":
-            gobj = params.get("goal") if isinstance(params.get("goal"), dict) else {}
-            if gobj:
-                tracker.goal_state = dict(gobj)
-                used_tok = gobj.get("tokensUsed")
-                if isinstance(used_tok, int) and used_tok > tracker.total_tokens:
-                    tracker.total_tokens = used_tok
-                _emit_goal_ev("thread/goal/updated", dict(gobj))
-                gstat = str(gobj.get("status") or "").strip().lower()
-                if tracker.goal_mode and gstat in _HALTED_CODEX_GOAL_STATUSES and not tracker.turn_in_flight:
-                    tracker.done.set()
-        elif method == "thread/goal/cleared":
-            tracker.goal_cleared = True
-            _emit_goal_ev("thread/goal/cleared", {"thread_id": tracker.thread_id})
-            if tracker.goal_mode:
-                tracker.done.set()
-        elif method == "thread/status/changed":
-            raw_st = params.get("status")
-            if isinstance(raw_st, dict):
-                tracker.thread_status = str(raw_st.get("type") or raw_st.get("status") or "")
-            else:
-                tracker.thread_status = str(raw_st or "")
-            _emit_goal_ev("thread/status/changed", {"status": tracker.thread_status})
-        elif method == "thread/tokenUsage/updated":
-            tu = params.get("tokenUsage") if isinstance(params.get("tokenUsage"), dict) else params
-            tracker.token_usage = dict(tu) if isinstance(tu, dict) else {}
-            total_obj = tracker.token_usage.get("total") if isinstance(tracker.token_usage.get("total"), dict) else {}
-            tot = total_obj.get("totalTokens") or tracker.token_usage.get("totalTokens") or tracker.token_usage.get("total_tokens")
-            if isinstance(tot, int) and tot >= 0:
-                tracker.total_tokens = max(tracker.total_tokens, tot)
-            _emit_goal_ev("thread/tokenUsage/updated", {"total_tokens": tracker.total_tokens, "token_usage": tracker.token_usage})
-            if (
-                tracker.goal_mode
-                and tracker.budget_tokens is not None
-                and tracker.total_tokens >= tracker.budget_tokens
-                and not tracker.budget_exceeded
-            ):
-                tracker.budget_exceeded = True
-                if tracker.goal_state is None:
-                    tracker.goal_state = {"threadId": tracker.thread_id, "status": "budgetLimited", "tokensUsed": tracker.total_tokens}
-                else:
-                    tracker.goal_state["status"] = "budgetLimited"
-                    tracker.goal_state["tokensUsed"] = tracker.total_tokens
-                if tracker.turn_id:
-                    threading.Thread(
-                        target=self.interrupt_turn,
-                        args=(tracker.thread_id, tracker.turn_id),
-                        daemon=True,
-                    ).start()
-                tracker.done.set()
-        elif method == "turn/diff/updated":
-            diff_val = str(params.get("diff") or "")
-            tracker.latest_diff = diff_val
-            _emit_goal_ev("turn/diff/updated", {"diff": diff_val[:8000]})
-        elif method == "turn/plan/updated":
-            tracker.latest_plan = params.get("plan")
-            _emit_goal_ev("turn/plan/updated", {"plan": params.get("plan")})
-        elif method == "account/rateLimits/updated":
-            tracker.rate_limits = dict(params)
-            _emit_goal_ev("account/rateLimits/updated", dict(params))
+            if isinstance(item, dict) and item.get("type") == "contextCompaction":
+                comp.compaction_item_completed = True
         elif method == "turn/completed":
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
-            completed_tid = str(turn.get("id") or turn_id or "")
-            if not completed_tid or (tracker.turn_id and completed_tid != tracker.turn_id):
-                return
-            tracker.turn_in_flight = False
-            tracker.terminal_turn_id = completed_tid
-            if completed_tid and completed_tid not in tracker.turn_ids:
-                tracker.turn_ids.append(completed_tid)
-            if not tracker.final_text():
-                items = turn.get("items")
-                if isinstance(items, list):
-                    for it in reversed(items):
-                        if isinstance(it, dict) and it.get("type") in ("agentMessage", "assistantMessage"):
-                            extracted = _extract_item_text(it)
-                            if extracted:
-                                tracker.completed_item_text = extracted
-                                break
-            turn_status = str(turn.get("status") or "").strip().lower()
-            if turn_status:
-                tracker.terminal_status = turn_status
-            err = turn.get("error")
-            if err:
-                tracker.error = redact_text(str(err.get("message") if isinstance(err, dict) else err))
-            elif turn_status == "failed" and not tracker.error:
-                tracker.error = "Codex turn failed"
-            if not tracker.error and turn_status not in ("failed", "interrupted", "cancelled", "canceled"):
-                with tracker._cb_lock:
-                    d_cb = None if tracker._callbacks_detached else tracker.on_delta
-                    t_cb = None if tracker._callbacks_detached else tracker.on_thinking
-                if d_cb is not None and tracker.final_text():
-                    try:
-                        d_cb(tracker.final_text(), "")
-                    except Exception:
-                        if _LOG_LIMITER.allow("Codex final on_delta flush failed"):
-                            logger.debug("Codex final on_delta flush failed", exc_info=True)
-                if t_cb is not None and tracker.final_thinking():
-                    try:
-                        t_cb(tracker.final_thinking(), "")
-                    except Exception:
-                        if _LOG_LIMITER.allow("Codex final on_thinking flush failed"):
-                            logger.debug("Codex final on_thinking flush failed", exc_info=True)
-            tracker.turns_completed += 1
-            _emit_goal_ev("turn/completed", {"turn_id": completed_tid, "status": turn_status or "completed", "turns_completed": tracker.turns_completed})
-            if tracker.error or turn_status in ("failed", "interrupted", "cancelled", "canceled"):
-                tracker.done.set()
-            elif not tracker.goal_mode:
-                tracker.done.set()
+            comp.terminal_status = str(turn.get("status") or "").lower()
+            if comp.terminal_status != "completed" or turn.get("error"):
+                error = turn.get("error")
+                comp.error = redact_text(str(error.get("message") if isinstance(error, dict)
+                                             else error or comp.terminal_status or "Missing turn status"))
             else:
-                gstat = str((tracker.goal_state or {}).get("status") or "").strip().lower()
-                if tracker.goal_cleared or tracker.budget_exceeded or gstat in _HALTED_CODEX_GOAL_STATUSES:
-                    tracker.done.set()
-        elif method == "error":
-            err_msg = str(params.get("message") or params.get("error") or "")
-            if err_msg and not params.get("willRetry", False):
-                tracker.error = redact_text(err_msg)
+                items = turn.get("items")
+                if isinstance(items, list) and not comp.compaction_item_completed:
+                    has_comp = any(isinstance(it, dict) and it.get("type") == "contextCompaction" for it in items)
+                    if not has_comp:
+                        comp.error = "Compaction turn completed without a contextCompaction item"
+            comp.turn_completed = True
+        elif method == "error" and not params.get("willRetry", False):
+            comp.error = redact_text(_error_message(params.get("error")) or str(params.get("message") or "")
+                                     or "Compaction failed")
+        if comp.error or (comp.turn_completed and comp.compaction_item_completed):
+            comp.done.set()
 
-    def _handle_server_request_async(
-        self,
-        req_id: Any,
-        method: str,
-        params: Dict[str, Any],
-        tracker: _TurnTracker,
-    ) -> None:
+    def _on_turn_started(self, tracker: _TurnTracker, params: Dict[str, Any], _thread_id: str, turn_id: str) -> None:
+        turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+        new_tid = str(turn.get("id") or turn_id or "")
+        tracker.turn_in_flight = True
+        tracker.terminal_turn_id = ""
+        tracker.terminal_status = ""
+        if new_tid:
+            tracker.turn_id = new_tid
+            if new_tid not in tracker.turn_ids:
+                tracker.turn_ids.append(new_tid)
+            with self._state_lock:
+                self._turns_by_id[new_tid] = tracker
+            if tracker.on_turn_started is not None:
+                try:
+                    tracker.on_turn_started(tracker.thread_id, new_tid)
+                except Exception:
+                    if _LOG_LIMITER.allow("Codex turn-started callback failed"):
+                        logger.debug("Codex turn-started callback failed", exc_info=True)
+        tracker.emit_goal_event("turn/started", {"thread_id": tracker.thread_id, "turn_id": new_tid})
+
+    def _on_agent_delta(self, tracker: _TurnTracker, params: Dict[str, Any], *_ids: str) -> None:
+        tracker.append_delta(str(params.get("delta") or ""), str(params.get("itemId") or ""))
+
+    def _on_reasoning_delta(self, tracker: _TurnTracker, params: Dict[str, Any], *_ids: str) -> None:
+        tracker.append_thinking(str(params.get("delta") or ""))
+
+    def _on_item_started(self, tracker: _TurnTracker, params: Dict[str, Any], *_ids: str) -> None:
+        item = params.get("item") if isinstance(params.get("item"), dict) else {}
+        itype = str(item.get("type") or "")
+        if itype in _TOOL_ITEM_TYPES:
+            tracker.active_commands += 1
+        st_cb = tracker.status_callback()
+        if st_cb is not None and itype and itype not in ("userMessage", "agentMessage"):
+            try:
+                st_cb(f"{LABEL}: {itype}")
+            except Exception:
+                if _LOG_LIMITER.allow("Codex item status callback failed"):
+                    logger.debug("Codex item status callback failed", exc_info=True)
+
+    def _on_item_completed(self, tracker: _TurnTracker, params: Dict[str, Any], thread_id: str, turn_id: str) -> None:
+        item = params.get("item")
+        if not isinstance(item, dict):
+            return
+        if item.get("type") in _TOOL_ITEM_TYPES:
+            tracker.active_commands = max(0, tracker.active_commands - 1)
+        if (item.get("type") == "commandExecution"
+                and tracker.turn_id and turn_id == tracker.turn_id and thread_id == tracker.thread_id
+                and item.get("status") in ("completed", "failed") and type(item.get("exitCode")) is int):
+            tracker.emit_goal_event("commandExecution/completed", {
+                "command": item.get("command"), "cwd": item.get("cwd"), "exit_code": item["exitCode"],
+            })
+        if item.get("type") == "agentMessage":
+            extracted = _extract_item_text(item)
+            if extracted:
+                tracker.completed_item_text = extracted
+
+    def _on_goal_updated(self, tracker: _TurnTracker, params: Dict[str, Any], *_ids: str) -> None:
+        gobj = params.get("goal") if isinstance(params.get("goal"), dict) else {}
+        if not gobj:
+            return
+        tracker.goal_state = dict(gobj)
+        used_tok = gobj.get("tokensUsed")
+        if isinstance(used_tok, int) and used_tok > tracker.total_tokens:
+            tracker.total_tokens = used_tok
+        tracker.emit_goal_event("thread/goal/updated", dict(gobj))
+        gstat = str(gobj.get("status") or "").strip().lower()
+        if tracker.goal_mode and gstat in _HALTED_CODEX_GOAL_STATUSES and not tracker.turn_in_flight:
+            tracker.done.set()
+
+    def _on_goal_cleared(self, tracker: _TurnTracker, *_args: Any) -> None:
+        tracker.goal_cleared = True
+        tracker.emit_goal_event("thread/goal/cleared", {"thread_id": tracker.thread_id})
+        if tracker.goal_mode:
+            tracker.done.set()
+
+    def _on_thread_status(self, tracker: _TurnTracker, params: Dict[str, Any], *_ids: str) -> None:
+        raw_st = params.get("status")
+        if isinstance(raw_st, dict):
+            tracker.thread_status = str(raw_st.get("type") or raw_st.get("status") or "")
+        else:
+            tracker.thread_status = str(raw_st or "")
+        tracker.emit_goal_event("thread/status/changed", {"status": tracker.thread_status})
+
+    def _on_token_usage(self, tracker: _TurnTracker, params: Dict[str, Any], *_ids: str) -> None:
+        tu = params.get("tokenUsage") if isinstance(params.get("tokenUsage"), dict) else params
+        tracker.token_usage = dict(tu) if isinstance(tu, dict) else {}
+        total_obj = tracker.token_usage.get("total") if isinstance(tracker.token_usage.get("total"), dict) else {}
+        tot = total_obj.get("totalTokens") or tracker.token_usage.get("totalTokens") or tracker.token_usage.get("total_tokens")
+        if isinstance(tot, int) and tot >= 0:
+            tracker.total_tokens = max(tracker.total_tokens, tot)
+        tracker.emit_goal_event("thread/tokenUsage/updated",
+                                {"total_tokens": tracker.total_tokens, "token_usage": tracker.token_usage})
+        if (tracker.goal_mode and tracker.budget_tokens is not None
+                and tracker.total_tokens >= tracker.budget_tokens and not tracker.budget_exceeded):
+            tracker.budget_exceeded = True
+            if tracker.goal_state is None:
+                tracker.goal_state = {"threadId": tracker.thread_id, "status": "budgetLimited",
+                                      "tokensUsed": tracker.total_tokens}
+            else:
+                tracker.goal_state["status"] = "budgetLimited"
+                tracker.goal_state["tokensUsed"] = tracker.total_tokens
+            if tracker.turn_id:
+                threading.Thread(target=self.interrupt_turn, args=(tracker.thread_id, tracker.turn_id), daemon=True,
+                                 name=f"{THREAD_PREFIX}-budget-stop").start()
+            tracker.done.set()
+
+    def _on_turn_diff(self, tracker: _TurnTracker, params: Dict[str, Any], *_ids: str) -> None:
+        diff_val = str(params.get("diff") or "")
+        tracker.latest_diff = diff_val
+        tracker.emit_goal_event("turn/diff/updated", {"diff": diff_val[:8000]})
+
+    def _on_turn_plan(self, tracker: _TurnTracker, params: Dict[str, Any], *_ids: str) -> None:
+        tracker.latest_plan = params.get("plan")
+        tracker.emit_goal_event("turn/plan/updated", {"plan": params.get("plan")})
+
+    def _on_rate_limits(self, tracker: _TurnTracker, params: Dict[str, Any], *_ids: str) -> None:
+        tracker.rate_limits = dict(params)
+        tracker.emit_goal_event("account/rateLimits/updated", dict(params))
+
+    def _on_turn_completed(self, tracker: _TurnTracker, params: Dict[str, Any], _thread_id: str, turn_id: str) -> None:
+        turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+        completed_tid = str(turn.get("id") or turn_id or "")
+        if not completed_tid or (tracker.turn_id and completed_tid != tracker.turn_id):
+            return
+        tracker.turn_in_flight = False
+        tracker.terminal_turn_id = completed_tid
+        if completed_tid not in tracker.turn_ids:
+            tracker.turn_ids.append(completed_tid)
+        if not tracker.final_text():
+            items = turn.get("items")
+            for it in reversed(items if isinstance(items, list) else []):
+                if isinstance(it, dict) and it.get("type") == "agentMessage":
+                    extracted = _extract_item_text(it)
+                    if extracted:
+                        tracker.completed_item_text = extracted
+                        break
+        turn_status = str(turn.get("status") or "").strip().lower()
+        if turn_status:
+            tracker.terminal_status = turn_status
+        err = turn.get("error")
+        if err:
+            tracker.error = redact_text(_error_message(err))
+            tracker.error_info = err.get("codexErrorInfo") if isinstance(err, dict) else None
+        elif turn_status == "failed" and not tracker.error:
+            tracker.error = "Codex turn failed"
+        if not tracker.error and turn_status not in ("failed", *_STOPPED_STATUSES):
+            self._flush_final_snapshots(tracker)
+        tracker.turns_completed += 1
+        tracker.emit_goal_event("turn/completed", {"turn_id": completed_tid, "status": turn_status or "completed",
+                                                   "turns_completed": tracker.turns_completed})
+        if tracker.error or turn_status in ("failed", *_STOPPED_STATUSES) or not tracker.goal_mode:
+            tracker.done.set()
+        else:
+            gstat = str((tracker.goal_state or {}).get("status") or "").strip().lower()
+            if tracker.goal_cleared or tracker.budget_exceeded or gstat in _HALTED_CODEX_GOAL_STATUSES:
+                tracker.done.set()
+
+    @staticmethod
+    def _flush_final_snapshots(tracker: _TurnTracker) -> None:
+        with tracker._cb_lock:
+            d_cb = None if tracker._callbacks_detached else tracker.on_delta
+            t_cb = None if tracker._callbacks_detached else tracker.on_thinking
+        for cb, text, what in ((d_cb, tracker.final_text(), "on_delta"), (t_cb, tracker.final_thinking(), "on_thinking")):
+            if cb is not None and text:
+                try:
+                    cb(text, "")
+                except Exception:
+                    if _LOG_LIMITER.allow(f"Codex final {what} flush failed"):
+                        logger.debug("Codex final %s flush failed", what, exc_info=True)
+
+    def _on_error(self, tracker: _TurnTracker, params: Dict[str, Any], *_ids: str) -> None:
+        err = params.get("error")
+        err_msg = _error_message(err) if isinstance(err, dict) else str(params.get("message") or err or "")
+        if err_msg and not params.get("willRetry", False):
+            tracker.error = redact_text(err_msg)
+            if isinstance(err, dict):
+                tracker.error_info = err.get("codexErrorInfo")
+
+    # ------------------------------------------------------------------ server requests
+    def _on_server_request(self, sreq: ServerRequest) -> Any:
+        """Bridge an approval / user-input request (answered later) or refuse it."""
+        method = sreq.method
+        params = sreq.params if isinstance(sreq.params, dict) else {}
+        check_inbound(method, request=True)
+        req_tid = str(params.get("threadId") or "")
+        req_turn = str(params.get("turnId") or "")
+        with self._state_lock:
+            tr = self._turns_by_id.get(req_turn) if req_turn else self._turns_by_thread.get(req_tid)
+            if tr and (tr.done.is_set() or (req_tid and req_tid != tr.thread_id)
+                       or (req_turn and req_turn != tr.turn_id)):
+                tr = None
+            if tr and tr.interview and method == "item/tool/requestUserInput" and not (req_tid and req_turn):
+                tr = None
+        supported = method in _BRIDGED_REQUESTS
+        if not (supported and self._approval_bridge_enabled and tr is not None and tr.on_server_request is not None):
+            raise RpcHandlerError(_NOT_AUTHORIZED if supported else _METHOD_NOT_FOUND,
+                                  "No authorized handler for this server request.")
+        if tr.interview and method == "item/tool/requestUserInput":
+            with tr.input_lock:
+                tr.question_batches += 1
+        with self._state_lock:
+            self._open_requests[_request_key(sreq.id)] = sreq
+        # The bridge waits for a human (minutes or hours): never on the thread's dispatch lane.
+        threading.Thread(target=self._bridge_server_request, args=(sreq, params, tr), daemon=True,
+                         name=f"{THREAD_PREFIX}-srvreq").start()
+        return DEFERRED
+
+    def _release_server_request(self, params: Dict[str, Any]) -> None:
+        """`serverRequest/resolved`: the server settled a request itself; a late answer must not be sent."""
+        with self._state_lock:
+            sreq = self._open_requests.pop(_request_key(params.get("requestId")), None)
+        if sreq is not None and sreq.discard():
+            logger.debug("codex app-server resolved server request %r itself; its answer is dropped", sreq.id)
+
+    def _bridge_server_request(self, sreq: ServerRequest, params: Dict[str, Any], tracker: _TurnTracker) -> None:
         """Bridge a Codex `ServerRequest` to Concile's persistent `pending_interactions` (P1-C1)."""
+        method = sreq.method
         tracker.touch()
         is_user_input = method in ("item/tool/requestUserInput", "mcpServer/elicitation/request")
-        kind = "user_input" if is_user_input else "approval"
         req_info = {
-            "provider": "codex",
-            "provider_request_id": str(req_id),
+            "provider": DRIVER,
+            "provider_request_id": str(sreq.id),
             "method": method,
-            "kind": kind,
+            "kind": "user_input" if is_user_input else "approval",
             "thread_id": str(params.get("threadId") or tracker.thread_id or ""),
             "turn_id": str(params.get("turnId") or tracker.turn_id or ""),
             "params": {**params, **({"approvalScope": "turn"} if method == "item/permissions/requestApproval" else {})},
@@ -980,49 +986,27 @@ class CodexAppServerClient:
         finally:
             tracker.end_user_input()
         with self._state_lock:
+            self._open_requests.pop(_request_key(sreq.id), None)
             if (self._turns_by_thread.get(tracker.thread_id) is not tracker or tracker.done.is_set()
                     or tracker.stop_requested_turn or not self._approval_bridge_enabled
                     or (params.get("turnId") and params["turnId"] != tracker.turn_id)):
                 resp = {"decision": "deny"}
         dec = str(resp.get("decision") or "deny").strip().lower()
-        if method == "item/tool/requestUserInput":
-            answers = resp.get("answers") if isinstance(resp.get("answers"), dict) else {}
-            if dec not in ("submit", "approve", "accept", "allow"):
-                answers = {}
-            rpc_result: Dict[str, Any] = {"answers": answers}
-        elif method == "mcpServer/elicitation/request":
-            action = "accept" if dec in ("submit", "approve", "accept", "allow") else ("cancel" if dec == "cancel" else "decline")
-            rpc_result = {
-                "action": action,
-                "content": (resp.get("answers") or resp.get("content") or {}) if action == "accept" else None,
-            }
-        elif method == "item/permissions/requestApproval":
-            requested = params.get("permissions") or {}
-            grants = {key: requested[key] for key in ("network", "fileSystem") if requested.get(key)}
-            rpc_result = {"permissions": grants if dec in ("approve", "accept", "allow") else {}, "scope": "turn"}
-        else:
-            codex_dec = "accept" if dec in ("approve", "accept", "allow") else ("cancel" if dec == "cancel" else "decline")
-            rpc_result = {"decision": codex_dec}
+        rpc_result = _server_request_result(method, params, dec, resp)
         try:
             if tracker.interview and method == "item/tool/requestUserInput":
-                questions = params.get("questions") or []
-                ids = [q.get("id") for q in questions if isinstance(q, dict)]
-                complete = (dec == "submit" and bool(ids) and len(ids) == len(questions)
-                            and all(isinstance(qid, str) and qid for qid in ids)
-                            and len(set(ids)) == len(ids) and set(answers) == set(ids)
-                            and all(isinstance(v, dict) and isinstance(v.get("answers"), list)
-                                    and v["answers"] and all(isinstance(a, str) and a.strip() for a in v["answers"])
-                                    for v in answers.values()))
+                complete = dec == "submit" and _interview_answers_complete(params, rpc_result["answers"])
                 with tracker.input_lock:
                     complete = complete and not tracker.done.is_set()
-                    self._write_json({"id": req_id, "result": rpc_result if complete else {"answers": {}}})
+                    sreq.respond(rpc_result if complete else {"answers": {}})
                     if complete:
                         tracker.answered_batches += 1
             else:
-                self._write_json({"id": req_id, "result": rpc_result})
-        except Exception:
+                sreq.respond(rpc_result)
+        except (TypeError, ValueError):
             logger.debug("could not send the server-request reply to Codex", exc_info=True)
 
+    # ------------------------------------------------------------------ requests
     def supports_structured_interview(self) -> bool:
         if not self._approval_bridge_enabled:
             return False
@@ -1030,16 +1014,16 @@ class CodexAppServerClient:
         with self._state_lock:
             if self._interview_supported is not None:
                 return self._interview_supported
-            conn_ref = self._proc
+            conn_ref = self._conn
         try:
             result = self._request("collaborationMode/list", {}, timeout=5.0)
         except CodexRpcRejectedError as exc:
-            if exc.code != -32601:
+            if exc.code != _METHOD_NOT_FOUND:
                 raise
             result = {}
         supported = any(isinstance(m, dict) and m.get("mode") == "plan" for m in result.get("data", []))
         with self._state_lock:
-            if self._proc is conn_ref:
+            if self._conn is conn_ref:
                 self._interview_supported = supported
         return supported
 
@@ -1166,593 +1150,17 @@ class CodexAppServerClient:
         on_server_request: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         cancellation_requested: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
-        turn_locale = current_locale()
-        if sandbox != "danger-full-access":
-            policy = resolve_codex_access_policy("read-only" if sandbox == "read-only" else "workspace-edit")
-            raise PermissionError(t(policy["reason_key"], turn_locale))
-        clean_effort = (effort or "").strip().lower()
-        if clean_effort not in _VALID_EFFORTS:
-            clean_effort = ""
-
-        transport = self.connect()
-        tid = (thread_id or "").strip()
-        resolved_model = (model or "").strip()
-        use_on_request = bool(
-            self._approval_bridge_enabled
-            and on_server_request is not None
-        )
-        slash_name = str((slash_command or {}).get("name") or "").strip().lower()
-        interview = slash_name == "grill-me"
-        if interview and not (use_on_request and self.supports_structured_interview()):
-            raise ValueError(t("codex.interview_unavailable", turn_locale))
-        resumed = bool(tid)
-
-        def _base_thread_params() -> Dict[str, Any]:
-            p: Dict[str, Any] = {
-                "sandbox": sandbox,
-                "approvalPolicy": "on-request" if use_on_request else "never",
-            }
-            if workspace_path:
-                p["cwd"] = workspace_path
-            if resolved_model:
-                p["model"] = resolved_model
-            return p
-
-        if tid:
-            try:
-                res = self._request("thread/resume", {"threadId": tid, **_base_thread_params()}, timeout=25.0)
-                resolved_model = str(res.get("model") or resolved_model)
-                t_obj = res.get("thread")
-                if isinstance(t_obj, dict) and t_obj.get("id"):
-                    tid = str(t_obj["id"])
-            except Exception as exc:
-                if is_session_not_found_error(str(exc), expected_session_id=tid):
-                    raise SessionResumeError(t("error.session_not_found", turn_locale, provider="Codex", id=tid, detail=redact_text(str(exc)))) from exc
-                raise
-
-        if not tid:
-            start_params = {**_base_thread_params(), "ephemeral": False}
-            res = self._request("thread/start", start_params, timeout=25.0)
-            t_obj = res.get("thread")
-            if not isinstance(t_obj, dict) or not t_obj.get("id"):
-                raise RuntimeError("codex app-server `thread/start` returned no thread.id")
-            tid = str(t_obj["id"])
-            resolved_model = str(res.get("model") or resolved_model)
-
-        # P0-B1: Bind external_thread_id strictly BEFORE any goal or turn mutation!
-        if tid and on_session_bound is not None:
-            on_session_bound(tid, transport)
-
-        def _mark_mutating(method_name: str) -> None:
-            if on_mutating_send is not None:
-                on_mutating_send(method_name)
-
-        # Handle native Codex app-server slash RPCs (`thread/goal/set`, `thread/goal/clear`,
-        # `thread/compact/start`, `review/start`) before or instead of `turn/start`.
-        slash_sub = str((slash_command or {}).get("subcommand") or "").strip().lower()
-        slash_arg = str((slash_command or {}).get("arg") or "").strip()
-        slash_notes: List[str] = []
-        interview_mode = None
-        if interview:
-            if not resolved_model:
-                raise ValueError(t("codex.interview_model", turn_locale))
-            # A fresh Concile thread has no rollout to resume. Establish its ordinary
-            # mode explicitly. Existing threads must preserve their actual settings.
-            prior_mode = res.get("collaborationMode") if resumed else {
-                "mode": "default", "settings": {"model": resolved_model,
-                                               "reasoning_effort": res.get("reasoningEffort"),
-                                               "developer_instructions": None},
-            }
-            if not (isinstance(prior_mode, dict) and prior_mode.get("mode") in ("plan", "default")
-                    and isinstance(prior_mode.get("settings"), dict) and prior_mode["settings"].get("model")):
-                raise ValueError(t("codex.interview_prior", turn_locale))
-            interview_mode = {"mode": "plan", "settings": {"model": resolved_model,
-                              "reasoning_effort": clean_effort or prior_mode["settings"].get("reasoning_effort"),
-                              "developer_instructions": None}}
-
-            def set_prior_mode(*, restore_turn: Optional[str] = None) -> None:
-                if restore_turn is None:
-                    _mark_mutating("thread/settings/update")
-                try:
-                    if restore_turn is not None:
-                        _mark_mutating("thread/settings/update:restore")
-                    self._request("thread/settings/update", {"threadId": tid, "collaborationMode": prior_mode}, timeout=10.0)
-                except Exception as exc:
-                    key = "codex.interview_restore" if restore_turn is not None else "codex.interview_settings"
-                    raise TurnExecutionError(
-                        t(key, turn_locale, detail=exc), thread_id=tid, turn_id=restore_turn or "",
-                        outcome_unknown=restore_turn is not None or not isinstance(exc, CodexRpcRejectedError),
-                    ) from exc
-
-            # Verify restoration is supported before sending a model turn.
-            set_prior_mode()
-
-        if slash_name == "goal":
-            if slash_sub == "clear":
-                _mark_mutating("thread/goal/clear")
-                try:
-                    self._request("thread/goal/clear", {"threadId": tid, "origin": "user"}, timeout=15.0)
-                except CodexRpcRejectedError as exc:
-                    raise TurnExecutionError(
-                        f"Codex `thread/goal/clear` rejected: {exc}",
-                        thread_id=tid,
-                        outcome_unknown=False,
-                    ) from exc
-                except Exception as exc:
-                    raise TurnExecutionError(
-                        f"Codex `thread/goal/clear` outcome unknown: {exc}",
-                        thread_id=tid,
-                        outcome_unknown=True,
-                    ) from exc
-                note = t("codex.goal_cleared", turn_locale)
-                if not slash_arg:
-                    return {
-                        "transport": transport,
-                        "thread_id": tid,
-                        "turn_id": "",
-                        "model": resolved_model or "codex",
-                        "effort": clean_effort,
-                        "thinking": "",
-                        "response": note,
-                        "prompt_delivered": False,
-                    }
-                slash_notes.append(note)
-            elif slash_arg:
-                goal_set_params: Dict[str, Any] = {
-                    "threadId": tid,
-                    "status": "active",
-                    "origin": "user",
-                }
-                if slash_sub != "resume" or not thread_id:
-                    goal_set_params["objective"] = redact_text(slash_arg)
-                if budget_tokens is not None:
-                    goal_set_params["tokenBudget"] = int(budget_tokens)
-                _mark_mutating("thread/goal/set")
-                try:
-                    result = self._request("thread/goal/set", goal_set_params, timeout=15.0)
-                except CodexRpcRejectedError as exc:
-                    # I5: Even a known provider rejection of native `/goal` NEVER opens a fallback regular turn.
-                    raise TurnExecutionError(
-                        f"Codex `thread/goal/set` rejected: {exc}",
-                        thread_id=tid,
-                        outcome_unknown=False,
-                    ) from exc
-                except Exception as exc:
-                    # I5: ACK loss / transport drop after sending `thread/goal/set` MUST surface outcome_unknown!
-                    raise TurnExecutionError(
-                        f"Codex `thread/goal/set` ACK lost / transport error: {exc}",
-                        thread_id=tid,
-                        outcome_unknown=True,
-                    ) from exc
-                if on_goal_event is not None and isinstance(result, dict) and isinstance(result.get("goal"), dict):
-                    on_goal_event("thread/goal/set", result["goal"])
-                if on_status is not None:
-                    try:
-                        on_status(t("codex.goal_active", turn_locale))
-                    except Exception:
-                        if _LOG_LIMITER.allow("Codex goal status callback failed"):
-                            logger.debug("Codex goal status callback failed", exc_info=True)
-        elif slash_name == "compact":
-            # `thread/resume` may return no (or a malformed) `thread` object (F08).
-            thread_obj = t_obj if isinstance(t_obj, dict) else {}
-            raw_turns = thread_obj.get("turns")
-            previous_turns = {str(turn["id"]) for turn in (raw_turns if isinstance(raw_turns, list) else [])
-                              if isinstance(turn, dict) and turn.get("id")}
-            comp = _CompactionTracker(tid, previous_turns, on_turn_started)
-            with self._state_lock:
-                self._compactions_by_thread[tid] = comp
-            try:
-                if on_status is not None:
-                    try:
-                        on_status("Codex: /compact (thread/compact/start)")
-                    except Exception:
-                        if _LOG_LIMITER.allow("Codex compact status callback failed"):
-                            logger.debug("Codex compact status callback failed", exc_info=True)
-                _mark_mutating("thread/compact/start")
-                try:
-                    self._request("thread/compact/start", {"threadId": tid}, timeout=30.0)
-                except CodexRpcRejectedError as exc:
-                    raise TurnExecutionError(
-                        f"Codex `thread/compact/start` rejected: {exc}",
-                        thread_id=tid,
-                        outcome_unknown=False,
-                    ) from exc
-                except Exception as exc:
-                    raise TurnExecutionError(
-                        f"Codex `thread/compact/start` ACK lost / transport error: {exc}",
-                        thread_id=tid,
-                        outcome_unknown=True,
-                    ) from exc
-                compact_idle = int(idle_timeout) if int(idle_timeout) > 0 else int(timeout)
-                compact_wait = float(max(1, min(int(timeout), compact_idle, 120)))
-                comp_deadline = time.monotonic() + compact_wait
-                comp_stop_started: Optional[float] = None
-                comp_last_int = 0.0
-                while not comp.done.wait(timeout=0.5):
-                    now_c = time.monotonic()
-                    if (cancellation_requested is not None and cancellation_requested()) or comp.stop_requested_turn:
-                        if comp_stop_started is None:
-                            comp_stop_started = now_c
-                        if comp.turn_id and now_c - comp_last_int >= 2.0:
-                            comp_last_int = now_c
-                            threading.Thread(
-                                target=self.interrupt_turn, args=(tid, comp.turn_id),
-                                daemon=True, name="concile-codex-compact-stop",
-                            ).start()
-                        if now_c - comp_stop_started >= self._stop_grace_seconds:
-                            raise TurnCancelledError(
-                                "Codex compaction cancelled",
-                                thread_id=tid,
-                                turn_id=comp.turn_id,
-                                outcome_unknown=True,
-                            )
-                    if now_c > comp_deadline:
-                        raise TurnTimeoutError(
-                            t("codex.timeout_idle", turn_locale, idle=int(compact_wait)),
-                            thread_id=tid,
-                            outcome_unknown=True,
-                        )
-                if ((comp.stop_requested_turn == comp.turn_id or (cancellation_requested is not None and cancellation_requested()))
-                        and comp.turn_completed
-                        and comp.terminal_status in ("interrupted", "cancelled", "canceled")):
-                    raise TurnCancelledError("Codex compaction cancelled", thread_id=tid, turn_id=comp.turn_id)
-                if comp.error or comp.terminal_status in ("failed", "interrupted"):
-                    term = "interrupted" if comp.terminal_status == "interrupted" else "error"
-                    raise TurnExecutionError(
-                        f"Codex compaction failed: {comp.error or comp.terminal_status}",
-                        thread_id=tid,
-                        turn_id=comp.turn_id,
-                        terminal_status=term,
-                        outcome_unknown=not (comp.turn_completed and comp.terminal_status in ("failed", "interrupted")),
-                    )
-                if not comp.compaction_item_completed or not comp.turn_completed:
-                    raise TurnExecutionError(
-                        "Codex compaction completed without `contextCompaction` item confirmation.",
-                        thread_id=tid,
-                        turn_id=comp.turn_id,
-                        terminal_status="error",
-                        outcome_unknown=True,
-                    )
-                note = t("codex.compact_done", turn_locale)
-            finally:
-                with self._state_lock:
-                    if self._compactions_by_thread.get(tid) is comp:
-                        self._compactions_by_thread.pop(tid, None)
-            if not slash_arg or comp.stop_requested_turn:
-                return {
-                    "transport": transport,
-                    "thread_id": tid,
-                    "turn_id": comp.turn_id,
-                    "model": resolved_model or "codex",
-                    "effort": clean_effort,
-                    "thinking": "",
-                    "response": note,
-                    "prompt_delivered": False,
-                }
-            slash_notes.append(note)
-
-        tracker = _TurnTracker(
-            tid,
-            on_delta=on_delta,
-            on_thinking=on_thinking,
-            on_status=on_status,
-            goal_mode=bool(goal_mode),
-            budget_tokens=budget_tokens,
-            on_goal_event=on_goal_event,
-            on_turn_started=on_turn_started,
-            on_server_request=on_server_request,
-            interview=interview,
-        )
-        restore_needed = False
-        primary_exc: Optional[BaseException] = None
-        with self._state_lock:
-            self._turns_by_thread[tid] = tracker
-
-        try:
-            turn_res: Dict[str, Any] = {}
-            used_native_review = False
-            if slash_name == "review":
-                custom_target = (slash_command or {}).get("params", {}).get("review_target") if isinstance((slash_command or {}).get("params"), dict) else None
-                if isinstance(custom_target, dict) and custom_target.get("type"):
-                    review_target = dict(custom_target)
-                else:
-                    review_target = (
-                        {"type": "custom", "instructions": redact_text(slash_arg)}
-                        if slash_arg
-                        else {"type": "uncommittedChanges"}
-                    )
-                if on_status is not None:
-                    try:
-                        on_status("Codex: /review (review/start)")
-                    except Exception:
-                        if _LOG_LIMITER.allow("Codex review status callback failed"):
-                            logger.debug("Codex review status callback failed", exc_info=True)
-                _mark_mutating("review/start")
-                try:
-                    turn_res = self._request(
-                        "review/start",
-                        {"threadId": tid, "delivery": "inline", "target": review_target},
-                        timeout=30.0,
-                    )
-                    used_native_review = True
-                except CodexRpcRejectedError as exc:
-                    # Only fall back to regular turn if the older server explicitly says `review/start` does not exist (-32601).
-                    if exc.code == -32601:
-                        used_native_review = False
-                    else:
-                        raise TurnExecutionError(
-                            f"Codex `review/start` rejected: {exc}",
-                            thread_id=tid,
-                            outcome_unknown=False,
-                        ) from exc
-                except Exception as exc:
-                    # I5: ACK loss / timeout / transport drop after `review/start` MUST NOT issue a second `turn/start`!
-                    raise TurnExecutionError(
-                        f"Codex `review/start` ACK lost / transport error: {exc}",
-                        thread_id=tid,
-                        outcome_unknown=True,
-                    ) from exc
-
-            if not used_native_review:
-                turn_params: Dict[str, Any] = {
-                    "threadId": tid,
-                    "input": [{"type": "text", "text": redact_text(prompt)}, *(attachment_inputs or [])],
-                }
-                if output_schema:
-                    turn_params["outputSchema"] = output_schema
-                if slash_command and slash_command.get("skill_path"):
-                    turn_params["input"].append({"type": "skill", "name": slash_command["skill_name"],
-                                                 "path": slash_command["skill_path"]})
-                if resolved_model:
-                    turn_params["model"] = resolved_model
-                if clean_effort:
-                    turn_params["effort"] = clean_effort
-                if interview_mode:
-                    turn_params["collaborationMode"] = interview_mode
-                if workspace_path:
-                    turn_params["cwd"] = workspace_path
-
-                _mark_mutating("turn/start")
-                restore_needed = interview
-                try:
-                    turn_res = self._request("turn/start", turn_params, timeout=30.0)
-                except CodexRpcRejectedError as exc:
-                    restore_needed = False
-                    raise TurnExecutionError(
-                        f"Codex `turn/start` rejected: {exc}",
-                        thread_id=tid,
-                        outcome_unknown=False,
-                    ) from exc
-                except Exception as exc:
-                    raise TurnExecutionError(
-                        f"Codex `turn/start` ACK lost / transport error: {exc}",
-                        thread_id=tid,
-                        outcome_unknown=True,
-                    ) from exc
-
-            turn_obj = turn_res.get("turn") if isinstance(turn_res.get("turn"), dict) else {}
-            turn_id = str(turn_obj.get("id") or turn_res.get("turnId") or "")
-            with self._state_lock:
-                # The reader may already have observed the next native goal turn.
-                # A late ACK belongs to the original send, not to the current child.
-                superseded = bool(tracker.turn_id and tracker.turn_id != turn_id)
-                if not superseded:
-                    tracker.turn_id = turn_id
-                if turn_id:
-                    self._turns_by_id[turn_id] = tracker
-                    if turn_id not in tracker.turn_ids:
-                        tracker.turn_ids.append(turn_id)
-            # I7: Acknowledge room-history projection ONLY when `turn/start` actually sent it!
-            # Native `review/start` carries ONLY its review target (NOT the room history block),
-            # so a `review/start` ACK MUST NOT acknowledge room history!
-            if (not used_native_review) and on_context_delivered is not None:
-                on_context_delivered()
-            if on_turn_started is not None and not superseded:
-                on_turn_started(tid, turn_id)
-            if restore_needed:
-                # This RPC sets subsequent turns' defaults without changing the active turn.
-                # Restore before waiting for input, including interviews that take hours.
-                restore_needed = False
-                set_prior_mode(restore_turn=turn_id)
-
-            eff_timeout = max(1, int(timeout))
-            unlimited_idle = idle_timeout is not None and int(idle_timeout) <= 0
-            eff_idle = 0 if unlimited_idle else max(1, min(int(idle_timeout), eff_timeout))
-            unlimited_timeout = max_timeout is not None and int(max_timeout) == 0
-            eff_max_timeout = 0 if unlimited_timeout else (max(eff_timeout, int(max_timeout)) if max_timeout is not None else eff_timeout)
-            start_wait_ts = time.monotonic()
-            soft_deadline = start_wait_ts + float(eff_timeout)
-            hard_deadline = float("inf") if unlimited_timeout else start_wait_ts + float(eff_max_timeout)
-            last_loop_ts = start_wait_ts
-            tracker.touch()
-            stop_grace_started: Optional[float] = None
-            last_interrupt_turn = ""
-            last_interrupt_sent = 0.0
-            while not tracker.done.wait(timeout=0.5):
-                now = time.monotonic()
-                dt = max(0.0, now - last_loop_ts)
-                last_loop_ts = now
-                if tracker.awaiting_user_input > 0:
-                    # Waiting on user approval / `/grill-me` input MUST NOT consume turn deadline or idle budget.
-                    soft_deadline += dt
-                    if not unlimited_timeout:
-                        hard_deadline += dt
-                    tracker.touch()
-                    continue
-                stop_now = bool((cancellation_requested is not None and cancellation_requested()) or tracker.stop_requested_turn)
-                if stop_now:
-                    tracker.detach_callbacks()
-                    if stop_grace_started is None:
-                        stop_grace_started = now
-                    active_turn = tracker.turn_id or turn_id
-                    if active_turn and (last_interrupt_turn != active_turn or now - last_interrupt_sent >= 2.0):
-                        last_interrupt_turn = active_turn
-                        last_interrupt_sent = now
-                        threading.Thread(
-                            target=self.interrupt_turn,
-                            args=(tid, active_turn),
-                            daemon=True,
-                            name="concile-codex-stop",
-                        ).start()
-                    if now - stop_grace_started >= self._stop_grace_seconds:
-                        partial_t = truncate_text(redact_text(tracker.final_text()), 120_000) if tracker.final_text() else ""
-                        partial_th = truncate_text(redact_text(tracker.final_thinking()), 16_000) if tracker.final_thinking() else ""
-                        raise TurnCancelledError(
-                            t("codex.cancelled", turn_locale),
-                            partial_text=partial_t,
-                            partial_thinking=partial_th,
-                            thread_id=tid,
-                            turn_id=active_turn,
-                            outcome_unknown=True,
-                            usage=tracker.usage_snapshot(),
-                        )
-                active_idle_limit = (
-                    float("inf")
-                    if unlimited_idle
-                    else (
-                        min(1800.0, float(eff_idle) * 2.0)
-                        if ((unlimited_timeout or eff_max_timeout > eff_timeout) and tracker.active_commands > 0)
-                        else float(eff_idle)
-                    )
-                )
-                if now > soft_deadline and (unlimited_timeout or soft_deadline < hard_deadline):
-                    if (now - tracker.last_activity) <= active_idle_limit:
-                        step_ext = min(1800.0, max(float(eff_timeout) * 0.5, 1.0))
-                        soft_deadline = (now + step_ext) if unlimited_timeout else min(hard_deadline, now + step_ext)
-                        with tracker._cb_lock:
-                            st_cb = None if tracker._callbacks_detached else tracker.on_status
-                        if st_cb is not None:
-                            try:
-                                elapsed_m = max(1, int(round((now - start_wait_ts) / 60.0)))
-                                cap_txt = "unlimited" if unlimited_timeout else f"max {max(1, int(round(eff_max_timeout / 60.0)))}m"
-                                st_cb(f"Codex: active · timeout extended ({elapsed_m}m / {cap_txt})")
-                            except Exception:
-                                if _LOG_LIMITER.allow("Codex wait status callback failed"):
-                                    logger.debug("Codex wait status callback failed", exc_info=True)
-                timed_out_idle = (now - tracker.last_activity) > active_idle_limit
-                timed_out_total = (now > soft_deadline) and not (timed_out_idle and (unlimited_timeout or now <= hard_deadline))
-                if timed_out_total or timed_out_idle:
-                    tracker.detach_callbacks()
-                    effective_limit_s = int(round(max(eff_timeout, now - start_wait_ts))) if timed_out_total else int(round(active_idle_limit))
-                    reason = (
-                        t("codex.timeout_total", turn_locale, timeout=effective_limit_s)
-                        if timed_out_total
-                        else t("codex.timeout_idle", turn_locale, idle=effective_limit_s)
-                    )
-                    timed_out_turn = tracker.turn_id or turn_id
-                    try:
-                        if timed_out_turn and tracker.turn_in_flight:
-                            self._request("turn/interrupt", {"threadId": tid, "turnId": timed_out_turn}, timeout=5.0)
-                            tracker.done.wait(timeout=2.0)
-                    except Exception:
-                        logger.debug("Codex turn/interrupt after timeout failed", exc_info=True)
-                    if tracker.done.is_set() and tracker.terminal_status == "completed" and not tracker.error:
-                        break
-                    raise TurnTimeoutError(
-                        reason,
-                        partial_text=truncate_text(redact_text(tracker.final_text()), 120_000) if tracker.final_text() else "",
-                        partial_thinking=truncate_text(redact_text(tracker.final_thinking()), 16_000) if tracker.final_thinking() else "",
-                        thread_id=tid,
-                        turn_id=timed_out_turn,
-                        outcome_unknown=(tracker.terminal_turn_id != timed_out_turn
-                                         or tracker.terminal_status not in ("failed", "interrupted", "cancelled", "canceled")),
-                        usage=tracker.usage_snapshot(),
-                    )
-
-            text = tracker.final_text()
-            if slash_notes:
-                prefix = "\n".join(slash_notes)
-                text = f"{prefix}\n\n{text}".strip() if text else prefix
-            thinking = tracker.final_thinking()
-            redacted_text = truncate_text(redact_text(text), 120_000) if text else ""
-            redacted_thinking = truncate_text(redact_text(thinking), 16_000) if thinking else ""
-
-            stopped = tracker.terminal_status in ("interrupted", "cancelled", "canceled")
-            stop_confirmed = bool(
-                (tracker.stop_requested_turn and (not tracker.terminal_turn_id or tracker.stop_requested_turn == tracker.terminal_turn_id))
-                or (cancellation_requested is not None and cancellation_requested())
-            )
-            if stopped and stop_confirmed and not tracker.budget_exceeded:
-                raise TurnCancelledError(
-                    t("codex.cancelled", turn_locale),
-                    partial_text=redacted_text,
-                    partial_thinking=redacted_thinking,
-                    thread_id=tid,
-                    turn_id=tracker.turn_id or turn_id,
-                )
-            if stopped and not tracker.budget_exceeded:
-                err_msg = tracker.error or "Codex turn interrupted"
-                raise TurnExecutionError(
-                    f"Codex turn interrupted: {err_msg}" if "interrupt" not in err_msg.lower() else err_msg,
-                    partial_text=redacted_text,
-                    partial_thinking=redacted_thinking,
-                    thread_id=tid,
-                    turn_id=tracker.turn_id or turn_id,
-                    terminal_status="interrupted",
-                )
-            if (tracker.error or tracker.terminal_status == "failed") and not tracker.budget_exceeded:
-                raise TurnExecutionError(
-                    f"Codex turn failed: {tracker.error or 'failed'}",
-                    partial_text=redacted_text,
-                    partial_thinking=redacted_thinking,
-                    thread_id=tid,
-                    turn_id=tracker.turn_id or turn_id,
-                    terminal_status="error",
-                    outcome_unknown=(tracker.terminal_status not in ("failed", "completed")
-                                     or (tracker.goal_mode and tracker.terminal_status == "completed"
-                                         and not tracker.goal_cleared and str((tracker.goal_state or {}).get("status")
-                                                                            or "").lower() not in _HALTED_CODEX_GOAL_STATUSES)),
-                )
-            if interview:
-                with tracker.input_lock:
-                    if (tracker.terminal_status != "completed" or not tracker.answered_batches
-                            or tracker.answered_batches != tracker.question_batches):
-                        raise TurnExecutionError(
-                            t("codex.interview_incomplete", turn_locale),
-                            partial_text=redacted_text, thread_id=tid, turn_id=tracker.turn_id or turn_id,
-                        )
-            return {
-                "transport": transport,
-                "thread_id": tid,
-                "turn_id": tracker.turn_id or turn_id,
-                "turns_completed": tracker.turns_completed or (1 if redacted_text else 0),
-                "model": resolved_model or "codex",
-                "effort": clean_effort,
-                "thinking": redacted_thinking,
-                "response": redacted_text,
-                "goal_state": dict(tracker.goal_state) if tracker.goal_state else None,
-                "goal_cleared": tracker.goal_cleared,
-                "usage": {"total_tokens": tracker.total_tokens, **tracker.token_usage} if (tracker.total_tokens or tracker.token_usage) else {},
-                "diff": tracker.latest_diff,
-                "plan": tracker.latest_plan,
-                "rate_limits": tracker.rate_limits,
-                "prompt_delivered": (not used_native_review),
-                **({"answered_question_batches": tracker.answered_batches} if interview else {}),
-            }
-        except BaseException as turn_exc:
-            primary_exc = turn_exc
-            raise
-        finally:
-            tracker.detach_callbacks()
-            with self._state_lock:
-                if self._turns_by_thread.get(tid) is tracker:
-                    self._turns_by_thread.pop(tid, None)
-                for seen_tid in set([tracker.turn_id, *tracker.turn_ids]):
-                    if seen_tid and self._turns_by_id.get(seen_tid) is tracker:
-                        self._turns_by_id.pop(seen_tid, None)
-            if restore_needed:
-                if primary_exc is None:
-                    set_prior_mode(restore_turn=tracker.turn_id)
-                else:
-                    # F09: a failed restore must never replace the original (e.g. ACK-lost) error.
-                    try:
-                        set_prior_mode(restore_turn=tracker.turn_id)
-                    except Exception:
-                        logger.warning(
-                            "codex: restoring the collaboration mode failed after %s; keeping the original error",
-                            type(primary_exc).__name__,
-                            exc_info=True,
-                        )
+        """One turn in a new or resumed thread: native slash RPCs (`/goal`, `/compact`, `/review`, `/grill-me`),
+        `turn/start`, the progress-aware wait and the result (see `_TurnRun`)."""
+        return _TurnRun(self, prompt, dict(
+            workspace_path=workspace_path, thread_id=thread_id, model=model, effort=effort, sandbox=sandbox,
+            timeout=timeout, idle_timeout=idle_timeout, max_timeout=max_timeout, attachment_inputs=attachment_inputs,
+            output_schema=output_schema, slash_command=slash_command, goal_mode=goal_mode,
+            budget_tokens=budget_tokens, on_delta=on_delta, on_thinking=on_thinking, on_status=on_status,
+            on_turn_started=on_turn_started, on_session_bound=on_session_bound, on_mutating_send=on_mutating_send,
+            on_goal_event=on_goal_event, on_context_delivered=on_context_delivered,
+            on_server_request=on_server_request, cancellation_requested=cancellation_requested,
+        )).run()
 
     def steer_turn(self, thread_id: str, expected_turn_id: str, text: str) -> Dict[str, Any]:
         if not self.is_connected():
@@ -1784,6 +1192,565 @@ class CodexAppServerClient:
         except Exception:
             logger.debug("Codex turn/interrupt request failed", exc_info=True)
             return False
+
+
+# Notification method -> `CodexAppServerClient` handler `(client, tracker, params, thread_id, turn_id)`.
+_NOTIFICATION_HANDLERS: Dict[str, Callable[..., None]] = {
+    "turn/started": CodexAppServerClient._on_turn_started,
+    "item/agentMessage/delta": CodexAppServerClient._on_agent_delta,
+    "item/reasoning/summaryTextDelta": CodexAppServerClient._on_reasoning_delta,
+    "item/reasoning/textDelta": CodexAppServerClient._on_reasoning_delta,
+    "item/started": CodexAppServerClient._on_item_started,
+    "item/completed": CodexAppServerClient._on_item_completed,
+    "thread/goal/updated": CodexAppServerClient._on_goal_updated,
+    "thread/goal/cleared": CodexAppServerClient._on_goal_cleared,
+    "thread/status/changed": CodexAppServerClient._on_thread_status,
+    "thread/tokenUsage/updated": CodexAppServerClient._on_token_usage,
+    "turn/diff/updated": CodexAppServerClient._on_turn_diff,
+    "turn/plan/updated": CodexAppServerClient._on_turn_plan,
+    "account/rateLimits/updated": CodexAppServerClient._on_rate_limits,
+    "turn/completed": CodexAppServerClient._on_turn_completed,
+    "error": CodexAppServerClient._on_error,
+}
+
+
+def _server_request_result(method: str, params: Dict[str, Any], dec: str, resp: Dict[str, Any]) -> Dict[str, Any]:
+    """The JSON-RPC result answering a bridged server request with Concile's decision `dec`."""
+    accepted = dec in ("approve", "accept", "allow")
+    if method == "item/tool/requestUserInput":
+        answers = resp.get("answers") if isinstance(resp.get("answers"), dict) else {}
+        return {"answers": answers if dec in ("submit", "approve", "accept", "allow") else {}}
+    if method == "mcpServer/elicitation/request":
+        action = "accept" if dec in ("submit", "approve", "accept", "allow") else ("cancel" if dec == "cancel" else "decline")
+        return {"action": action,
+                "content": (resp.get("answers") or resp.get("content") or {}) if action == "accept" else None}
+    if method == "item/permissions/requestApproval":
+        requested = params.get("permissions") or {}
+        grants = {key: requested[key] for key in ("network", "fileSystem") if requested.get(key)}
+        return {"permissions": grants if accepted else {}, "scope": "turn"}
+    return {"decision": "accept" if accepted else ("cancel" if dec == "cancel" else "decline")}
+
+
+def _interview_answers_complete(params: Dict[str, Any], answers: Dict[str, Any]) -> bool:
+    """`/grill-me`: every question has a unique id and a non-empty list of non-blank answers."""
+    questions = params.get("questions") or []
+    ids = [q.get("id") for q in questions if isinstance(q, dict)]
+    return (bool(ids) and len(ids) == len(questions)
+            and all(isinstance(qid, str) and qid for qid in ids)
+            and len(set(ids)) == len(ids) and set(answers) == set(ids)
+            and all(isinstance(v, dict) and isinstance(v.get("answers"), list)
+                    and v["answers"] and all(isinstance(a, str) and a.strip() for a in v["answers"])
+                    for v in answers.values()))
+
+
+class _TurnRun:
+    """One `CodexAppServerClient.run_turn` call, split into its phases (formerly one 615-line function):
+
+    `_bind_thread` (resume / start, then `on_session_bound` strictly before any mutation, P0-B1) ->
+    `_prepare_interview` (`/grill-me`) -> `_goal_slash` / `_compact` (native slash RPCs, possibly the whole
+    answer) -> `_run_tracked_turn` (`review/start` or `turn/start`, `_await_terminal`, `_result`).
+    """
+
+    def __init__(self, client: CodexAppServerClient, prompt: str, kw: Dict[str, Any]) -> None:
+        self.client = client
+        self.prompt = prompt
+        self.kw = kw
+        self.locale = current_locale()
+        self.clean_effort = (kw["effort"] or "").strip().lower()
+        if self.clean_effort not in _VALID_EFFORTS:
+            self.clean_effort = ""
+        slash = kw["slash_command"] or {}
+        self.slash = slash
+        self.slash_name = str(slash.get("name") or "").strip().lower()
+        self.slash_sub = str(slash.get("subcommand") or "").strip().lower()
+        self.slash_arg = str(slash.get("arg") or "").strip()
+        self.interview = self.slash_name == "grill-me"
+        self.use_on_request = bool(client._approval_bridge_enabled and kw["on_server_request"] is not None)
+        self.transport = ""
+        self.tid = (kw["thread_id"] or "").strip()
+        self.resumed = bool(self.tid)
+        self.resolved_model = (kw["model"] or "").strip()
+        self.thread_res: Dict[str, Any] = {}
+        self.thread_obj: Any = None
+        self.prior_mode: Any = None
+        self.interview_mode: Optional[Dict[str, Any]] = None
+        self.slash_notes: List[str] = []
+        self.restore_needed = False
+
+    # ------------------------------------------------------------------ phases
+    def run(self) -> Dict[str, Any]:
+        sandbox = self.kw["sandbox"]
+        if sandbox != "danger-full-access":
+            policy = resolve_codex_access_policy("read-only" if sandbox == "read-only" else "workspace-edit")
+            raise PermissionError(t(policy["reason_key"], self.locale))
+        self.transport = self.client.connect()
+        if self.interview and not (self.use_on_request and self.client.supports_structured_interview()):
+            raise ValueError(t(Msg.INTERVIEW_UNAVAILABLE, self.locale))
+        self._bind_thread()
+        if self.interview:
+            self._prepare_interview()
+        early: Optional[Dict[str, Any]] = None
+        if self.slash_name == "goal":
+            early = self._goal_slash()
+        elif self.slash_name == "compact":
+            early = self._compact()
+        return early if early is not None else self._run_tracked_turn()
+
+    def _thread_params(self) -> Dict[str, Any]:
+        p: Dict[str, Any] = {"sandbox": self.kw["sandbox"], "approvalPolicy": "on-request" if self.use_on_request else "never"}
+        if self.kw["workspace_path"]:
+            p["cwd"] = self.kw["workspace_path"]
+        if self.resolved_model:
+            p["model"] = self.resolved_model
+        return p
+
+    def _bind_thread(self) -> None:
+        client = self.client
+        if self.tid:
+            try:
+                res = client._request("thread/resume", {"threadId": self.tid, **self._thread_params()}, timeout=25.0)
+                self.thread_res = res
+                self.resolved_model = str(res.get("model") or self.resolved_model)
+                self.thread_obj = res.get("thread")
+                if isinstance(self.thread_obj, dict) and self.thread_obj.get("id"):
+                    self.tid = str(self.thread_obj["id"])
+            except Exception as exc:
+                if is_session_not_found_error(str(exc), expected_session_id=self.tid):
+                    raise SessionResumeError(t("error.session_not_found", self.locale, provider=LABEL, id=self.tid,
+                                               detail=redact_text(str(exc)))) from exc
+                raise
+        if not self.tid:
+            res = client._request("thread/start", {**self._thread_params(), "ephemeral": False}, timeout=25.0)
+            self.thread_res = res
+            self.thread_obj = res.get("thread")
+            if not isinstance(self.thread_obj, dict) or not self.thread_obj.get("id"):
+                raise RuntimeError("codex app-server `thread/start` returned no thread.id")
+            self.tid = str(self.thread_obj["id"])
+            self.resolved_model = str(res.get("model") or self.resolved_model)
+        # P0-B1: Bind external_thread_id strictly BEFORE any goal or turn mutation!
+        on_session_bound = self.kw["on_session_bound"]
+        if self.tid and on_session_bound is not None:
+            on_session_bound(self.tid, self.transport)
+
+    def _mark_mutating(self, method_name: str) -> None:
+        on_mutating_send = self.kw["on_mutating_send"]
+        if on_mutating_send is not None:
+            on_mutating_send(method_name)
+
+    def _status(self, text: str, what: str) -> None:
+        on_status = self.kw["on_status"]
+        if on_status is not None:
+            try:
+                on_status(text)
+            except Exception:
+                if _LOG_LIMITER.allow(f"Codex {what} status callback failed"):
+                    logger.debug("Codex %s status callback failed", what, exc_info=True)
+
+    def _note(self, note: str, turn_id: str) -> Dict[str, Any]:
+        return _note_result(self.transport, self.tid, turn_id, self.resolved_model, self.clean_effort, note)
+
+    def _prepare_interview(self) -> None:
+        if not self.resolved_model:
+            raise ValueError(t(Msg.INTERVIEW_MODEL, self.locale))
+        # A fresh Concile thread has no rollout to resume. Establish its ordinary
+        # mode explicitly. Existing threads must preserve their actual settings.
+        res = self.thread_res
+        prior_mode = res.get("collaborationMode") if self.resumed else {
+            "mode": "default", "settings": {"model": self.resolved_model,
+                                           "reasoning_effort": res.get("reasoningEffort"),
+                                           "developer_instructions": None},
+        }
+        if not (isinstance(prior_mode, dict) and prior_mode.get("mode") in ("plan", "default")
+                and isinstance(prior_mode.get("settings"), dict) and prior_mode["settings"].get("model")):
+            raise ValueError(t(Msg.INTERVIEW_PRIOR, self.locale))
+        self.prior_mode = prior_mode
+        self.interview_mode = {"mode": "plan", "settings": {
+            "model": self.resolved_model,
+            "reasoning_effort": self.clean_effort or prior_mode["settings"].get("reasoning_effort"),
+            "developer_instructions": None}}
+        # Verify restoration is supported before sending a model turn.
+        self._set_prior_mode()
+
+    def _set_prior_mode(self, *, restore_turn: Optional[str] = None) -> None:
+        if restore_turn is None:
+            self._mark_mutating("thread/settings/update")
+        try:
+            if restore_turn is not None:
+                self._mark_mutating("thread/settings/update:restore")
+            self.client._request("thread/settings/update", {"threadId": self.tid, "collaborationMode": self.prior_mode},
+                                 timeout=10.0)
+        except Exception as exc:
+            key = Msg.INTERVIEW_RESTORE if restore_turn is not None else Msg.INTERVIEW_SETTINGS
+            raise TurnExecutionError(
+                t(key, self.locale, detail=exc), thread_id=self.tid, turn_id=restore_turn or "",
+                outcome_unknown=restore_turn is not None or not isinstance(exc, CodexRpcRejectedError),
+            ) from exc
+
+    def _mutating_request(self, method: str, params: Dict[str, Any], timeout: float, *, lost: str) -> Dict[str, Any]:
+        """A mutating native RPC: a rejection is definite, anything else leaves the outcome unknown (I5)."""
+        self._mark_mutating(method)
+        try:
+            return self.client._request(method, params, timeout=timeout)
+        except CodexRpcRejectedError as exc:
+            raise TurnExecutionError(f"Codex `{method}` rejected: {exc}", thread_id=self.tid,
+                                     outcome_unknown=False) from exc
+        except Exception as exc:
+            raise TurnExecutionError(f"Codex `{method}` {lost}: {exc}", thread_id=self.tid,
+                                     outcome_unknown=True) from exc
+
+    def _goal_slash(self) -> Optional[Dict[str, Any]]:
+        if self.slash_sub == "clear":
+            self._mutating_request("thread/goal/clear", {"threadId": self.tid, "origin": "user"}, 15.0,
+                                   lost="outcome unknown")
+            note = t(Msg.GOAL_CLEARED, self.locale)
+            if not self.slash_arg:
+                return self._note(note, "")
+            self.slash_notes.append(note)
+        elif self.slash_arg:
+            goal_set_params: Dict[str, Any] = {"threadId": self.tid, "status": "active", "origin": "user"}
+            if self.slash_sub != "resume" or not self.kw["thread_id"]:
+                goal_set_params["objective"] = redact_text(self.slash_arg)
+            if self.kw["budget_tokens"] is not None:
+                goal_set_params["tokenBudget"] = int(self.kw["budget_tokens"])
+            # I5: even a known rejection of native `/goal` NEVER opens a fallback regular turn, and an
+            # ACK loss / transport drop after sending `thread/goal/set` MUST surface outcome_unknown.
+            result = self._mutating_request("thread/goal/set", goal_set_params, 15.0,
+                                            lost="ACK lost / transport error")
+            on_goal_event = self.kw["on_goal_event"]
+            if on_goal_event is not None and isinstance(result, dict) and isinstance(result.get("goal"), dict):
+                on_goal_event("thread/goal/set", result["goal"])
+            self._status(t(Msg.GOAL_ACTIVE, self.locale), "goal")
+        return None
+
+    def _compact(self) -> Optional[Dict[str, Any]]:
+        client, tid = self.client, self.tid
+        # `thread/resume` may return no (or a malformed) `thread` object (F08).
+        thread_obj = self.thread_obj if isinstance(self.thread_obj, dict) else {}
+        raw_turns = thread_obj.get("turns")
+        previous_turns = {str(turn["id"]) for turn in (raw_turns if isinstance(raw_turns, list) else [])
+                          if isinstance(turn, dict) and turn.get("id")}
+        comp = _CompactionTracker(tid, previous_turns, self.kw["on_turn_started"])
+        client._register(comp, client._compactions_by_thread)
+        try:
+            self._status("Codex: /compact (thread/compact/start)", "compact")
+            self._mutating_request("thread/compact/start", {"threadId": tid}, 30.0, lost="ACK lost / transport error")
+            self._await_compaction(comp)
+            note = t(Msg.COMPACT_DONE, self.locale)
+        finally:
+            with client._state_lock:
+                if client._compactions_by_thread.get(tid) is comp:
+                    client._compactions_by_thread.pop(tid, None)
+        if not self.slash_arg or comp.stop_requested_turn:
+            return self._note(note, comp.turn_id)
+        self.slash_notes.append(note)
+        return None
+
+    def _cancel_requested(self) -> bool:
+        cancellation_requested = self.kw["cancellation_requested"]
+        return cancellation_requested is not None and cancellation_requested()
+
+    def _await_compaction(self, comp: _CompactionTracker) -> None:
+        client, tid = self.client, self.tid
+        timeout, idle_timeout = int(self.kw["timeout"]), int(self.kw["idle_timeout"])
+        compact_idle = idle_timeout if idle_timeout > 0 else timeout
+        compact_wait = float(max(1, min(timeout, compact_idle, 120)))
+        comp_deadline = time.monotonic() + compact_wait
+        comp_stop_started: Optional[float] = None
+        comp_last_int = 0.0
+        while not comp.done.wait(timeout=0.5):
+            now_c = time.monotonic()
+            if self._cancel_requested() or comp.stop_requested_turn:
+                if comp_stop_started is None:
+                    comp_stop_started = now_c
+                if comp.turn_id and now_c - comp_last_int >= 2.0:
+                    comp_last_int = now_c
+                    threading.Thread(target=client.interrupt_turn, args=(tid, comp.turn_id), daemon=True,
+                                     name=f"{THREAD_PREFIX}-compact-stop").start()
+                if now_c - comp_stop_started >= client._stop_grace_seconds:
+                    raise TurnCancelledError("Codex compaction cancelled", thread_id=tid, turn_id=comp.turn_id,
+                                             outcome_unknown=True)
+            if now_c > comp_deadline:
+                raise TurnTimeoutError(t(Msg.TIMEOUT_IDLE, self.locale, idle=int(compact_wait)), thread_id=tid,
+                                       outcome_unknown=True)
+        if ((comp.stop_requested_turn == comp.turn_id or self._cancel_requested())
+                and comp.turn_completed and comp.terminal_status in _STOPPED_STATUSES):
+            raise TurnCancelledError("Codex compaction cancelled", thread_id=tid, turn_id=comp.turn_id)
+        if comp.error or comp.terminal_status in ("failed", "interrupted"):
+            term = "interrupted" if comp.terminal_status == "interrupted" else "error"
+            raise TurnExecutionError(
+                f"Codex compaction failed: {comp.error or comp.terminal_status}", thread_id=tid, turn_id=comp.turn_id,
+                terminal_status=term,
+                outcome_unknown=not (comp.turn_completed and comp.terminal_status in ("failed", "interrupted")),
+            )
+        if not comp.compaction_item_completed or not comp.turn_completed:
+            raise TurnExecutionError("Codex compaction completed without `contextCompaction` item confirmation.",
+                                     thread_id=tid, turn_id=comp.turn_id, terminal_status="error", outcome_unknown=True)
+
+    def _run_tracked_turn(self) -> Dict[str, Any]:
+        client, kw, tid = self.client, self.kw, self.tid
+        tracker = _TurnTracker(
+            tid, on_delta=kw["on_delta"], on_thinking=kw["on_thinking"], on_status=kw["on_status"],
+            goal_mode=bool(kw["goal_mode"]), budget_tokens=kw["budget_tokens"], on_goal_event=kw["on_goal_event"],
+            on_turn_started=kw["on_turn_started"], on_server_request=kw["on_server_request"], interview=self.interview,
+        )
+        primary_exc: Optional[BaseException] = None
+        client._register(tracker, client._turns_by_thread)
+        try:
+            turn_res, used_native_review = self._send_turn()
+            turn_obj = turn_res.get("turn") if isinstance(turn_res.get("turn"), dict) else {}
+            turn_id = str(turn_obj.get("id") or turn_res.get("turnId") or "")
+            with client._state_lock:
+                # The reader may already have observed the next native goal turn.
+                # A late ACK belongs to the original send, not to the current child.
+                superseded = bool(tracker.turn_id and tracker.turn_id != turn_id)
+                if not superseded:
+                    tracker.turn_id = turn_id
+                if turn_id:
+                    client._turns_by_id[turn_id] = tracker
+                    if turn_id not in tracker.turn_ids:
+                        tracker.turn_ids.append(turn_id)
+            # I7: Acknowledge room-history projection ONLY when `turn/start` actually sent it!
+            # Native `review/start` carries ONLY its review target (NOT the room history block),
+            # so a `review/start` ACK MUST NOT acknowledge room history!
+            if (not used_native_review) and kw["on_context_delivered"] is not None:
+                kw["on_context_delivered"]()
+            if kw["on_turn_started"] is not None and not superseded:
+                kw["on_turn_started"](tid, turn_id)
+            if self.restore_needed:
+                # This RPC sets subsequent turns' defaults without changing the active turn.
+                # Restore before waiting for input, including interviews that take hours.
+                self.restore_needed = False
+                self._set_prior_mode(restore_turn=turn_id)
+            self._await_terminal(tracker, turn_id)
+            return self._result(tracker, turn_id, used_native_review)
+        except BaseException as turn_exc:
+            primary_exc = turn_exc
+            raise
+        finally:
+            tracker.detach_callbacks()
+            with client._state_lock:
+                if client._turns_by_thread.get(tid) is tracker:
+                    client._turns_by_thread.pop(tid, None)
+                for seen_tid in set([tracker.turn_id, *tracker.turn_ids]):
+                    if seen_tid and client._turns_by_id.get(seen_tid) is tracker:
+                        client._turns_by_id.pop(seen_tid, None)
+            if self.restore_needed:
+                if primary_exc is None:
+                    self._set_prior_mode(restore_turn=tracker.turn_id)
+                else:
+                    # F09: a failed restore must never replace the original (e.g. ACK-lost) error.
+                    try:
+                        self._set_prior_mode(restore_turn=tracker.turn_id)
+                    except Exception:
+                        logger.warning(
+                            "codex: restoring the collaboration mode failed after %s; keeping the original error",
+                            type(primary_exc).__name__,
+                            exc_info=True,
+                        )
+
+    def _send_turn(self) -> Tuple[Dict[str, Any], bool]:
+        """`review/start` (native `/review`) or `turn/start`; returns the ACK and whether review ran natively."""
+        kw, tid = self.kw, self.tid
+        if self.slash_name == "review":
+            params = self.slash.get("params")
+            custom_target = params.get("review_target") if isinstance(params, dict) else None
+            if isinstance(custom_target, dict) and custom_target.get("type"):
+                review_target = dict(custom_target)
+            else:
+                review_target = ({"type": "custom", "instructions": redact_text(self.slash_arg)} if self.slash_arg
+                                 else {"type": "uncommittedChanges"})
+            self._status("Codex: /review (review/start)", "review")
+            self._mark_mutating("review/start")
+            try:
+                return self.client._request("review/start", {"threadId": tid, "delivery": "inline", "target": review_target},
+                                            timeout=30.0), True
+            except CodexRpcRejectedError as exc:
+                # Only fall back to a regular turn if the older server explicitly lacks `review/start` (-32601).
+                if exc.code != _METHOD_NOT_FOUND:
+                    raise TurnExecutionError(f"Codex `review/start` rejected: {exc}", thread_id=tid,
+                                             outcome_unknown=False) from exc
+            except Exception as exc:
+                # I5: ACK loss / timeout / transport drop after `review/start` MUST NOT issue a second `turn/start`!
+                raise TurnExecutionError(f"Codex `review/start` ACK lost / transport error: {exc}", thread_id=tid,
+                                         outcome_unknown=True) from exc
+        turn_params: Dict[str, Any] = {
+            "threadId": tid,
+            "input": [{"type": "text", "text": redact_text(self.prompt)}, *(kw["attachment_inputs"] or [])],
+        }
+        if kw["output_schema"]:
+            turn_params["outputSchema"] = kw["output_schema"]
+        if self.slash.get("skill_path"):
+            turn_params["input"].append({"type": "skill", "name": self.slash["skill_name"], "path": self.slash["skill_path"]})
+        if self.resolved_model:
+            turn_params["model"] = self.resolved_model
+        if self.clean_effort:
+            turn_params["effort"] = self.clean_effort
+        if self.interview_mode:
+            turn_params["collaborationMode"] = self.interview_mode
+        if kw["workspace_path"]:
+            turn_params["cwd"] = kw["workspace_path"]
+        self._mark_mutating("turn/start")
+        self.restore_needed = self.interview
+        try:
+            return self.client._request("turn/start", turn_params, timeout=30.0), False
+        except CodexRpcRejectedError as exc:
+            self.restore_needed = False
+            raise TurnExecutionError(f"Codex `turn/start` rejected: {exc}", thread_id=tid, outcome_unknown=False) from exc
+        except Exception as exc:
+            raise TurnExecutionError(f"Codex `turn/start` ACK lost / transport error: {exc}", thread_id=tid,
+                                     outcome_unknown=True) from exc
+
+    @staticmethod
+    def _partial(text: str, limit: int) -> str:
+        return truncate_text(redact_text(text), limit) if text else ""
+
+    def _await_terminal(self, tracker: _TurnTracker, turn_id: str) -> None:
+        """Wait for the turn's terminal frame: progress-aware deadlines, Stop with a grace window."""
+        client, kw, tid = self.client, self.kw, self.tid
+        timeout, idle_timeout, max_timeout = kw["timeout"], kw["idle_timeout"], kw["max_timeout"]
+        eff_timeout = max(1, int(timeout))
+        unlimited_idle = idle_timeout is not None and int(idle_timeout) <= 0
+        eff_idle = 0 if unlimited_idle else max(1, min(int(idle_timeout), eff_timeout))
+        unlimited_timeout = max_timeout is not None and int(max_timeout) == 0
+        eff_max_timeout = 0 if unlimited_timeout else (max(eff_timeout, int(max_timeout)) if max_timeout is not None else eff_timeout)
+        start_wait_ts = time.monotonic()
+        soft_deadline = start_wait_ts + float(eff_timeout)
+        hard_deadline = float("inf") if unlimited_timeout else start_wait_ts + float(eff_max_timeout)
+        last_loop_ts = start_wait_ts
+        tracker.touch()
+        stop_grace_started: Optional[float] = None
+        last_interrupt_turn = ""
+        last_interrupt_sent = 0.0
+        while not tracker.done.wait(timeout=0.5):
+            now = time.monotonic()
+            dt = max(0.0, now - last_loop_ts)
+            last_loop_ts = now
+            if tracker.awaiting_user_input > 0:
+                # Waiting on user approval / `/grill-me` input MUST NOT consume turn deadline or idle budget.
+                soft_deadline += dt
+                if not unlimited_timeout:
+                    hard_deadline += dt
+                tracker.touch()
+                continue
+            if self._cancel_requested() or tracker.stop_requested_turn:
+                tracker.detach_callbacks()
+                if stop_grace_started is None:
+                    stop_grace_started = now
+                active_turn = tracker.turn_id or turn_id
+                if active_turn and (last_interrupt_turn != active_turn or now - last_interrupt_sent >= 2.0):
+                    last_interrupt_turn = active_turn
+                    last_interrupt_sent = now
+                    threading.Thread(target=client.interrupt_turn, args=(tid, active_turn), daemon=True,
+                                     name=f"{THREAD_PREFIX}-stop").start()
+                if now - stop_grace_started >= client._stop_grace_seconds:
+                    raise TurnCancelledError(
+                        t(Msg.CANCELLED, self.locale), partial_text=self._partial(tracker.final_text(), 120_000),
+                        partial_thinking=self._partial(tracker.final_thinking(), 16_000), thread_id=tid,
+                        turn_id=active_turn, outcome_unknown=True, usage=tracker.usage_snapshot(),
+                    )
+            active_idle_limit = (
+                float("inf") if unlimited_idle
+                else (min(1800.0, float(eff_idle) * 2.0)
+                      if ((unlimited_timeout or eff_max_timeout > eff_timeout) and tracker.active_commands > 0)
+                      else float(eff_idle))
+            )
+            if now > soft_deadline and (unlimited_timeout or soft_deadline < hard_deadline):
+                if (now - tracker.last_activity) <= active_idle_limit:
+                    step_ext = min(1800.0, max(float(eff_timeout) * 0.5, 1.0))
+                    soft_deadline = (now + step_ext) if unlimited_timeout else min(hard_deadline, now + step_ext)
+                    elapsed_m = max(1, int(round((now - start_wait_ts) / 60.0)))
+                    cap_txt = "unlimited" if unlimited_timeout else f"max {max(1, int(round(eff_max_timeout / 60.0)))}m"
+                    st_cb = tracker.status_callback()
+                    if st_cb is not None:
+                        try:
+                            st_cb(f"Codex: active · timeout extended ({elapsed_m}m / {cap_txt})")
+                        except Exception:
+                            if _LOG_LIMITER.allow("Codex wait status callback failed"):
+                                logger.debug("Codex wait status callback failed", exc_info=True)
+            timed_out_idle = (now - tracker.last_activity) > active_idle_limit
+            timed_out_total = (now > soft_deadline) and not (timed_out_idle and (unlimited_timeout or now <= hard_deadline))
+            if timed_out_total or timed_out_idle:
+                tracker.detach_callbacks()
+                effective_limit_s = (int(round(max(eff_timeout, now - start_wait_ts))) if timed_out_total
+                                     else int(round(active_idle_limit)))
+                reason = (t(Msg.TIMEOUT_TOTAL, self.locale, timeout=effective_limit_s) if timed_out_total
+                          else t(Msg.TIMEOUT_IDLE, self.locale, idle=effective_limit_s))
+                timed_out_turn = tracker.turn_id or turn_id
+                try:
+                    if timed_out_turn and tracker.turn_in_flight:
+                        client._request("turn/interrupt", {"threadId": tid, "turnId": timed_out_turn}, timeout=5.0)
+                        tracker.done.wait(timeout=2.0)
+                except Exception:
+                    logger.debug("Codex turn/interrupt after timeout failed", exc_info=True)
+                if tracker.done.is_set() and tracker.terminal_status == "completed" and not tracker.error:
+                    return
+                raise TurnTimeoutError(
+                    reason, partial_text=self._partial(tracker.final_text(), 120_000),
+                    partial_thinking=self._partial(tracker.final_thinking(), 16_000), thread_id=tid,
+                    turn_id=timed_out_turn,
+                    outcome_unknown=(tracker.terminal_turn_id != timed_out_turn
+                                     or tracker.terminal_status not in ("failed", *_STOPPED_STATUSES)),
+                    usage=tracker.usage_snapshot(),
+                )
+
+    def _result(self, tracker: _TurnTracker, turn_id: str, used_native_review: bool) -> Dict[str, Any]:
+        tid = self.tid
+        text = tracker.final_text()
+        if self.slash_notes:
+            prefix = "\n".join(self.slash_notes)
+            text = f"{prefix}\n\n{text}".strip() if text else prefix
+        redacted_text = self._partial(text, 120_000)
+        redacted_thinking = self._partial(tracker.final_thinking(), 16_000)
+        final_turn = tracker.turn_id or turn_id
+        stopped = tracker.terminal_status in _STOPPED_STATUSES
+        stop_confirmed = bool(
+            (tracker.stop_requested_turn and (not tracker.terminal_turn_id or tracker.stop_requested_turn == tracker.terminal_turn_id))
+            or self._cancel_requested()
+        )
+        if stopped and stop_confirmed and not tracker.budget_exceeded:
+            raise TurnCancelledError(t(Msg.CANCELLED, self.locale), partial_text=redacted_text,
+                                     partial_thinking=redacted_thinking, thread_id=tid, turn_id=final_turn)
+        limited = isinstance(tracker.error_info, str) and tracker.error_info in USAGE_LIMIT_ERROR_INFOS
+        failure = {"partial_text": redacted_text, "partial_thinking": redacted_thinking, "thread_id": tid,
+                   "turn_id": final_turn, "error_info": tracker.error_info,
+                   "rate_limits": self.client._read_rate_limits() if limited else self.client.rate_limits()}
+        if stopped and not tracker.budget_exceeded:
+            err_msg = tracker.error or "Codex turn interrupted"
+            raise CodexTurnError(f"Codex turn interrupted: {err_msg}" if "interrupt" not in err_msg.lower() else err_msg,
+                                 terminal_status="interrupted", **failure)
+        if (tracker.error or tracker.terminal_status == "failed") and not tracker.budget_exceeded:
+            raise CodexTurnError(
+                f"Codex turn failed: {tracker.error or 'failed'}", terminal_status="error",
+                outcome_unknown=(tracker.terminal_status not in ("failed", "completed")
+                                 or (tracker.goal_mode and tracker.terminal_status == "completed"
+                                     and not tracker.goal_cleared and str((tracker.goal_state or {}).get("status")
+                                                                        or "").lower() not in _HALTED_CODEX_GOAL_STATUSES)),
+                **failure,
+            )
+        if self.interview:
+            with tracker.input_lock:
+                if (tracker.terminal_status != "completed" or not tracker.answered_batches
+                        or tracker.answered_batches != tracker.question_batches):
+                    raise TurnExecutionError(t(Msg.INTERVIEW_INCOMPLETE, self.locale), partial_text=redacted_text,
+                                             thread_id=tid, turn_id=final_turn)
+        return {
+            "transport": self.transport,
+            "thread_id": tid,
+            "turn_id": final_turn,
+            "turns_completed": tracker.turns_completed or (1 if redacted_text else 0),
+            "model": self.resolved_model or MODEL_FALLBACK,
+            "effort": self.clean_effort,
+            "thinking": redacted_thinking,
+            "response": redacted_text,
+            "goal_state": dict(tracker.goal_state) if tracker.goal_state else None,
+            "goal_cleared": tracker.goal_cleared,
+            "usage": tracker.usage_snapshot(),
+            "diff": tracker.latest_diff,
+            "plan": tracker.latest_plan,
+            "rate_limits": tracker.rate_limits,
+            "prompt_delivered": (not used_native_review),
+            **({"answered_question_batches": tracker.answered_batches} if self.interview else {}),
+        }
 
 
 def _extract_item_text(item: Dict[str, Any]) -> str:
@@ -1821,12 +1788,12 @@ def run_codex_exec_fallback(
         policy = resolve_codex_access_policy("read-only" if sandbox == "read-only" else "workspace-edit")
         raise PermissionError(t(policy["reason_key"], current_locale()))
     if cancellation_requested is not None and cancellation_requested():
-        raise TurnCancelledError(t("codex.cancelled", current_locale()), thread_id=thread_id or "")
-    thread_id = validate_resume_id(thread_id, "Codex") or None
+        raise TurnCancelledError(t(Msg.CANCELLED, current_locale()), thread_id=thread_id or "")
+    thread_id = validate_resume_id(thread_id, LABEL) or None
     clean_prompt = redact_text(prompt)
     cwd = workspace_path if workspace_path and Path(workspace_path).is_dir() else None
 
-    with tempfile.TemporaryDirectory(prefix="concile-codex-") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix=EXEC_TMP_PREFIX) as tmp_dir:
         out_file = Path(tmp_dir) / "last_message.txt"
         if thread_id:
             cmd = [
@@ -1845,7 +1812,7 @@ def run_codex_exec_fallback(
                 cmd.extend(["-c", f'model_reasoning_effort="{effort.lower()}"'])
             cmd.extend(build_codex_mcp_override_args(mcp_profile))
             cmd.extend([thread_id, "-"])
-            transport = "codex_exec_resume"
+            transport = TRANSPORT_EXEC_RESUME
         else:
             cmd = [binary, "exec", "--skip-git-repo-check", "--sandbox", sandbox, "-o", str(out_file)]
             if cwd:
@@ -1856,7 +1823,7 @@ def run_codex_exec_fallback(
                 cmd.extend(["-c", f'model_reasoning_effort="{effort.lower()}"'])
             cmd.extend(build_codex_mcp_override_args(mcp_profile))
             cmd.append("-")
-            transport = "codex_exec"
+            transport = TRANSPORT_EXEC
 
         if subprocess.run is not _REAL_SUBPROCESS_RUN:
             # Preserve test monkeypatching of `subprocess.run` while real runs use cancellable `Popen`.
@@ -1870,11 +1837,11 @@ def run_codex_exec_fallback(
                     encoding="utf-8",
                     errors="replace",
                     timeout=max(1, int(timeout)),
-                    env=child_seat_env(_DRIVER),
+                    env=child_seat_env(DRIVER),
                 )
             except subprocess.TimeoutExpired as exc:
                 raise TurnTimeoutError(
-                    t("codex.timeout_total", current_locale(), timeout=int(timeout)),
+                    t(Msg.TIMEOUT_TOTAL, current_locale(), timeout=int(timeout)),
                     thread_id=thread_id or "",
                     outcome_unknown=True,
                 ) from exc
@@ -1891,7 +1858,7 @@ def run_codex_exec_fallback(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                env=child_seat_env(_DRIVER),
+                env=child_seat_env(DRIVER),
                 **popen_group_kwargs(),
             )
             if on_proc_started is not None:
@@ -1941,13 +1908,13 @@ def run_codex_exec_fallback(
             raw_stderr = "".join(stderr_buf)
             if cancelled:
                 raise TurnCancelledError(
-                    t("codex.cancelled", current_locale()),
+                    t(Msg.CANCELLED, current_locale()),
                     partial_text=truncate_text(redact_text(raw_stdout.strip()), 120_000) if raw_stdout.strip() else "",
                     thread_id=thread_id or "",
                 )
             if timed_out:
                 raise TurnTimeoutError(
-                    t("codex.timeout_total", current_locale(), timeout=int(timeout)),
+                    t(Msg.TIMEOUT_TOTAL, current_locale(), timeout=int(timeout)),
                     partial_text=truncate_text(redact_text(raw_stdout.strip()), 120_000) if raw_stdout.strip() else "",
                     thread_id=thread_id or "",
                     outcome_unknown=True,
@@ -1964,7 +1931,7 @@ def run_codex_exec_fallback(
         if returncode != 0:
             err_msg = redact_text(raw_stderr)[:600]
             if thread_id and is_session_not_found_error(err_msg, expected_session_id=thread_id):
-                raise SessionResumeError(t("error.session_not_found", None, provider="Codex", id=thread_id, detail=err_msg))
+                raise SessionResumeError(t("error.session_not_found", None, provider=LABEL, id=thread_id, detail=err_msg))
             raise TurnExecutionError(
                 f"codex exec exited {returncode}: {err_msg or 'no output'}",
                 partial_text=truncate_text(redact_text(text), 120_000) if text else "",
@@ -1976,7 +1943,7 @@ def run_codex_exec_fallback(
             "transport": transport,
             "thread_id": thread_id or "",
             "turn_id": "",
-            "model": model or "codex",
+            "model": model or MODEL_FALLBACK,
             "effort": effort or "",
             "thinking": "",
             "response": truncate_text(redact_text(text), 120_000),
@@ -1985,12 +1952,12 @@ def run_codex_exec_fallback(
 
 
 class CodexAdapter:
-    """High-level Codex seat driver: `app-server` primary with `codex exec` fallback."""
+    """High-level Codex seat driver: `app-server` primary with `codex exec` fallback.
 
-    supports_warm_followup: bool = True
-    supports_mid_turn_steering: bool = True
-    supports_progress_timeout: bool = True
-    supports_mcp_profile: bool = True
+    One adapter per Codex instance: it owns the app-server clients (lean / full MCP profile), the active-turn
+    registry that steering and Stop resolve against, and the model cache. Seats reach it through the native
+    `providers.codex.session.CodexSeatSession`; its capabilities are declared by the driver, not by flags here.
+    """
 
     def __init__(
         self,
@@ -2202,7 +2169,7 @@ class CodexAdapter:
         )
         policy = self.resolve_access_policy(mode_norm)
         if policy.get("blocked"):
-            raise PermissionError(t(policy.get("reason_key") or "policy.codex_read_only_unavailable", current_locale()))
+            raise PermissionError(t(policy.get("reason_key") or Msg.READ_ONLY_UNAVAILABLE, current_locale()))
         effective_sandbox = map_access_to_sandbox(mode_norm)
         eff_seat = str(seat_handle or "").strip()
         if not eff_seat and run_key and ":" in run_key:
@@ -2248,7 +2215,7 @@ class CodexAdapter:
             if tid and turn_id:
                 self.register_active_turn(
                     room_id=eff_room,
-                    seat_handle=eff_seat or "codex",
+                    seat_handle=eff_seat or DEFAULT_SEAT,
                     run_id=eff_run,
                     thread_id=tid,
                     turn_id=turn_id,
@@ -2257,7 +2224,7 @@ class CodexAdapter:
             if tid and turn_id and cancellation_requested is not None and cancellation_requested():
                 # The stop may predate registration. Keep the reader free to handle the interrupt ACK.
                 threading.Thread(target=active_client.interrupt_turn, args=(tid, turn_id),
-                                 daemon=True, name="concile-codex-late-stop").start()
+                                 daemon=True, name=f"{THREAD_PREFIX}-late-stop").start()
             if on_turn_started is not None:
                 on_turn_started(tid, turn_id)
 
@@ -2265,10 +2232,10 @@ class CodexAdapter:
             supervised = bool(eff_room or eff_run or on_session_bound or on_mutating_send)
             if supervised:
                 if not bound_thread_id or not on_session_bound or not on_mutating_send:
-                    raise RuntimeError(t("policy.codex_exec_session_required", current_locale()))
-                _on_bound(bound_thread_id, "codex_exec_resume")
-            _on_mutating("codex/exec")
-            exec_key = f"{eff_room}:{eff_seat or 'codex'}" if eff_room else eff_run
+                    raise RuntimeError(t(Msg.EXEC_SESSION_REQUIRED, current_locale()))
+                _on_bound(bound_thread_id, TRANSPORT_EXEC_RESUME)
+            _on_mutating(EXEC_SEND_METHOD)
+            exec_key = f"{eff_room}:{eff_seat or DEFAULT_SEAT}" if eff_room else eff_run
             def _reg_exec(p: subprocess.Popen) -> None:
                 if exec_key:
                     with self._active_lock:
@@ -2365,12 +2332,12 @@ class CodexAdapter:
                 res["fallback_reason"] = redact_text(str(app_exc))[:240]
                 return res
             finally:
-                self.unregister_active_turn(room_id=eff_room, seat_handle=eff_seat or "codex", run_id=eff_run)
+                self.unregister_active_turn(room_id=eff_room, seat_handle=eff_seat or DEFAULT_SEAT, run_id=eff_run)
 
         if attachment_inputs:
             raise ValueError(t("attachment.target", current_locale()))
         if slash_name == "grill-me":
-            raise ValueError(t("codex.interview_unavailable", current_locale()))
+            raise ValueError(t(Msg.INTERVIEW_UNAVAILABLE, current_locale()))
         if forbid_exec_fallback:
             raise RuntimeError("Native Codex `/goal` and `/compact` require `codex app-server`; `codex exec` fallback is disabled.")
         return _run_exec()

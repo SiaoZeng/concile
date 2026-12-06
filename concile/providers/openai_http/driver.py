@@ -1,16 +1,18 @@
 """Registry driver of the OpenAI-compatible HTTP endpoints (`providers.registry.DRIVERS`).
 
-Native driver (no legacy adapter): `create_runtime` builds the `OpenAIHttpRuntime` that the registry binds as
-the instance's adapter (resolving the `api_key_ref` reference; an unresolvable one raises `SecretRefError`, which
-makes the instance unavailable), `open_session` returns an `OpenAIHttpSeatSession`, and `list_models` reads
-`GET <base_url>/models` through the bound runtime's cache.
+Native driver (`DriverBase`, no legacy adapter): `bind_runtime` (`create_runtime`) builds the
+`OpenAIHttpRuntime` that the registry binds as the instance's adapter (resolving the `api_key_ref` reference;
+an unresolvable one raises `SecretRefError`, which makes the instance unavailable), `open_session` returns an
+`OpenAIHttpSeatSession`, and `list_models` reads `GET <base_url>/models` through the bound runtime's cache.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
-from concile.providers.base import Capabilities, InstanceSpec, ModelInfo, ProbeResult, SeatRef
+from concile.providers.base import InstanceSpec, ModelInfo, ProbeResult, SeatRef
+from concile.providers.driver_base import DriverBase
 from concile.providers.env import KeychainRunner, resolve_ref
 from concile.providers.openai_http.client import HttpStatusError, ProtocolError, TransportError
 from concile.providers.openai_http.runtime import OpenAIHttpRuntime
@@ -20,24 +22,23 @@ from concile.redaction import redact_text
 PROBE_TIMEOUT_S = 4.0
 
 
-class OpenAIHttpDriver:
+class OpenAIHttpDriver(DriverBase):
     """`ProviderDriver` over the declarative `drivers.OpenAIHttpDriverSpec`."""
 
-    def __init__(self, spec: Any) -> None:
-        self.spec = spec
-        self.kind: str = spec.kind
-        self.label: str = spec.label
-        self.multi_instance: bool = spec.multi_instance
-        self.credential_env: FrozenSet[str] = spec.credential_env
-
-    def default_config(self) -> Dict[str, Any]:
-        return self.spec.default_config()
-
-    def validate_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
-        return self.spec.validate_config(config)
-
-    def capabilities(self, inst: InstanceSpec) -> Capabilities:
-        return self.spec.capabilities(inst.config)
+    def bind_runtime(
+        self,
+        inst: InstanceSpec,
+        *,
+        create_adapter: Callable[..., Any],
+        data_dir: Path,
+        approval_bridge_enabled: bool,
+        on_change: Callable[[], None],
+        overlay: Mapping[str, str],
+        environ: Optional[Mapping[str, str]] = None,
+        keychain_runner: Optional[KeychainRunner] = None,
+    ) -> OpenAIHttpRuntime:
+        """No legacy adapter: the instance binds its own `OpenAIHttpRuntime` (`create_runtime`)."""
+        return self.create_runtime(inst, environ=environ, keychain_runner=keychain_runner)
 
     def create_runtime(
         self,
@@ -60,6 +61,10 @@ class OpenAIHttpDriver:
         except (TransportError, HttpStatusError, ProtocolError, ValueError) as exc:  # SecretRefError is a ValueError
             return ProbeResult("unavailable", None, redact_text(f"{self.label}: {exc}")[:300])
         return ProbeResult("ready", None)
+
+    def default_access_policy(self, inst: InstanceSpec, access_mode: str, *,
+                              approval_bridge_enabled: bool) -> Dict[str, Any]:
+        return OpenAIHttpRuntime.resolve_access_policy(access_mode)
 
     def open_session(self, inst: Any, seat: SeatRef) -> OpenAIHttpSeatSession:
         """A seat session over the runtime bound to the built instance (`registry.bind_instance`)."""

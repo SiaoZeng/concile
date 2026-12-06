@@ -155,33 +155,33 @@ def test_terminate_tree_live_leader_still_kills_grandchildren():
 # ---------------------------------------------------------------------------------------------
 
 
-def test_codex_reader_survives_malformed_message():
-    client = CodexAppServerClient(codex_bin="/bin/true")
-    script = (
-        "import json, sys, time\n"
-        "print(json.dumps({'id': [1, 2], 'result': {}}), flush=True)\n"  # unhashable id -> TypeError
-        "print(json.dumps({'id': 7, 'result': {'turn': 'not-a-dict'}}), flush=True)\n"
-        "print(json.dumps({'id': 8, 'result': {'ok': True}}), flush=True)\n"
-        "time.sleep(0.5)\n"
+def test_codex_reader_survives_malformed_message(tmp_path):
+    script = tmp_path / "fake_codex_malformed"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "for raw in sys.stdin:\n"
+        "    msg = json.loads(raw)\n"
+        "    mid = msg.get('id')\n"
+        "    if mid is None:\n"
+        "        continue\n"
+        "    if msg['method'] == 'turn/start':\n"
+        "        print(json.dumps({'id': [1, 2], 'result': {}}), flush=True)\n"  # unhashable id -> TypeError
+        "        print('{not json', flush=True)\n"
+        "        print(json.dumps({'id': mid, 'result': {'turn': 'not-a-dict'}}), flush=True)\n"
+        "    else:\n"
+        "        print(json.dumps({'id': mid, 'result': {'ok': True}}), flush=True)\n",
+        encoding="utf-8",
     )
-    proc = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
-    ev7, box7 = threading.Event(), {"method": "turn/start", "thread_id": None}
-    ev8, box8 = threading.Event(), {"method": "x", "thread_id": None}
-    with client._state_lock:
-        client._proc = proc
-        client._pending[7] = (ev7, box7)
-        client._pending[8] = (ev8, box8)
-    reader = threading.Thread(target=client._reader_loop, args=(proc,), daemon=True)
-    reader.start()
+    script.chmod(0o755)
+    client = CodexAppServerClient(codex_bin=str(script))
     try:
-        assert ev7.wait(5) and ev8.wait(5)
-        assert "error" not in box7 and box7["result"] == {"turn": "not-a-dict"}
-        assert "error" not in box8 and box8["result"] == {"ok": True}
+        client.connect()
+        assert client._request("turn/start", {"threadId": "t", "input": []}, timeout=5) == {"turn": "not-a-dict"}
+        assert client._request("model/list", {}, timeout=5) == {"ok": True}
+        assert client.is_connected()
     finally:
-        reader.join(5)
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait(timeout=5)
+        client.close()
 
 
 def test_codex_compact_after_threadless_resume(monkeypatch):
@@ -198,11 +198,11 @@ def test_codex_compact_after_threadless_resume(monkeypatch):
 
             def _emit() -> None:
                 time.sleep(0.05)
-                client._handle_incoming({"method": "turn/started", "params": {"threadId": tid, "turnId": "t1"}})
-                client._handle_incoming({"method": "item/completed", "params": {
-                    "threadId": tid, "turnId": "t1", "item": {"type": "contextCompaction"}}})
-                client._handle_incoming({"method": "turn/completed", "params": {
-                    "threadId": tid, "turnId": "t1", "turn": {"id": "t1", "status": "completed"}}})
+                client._handle_notification("turn/started", {"threadId": tid, "turnId": "t1"})
+                client._handle_notification("item/completed", {
+                    "threadId": tid, "turnId": "t1", "item": {"type": "contextCompaction"}})
+                client._handle_notification("turn/completed", {
+                    "threadId": tid, "turnId": "t1", "turn": {"id": "t1", "status": "completed"}})
 
             threading.Thread(target=_emit, daemon=True).start()
             return {}

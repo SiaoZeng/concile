@@ -12,12 +12,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from concile.pi_adapter import (
-    PI_READ_ONLY_TOOLS,
-    PiAdapter,
-    find_pi_bin,
-    resolve_pi_access_policy,
-)
+from concile.pi_adapter import PiAdapter
+from concile.providers.pi.protocol import PI_READ_ONLY_TOOLS, find_pi_bin, resolve_pi_access_policy
 from concile.redaction import (
     TurnCancelledError,
     TurnExecutionError,
