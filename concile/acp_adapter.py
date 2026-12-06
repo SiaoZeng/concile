@@ -9,6 +9,10 @@ custom stdio ACP commands with:
   optional `loadSession`, supports `strict_resume=True` -> `SessionResumeError`).
 - Fail-closed `session/request_permission` bridge on a non-blocking worker thread
   with strict `read-only` auto-denial and `workspace-edit` workspace-boundary check.
+- `elicitation/create` (form mode) bridged to a Concile `user_input` interaction and answered
+  with the ACP result (`accept` + content / `decline` / `cancel`).
+- Post-settle continuation turns for agents that keep answering on a session after its
+  `session/prompt` settled (background work finishing), delivered via `on_continuation`.
 - `session/cancel` cancellation with hung-process tree termination.
 - Honest error propagation preserving partial output without masking errors.
 
@@ -29,7 +33,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
-from concile import __version__
+from concile import __version__, jsonrpc
 from concile.agy_profile import (
     agy_version_supports_prompt_steering,
     split_agy_model_effort,
@@ -54,8 +58,30 @@ StatusCallback = Callable[[str], None]
 PermissionCallback = Callable[[Dict[str, Any]], Dict[str, Any]]
 _log = get_logger(__name__)
 CommandsCallback = Callable[[List[Dict[str, Any]]], None]
+ContinuationCallback = Callable[[Dict[str, Any]], None]
 
 ACP_PROTOCOL_VERSION = 1
+ACP_ELICITATION_METHOD = "elicitation/create"
+
+# Temporary per-provider flag table (wave-1 task 1F, assessment P1-8). Task 3F moves this flag
+# into the ACP provider flavors (docs/T3CODE_PROVIDER_PATTERNS.md §5a, t3code's
+# `enablePostSettleContinuation` + `replyEndsWithUsageUpdate`). Agents listed here answer again on a
+# session after its `session/prompt` settled, without a new prompt (e.g. when a background process
+# they started exits). Their late output opens a continuation turn instead of being dropped.
+POST_SETTLE_CONTINUATION_PROVIDERS = frozenset({"agy_acp", "hermes_acp"})
+
+# Updates that carry agent output and therefore may open a continuation turn (usage, mode and
+# command updates alone are bookkeeping, not output).
+_CONTINUATION_OPENING_UPDATES = frozenset({
+    "agent_message_chunk", "agentmessagechunk",
+    "agent_thought_chunk", "agentthoughtchunk",
+    "tool_call", "toolcall",
+    "tool_call_update", "toolcallupdate",
+    "plan",
+})
+# Every reply of the flagged agents ends with `usage_update`, also replies started without a
+# prompt (hermes `prompt()` and agy both emit it last), so it is the continuation's end signal.
+_REPLY_END_UPDATES = frozenset({"usage_update", "usageupdate"})
 ACP_CLIENT_INFO: Dict[str, str] = {"name": "concile", "version": __version__}
 
 ACP_PROVIDER_PRESETS: Dict[str, Dict[str, Any]] = {
@@ -436,6 +462,33 @@ def _pick_option_id(options: List[Any], *kinds: str) -> Optional[str]:
     return None
 
 
+def _update_opens_continuation(utype_norm: str, update: Dict[str, Any]) -> bool:
+    """True when a settled-session update carries agent output (non-blank text, tool or plan activity)."""
+    if utype_norm not in _CONTINUATION_OPENING_UPDATES:
+        return False
+    if utype_norm in ("agent_message_chunk", "agentmessagechunk", "agent_thought_chunk", "agentthoughtchunk"):
+        text = _extract_content_text(update.get("content") if "content" in update else update.get("text"))
+        return bool(text.strip())
+    return True
+
+
+def elicitation_result_from_response(resp: Dict[str, Any]) -> Dict[str, Any]:
+    """Map a Concile interaction response onto the ACP `elicitation/create` result.
+
+    `submit` with form content -> `accept`; Stop, expiry, bridge shutdown or explicit `cancel` ->
+    `cancel` (dismissed without a choice); everything else (deny/decline, policy drift) -> `decline`.
+    """
+    dec = str(resp.get("decision") or "").strip().lower()
+    if resp.get("expired") or resp.get("cancelled") or dec == "cancel":
+        return {"action": "cancel"}
+    if dec in ("submit", "accept", "approve"):
+        content = resp.get("answers")
+        if isinstance(content, dict):
+            return {"action": "accept", "content": dict(content)}
+        return {"action": "cancel"}
+    return {"action": "decline"}
+
+
 class _AcpTurnTracker:
     def __init__(
         self,
@@ -465,6 +518,7 @@ class _AcpTurnTracker:
         self.thinking_deltas: List[str] = []
         self.tool_calls: List[Dict[str, Any]] = []
         self.permission_events: List[Dict[str, Any]] = []
+        self.elicitation_events: List[Dict[str, Any]] = []
         self.latest_plan: Any = None
         self.usage: Dict[str, Any] = {}
         self.stop_reason: str = ""
@@ -576,6 +630,7 @@ class AcpClient:
         use_live_permissions: bool = False,
         on_commands_updated: Optional[CommandsCallback] = None,
         on_models_updated: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
+        on_continuation: Optional[ContinuationCallback] = None,
     ) -> None:
         self._provider_id = (provider_id or "acp").strip().lower()
         self._custom_command = list(command) if command else None
@@ -585,6 +640,12 @@ class AcpClient:
         self._use_live_permissions = bool(use_live_permissions)
         self._on_commands_updated = on_commands_updated
         self._on_models_updated = on_models_updated
+        self._on_continuation = on_continuation
+        self._post_settle_continuation = self._provider_id in POST_SETTLE_CONTINUATION_PROVIDERS
+        # Sessions whose last prompt settled cleanly (flagged providers only) and the continuation
+        # turns their late output opened; both are guarded by `_state_lock`.
+        self._continuable_sessions: set = set()
+        self._continuations: Dict[str, _AcpTurnTracker] = {}
 
         self._connect_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -701,6 +762,8 @@ class AcpClient:
                 if not tracker.error and not tracker.cancelled:
                     tracker.error = f"ACP ({self._provider_id}) connection closed"
             self._turns_by_session.clear()
+            open_continuations = self._take_continuations_locked()
+        self._deliver_continuations(open_continuations, "connection_closed")
         if proc is not None:
             try:
                 if proc.stdin:
@@ -767,14 +830,31 @@ class AcpClient:
     def _send_notification(self, method: str, params: Dict[str, Any]) -> None:
         self._write_json({"jsonrpc": "2.0", "method": method, "params": params})
 
-    def _start_request(self, method: str, params: Dict[str, Any]) -> Tuple[int, threading.Event, Dict[str, Any]]:
+    def _start_request(
+        self,
+        method: str,
+        params: Dict[str, Any],
+        *,
+        on_response: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_registered: Optional[Callable[[int, threading.Event, Dict[str, Any]], None]] = None,
+    ) -> Tuple[int, threading.Event, Dict[str, Any]]:
+        """Register and write a request.
+
+        `on_response(box)` runs on the reader thread right after the response is stored (before any
+        later frame is read). `on_registered(req_id, ev, box)` runs before the frame is written, so
+        bookkeeping it sets up is in place before the agent can answer; raising aborts the request.
+        """
         ev = threading.Event()
         box: Dict[str, Any] = {}
+        if on_response is not None:
+            box["on_response"] = on_response
         with self._state_lock:
             req_id = self._next_id
             self._next_id += 1
             self._pending[req_id] = (ev, box)
         try:
+            if on_registered is not None:
+                on_registered(req_id, ev, box)
             self._write_json({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
         except Exception:
             with self._state_lock:
@@ -913,7 +993,7 @@ class AcpClient:
                     try:
                         self._handle_incoming(msg, source_proc=proc)
                     except Exception:
-                        pass
+                        _log.warning("ACP (%s) failed to handle an incoming frame", self._provider_id, exc_info=True)
         except Exception:
             pass
         finally:
@@ -923,8 +1003,10 @@ class AcpClient:
                 exit_code = proc.wait(timeout=0.5)
             except subprocess.TimeoutExpired:
                 exit_code = proc.poll()
+            open_continuations: List[_AcpTurnTracker] = []
             with self._state_lock:
                 if self._proc is proc:
+                    open_continuations = self._take_continuations_locked()
                     self._proc = None
                     self._protocol_version = None
                     if hasattr(self, "_open_sessions"):
@@ -946,6 +1028,7 @@ class AcpClient:
                         tracker.cancel_event.set()
                         if not tracker.error and not tracker.cancelled:
                             tracker.error = err_msg
+            self._deliver_continuations(open_continuations, "connection_closed")
 
     def _handle_incoming(self, msg: Dict[str, Any], *, source_proc=None) -> None:
         has_id = "id" in msg and msg["id"] is not None
@@ -963,7 +1046,15 @@ class AcpClient:
                     box["from_server"] = True
                 else:
                     box["result"] = msg.get("result")
-                ev.set()
+                # Runs on the reader thread before any later frame is read, so a settle hook
+                # observes the exact boundary between turn output and post-settle output. The waiter
+                # is released even if the hook fails (the reader loop logs that failure).
+                on_response = box.get("on_response")
+                try:
+                    if on_response is not None:
+                        on_response(box)
+                finally:
+                    ev.set()
             return
 
         # 2. Incoming Server Request (requires a JSON-RPC Response)
@@ -979,20 +1070,23 @@ class AcpClient:
                     name=f"concile-acp-perm-{self._provider_id}",
                 ).start()
                 return
+            if req_method == ACP_ELICITATION_METHOD:
+                threading.Thread(
+                    target=self._handle_elicitation_request_async,
+                    args=(req_id, req_params, source_proc),
+                    daemon=True,
+                    name=f"concile-acp-elicit-{self._provider_id}",
+                ).start()
+                return
             # Fail-closed for disabled client capabilities (fs/terminal/unknown)
             try:
                 self._write_json(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {
-                            "code": -32601,
-                            "message": f"Client method not supported/enabled: {req_method}",
-                        },
-                    }
+                    jsonrpc.err(req_id, jsonrpc.METHOD_NOT_FOUND, f"Client method not supported/enabled: {req_method}"),
+                    expected_proc=source_proc,
                 )
-            except Exception:
-                pass
+            except RuntimeError:
+                _log.debug("ACP (%s) -32601 reply to %s could not be written", self._provider_id, req_method,
+                           exc_info=True)
             return
 
         # 3. Server Notification
@@ -1051,13 +1145,100 @@ class AcpClient:
 
         tracker = self._find_tracker(sid)
         if tracker is None:
+            self._handle_settled_session_update(sid, utype, utype_norm, update)
             return
         if sid and tracker.session_id and sid != tracker.session_id:
             return
 
         tracker.touch()
         tracker.mark_delivered()
+        self._apply_turn_update(tracker, utype_norm, update)
 
+    def _handle_settled_session_update(self, sid: str, utype: str, utype_norm: str, update: Dict[str, Any]) -> None:
+        """Route an update that arrived while no prompt is active on its session (P1-8).
+
+        For providers in `POST_SETTLE_CONTINUATION_PROVIDERS` whose last prompt on `sid` settled
+        cleanly, output opens (or extends) a continuation turn. The continuation ends on the
+        agent's reply-end signal (`usage_update`), when a new prompt supersedes it, or when the
+        connection closes; it is then delivered through `on_continuation`. Everything else is
+        dropped as before, but logged.
+        """
+        finished: Optional[_AcpTurnTracker] = None
+        with self._state_lock:
+            cont = self._continuations.get(sid) if sid else None
+            if (cont is None and sid and self._post_settle_continuation and sid in self._continuable_sessions
+                    and _update_opens_continuation(utype_norm, update)):
+                cont = _AcpTurnTracker(
+                    sid,
+                    access_mode="read-only",
+                    workspace_path="",
+                    permission_timeout=self._permission_timeout,
+                    on_delta=None,
+                    on_thinking=None,
+                    on_status=None,
+                    on_context_delivered=None,
+                    on_permission_request=None,
+                    on_commands_updated=None,
+                )
+                self._continuations[sid] = cont
+                _log.debug("ACP (%s) continuation turn opened on session %s by %s", self._provider_id, sid, utype)
+            if cont is not None:
+                # Continuation trackers have no callbacks, so applying under the lock is safe and
+                # keeps a concurrent supersede from delivering a half-applied update.
+                cont.touch()
+                self._apply_turn_update(cont, utype_norm, update)
+                if utype_norm in _REPLY_END_UPDATES and self._continuations.get(sid) is cont:
+                    finished = self._continuations.pop(sid)
+        if cont is None:
+            _log.debug(
+                "ACP (%s) dropped session/update %r for session %s without an active turn",
+                self._provider_id, utype or "?", sid or "?",
+            )
+            return
+        if finished is not None:
+            self._deliver_continuation(finished, "usage_update")
+
+    def _take_continuations_locked(self) -> List[_AcpTurnTracker]:
+        """Detach every open continuation and forget settled sessions (caller holds `_state_lock`)."""
+        taken = list(self._continuations.values())
+        self._continuations.clear()
+        self._continuable_sessions.clear()
+        return taken
+
+    def _deliver_continuations(self, continuations: List[_AcpTurnTracker], reason: str) -> None:
+        for cont in continuations:
+            self._deliver_continuation(cont, reason)
+
+    def _deliver_continuation(self, cont: _AcpTurnTracker, reason: str) -> None:
+        """Hand a finished continuation turn to `on_continuation` (never under `_state_lock`)."""
+        raw_text = cont.final_text()
+        raw_thinking = cont.final_thinking()
+        event = {
+            "provider": self._provider_id,
+            "transport": f"acp_stdio:{self._provider_id}",
+            "session_id": cont.session_id,
+            "response": truncate_text(redact_text(raw_text), 120_000) if raw_text else "",
+            "thinking": truncate_text(redact_text(raw_thinking), 16_000) if raw_thinking else "",
+            "tool_calls": list(cont.tool_calls),
+            "plan": cont.latest_plan,
+            "usage": dict(cont.usage),
+            "end_reason": reason,
+        }
+        handler = self._on_continuation
+        if handler is None:
+            _log.warning(
+                "ACP (%s) continuation on session %s ended (%s) but no continuation handler is registered; "
+                "%d chars of agent output were not delivered",
+                self._provider_id, cont.session_id, reason, len(raw_text),
+            )
+            return
+        try:
+            handler(event)
+        except Exception:
+            _log.warning("ACP (%s) continuation handler failed for session %s", self._provider_id,
+                         cont.session_id, exc_info=True)
+
+    def _apply_turn_update(self, tracker: _AcpTurnTracker, utype_norm: str, update: Dict[str, Any]) -> None:
         if utype_norm in ("agent_message_chunk", "agentmessagechunk"):
             chunk = _extract_content_text(update.get("content") if "content" in update else update.get("text"))
             if chunk:
@@ -1134,9 +1315,21 @@ class AcpClient:
 
     def _send_permission_outcome(self, req_id: Any, outcome: Dict[str, Any], *, source_proc=None) -> None:
         try:
-            self._write_json({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": outcome}}, expected_proc=source_proc)
+            self._write_json(jsonrpc.ok(req_id, {"outcome": outcome}), expected_proc=source_proc)
+        except RuntimeError:
+            _log.debug("ACP (%s) permission outcome could not be written", self._provider_id, exc_info=True)
+
+    def _touch_bridge_tracker(self, tracker: Optional[_AcpTurnTracker]) -> None:
+        """A server request proves the prompt reached the agent: refresh idleness and mark it delivered."""
+        if tracker is None:
+            return
+        tracker.touch()
+        try:
+            tracker.mark_delivered()
         except Exception:
-            pass
+            # `on_context_delivered` is the caller's callback; its failure must not leave the
+            # agent's request unanswered.
+            _log.warning("ACP (%s) context-delivered callback failed", self._provider_id, exc_info=True)
 
     def _handle_permission_request_async(self, req_id: Any, params: Dict[str, Any], source_proc=None) -> None:
         """Handle `session/request_permission` fail-closed on a worker thread without blocking reader."""
@@ -1155,12 +1348,7 @@ class AcpClient:
         access_mode = (tracker.access_mode if tracker is not None else "read-only").strip().lower()
         workspace_path = tracker.workspace_path if tracker is not None else ""
 
-        if tracker is not None:
-            tracker.touch()
-            try:
-                tracker.mark_delivered()
-            except Exception:
-                pass
+        self._touch_bridge_tracker(tracker)
 
         def _record(status: str, reason: str = "", option_id: str = "") -> None:
             if tracker is not None:
@@ -1252,47 +1440,17 @@ class AcpClient:
             "allowed_decisions": ["approve", "deny", "cancel"],
         }
 
-        perm_timeout = tracker.permission_timeout if tracker is not None else self._permission_timeout
-        done_ev = threading.Event()
-        result_box: Dict[str, Any] = {}
-
-        def _invoke_cb() -> None:
-            try:
-                resp = cb(req_info)
-                result_box["resp"] = resp if isinstance(resp, dict) else {}
-            except Exception as exc:
-                result_box["error"] = redact_text(str(exc))
-            finally:
-                done_ev.set()
-
-        threading.Thread(
-            target=_invoke_cb,
-            daemon=True,
-            name=f"concile-acp-perm-cb-{self._provider_id}",
-        ).start()
-
-        deadline = time.monotonic() + perm_timeout
-        timed_out = False
-        while not done_ev.wait(timeout=0.05):
-            if tracker is not None:
-                tracker.touch()
-                if tracker.cancelled or tracker.cancel_event.is_set():
-                    _record("cancelled", "turn_cancelled")
-                    respond({"outcome": "cancelled"})
-                    return
-            if time.monotonic() >= deadline:
-                timed_out = True
-                break
-
-        if timed_out or "error" in result_box:
-            reason = "permission_timeout" if timed_out else f"callback_error:{result_box.get('error', '')}"
-            _record("cancelled", reason)
+        status, resp = self._await_bridge_callback(tracker, cb, req_info, name="perm")
+        if status == "turn_cancelled":
+            _record("cancelled", "turn_cancelled")
+            respond({"outcome": "cancelled"})
+            return
+        if status != "ok":
+            _record("cancelled", status)
             respond({"outcome": "cancelled"})
             return
 
-        resp = result_box.get("resp") or {}
-        if (tracker is None or self._find_tracker(tracker.session_id) is not tracker
-                or tracker.cancelled or tracker.cancel_event.is_set() or not self._approval_bridge_enabled):
+        if not self._bridge_still_current(tracker):
             respond({"outcome": "cancelled"})
             return
         tracker.touch()
@@ -1311,6 +1469,119 @@ class AcpClient:
 
         _record("denied", dec or "deny")
         respond({"outcome": "cancelled"})
+
+    def _await_bridge_callback(
+        self,
+        tracker: Optional[_AcpTurnTracker],
+        cb: Callable[[Dict[str, Any]], Any],
+        req_info: Dict[str, Any],
+        *,
+        name: str,
+    ) -> Tuple[str, Dict[str, Any]]:
+        """Run an interaction-bridge callback off the reader thread, guarded by turn cancel and timeout.
+
+        Returns `("ok", response)`, `("turn_cancelled", {})`, `("permission_timeout", {})` or
+        `("callback_error:<message>", {})`.
+        """
+        timeout = tracker.permission_timeout if tracker is not None else self._permission_timeout
+        done_ev = threading.Event()
+        result_box: Dict[str, Any] = {}
+
+        def _invoke_cb() -> None:
+            try:
+                resp = cb(req_info)
+                result_box["resp"] = resp if isinstance(resp, dict) else {}
+            except Exception as exc:
+                result_box["error"] = redact_text(str(exc))
+            finally:
+                done_ev.set()
+
+        threading.Thread(
+            target=_invoke_cb,
+            daemon=True,
+            name=f"concile-acp-{name}-cb-{self._provider_id}",
+        ).start()
+
+        deadline = time.monotonic() + timeout
+        while not done_ev.wait(timeout=0.05):
+            if tracker is not None:
+                tracker.touch()
+                if tracker.cancelled or tracker.cancel_event.is_set():
+                    return "turn_cancelled", {}
+            if time.monotonic() >= deadline:
+                return "permission_timeout", {}
+        if "error" in result_box:
+            return f"callback_error:{result_box.get('error', '')}", {}
+        return "ok", result_box.get("resp") or {}
+
+    def _bridge_still_current(self, tracker: Optional[_AcpTurnTracker]) -> bool:
+        """A bridged answer may only reach the agent while its turn is still the active one."""
+        return not (
+            tracker is None
+            or self._find_tracker(tracker.session_id) is not tracker
+            or tracker.cancelled
+            or tracker.cancel_event.is_set()
+            or not self._approval_bridge_enabled
+        )
+
+    def _handle_elicitation_request_async(self, req_id: Any, params: Dict[str, Any], source_proc=None) -> None:
+        """Bridge ACP `elicitation/create` (form mode) to a Concile `user_input` interaction.
+
+        Fail-closed: unsupported modes/schemas, a disabled bridge or a request outside an active
+        turn are answered with `decline`; Stop, expiry and bridge errors with `cancel`.
+        """
+        sid = str(params.get("sessionId") or params.get("session_id") or "")
+        tracker = self._find_tracker(sid)
+        with self._state_lock:
+            bridge_enabled = self._approval_bridge_enabled
+        mode = str(params.get("mode") or "").strip()
+        schema = params.get("requestedSchema")
+
+        def finish(result: Dict[str, Any], reason: str) -> None:
+            if tracker is not None:
+                tracker.elicitation_events.append({
+                    "request_id": str(req_id),
+                    "mode": mode,
+                    "action": str(result.get("action") or ""),
+                    "reason": reason,
+                })
+            try:
+                self._write_json(jsonrpc.ok(req_id, result), expected_proc=source_proc)
+            except RuntimeError:
+                _log.debug("ACP (%s) elicitation result could not be written", self._provider_id, exc_info=True)
+
+        self._touch_bridge_tracker(tracker)
+        if mode != "form" or not isinstance(schema, dict) or not isinstance(schema.get("properties", {}), dict):
+            finish({"action": "decline"}, "unsupported_mode" if mode != "form" else "invalid_schema")
+            return
+        cb = tracker.on_permission_request if tracker is not None else None
+        if not bridge_enabled or cb is None:
+            _log.debug("ACP (%s) elicitation %s declined: no interactive bridge for session %s",
+                         self._provider_id, req_id, sid or "?")
+            finish({"action": "decline"}, "approval_bridge_disabled")
+            return
+
+        req_info: Dict[str, Any] = {
+            "provider": self._provider_id,
+            "provider_request_id": str(req_id),
+            "method": ACP_ELICITATION_METHOD,
+            "kind": "user_input",
+            "session_id": sid or tracker.session_id,
+            "thread_id": sid or tracker.session_id,
+            "turn_id": "",
+            "params": dict(params),
+            "allowed_decisions": ["submit", "decline", "cancel"],
+        }
+        status, resp = self._await_bridge_callback(tracker, cb, req_info, name="elicit")
+        if status != "ok":
+            finish({"action": "cancel"}, status)
+            return
+        if not self._bridge_still_current(tracker):
+            finish({"action": "cancel"}, "turn_not_active")
+            return
+        tracker.touch()
+        result = elicitation_result_from_response(resp)
+        finish(result, str(resp.get("decision") or ""))
 
     def _open_or_resume_session(
         self,
@@ -1662,18 +1933,47 @@ class AcpClient:
         clean_sid = str(session_id or "").strip()
         if not clean_sid:
             raise ValueError("session_id is required for ACP steering.")
+        if tracker is None and (steers_with_prompt or self._post_settle_continuation):
+            # A steering prompt only belongs to a running turn. Sent after settlement it would be a
+            # detached new prompt whose reply no turn owns (and, for post-settle continuation
+            # agents, would be misread as a continuation of the settled turn).
+            raise RuntimeError(f"No active ACP ({self._provider_id}) turn on session `{clean_sid}` to steer.")
         if steers_with_prompt and tracker is not None:
             # `agy acp` 1.5+ steers with a fresh `session/prompt`: the running prompt settles
             # immediately (`end_turn`) while the agent carries on under the new prompt without
-            # killing running background commands or subagents.
-            new_req_id, new_ev, new_box = self._start_request(
-                "session/prompt",
-                {
-                    "sessionId": clean_sid,
-                    "prompt": [{"type": "text", "text": redact_text(text)}],
-                },
-            )
-            tracker.set_active_prompt(new_req_id, new_ev, new_box)
+            # killing running background commands or subagents. The steering prompt becomes the
+            # turn's active prompt before it is written, so the steered-away prompt's settlement
+            # neither ends the turn nor marks the session continuable; only the active prompt's
+            # settlement does (`_prompt_settle_hook`).
+            previous = tracker.get_active_prompt()
+            registered: Dict[str, Any] = {}
+
+            def _register(req_id: int, ev: threading.Event, box: Dict[str, Any]) -> None:
+                with self._state_lock:
+                    if self._turns_by_session.get(clean_sid) is not tracker:
+                        raise RuntimeError(
+                            f"ACP ({self._provider_id}) turn on session `{clean_sid}` settled before it could be steered."
+                        )
+                    tracker.set_active_prompt(req_id, ev, box)
+                    registered["box"] = box
+
+            try:
+                self._start_request(
+                    "session/prompt",
+                    {
+                        "sessionId": clean_sid,
+                        "prompt": [{"type": "text", "text": redact_text(text)}],
+                    },
+                    on_response=self._prompt_settle_hook(clean_sid, tracker),
+                    on_registered=_register,
+                )
+            except Exception:
+                with self._state_lock:
+                    if "box" in registered and tracker.get_active_prompt()[2] is registered["box"]:
+                        prev_id, prev_ev, prev_box = previous
+                        if prev_id is not None and prev_ev is not None and prev_box is not None:
+                            tracker.set_active_prompt(prev_id, prev_ev, prev_box)
+                raise
             tracker.touch()
             return {"ok": True, "session_id": clean_sid, "steered": True}
         res = self._request(
@@ -1686,6 +1986,29 @@ class AcpClient:
             timeout=20.0,
         )
         return {"ok": True, "session_id": clean_sid, "result": res}
+
+    def _prompt_settle_hook(self, sid: str, tracker: _AcpTurnTracker) -> Callable[[Dict[str, Any]], None]:
+        """Response hook of a turn's `session/prompt` (reader thread, before the next frame).
+
+        Only the response of the turn's *active* prompt settles it: a prompt that a steering
+        prompt replaced (`steersWithPrompt`) settles at once while the turn carries on, so it
+        neither ends the turn nor makes the session continuable. Once the active prompt settled,
+        further updates for `sid` are post-settle output (continuation turns for flagged agents).
+        """
+        def _settle(box: Dict[str, Any]) -> None:
+            res = box.get("result") if isinstance(box.get("result"), dict) else {}
+            stop = str(res.get("stopReason") or res.get("stop_reason") or "").strip().lower()
+            with self._state_lock:
+                if tracker.get_active_prompt()[2] is not box:
+                    return
+                if self._turns_by_session.get(sid) is not tracker:
+                    return
+                self._turns_by_session.pop(sid, None)
+                clean = ("error" not in box and not tracker.cancelled and not tracker.error
+                         and stop not in ("cancelled", "canceled", "error", "failed"))
+                if self._post_settle_continuation and clean:
+                    self._continuable_sessions.add(sid)
+        return _settle
 
     def run_turn(
         self,
@@ -1781,16 +2104,27 @@ class AcpClient:
             on_commands_updated=on_commands_updated,
         )
         with self._state_lock:
+            # A new prompt supersedes an open continuation turn on this session: close and deliver
+            # it first so its output precedes this turn's reply.
+            superseded = self._continuations.pop(sid, None)
+            self._continuable_sessions.discard(sid)
             self._turns_by_session[sid] = tracker
             turn_proc = self._proc
+        if superseded is not None:
+            self._deliver_continuation(superseded, "superseded")
 
         try:
             prompt_params = {
                 "sessionId": sid,
                 "prompt": [{"type": "text", "text": redact_text(prompt)}],
             }
-            req_id, resp_ev, resp_box = self._start_request("session/prompt", prompt_params)
-            tracker.set_active_prompt(req_id, resp_ev, resp_box)
+            # Registered as the tracker's active prompt before the frame is written, so the settle
+            # hook can never observe a response for a prompt it does not know yet.
+            self._start_request(
+                "session/prompt", prompt_params,
+                on_response=self._prompt_settle_hook(sid, tracker),
+                on_registered=tracker.set_active_prompt,
+            )
 
             pd = ProgressDeadline(timeout, idle_timeout, max_timeout)
             tracker.touch()
@@ -1804,7 +2138,7 @@ class AcpClient:
                     _, latest_ev, _ = tracker.get_active_prompt()
                     if latest_ev is not None and latest_ev is not cur_ev:
                         continue
-                    req_id, resp_ev, resp_box = cur_req_id, cur_ev, cur_box
+                    resp_box = cur_box
                     break
                 now = time.monotonic()
                 t_kind, t_lim, ext_info = pd.check(now, tracker.last_activity, active_work=tracker.has_active_tools())
@@ -1925,6 +2259,7 @@ class AcpClient:
                 "usage": dict(tracker.usage),
                 "tool_calls": list(tracker.tool_calls),
                 "permission_events": list(tracker.permission_events),
+                "elicitation_events": list(tracker.elicitation_events),
                 "plan": tracker.latest_plan,
                 "available_commands": self.available_commands(),
                 "capabilities": self.capabilities(),
@@ -1953,16 +2288,19 @@ class AcpAdapter:
         permission_timeout: float = 300.0,
         on_commands_updated: Optional[CommandsCallback] = None,
         on_models_updated: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
+        on_continuation: Optional[ContinuationCallback] = None,
     ) -> None:
         self._provider_id = (provider_id or "acp").strip().lower()
         self._custom_command = list(command) if command else None
         self._approval_bridge_enabled = bool(approval_bridge_enabled)
+        self._active_lock = threading.Lock()
+        self._on_continuation = on_continuation
         self._client_options = dict(provider_id=self._provider_id, command=self._custom_command,
                                     env=env, permission_timeout=permission_timeout,
                                     on_commands_updated=on_commands_updated,
                                     on_models_updated=on_models_updated)
-        self._client = AcpClient(**self._client_options, approval_bridge_enabled=self._approval_bridge_enabled)
-        self._active_lock = threading.Lock()
+        self._client = AcpClient(**self._client_options, approval_bridge_enabled=self._approval_bridge_enabled,
+                                 on_continuation=self._continuation_sink(""))
         self._active_sessions: Dict[str, str] = {}
         self._seat_clients: Dict[str, AcpClient] = {}
         self._cli_models_lock = threading.Lock()
@@ -1974,6 +2312,25 @@ class AcpAdapter:
     @property
     def provider_id(self) -> str:
         return self._provider_id
+
+    def set_continuation_handler(self, handler: Optional[ContinuationCallback]) -> None:
+        """Register the receiver of post-settle continuation turns (event dict incl. `run_key`)."""
+        with self._active_lock:
+            self._on_continuation = handler
+
+    def _continuation_sink(self, run_key: str) -> ContinuationCallback:
+        """Per-transport sink that tags a client's continuation with the seat `run_key` it serves."""
+        def _sink(event: Dict[str, Any]) -> None:
+            with self._active_lock:
+                handler = self._on_continuation
+            if handler is None:
+                _log.warning(
+                    "ACP (%s) continuation for %s on session %s was not delivered: no handler registered",
+                    self._provider_id, run_key or "<shared>", event.get("session_id") or "?",
+                )
+                return
+            handler({**event, "run_key": run_key})
+        return _sink
 
     def is_available(self) -> bool:
         return bool(find_acp_command(self._provider_id, command=self._custom_command))
@@ -2159,7 +2516,8 @@ class AcpAdapter:
                         if idle is None:
                             raise RuntimeError(t("provider.transports_busy", None, provider="ACP"))
                         evicted = self._seat_clients.pop(idle)
-                    client = AcpClient(**self._client_options, approval_bridge_enabled=self._approval_bridge_enabled)
+                    client = AcpClient(**self._client_options, approval_bridge_enabled=self._approval_bridge_enabled,
+                                       on_continuation=self._continuation_sink(clean_key))
                     self._seat_clients[clean_key] = client
                 with client._state_lock:
                     client._startup_cancelled = False

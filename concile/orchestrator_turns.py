@@ -1675,7 +1675,11 @@ class OrchestratorTurnMixin:
                             phase=mode,
                             peer_handles=[h for h in all_enabled_handles if h != handle],
                             in_flight_handles=[h for h in _autopilot_in_flight if h != handle],
-                            late_result_handles=[h for h in _autopilot_late_results if h != handle],
+                            late_result_handles=[
+                                *(h for h in _autopilot_late_results if h != handle),
+                                # Post-settle continuations of peers delivered during this session.
+                                *self._take_autopilot_late_continuations(ap_session, handle),
+                            ],
                         )
                         if autopilot_active
                         else ""

@@ -82,8 +82,8 @@ PENDING_RECORDINGS = {
     "opencode/cancel_during_streaming": f"{_ACP_V11}; {_CANCEL_TEXT}",
     "opencode/steer": f"{_ACP_V11}; steers via `_session/steering` (1Ha) where sota-1.2 sends `session/prompt` "
                       "with `_meta.steering`, so the transcript ends the process (exit 1)",
-    "opencode/opencode_question": f"{_ACP_V11}; expects `elicitation/create` to be answered (port task 1F), "
-                                  "sota-1.2 rejects it with -32601",
+    "opencode/opencode_question": f"{_ACP_V11}; {_CANCEL_TEXT} (the `elicitation/create` -> `decline` round trip "
+                                  "replays since port task 1F)",
     "agy_acp/simple_turn": f"{_ACP_V11}; {_AGY_VIA_ACP_ADAPTER}",
     "agy_acp/cancel_during_streaming": f"{_ACP_V11}; {_CANCEL_TEXT}; {_AGY_VIA_ACP_ADAPTER}",
     "agy_acp/hermes_continuation": f"{_ACP_V11}; {_AGY_VIA_ACP_ADAPTER}",

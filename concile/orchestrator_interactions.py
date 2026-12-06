@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import math
+import re
 import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional
 
 from concile.execution_ledger import LeaseConflictError, StaleInteractionError
+from concile.autopilot import strip_control_footer
 from concile.i18n import t
+from concile.log import get_logger
 from concile.redaction import normalize_seat_handle, redact_text
 from concile.workspace_evidence import (
     apply_rewind_patch,
@@ -19,6 +24,125 @@ from concile.workspace_evidence import (
     rewind_patch,
 )
 from concile.worktree_manager import WorktreeError
+
+_log = get_logger(__name__)
+
+# Provider methods that carry an MCP/ACP-style elicitation form (`requestedSchema` with primitive
+# properties), mapped to the form modes each protocol accepts. Both persist as `user_input`
+# interactions; the method distinguishes the wire protocol for rendering, validation and reply.
+ELICITATION_FORM_MODES: Dict[str, frozenset] = {
+    "elicitation/create": frozenset({"form"}),  # ACP v1 (opencode, hermes_acp, agy_acp)
+    "mcpServer/elicitation/request": frozenset({"form", "openai/form", "openaiForm"}),  # Codex MCP bridge
+}
+_FORM_MISMATCH = "Answer must match the requested elicitation form"
+_INVALID_FIELD = "Invalid field value in elicitation form"
+
+
+def _elicitation_choices(field: Dict[str, Any]) -> Optional[List[Any]]:
+    """Allowed values of an enum-like field: `enum`, or the consts of titled `oneOf`/`anyOf` options."""
+    if isinstance(field.get("enum"), list):
+        return list(field["enum"])
+    for key in ("oneOf", "anyOf"):
+        options = field.get(key)
+        if isinstance(options, list):
+            return [opt.get("const") for opt in options if isinstance(opt, dict) and "const" in opt]
+    return None
+
+
+def render_elicitation_params(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Request rendering: a copy of the provider params the generic `user_input` form can render.
+
+    The UI renders `requestedSchema.properties[*].enum` as a choice list; titled single-select
+    options (`oneOf: [{const, title}]`) get the equivalent `enum` of their consts. Nothing else of
+    the provider's schema is changed, so validation sees exactly what the user was shown.
+    """
+    rendered = copy.deepcopy(params)
+    schema = rendered.get("requestedSchema")
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if isinstance(props, dict):
+        for field in props.values():
+            if isinstance(field, dict) and field.get("type") == "string" and "enum" not in field:
+                choices = _elicitation_choices(field)
+                if choices:
+                    field["enum"] = choices
+    return rendered
+
+
+def _elicitation_field_value(field: Any, value: Any) -> Any:
+    """Validate one answer against its primitive property schema (string/number/integer/boolean/array)."""
+    if not isinstance(field, dict):
+        raise ValueError(_INVALID_FIELD)
+    ftype = field.get("type")
+    if ftype == "string":
+        if type(value) is not str:
+            raise ValueError(_INVALID_FIELD)
+        choices = _elicitation_choices(field)
+        if choices is not None and value not in choices:
+            raise ValueError(_INVALID_FIELD)
+        min_len, max_len = field.get("minLength"), field.get("maxLength")
+        if (isinstance(min_len, int) and len(value) < min_len) or (isinstance(max_len, int) and len(value) > max_len):
+            raise ValueError(_INVALID_FIELD)
+        pattern = field.get("pattern")
+        if isinstance(pattern, str) and pattern:
+            try:
+                matched = re.search(pattern, value) is not None
+            except re.error as exc:
+                raise ValueError("Unsupported pattern in elicitation form") from exc
+            if not matched:
+                raise ValueError(_INVALID_FIELD)
+        return value
+    if ftype == "boolean":
+        if type(value) is not bool:
+            raise ValueError(_INVALID_FIELD)
+        return value
+    if ftype in ("number", "integer"):
+        allowed = (int,) if ftype == "integer" else (int, float)
+        if type(value) not in allowed or not math.isfinite(value):
+            raise ValueError(_INVALID_FIELD)
+        low, high = field.get("minimum"), field.get("maximum")
+        if (isinstance(low, (int, float)) and value < low) or (isinstance(high, (int, float)) and value > high):
+            raise ValueError(_INVALID_FIELD)
+        return value
+    if ftype == "array":
+        items = field.get("items") if isinstance(field.get("items"), dict) else {}
+        choices = _elicitation_choices(items)
+        if (not isinstance(value, list) or choices is None
+                or any(type(v) is not str or v not in choices for v in value) or len(set(value)) != len(value)):
+            raise ValueError(_INVALID_FIELD)
+        min_items, max_items = field.get("minItems"), field.get("maxItems")
+        if ((isinstance(min_items, int) and len(value) < min_items)
+                or (isinstance(max_items, int) and len(value) > max_items)):
+            raise ValueError(_INVALID_FIELD)
+        return list(value)
+    raise ValueError("Unsupported field type in elicitation form")
+
+
+def elicitation_form_content(
+    method: str,
+    params: Dict[str, Any],
+    answers: Any,
+    *,
+    text: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Response conversion + validation: the user's answers as the form `content` the provider gets.
+
+    `text` alone answers a form with exactly one string field (free-text convenience). Raises
+    `ValueError` when the answers do not match the requested form.
+    """
+    modes = ELICITATION_FORM_MODES.get(method) or frozenset()
+    schema = params.get("requestedSchema")
+    props = schema.get("properties", {}) if isinstance(schema, dict) else None
+    required = (schema.get("required") or []) if isinstance(schema, dict) else []
+    if params.get("mode") not in modes or not isinstance(props, dict) or not isinstance(required, list):
+        raise ValueError(_FORM_MISMATCH)
+    if answers is None and text is not None and len(props) == 1:
+        (only_key, only_field), = props.items()
+        if isinstance(only_field, dict) and only_field.get("type") == "string":
+            answers = {only_key: text}
+    if not isinstance(answers, dict) or not set(required).issubset(answers) or set(answers) - set(props):
+        raise ValueError(_FORM_MISMATCH)
+    return {key: _elicitation_field_value(props[key], value) for key, value in answers.items()}
+
 
 class OrchestratorInteractionMixin:
     """Interactive approval/user-input bridge, rewind confirmation, and workflow handover resolution."""
@@ -102,6 +226,8 @@ class OrchestratorInteractionMixin:
         prov_req_id = str(req_info.get("provider_request_id") or "")
         ext_turn = str(req_info.get("turn_id") or "")
         params = req_info.get("params") if isinstance(req_info.get("params"), dict) else {}
+        if kind == "user_input" and str(req_info.get("method") or "") in ELICITATION_FORM_MODES:
+            params = render_elicitation_params(params)
         payload = {
             "provider": str(req_info.get("provider") or ""),
             "method": str(req_info.get("method") or ""),
@@ -186,6 +312,114 @@ class OrchestratorInteractionMixin:
                 except Exception:
                     pass
 
+    def _running_autopilot_session(self, room_id: str) -> Optional[Dict[str, Any]]:
+        """The room's live Autopilot session (neither stopped nor superseded), if any (caller holds `_run_lock`)."""
+        for entry in reversed(self._autopilot_sessions.get(room_id) or ()):
+            sup_ev = entry.get("superseded_ev")
+            if entry["cancel_ev"].is_set() or (sup_ev is not None and sup_ev.is_set()):
+                continue
+            return entry
+        return None
+
+    def _take_autopilot_late_continuations(self, ap_session: Optional[Dict[str, Any]], handle: str) -> List[str]:
+        """Pop the seats whose continuation reached the room since `handle`'s last Autopilot turn.
+
+        Consumed once per receiving seat when its next Autopilot turn builds its instruction, where
+        they join the wave's `late_result_handles` (see `handle_provider_continuation`).
+        """
+        if ap_session is None:
+            return []
+        with self._run_lock:
+            pending = ap_session.get("late_continuations")
+            sources = pending.pop(handle, []) if isinstance(pending, dict) else []
+        return [h for h in sources if h != handle]
+
+    def handle_provider_continuation(self, event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Persist a provider's post-settle continuation turn as a follow-up reply of its seat (P1-8).
+
+        `event` comes from an adapter's continuation handler (`AcpAdapter` / `AgyAdapter`
+        `set_continuation_handler`): an agent answered on a session after its prompt settled (e.g. a
+        background process ended). The reply is appended only while the seat is still bound to that
+        exact provider session/transport, and acknowledged as delivered to the seat so it is never
+        projected back into its own next prompt. A reply without content besides the Autopilot status
+        footer is housekeeping and dropped.
+
+        While an Autopilot session runs in the room the reply is a late result of that session: it is
+        tied to the session's run (`run_id`, `autopilot_late_result`) and every other participant's next
+        Autopilot turn lists the seat in `late_result_handles` ("background result arrived"), the same
+        signal a rolled-past seat's late answer produces. Returns the event or None.
+        """
+        run_key = str(event.get("run_key") or "")
+        room_id, _, handle = run_key.partition(":")
+        sid = str(event.get("session_id") or "")
+        transport = str(event.get("transport") or "")
+        text = str(event.get("response") or "").strip()
+        if not room_id or not handle or not sid:
+            _log.warning("Provider continuation without seat binding dropped (run_key=%r)", run_key)
+            return None
+        if not strip_control_footer(text).strip():
+            _log.debug("Provider continuation on %s/%s carried no reply text (end=%s)", room_id, handle,
+                       event.get("end_reason"))
+            return None
+        room = self.log.get_room(room_id)
+        seats = (room or {}).get("seat_configs") or []
+        cfg = next((c for c in seats if c.get("handle") == handle and c.get("enabled")), None)
+        if cfg is None:
+            _log.info("Provider continuation for unknown/disabled seat %s/%s dropped", room_id, handle)
+            return None
+
+        def _still_bound(conn) -> None:
+            row = conn.execute(
+                "SELECT external_thread_id, transport FROM seat_sessions WHERE room_id = ? AND seat_handle = ?",
+                (room_id, handle),
+            ).fetchone()
+            if row is None or str(row["external_thread_id"] or "") != sid or str(row["transport"] or "") != transport:
+                raise StaleInteractionError("Seat is no longer bound to the continuing provider session.")
+
+        with self._run_lock:
+            ap_session = self._running_autopilot_session(room_id)
+            ap_run_id = str((ap_session or {}).get("run_id") or "")
+        thinking = str(event.get("thinking") or "")
+        usage = event.get("usage") if isinstance(event.get("usage"), dict) else {}
+        try:
+            ev = self.log.append_event(
+                room_id,
+                guard=_still_bound,
+                author_seat=handle,
+                kind="proposal",
+                content=text,
+                metadata={
+                    "provider": str(cfg.get("provider") or ""),
+                    "label": cfg.get("label", handle),
+                    "transport": transport,
+                    "continuation": True,
+                    "continuation_end": str(event.get("end_reason") or ""),
+                    **({"run_id": ap_run_id, "autopilot_late_result": True} if ap_session is not None else {}),
+                    **({"thinking": thinking} if thinking else {}),
+                    **({"usage": usage} if usage else {}),
+                },
+            )
+        except StaleInteractionError:
+            _log.info("Provider continuation for %s/%s dropped: seat session changed", room_id, handle)
+            return None
+        try:
+            # The provider session already holds this reply; a rebound seat (new session) does not,
+            # so the acknowledgement is only recorded while the binding is unchanged.
+            self.log.acknowledge_delivered_events(room_id, handle, [int(ev["seq"])], guard=_still_bound)
+        except StaleInteractionError:
+            _log.info("Provider continuation %s left unacknowledged: seat %s was rebound", ev["event_id"], handle)
+        if ap_session is not None:
+            with self._run_lock:
+                pending = ap_session.setdefault("late_continuations", {})
+                for peer in ap_session.get("participants") or ():
+                    if peer != handle:
+                        sources = pending.setdefault(peer, [])
+                        if handle not in sources:
+                            sources.append(handle)
+            _log.info("Provider continuation of @%s in %s fed into Autopilot run %s as a late result",
+                      handle, room_id, ap_run_id or "?")
+        return ev
+
     def resolve_interaction(
         self,
         room_id: str,
@@ -242,7 +476,7 @@ class OrchestratorInteractionMixin:
                 )
             if kind == "approval" and clean_decision not in ("approve", "allow", "accept", "deny", "reject", "cancel"):
                 raise ValueError(f"Unsupported approval decision: {decision!r}")
-            if kind == "user_input" and clean_decision not in ("submit", "approve", "cancel", "deny"):
+            if kind == "user_input" and clean_decision not in ("submit", "approve", "cancel", "deny", "decline"):
                 raise ValueError(f"Unsupported user_input decision: {decision!r}")
             norm_dec = (
                 "approve"
@@ -253,6 +487,10 @@ class OrchestratorInteractionMixin:
                     else ("submit" if (kind == "user_input" and clean_decision in ("submit", "approve")) else clean_decision)
                 )
             )
+            allowed_scope = [str(x).strip().lower() for x in (scope.get("allowed_decisions") or [])]
+            if kind == "user_input" and clean_decision in ("deny", "decline"):
+                # Requests that distinguish an explicit refusal (ACP elicitation) scope it as `decline`.
+                norm_dec = "decline" if "decline" in allowed_scope else "deny"
             resp_payload: Dict[str, Any] = {
                 "decision": norm_dec,
                 "resolved_at": time.time(),
@@ -277,20 +515,12 @@ class OrchestratorInteractionMixin:
                         raise ValueError("Answer is outside the requested options")
                     normalized[q["id"]] = {"answers": values}
                 answers = normalized
-            if norm_dec == "submit" and (inter.get("payload") or {}).get("method") == "mcpServer/elicitation/request":
-                params = inter["payload"].get("params") or {}
-                schema = params.get("requestedSchema") or {}
-                props = schema.get("properties") or {}
-                if (params.get("mode") not in ("form", "openai/form", "openaiForm")
-                        or not isinstance(answers, dict) or not props
-                        or not set(schema.get("required") or []).issubset(answers) or set(answers) - set(props)):
-                    raise ValueError("Answer must match the requested elicitation form")
-                primitive_types = {"string": (str,), "boolean": (bool,), "integer": (int,), "number": (int, float)}
-                for key, value in answers.items():
-                    field = props[key]
-                    if (type(value) not in primitive_types.get(field.get("type"), ())
-                            or ("enum" in field and value not in field["enum"])):
-                        raise ValueError("Invalid field value in elicitation form")
+            inter_method = str((inter.get("payload") or {}).get("method") or "")
+            if norm_dec == "submit" and inter_method in ELICITATION_FORM_MODES:
+                answers = elicitation_form_content(
+                    inter_method, inter["payload"].get("params") or {}, answers,
+                    text=redact_text(str(text)) if text is not None else None,
+                )
             if isinstance(answers, dict):
                 resp_payload["answers"] = dict(answers)
             if text is not None:

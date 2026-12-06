@@ -14,9 +14,10 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
-from concile.acp_adapter import AcpClient
+from concile.acp_adapter import AcpClient, ContinuationCallback
 from concile.agy_profile import prepare_agy_lean_gemini_dir, split_agy_model_effort
 from concile.i18n import current_locale, t
+from concile.log import get_logger
 from concile.proc_utils import (
     child_seat_env,
     is_safe_external_id,
@@ -37,6 +38,8 @@ from concile.redaction import (
     truncate_text,
     validate_cli_token,
 )
+
+_log = get_logger(__name__)
 
 _DRIVER = "antigravity"  # credential-table driver for child_seat_env()/run_probe()
 
@@ -762,6 +765,7 @@ class AgyAdapter:
         self._acp_active_sessions: Dict[str, str] = {}
         self._acp_sidecar_clients: Dict[str, AcpClient] = {}
         self._max_acp_clients = 16
+        self._on_continuation: Optional[ContinuationCallback] = None
 
     @property
     def supports_acp_transport(self) -> bool:
@@ -842,12 +846,38 @@ class AgyAdapter:
             return prepare_agy_lean_gemini_dir(self._data_dir, link_cli_sessions=not isolated_app_data)
         return None, {}
 
+    def set_continuation_handler(self, handler: Optional[ContinuationCallback]) -> None:
+        """Register the receiver of post-settle continuation turns of native `agy acp` seat sessions.
+
+        `agy acp` keeps answering on a session after its prompt settled (a background command it
+        started finishes); the embedded `AcpClient(provider_id="agy_acp")` turns that output into a
+        continuation event, which this adapter tags with the seat `run_key` and the seat transport
+        (`agy_acp_stdio`) before handing it to `handler`.
+        """
+        with self._acp_lock:
+            self._on_continuation = handler
+
+    def _continuation_sink(self, run_key: str) -> ContinuationCallback:
+        """Per-seat sink of a seat's `AcpClient`: tag continuations with the seat binding they belong to."""
+        def _sink(event: Dict[str, Any]) -> None:
+            with self._acp_lock:
+                handler = self._on_continuation
+            if handler is None:
+                _log.warning(
+                    "Antigravity ACP continuation for %s on session %s was not delivered: no handler registered",
+                    run_key, event.get("session_id") or "?",
+                )
+                return
+            handler({**event, "run_key": run_key, "transport": "agy_acp_stdio"})
+        return _sink
+
     def _build_acp_client(
         self,
         binary: str,
         mcp_profile: str,
         *,
         isolated_app_data: bool = False,
+        on_continuation: Optional[ContinuationCallback] = None,
     ) -> AcpClient:
         norm_mcp = "full" if str(mcp_profile or "lean").strip().lower() == "full" else "lean"
         lean_dir, env_overrides = self._lean_gemini_env(norm_mcp, isolated_app_data=isolated_app_data)
@@ -863,6 +893,7 @@ class AgyAdapter:
             env=env_overrides or None,
             approval_bridge_enabled=self._approval_bridge_enabled,
             use_live_permissions=True,
+            on_continuation=on_continuation,
         )
 
     def run_acp_turn(
@@ -923,7 +954,12 @@ class AgyAdapter:
                     idle_key = next((k for k in self._acp_clients if k not in self._acp_active_sessions), None)
                     if idle_key is not None:
                         evicted.append(self._acp_clients.pop(idle_key)[0])
-                client = self._build_acp_client(binary, norm_mcp, isolated_app_data=False)
+                # Only seat-keyed clients outlive the turn, so only they can carry a continuation;
+                # an ephemeral client is closed as soon as its turn returns.
+                client = self._build_acp_client(
+                    binary, norm_mcp, isolated_app_data=False,
+                    on_continuation=None if ephemeral else self._continuation_sink(clean_key),
+                )
                 if not ephemeral:
                     self._acp_clients[clean_key] = (client, norm_mcp)
             with client._state_lock:
