@@ -6,7 +6,7 @@ Counters, payload bytes and idle wakeups are deterministic and gated in-process 
 timings drift with machine load. Outside a git checkout that contains the baseline commit the
 timing gate is skipped with a warning. The measurement harness and both comparison rules live in
 `scripts/bench.py` (see its docstring). Re-record the baseline with
-`uv run python scripts/bench.py --update-baseline`.
+`uv run --python 3.9 --no-project python scripts/bench.py --update-baseline --code-ref <commit>`.
 """
 
 from __future__ import annotations
@@ -28,6 +28,12 @@ bench = importlib.util.module_from_spec(_spec)
 assert _spec.loader is not None
 sys.modules["concile_bench"] = bench
 _spec.loader.exec_module(bench)
+
+_arch_spec = importlib.util.spec_from_file_location("concile_arch_report", ROOT / "scripts" / "arch_report.py")
+arch_report = importlib.util.module_from_spec(_arch_spec)
+assert _arch_spec.loader is not None
+sys.modules["concile_arch_report"] = arch_report
+_arch_spec.loader.exec_module(arch_report)
 
 
 def _metric(kind: str, value: float) -> dict:
@@ -280,7 +286,8 @@ def test_ab_same_code_passes_and_injected_slowdown_in_b_is_detected():
     report = bench.format_ab_findings(slowed)
     print(report)
     flagged = {f["metric"] for f in bench.failures(slowed)}
-    expected = {"turn_2seat_overhead_ms", "turn_4seat_overhead_ms", "poll_incremental_ms", "catalog_warm_ms"}
+    expected = {"turn_2seat_overhead_ms", "turn_4seat_overhead_ms", "autopilot_2seat_2round_overhead_ms",
+                "poll_incremental_ms", "catalog_warm_ms"}
     assert expected <= flagged, f"slowdown not detected for {sorted(expected - flagged)}:\n{report}"
     assert all(f["kind"] == "timing" for f in bench.failures(slowed)), report
     # A pure timing slowdown leaves the (exactly reproducible) 2-seat transaction count untouched.
@@ -303,6 +310,7 @@ def test_idle_instrument_detects_a_polling_background_thread(monkeypatch):
     """The idle metric is only meaningful if a real poller shows up in it."""
     orig_wait, orig_sleep = threading.Condition.wait, time.sleep
     stop = threading.Event()
+    pollers: list = []
     orig_init = bench.Rig.__init__
     orig_close = bench.Rig.close
 
@@ -313,10 +321,14 @@ def test_idle_instrument_detects_a_polling_background_thread(monkeypatch):
             while not stop.wait(0.1):
                 pass
 
-        threading.Thread(target=_poll, daemon=True, name="bench-test-poller").start()
+        poller = threading.Thread(target=_poll, daemon=True, name="bench-test-poller")
+        pollers.append(poller)
+        poller.start()
 
     def close_and_stop(self):
         stop.set()
+        for poller in pollers:
+            poller.join(timeout=5)  # joined, so the thread can never outlive the test
         orig_close(self)
 
     monkeypatch.setattr(bench.Rig, "__init__", init_with_poller)
@@ -330,6 +342,61 @@ def test_idle_instrument_detects_a_polling_background_thread(monkeypatch):
     # Instrumentation is fully removed afterwards.
     assert threading.Condition.wait is orig_wait
     assert time.sleep is orig_sleep
+    assert pollers and not any(p.is_alive() for p in pollers)
+
+
+def test_fake_adapter_takes_the_production_dispatch_route_and_scripts_autopilot_status():
+    agy = bench.FakeAdapter("antigravity")
+    assert agy.supports_acp_transport is True and callable(agy.run_acp_turn)
+    assert not getattr(agy, "supports_mid_turn_steering", False), "fakes implement no steer_turn"
+    agy.script_status(("continue", "done"))
+    texts = [agy.run_acp_turn("p", conversation_id="t")["response"] for _ in range(3)]
+    assert texts[0].endswith('[CONCILE_STATUS status=continue reason="bench"]')
+    assert texts[1].endswith('[CONCILE_STATUS status=done reason="bench"]')
+    assert "CONCILE_STATUS" not in texts[2]  # script exhausted: plain answer
+    assert len(agy.take_self_times()) == 3 and agy.turns == 3
+    for provider in bench.PROVIDERS:
+        assert not hasattr(bench.FakeAdapter(provider), "supports_mid_turn_steering"), provider
+
+
+def test_autopilot_scenario_runs_two_quorum_waves_on_the_target():
+    details: dict = {}
+    got = bench.run_autopilot_scenario(details)
+    assert set(got) == {m for m, spec in bench.METRICS.items() if spec[2] == "autopilot"}
+    # Two waves of a 2-seat room: at least the writes of two plain 2-seat turns.
+    assert got["autopilot_2seat_2round_write_txns"] >= 2 * 25, got
+    assert got["autopilot_2seat_2round_overhead_ms"] > 0, got
+    # Like the 4-seat turn, both seats may race into one `EventLog._flush_run`, so a single
+    # iteration can measure one transaction fewer; the gated median is stable.
+    lo, hi = details["autopilot_2seat_2round_write_txns_min_max"][0]
+    assert hi - lo <= 1 and lo <= got["autopilot_2seat_2round_write_txns"] <= hi, (lo, hi, got)
+
+
+# --------------------------------------------------------------------------- baseline commit and G-arch
+
+
+def test_production_code_commit_refuses_a_working_tree_that_differs(monkeypatch):
+    outputs = {"rev-parse": "a" * 40, "diff": "", "ls-files": ""}
+    monkeypatch.setattr(bench, "_git_checked", lambda *args: outputs[args[0]])
+    assert bench.production_code_commit("REF") == "a" * 40
+    meta = bench.metadata("a" * 40)
+    assert meta["git_commit"] == "a" * 40 and meta["production_code_dirty"] is False and "harness_commit" in meta
+    outputs["diff"] = "concile/orchestrator_turns.py"
+    outputs["ls-files"] = "concile/new_module.py"
+    with pytest.raises(RuntimeError, match="new_module.py, concile/orchestrator_turns.py"):
+        bench.production_code_commit("REF")
+
+
+def test_arch_report_counts_every_target_provider_id():
+    from concile.acp_adapter import ACP_PROVIDER_PRESETS
+    from concile.db_schema import VALID_PROVIDERS
+
+    known = set(arch_report.PROVIDER_TOKENS) | set(arch_report.COMPOUND_PROVIDER_IDS)
+    assert set(VALID_PROVIDERS) | set(ACP_PROVIDER_PRESETS) <= known
+    assert arch_report.provider_tokens("agy_acp_stdio") == ["agy_acp"]
+    assert arch_report.provider_tokens("hermes_acp vs hermes") == ["hermes_acp", "hermes"]
+    assert arch_report.provider_tokens("antigravity/acp") == ["agy", "acp"]
+    assert arch_report.provider_tokens("pipeline_codexx") == []  # whole tokens only
 
 
 # --------------------------------------------------------------------------- the gate

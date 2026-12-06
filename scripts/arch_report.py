@@ -2,10 +2,14 @@
 """Concile architecture report (G-arch, non-blocking in wave 0).
 
 (a) Provider-name string literals outside `concile/providers/`: every `str` constant in code
-    (docstrings excluded, f-string literal parts included) whose lower-cased text, split on
-    non-alphanumeric characters, contains a provider token. Tokens: codex, claude, pi, agy,
-    hermes, opencode, acp; `antigravity` is the provider id of agy and is counted as `agy`.
-    Counts are reported per file (literals) and per provider (token hits).
+    (docstrings excluded, f-string literal parts included) that names a provider. The compound
+    provider ids `agy_acp` and `hermes_acp` (ACP presets) are matched first as whole words
+    (`agy_acp_stdio` counts as `agy_acp`, not as `agy` + `acp`); the rest of the lower-cased
+    text is split on non-alphanumeric characters and matched against the tokens codex, claude,
+    pi, agy, hermes, opencode, acp; `antigravity` is the provider id of agy and is counted as
+    `agy`. Together these cover every id in `concile.db_schema.VALID_PROVIDERS` and
+    `concile.acp_adapter.ACP_PROVIDER_PRESETS`. Counts are reported per file (literals) and per
+    provider (hits).
 (b) Function size budget: lines of code per function/method (AST `lineno`..`end_lineno`, the
     `def` line through the last body line; nested functions are reported on their own and are
     also part of their enclosing function), the top-N largest and every function over
@@ -39,6 +43,9 @@ PROVIDER_TOKENS: Dict[str, str] = {
     "opencode": "opencode",
     "acp": "acp",
 }
+# Provider ids that contain `_` and would otherwise be split into two single-token providers.
+COMPOUND_PROVIDER_IDS: Tuple[str, ...] = ("agy_acp", "hermes_acp")
+_COMPOUND = re.compile(r"(?<![a-z0-9])(" + "|".join(map(re.escape, COMPOUND_PROVIDER_IDS)) + r")(?![a-z0-9])")
 _SPLIT = re.compile(r"[^a-z0-9]+")
 
 
@@ -70,9 +77,13 @@ def _docstring_nodes(tree: ast.AST) -> Set[int]:
 
 
 def provider_tokens(text: str) -> List[str]:
-    """Providers named in a literal (each provider at most once)."""
+    """Providers named in a literal (each provider at most once, compound ids first)."""
     found: List[str] = []
-    for tok in _SPLIT.split(text.lower()):
+    lowered = text.lower()
+    for match in _COMPOUND.finditer(lowered):
+        if match.group(1) not in found:
+            found.append(match.group(1))
+    for tok in _SPLIT.split(_COMPOUND.sub(" ", lowered)):
         prov = PROVIDER_TOKENS.get(tok)
         if prov and prov not in found:
             found.append(prov)

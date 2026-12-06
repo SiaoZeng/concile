@@ -18,6 +18,11 @@ Metrics (each scenario is executed in `RUNS` independent runs on a fresh databas
   `EventLog._write_impl` (used by both `_write` and `_write_quiet`). Writes issued by the
   timer-driven `concile-db-flusher` thread are timing-dependent and are reported separately as
   `turn_{2,4}seat_flusher_txns` (informational, not gated).
+* `autopilot_2seat_2round_{overhead_ms,write_txns,flusher_txns}`: one user message in a 2-seat room
+  with `auto_mode=complete` that the Autopilot coordinator drives through two rolling waves (fakes
+  answer `status=continue`, then `status=done`; stop reason `quorum_done`). Overhead is the wall
+  time minus the per-round critical-path fake time summed over both rounds; write transactions are
+  counted like the plain turns (the coordinator thread is a foreground thread).
 * `poll_incremental_{bytes,ms}`: one `concile_app_state` JSON-RPC call exactly as the UI issues it
   (`compact`, `after_seq`, `known_version`, `known_rooms_hash`, `known_runs_hash`) right after a
   2-seat turn completed. Bytes are the compact UTF-8 JSON-RPC reply (the HTTP bridge wire encoding).
@@ -46,7 +51,7 @@ Values below the baseline are reported as `improved` and never fail; adopt them 
 is ~30 % faster here than 3.9) and the CPU, so timing metrics are only gated when the baseline's
 `implementation`, Python major.minor, `machine` and `cpu_model` match the running environment;
 otherwise they are reported as `skipped` with the reason, while counters/bytes stay gated.
-Record the baseline with the interpreter that runs the test gate (`uv run`, see below).
+Record the baseline with the interpreter that runs the test gate (Python 3.9, see below).
 `--update-baseline` stores the 1/5/15-minute load average in the metadata and warns when the
 1-minute load exceeds `LOAD_WARN`: absolute timings recorded under load are not reproducible.
 
@@ -79,12 +84,13 @@ The harness must be able to drive REF's production code; when a refactoring chan
 harness uses, re-record the baseline at the new commit (`--update-baseline` on a committed tree).
 `--inject-slowdown` applies to side B only in `--ab` mode.
 
-Usage (from the repository root, Python 3.9+ stdlib only; `uv run python` = the G-test interpreter):
-    uv run python scripts/bench.py --update-baseline  # (re-)record tests/bench_baseline.json
-    uv run python scripts/bench.py --ab               # timing A/B vs baseline commit + counter gate
-    uv run python scripts/bench.py --ab HEAD~3 --rounds 8   # A/B against another commit
-    uv run python scripts/bench.py --compare          # absolute gate against the baseline file
-    python3 scripts/bench.py                          # print current metrics as JSON
+Usage (from the repository root, Python 3.9+ stdlib only; `PY` = the G-test interpreter
+`uv run --python 3.9 --no-project python`, which neither creates a venv nor a lock file):
+    PY scripts/bench.py --update-baseline --code-ref REF  # (re-)record tests/bench_baseline.json for REF
+    PY scripts/bench.py --ab               # timing A/B vs baseline commit + counter gate
+    PY scripts/bench.py --ab HEAD~3 --rounds 8   # A/B against another commit
+    PY scripts/bench.py --compare          # absolute gate against the baseline file
+    python3 scripts/bench.py               # print current metrics as JSON
     python3 scripts/bench.py --compare --inject-slowdown 0.2   # demonstrate that the gate trips
     python3 scripts/bench.py --ab HEAD --inject-slowdown 0.2   # same code, B slowed: A/B trips
 """
@@ -151,11 +157,35 @@ SEATS_2 = ("antigravity", "codex")
 SEATS_4 = ("antigravity", "codex", "claude", "hermes")
 # Access modes the default transports can enforce (mirrors the standard seats used by the test suite).
 SEAT_ACCESS = {"antigravity": "turbo", "codex": "full-access", "claude": "read-only", "hermes": "full-access"}
+# Capability flags of the real adapters that `orchestrator_turns` consults to pick a seat's dispatch
+# path. The fakes advertise the production defaults so every seat takes the default route of a real
+# install (Antigravity: native ACP transport via `run_acp_turn`). `supports_mid_turn_steering` is
+# deliberately not advertised: live-steer needs a user message while a turn is running, which no
+# scenario does, and the fakes implement no `steer_turn`.
+FAKE_CAPABILITIES: Dict[str, Dict[str, bool]] = {
+    "antigravity": {"supports_acp_transport": True, "supports_warm_followup": True,
+                    "supports_progress_timeout": True, "supports_mcp_profile": True},
+    "codex": {"supports_warm_followup": True, "supports_progress_timeout": True, "supports_mcp_profile": True},
+    "claude": {"supports_progress_timeout": True},
+    "hermes": {"supports_progress_timeout": True},
+    "pi": {"supports_warm_followup": True, "supports_progress_timeout": True},
+    "opencode": {"supports_progress_timeout": True},
+    "acp": {"supports_progress_timeout": True},
+    "hermes_acp": {"supports_progress_timeout": True},
+}
+# Autopilot scenario: a 2-seat room in `complete` mode. Round 1 every seat answers
+# `[CONCILE_STATUS status=continue]` (the coordinator starts a second wave), round 2 `status=done`
+# (cross-seat quorum, stop reason `quorum_done`). `auto_max_rounds` is set to the same bound.
+AUTOPILOT_SEATS = SEATS_2
+AUTOPILOT_STATUS_SCRIPT = ("continue", "done")
+AUTOPILOT_ROUNDS = len(AUTOPILOT_STATUS_SCRIPT)
 
 # metric name -> (kind, unit, scenario that produces it, absolute counter tolerance)
 # `turn_4seat_write_txns` gets +1: four parallel seats race their status transitions into
 # `EventLog._flush_run`, and one flush may cover two dirty seats, so single turns measure 45-47
-# (the 2-seat turn is exactly 25 in steady state). Every other counter is compared exactly.
+# (the 2-seat turn is exactly 25 in steady state). The same race can only remove a transaction from
+# the 2-round Autopilot message (51 in steady state, rarely 50 in one iteration; the median of
+# `TURN_ITERATIONS` is 51), so it is compared exactly like every other counter.
 METRICS: Dict[str, Tuple[str, str, str, float]] = {
     "turn_2seat_overhead_ms": ("timing", "ms", "turn_2seat", 0.0),
     "turn_2seat_write_txns": ("counter", "txns", "turn_2seat", 0.0),
@@ -163,6 +193,9 @@ METRICS: Dict[str, Tuple[str, str, str, float]] = {
     "turn_4seat_overhead_ms": ("timing", "ms", "turn_4seat", 0.0),
     "turn_4seat_write_txns": ("counter", "txns", "turn_4seat", 1.0),
     "turn_4seat_flusher_txns": ("info", "txns", "turn_4seat", 0.0),
+    "autopilot_2seat_2round_overhead_ms": ("timing", "ms", "autopilot", 0.0),
+    "autopilot_2seat_2round_write_txns": ("counter", "txns", "autopilot", 0.0),
+    "autopilot_2seat_2round_flusher_txns": ("info", "txns", "autopilot", 0.0),
     "poll_incremental_bytes": ("bytes", "B", "poll", 0.0),
     "poll_incremental_ms": ("timing", "ms", "poll", 0.0),
     "poll_unchanged_bytes": ("bytes", "B", "poll", 0.0),
@@ -171,7 +204,7 @@ METRICS: Dict[str, Tuple[str, str, str, float]] = {
     "idle_timed_waiters": ("counter", "threads", "idle", 0.0),
     "catalog_warm_ms": ("timing", "ms", "catalog", 0.0),
 }
-SCENARIOS = ("turn_2seat", "turn_4seat", "poll", "idle", "catalog")
+SCENARIOS = ("turn_2seat", "turn_4seat", "autopilot", "poll", "idle", "catalog")
 # Scenarios that produce timing metrics (the idle scenario only yields deterministic counters).
 AB_SCENARIOS = tuple(s for s in SCENARIOS if any(k == "timing" and sc == s for k, _u, sc, _t in METRICS.values()))
 
@@ -185,7 +218,10 @@ class FakeAdapter:
     `run_turn` binds a session, acknowledges context delivery and streams `STREAM_DELTAS` deltas
     through the orchestrator callbacks, like a real adapter does, but performs no I/O. The time
     spent in the fake's own code (excluding orchestrator callbacks) is recorded per call so the
-    harness can subtract it from the turn wall time.
+    harness can subtract it from the turn wall time. It advertises the real adapter's dispatch
+    capabilities (`FAKE_CAPABILITIES`), so Antigravity seats arrive through `run_acp_turn`. With a
+    status script (`script_status`) the k-th answer ends with `[CONCILE_STATUS status=<k-th entry>]`,
+    which drives the Autopilot coordinator deterministically.
     """
 
     def __init__(self, provider: str) -> None:
@@ -193,6 +229,16 @@ class FakeAdapter:
         self._lock = threading.Lock()
         self.self_times: List[float] = []
         self.turns = 0
+        self._status_script: Tuple[str, ...] = ()
+        self._status_calls = 0
+        for name, value in FAKE_CAPABILITIES.get(provider, {}).items():
+            setattr(self, name, value)
+
+    def script_status(self, statuses: Sequence[str]) -> None:
+        """Answer the next `len(statuses)` turns with these trailing Autopilot status tags."""
+        with self._lock:
+            self._status_script = tuple(statuses)
+            self._status_calls = 0
 
     def is_available(self) -> bool:
         return True
@@ -226,6 +272,9 @@ class FakeAdapter:
 
         with self._lock:
             self.turns += 1
+            call = self._status_calls
+            self._status_calls += 1
+            status = self._status_script[call] if call < len(self._status_script) else ""
         tid = (
             kw.get("thread_id") or kw.get("conversation_id") or kw.get("session_id")
             or f"{self.provider}_bench_thread"
@@ -246,10 +295,16 @@ class FakeAdapter:
             "thinking": "",
             "response": f"{self.provider} answer: {text.strip()}",
         }
+        if status:
+            result["response"] += f'\n[CONCILE_STATUS status={status} reason="bench"]'
         elapsed = time.perf_counter() - t_start - in_callbacks
         with self._lock:
             self.self_times.append(elapsed)
         return result
+
+    def run_acp_turn(self, prompt: str, **kw: Any) -> Dict[str, Any]:
+        """Antigravity's native ACP entry point (selected because `supports_acp_transport` is set)."""
+        return self.run_turn(prompt, **kw)
 
     def take_self_times(self) -> List[float]:
         with self._lock:
@@ -405,7 +460,7 @@ def isolated_env(base: Path) -> Iterator[None]:
 class Rig:
     """One fresh EventLog + orchestrator + MCP server on a temp database with fake adapters."""
 
-    def __init__(self, base: Path, seats: Sequence[str]) -> None:
+    def __init__(self, base: Path, seats: Sequence[str], *, autopilot: bool = False) -> None:
         import concile_server
         from concile.event_log import EventLog
         from concile.orchestrator import ConcileOrchestrator
@@ -434,9 +489,42 @@ class Rig:
              **({"profile": "default"} if p == "hermes" else {})}
             for p in self.seats
         ]
-        self.room = self.log.create_room(title="Bench", workspace_path=str(self.workspace), seat_configs=seat_configs)
+        auto = {"auto_mode": "complete", "auto_max_rounds": AUTOPILOT_ROUNDS} if autopilot else {}
+        self.room = self.log.create_room(title="Bench", workspace_path=str(self.workspace), seat_configs=seat_configs,
+                                         **auto)
         self.room_id = self.room["room_id"]
         self._turn_no = 0
+
+    def autopilot_turn(self) -> Tuple[float, float, int, int]:
+        """Run one user message through `AUTOPILOT_ROUNDS` Autopilot waves until cross-seat quorum.
+
+        Returns (wall_s, adapter_critical_s, fg_txns, bg_txns) like `turn`; the adapter critical
+        path is the sum over rounds of the slowest seat's fake time in that round. `send_message`
+        returns after the coordinator released its session (`done_ev`), so every wave is finished.
+        """
+        self._turn_no += 1
+        for f in self.fakes.values():
+            f.take_self_times()
+        for p in self.seats:
+            self.fakes[p].script_status(AUTOPILOT_STATUS_SCRIPT)
+        self.txns.reset()
+        t0 = time.perf_counter()
+        res = self.orch.send_message(room_id=self.room_id, prompt=f"bench autopilot {self._turn_no}", mode="chat",
+                                     wait_seconds=TURN_WAIT_SECONDS)
+        wall = time.perf_counter() - t0
+        fg, bg = self.txns.snapshot()
+        ap = res.get("autopilot") or {}
+        run = res.get("run") or {}
+        if (ap.get("rounds"), ap.get("stop_reason"), run.get("status")) != (AUTOPILOT_ROUNDS, "quorum_done",
+                                                                            "completed"):
+            raise RuntimeError(f"bench autopilot did not reach quorum after {AUTOPILOT_ROUNDS} rounds: "
+                               f"autopilot={ap!r} run_status={run.get('status')!r}")
+        per_seat = [self.fakes[p].take_self_times() for p in self.seats]
+        if any(len(times) != AUTOPILOT_ROUNDS for times in per_seat):
+            raise RuntimeError(f"bench autopilot dispatched {[len(t) for t in per_seat]} turns per seat, "
+                               f"expected {AUTOPILOT_ROUNDS}")
+        critical = sum(max(times[r] for times in per_seat) for r in range(AUTOPILOT_ROUNDS))
+        return wall, critical, fg, bg
 
     def turn(self) -> Tuple[float, float, int, int]:
         """Run one parallel chat turn; return (wall_s, adapter_critical_s, fg_txns, bg_txns)."""
@@ -484,32 +572,44 @@ def _scenario_dir(prefix: str) -> "tempfile.TemporaryDirectory[str]":
     return tempfile.TemporaryDirectory(prefix=f"concile-bench-{prefix}-")
 
 
-def run_turn_scenario(seats: Sequence[str], details: Optional[Dict[str, Any]] = None) -> Dict[str, float]:
+def _measure_turns(seats: Sequence[str], prefix: str, details: Optional[Dict[str, Any]], *,
+                   autopilot: bool = False) -> Dict[str, float]:
+    """Warm up, then measure `TURN_ITERATIONS` turns (plain or Autopilot) on one fresh rig."""
     with _scenario_dir("turn") as tmp:
         base = Path(tmp)
         with isolated_env(base):
-            rig = Rig(base, seats)
+            rig = Rig(base, seats, autopilot=autopilot)
+            turn = rig.autopilot_turn if autopilot else rig.turn
             try:
                 for _ in range(TURN_WARMUP):
-                    rig.turn()
+                    turn()
                 overheads: List[float] = []
                 fgs: List[int] = []
                 bgs: List[int] = []
                 for _ in range(TURN_ITERATIONS):
-                    wall, adapter, fg, bg = rig.turn()
+                    wall, adapter, fg, bg = turn()
                     overheads.append((wall - adapter) * 1000.0)
                     fgs.append(fg)
                     bgs.append(bg)
             finally:
                 rig.close()
-    n = len(seats)
     if details is not None:
-        details.setdefault(f"turn_{n}seat_write_txns_min_max", []).append([min(fgs), max(fgs)])
+        details.setdefault(f"{prefix}_write_txns_min_max", []).append([min(fgs), max(fgs)])
     return {
-        f"turn_{n}seat_overhead_ms": _median(overheads),
-        f"turn_{n}seat_write_txns": _median(fgs),
-        f"turn_{n}seat_flusher_txns": _median(bgs),
+        f"{prefix}_overhead_ms": _median(overheads),
+        f"{prefix}_write_txns": _median(fgs),
+        f"{prefix}_flusher_txns": _median(bgs),
     }
+
+
+def run_turn_scenario(seats: Sequence[str], details: Optional[Dict[str, Any]] = None) -> Dict[str, float]:
+    return _measure_turns(seats, f"turn_{len(seats)}seat", details)
+
+
+def run_autopilot_scenario(details: Optional[Dict[str, Any]] = None) -> Dict[str, float]:
+    """One user message -> `AUTOPILOT_ROUNDS` rolling Autopilot waves on `AUTOPILOT_SEATS` (quorum stop)."""
+    prefix = f"autopilot_{len(AUTOPILOT_SEATS)}seat_{AUTOPILOT_ROUNDS}round"
+    return _measure_turns(AUTOPILOT_SEATS, prefix, details, autopilot=True)
 
 
 def _ui_poll_args(rig: Rig, state: Dict[str, Any]) -> Dict[str, Any]:
@@ -628,6 +728,8 @@ def run_scenario(name: str, details: Optional[Dict[str, Any]] = None) -> Dict[st
         return run_turn_scenario(SEATS_2, details)
     if name == "turn_4seat":
         return run_turn_scenario(SEATS_4, details)
+    if name == "autopilot":
+        return run_autopilot_scenario(details)
     if name == "poll":
         return run_poll_scenario()
     if name == "idle":
@@ -1060,11 +1162,11 @@ def ab_gate(baseline_doc: Dict[str, Any], *, ref: Optional[str] = None, rounds: 
 def format_ab_findings(findings: Sequence[Dict[str, Any]], a_label: str = "A (ref)",
                        b_label: str = "B (head)") -> str:
     """Table of A/B findings: per-side medians, paired delta and accepted tolerance."""
-    fmt = lambda v: "-" if v is None else f"{v:.4f}".rstrip("0").rstrip(".")  # noqa: E731
-    pct = lambda v, sign: "-" if v is None else f"{v:{sign}.1f}%"  # noqa: E731
-    lines = [f"{'metric':<28} {'kind':<8} {a_label:>11} {b_label:>11} {'delta':>9} {'tol':>7}  status"]
+    fmt = lambda v: "-" if v is None else f"{v:.4f}".rstrip("0").rstrip(".")
+    pct = lambda v, sign: "-" if v is None else f"{v:{sign}.1f}%"
+    lines = [f"{'metric':<36} {'kind':<8} {a_label:>11} {b_label:>11} {'delta':>9} {'tol':>7}  status"]
     for f in findings:
-        lines.append(f"{f['metric']:<28} {f['kind']:<8} {fmt(f['a']):>11} {fmt(f['b']):>11} "
+        lines.append(f"{f['metric']:<36} {f['kind']:<8} {fmt(f['a']):>11} {fmt(f['b']):>11} "
                      f"{pct(f['delta_pct'], '+'):>9} {pct(f['tol_pct'], '+'):>7}  {f['status']}")
     return "\n".join(lines)
 
@@ -1118,7 +1220,31 @@ def _cpu_model() -> str:
     return platform.processor() or "unknown"
 
 
-def metadata() -> Dict[str, Any]:
+PRODUCTION_PATHS = ("concile", "concile_server.py")
+
+
+def production_code_commit(ref: str) -> str:
+    """Full SHA of `ref` after verifying that the working tree's production code equals it.
+
+    Lets `--update-baseline --code-ref REF` record REF as the baseline (= default A/B reference)
+    while the harness itself is newer than REF: tracked differences (`git diff REF`) and untracked
+    files under `PRODUCTION_PATHS` both refuse the recording.
+    """
+    sha = resolve_commit(ref)
+    changed = _git_checked("diff", "--name-only", sha, "--", *PRODUCTION_PATHS).splitlines()
+    changed += _git_checked("ls-files", "--others", "--exclude-standard", "--", *PRODUCTION_PATHS).splitlines()
+    if changed:
+        raise RuntimeError(f"production code differs from {ref} ({sha[:12]}): {', '.join(sorted(set(changed)))}")
+    return sha
+
+
+def metadata(code_commit: Optional[str] = None) -> Dict[str, Any]:
+    """Recording environment. `code_commit` (verified by `production_code_commit`) becomes `git_commit`."""
+    head = _git("rev-parse", "HEAD")
+    if code_commit:
+        commit, dirty = code_commit, False
+    else:
+        commit, dirty = head, bool(_git("status", "--porcelain", "--", *PRODUCTION_PATHS))
     return {
         "python": platform.python_version(),
         "cpu_model": _cpu_model(),
@@ -1126,8 +1252,9 @@ def metadata() -> Dict[str, Any]:
         "machine": platform.machine(),
         "platform": platform.platform(),
         "cpu_count": os.cpu_count(),
-        "git_commit": _git("rev-parse", "HEAD"),
-        "production_code_dirty": bool(_git("status", "--porcelain", "--", "concile", "concile_server.py")),
+        "git_commit": commit,
+        "harness_commit": head,
+        "production_code_dirty": dirty,
         "date": datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat(),
         "runs": RUNS,
         "rules": {
@@ -1139,8 +1266,9 @@ def metadata() -> Dict[str, Any]:
     }
 
 
-def build_doc(result: Dict[str, Any], load_avg: Optional[List[float]] = None) -> Dict[str, Any]:
-    meta = metadata()
+def build_doc(result: Dict[str, Any], load_avg: Optional[List[float]] = None,
+              code_commit: Optional[str] = None) -> Dict[str, Any]:
+    meta = metadata(code_commit)
     if load_avg is not None:
         meta["load_avg"] = load_avg
     return {"schema": SCHEMA_VERSION, "metadata": meta, "metrics": result["metrics"],
@@ -1168,10 +1296,10 @@ def load_baseline(path: Path = BASELINE_PATH) -> Dict[str, Any]:
 
 
 def format_findings(findings: Sequence[Dict[str, Any]]) -> str:
-    lines = [f"{'metric':<28} {'kind':<8} {'baseline':>11} {'current':>11} {'limit':>11}  status"]
+    lines = [f"{'metric':<36} {'kind':<8} {'baseline':>11} {'current':>11} {'limit':>11}  status"]
     for f in findings:
-        fmt = lambda v: "-" if v is None else f"{v:.4f}".rstrip("0").rstrip(".")  # noqa: E731
-        lines.append(f"{f['metric']:<28} {f['kind']:<8} {fmt(f['baseline']):>11} {fmt(f['current']):>11} "
+        fmt = lambda v: "-" if v is None else f"{v:.4f}".rstrip("0").rstrip(".")
+        lines.append(f"{f['metric']:<36} {f['kind']:<8} {fmt(f['baseline']):>11} {fmt(f['current']):>11} "
                      f"{fmt(f['limit']):>11}  {f['status']}")
     return "\n".join(lines)
 
@@ -1194,6 +1322,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--retries", type=int, default=AB_RETRIES,
                         help="--ab: re-measurements of a failing timing scenario (default: %(default)s)")
     parser.add_argument("--scenario", action="append", choices=SCENARIOS, help="limit to scenario(s)")
+    parser.add_argument("--code-ref", default=None, metavar="REF",
+                        help="--update-baseline: record REF as the baseline commit (default A/B reference) after "
+                             "verifying that the working tree's production code is identical to REF")
     parser.add_argument("--inject-slowdown", type=float, default=0.0, metavar="FACTOR",
                         help="gate validation: slow measured entry points by FACTOR (0.2 = +20%%; side B only "
                              "with --ab); refused together with --update-baseline")
@@ -1201,6 +1332,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     scenarios = tuple(args.scenario or SCENARIOS)
     if args.inject_slowdown and args.update_baseline:
         parser.error("--inject-slowdown cannot be combined with --update-baseline")
+    if args.code_ref and not args.update_baseline:
+        parser.error("--code-ref requires --update-baseline")
 
     if args.ab_worker is not None:
         return _ab_worker(args.ab_worker, scenarios, max(1, int(args.runs or AB_RUNS)), args.inject_slowdown)
@@ -1222,10 +1355,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.update_baseline and set(scenarios) != set(SCENARIOS):
         parser.error("--update-baseline requires all scenarios")
+    code_commit = production_code_commit(args.code_ref) if args.code_ref else None
     load_avg = load_average()  # before measuring: the bench itself adds ~1 to the load
     with slowdown:
         result = measure_all(runs, scenarios)
-    doc = build_doc(result, load_avg=load_avg)
+    doc = build_doc(result, load_avg=load_avg, code_commit=code_commit)
     if args.update_baseline:
         warning = load_warning(load_avg)
         if warning:
