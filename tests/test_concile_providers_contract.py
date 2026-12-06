@@ -60,6 +60,7 @@ from concile.providers.drivers import (
 from concile.providers.env import SecretRefError, parse_ref, resolve_ref
 from concile.providers.failure import MAX_FAILURE_MESSAGE, ProviderFailure, classify_failure
 from concile.providers.instances import InstanceStore, default_instance_spec, validate_instance
+from concile.providers.driver_base import DriverBase
 from concile.providers.legacy_wrappers import LegacyDriver
 from concile.providers.registry import Instance, Unavailable, build_instance
 from concile.providers.usage import Usage, normalize_usage, turn_token_counts
@@ -171,6 +172,16 @@ def test_one_driver_per_kind_and_complete_capabilities():
         caps = DRIVER_SPECS["antigravity"].capabilities({"transport": transport})
         assert caps.transport == transport
         assert caps.mid_turn_steering == ("always" if transport == "acp" else "never")
+
+
+def test_every_driver_runs_on_the_one_driver_base_mechanism():
+    """One native-driver mechanism (3D-3F): every driver is a `DriverBase`; the native kinds are in
+    `_NATIVE_DRIVERS` and never wrap `LegacyDriver`, which only the not yet migrated kinds still use."""
+    assert all(isinstance(driver, DriverBase) for driver in registry.DRIVERS.values())
+    native = {kind for kind, driver in registry.DRIVERS.items() if type(driver) is not LegacyDriver}
+    assert native == set(registry._NATIVE_DRIVERS) == {"codex", "pi", "acp", "openai_http"}
+    assert not any(isinstance(registry.DRIVERS[kind], LegacyDriver) for kind in native)
+    assert set(registry.DRIVERS) - native == {"claude", "hermes", "antigravity"}
 
 
 def test_default_instances_are_the_legacy_provider_ids():
