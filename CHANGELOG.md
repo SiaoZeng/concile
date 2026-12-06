@@ -6,9 +6,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ## [Unreleased]
 
 ### Added
+- **Scheduler in your time zone (plan task 2C, migration 003):** cron and naive `once` times are evaluated in the user's time zone (detected from `/etc/localtime`, then `TZ`, else UTC with a warning in `--status`), stored per schedule (`schedules.tz`); DST gaps fire at the next valid time, overlaps only once. Claims are atomic (`UPDATE … RETURNING`) with owner leases instead of PID probing, counters moved out of `budget_json` (fixes a lost update), every firing is kept in the new `schedule_runs` table, and laptop sleep/wake no longer fences leases spuriously.
+- **Backup and maintenance CLI (plan task 2D):** `concile_server.py --backup` writes a verified, private single-file copy to `<data_dir>/backups/` even while the worker runs; `--maintenance [--vacuum]` (refused while a Concile process owns the data directory) runs `integrity_check`, `foreign_key_check`, `optimize`, a WAL checkpoint and, with `--vacuum`, the one-time switch to incremental auto-vacuum. Nothing is ever deleted.
 - **Versioned database migrations (`concile/db_schema.py`, plan task 2A):** `PRAGMA user_version` is the schema version; pending migrations run once each in their own transaction after an automatic backup to `<data_dir>/backups/concile-<UTC>-v<n>.db` (`0600`, never deleted automatically). Baseline migration 001 brings databases created by v1.0.0, v1.0.1, v1.1.0 and v1.2.0 to one identical schema and replaces the ad-hoc `ALTER`/one-time fixes that ran at every start; obsolete pre-1.0 indexes are dropped. A database newer than the running Concile is refused before anything is written (`db.newer_than_app`). Restore instructions: [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
 ### Changed
+- **Cron schedules now use your local time zone.** Existing cron expressions were evaluated as UTC so far; migration 003 assigns the detected zone to existing schedules without recomputing them and posts a one-time notice in each affected room, so check those schedules once after upgrading.
+- New databases start with `auto_vacuum=INCREMENTAL`; existing ones switch with `--maintenance --vacuum`. Concile now requires SQLite ≥ 3.35 and says so at startup instead of failing later.
 - The `rooms.default_access_mode` column default is now `read-only` (fail-closed fallback); stored values and the explicit defaults for new rooms and seats are unchanged.
 
 ## [1.2.0] — 2026-12-06

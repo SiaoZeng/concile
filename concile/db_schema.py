@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Se
 from concile.i18n import t
 from concile.log import get_logger
 from concile.migrations_002_status_checks import migrate_002_status_checks
+from concile.migrations_003_schedules import migrate_003_schedules
 from concile.redaction import normalize_seat_handle, redact_text
 
 logger = get_logger(__name__)
@@ -479,6 +480,10 @@ _LEGACY_WRITER_REJECTIONS: Tuple[str, ...] = (
 )
 
 
+# `UPDATE ... RETURNING` (scheduler claims, migration 003) needs SQLite 3.35.
+MIN_SQLITE_VERSION = (3, 35, 0)
+
+
 class MigrationError(RuntimeError):
     """Raised when the database cannot be brought to the schema version of this code."""
 
@@ -856,6 +861,7 @@ def _migration_001_baseline(conn: sqlite3.Connection) -> None:
 MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "baseline v1.2", _migration_001_baseline),
     (2, "status CHECK constraints", functools.partial(migrate_002_status_checks, rebuild_table=_rebuild_table)),
+    (3, "schedule time zones, claims and history", migrate_003_schedules),
 ]
 
 
@@ -929,8 +935,11 @@ def _owner_lock(data_dir: Path, timeout: float) -> Iterator[None]:
         os.close(fd)
 
 
-def _backup_database(conn: sqlite3.Connection, data_dir: Path, version: int) -> Path:
-    """Copy the database with `Connection.backup` to `<data_dir>/backups/` (0700 / 0600, never auto-deleted)."""
+def backup_database(conn: sqlite3.Connection, data_dir: Path, version: int) -> Path:
+    """Copy the database with `Connection.backup` to `<data_dir>/backups/` (0700 / 0600, never auto-deleted).
+
+    The copy is the snapshot of `conn`'s open read transaction, if it has one (online-safe while others write).
+    """
     backup_dir = _ensure_private_dir(data_dir / "backups")
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     for attempt in range(1000):
@@ -964,7 +973,7 @@ def _backup_database(conn: sqlite3.Connection, data_dir: Path, version: int) -> 
         except OSError:
             logger.warning("Could not remove the incomplete backup %s", path, exc_info=True)
         raise
-    logger.info("Database backed up to %s before migrating from schema version %d", path, version)
+    logger.info("Database at schema version %d backed up to %s", version, path)
     return path
 
 
@@ -982,12 +991,16 @@ def _apply_pending(db_path: Path, migrations: Sequence[Tuple[int, str, Callable[
             raise DatabaseNewerError(db_path, current, target)
         if current == target:
             return MigrationResult(current, current, (), None)
+        has_objects = conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is not None
+        if not has_objects:
+            # Only possible before the first table exists: new databases can return free pages
+            # incrementally (`--maintenance`); existing ones switch with `--maintenance --vacuum`.
+            conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
         try:
             conn.execute("PRAGMA journal_mode = WAL")
         except sqlite3.OperationalError:
             logger.warning("Could not switch %s to WAL journal mode", db_path, exc_info=True)
-        has_objects = conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is not None
-        backup = _backup_database(conn, db_path.parent, current) if has_objects else None
+        backup = backup_database(conn, db_path.parent, current) if has_objects else None
         applied: List[int] = []
         for number, name, migrate in migrations:
             if number <= current:
@@ -1026,6 +1039,11 @@ def migrate_database(
     path = Path(db_path).expanduser()
     if path.is_symlink():
         raise ValueError(f"Refusing symlinked Concile database: {path}")
+    if sqlite3.sqlite_version_info < MIN_SQLITE_VERSION:
+        raise MigrationError(
+            "Concile needs SQLite >= %s (UPDATE ... RETURNING for atomic claims); this Python links SQLite %s."
+            % (".".join(map(str, MIN_SQLITE_VERSION)), sqlite3.sqlite_version)
+        )
     migrations = list(MIGRATIONS)
     target = _validated(migrations)
     current = _peek_user_version(path)

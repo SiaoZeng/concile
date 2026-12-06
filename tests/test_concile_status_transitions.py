@@ -114,6 +114,20 @@ def test_autopilot_vocabulary_enums_match_the_code():
     assert stops - {"superseded", "no_targets"} <= codes
 
 
+def test_schedule_run_statuses_cover_every_scheduler_literal():
+    import re
+
+    source = (REPO / "concile" / "scheduler.py").read_text(encoding="utf-8")
+    calls = re.findall(r"_record_run\((.*?)\)\n", source, re.S)
+    literals = {m for call in calls for m in re.findall(r'\bstatus="([a-z_]+)"', call)}
+    literals |= set(re.findall(r'history_status(?:=|\s*=\s*)"([a-z_]+)"', source))
+    literals |= set(re.findall(r'new_status="([a-z_]+)"', source))  # gate failures record `history or new`
+    literals |= {"claimed", "dispatching", "needs_reconcile"}  # computed in `_settle_one_dispatch` / migration 003
+    assert literals and literals <= ledger_common.VALID_SCHEDULE_RUN_STATUSES, literals
+    # A settled dispatch records the run's terminal status.
+    assert ledger_common.TERMINAL_RUN_STATUSES <= ledger_common.VALID_SCHEDULE_RUN_STATUSES
+
+
 # --------------------------------------------------------------------------- ALLOWED_TRANSITIONS
 
 
@@ -341,24 +355,18 @@ def test_report_meta_key_is_absent_without_legacy_values(tmp_path):
         assert conn.execute("SELECT 1 FROM meta WHERE key = ?", (REPORT_META_KEY,)).fetchone() is None
 
 
-def test_migration_002_report_is_json(tmp_path, concile_logs):
+def test_migration_002_report_is_json(tmp_path, concile_logs, monkeypatch):
     db = tmp_path / "concile.db"
+    migrations = list(db_schema.MIGRATIONS)
+    monkeypatch.setattr(db_schema, "MIGRATIONS", migrations[:1])  # a database that stopped at the baseline
     db_schema.migrate_database(db)
-    with closing(sqlite3.connect(db)) as conn:
-        conn.execute("PRAGMA user_version = 1")
-        # Downgrade the constraint as an older database would have it: rebuild runs without a CHECK.
-        sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'runs'").fetchone()[0]
-        # A rebuilt table's stored SQL names it quoted (`ALTER TABLE ... RENAME TO "runs"`).
-        plain = sql.replace(" " + status_check_clause(ledger_common.VALID_RUN_STATUSES), "").replace(
-            'CREATE TABLE "runs" (', "CREATE TABLE runs (", 1)
-        with conn:
-            conn.execute("PRAGMA foreign_keys = OFF")
-            db_schema._rebuild_table(conn, "runs", plain)
-            conn.execute("INSERT INTO rooms (room_id, title, created_at, updated_at) VALUES ('room_1', 't', 1, 1)")
-            conn.execute("INSERT INTO runs (run_id, room_id, mode, status, created_at) "
-                         "VALUES ('run_legacy', 'room_1', 'chat', 'failed', 1)")
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("INSERT INTO rooms (room_id, title, created_at, updated_at) VALUES ('room_1', 't', 1, 1)")
+        conn.execute("INSERT INTO runs (run_id, room_id, mode, status, created_at) "
+                     "VALUES ('run_legacy', 'room_1', 'chat', 'failed', 1)")
+    monkeypatch.setattr(db_schema, "MIGRATIONS", migrations)
     result = db_schema.migrate_database(db)
-    assert result.applied == tuple(range(2, db_schema.latest_schema_version() + 1))
+    assert result.applied == tuple(n for n, _, _ in migrations[1:])
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("SELECT status FROM runs WHERE run_id = 'run_legacy'").fetchone()[0] == "error"
         report = json.loads(conn.execute("SELECT value FROM meta WHERE key = ?", (REPORT_META_KEY,)).fetchone()[0])

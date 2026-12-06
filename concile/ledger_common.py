@@ -144,6 +144,32 @@ class ScheduleStatus(_StatusEnum):
     NEEDS_RECONCILE = "needs_reconcile"
 
 
+class ScheduleRunStatus(_StatusEnum):
+    """`schedule_runs.status` (migration 003): the history row of one claimed or skipped slot.
+
+    Written by `scheduler._record_run` (claim, dispatch, gate failures, settlement) and migration 003
+    (moved legacy claims: `claimed`/`dispatching`). A settled dispatch stores the run's terminal status.
+    No DB CHECK (the table is created by migration 003, after 002); a test keeps the scheduler's literals
+    inside this set.
+    """
+
+    SKIPPED = "skipped"
+    CLAIMED = "claimed"
+    DISPATCHING = "dispatching"
+    DISPATCHED = "dispatched"
+    POLICY_BLOCKED = "policy_blocked"
+    BUDGET_LIMITED = "budget_limited"
+    PAUSED = "paused"
+    PROVIDER_CONFLICT = "provider_conflict"
+    NEEDS_RECONCILE = "needs_reconcile"
+    DISPATCH_ERROR = "dispatch_error"
+    COMPLETED = "completed"
+    PARTIAL_ERROR = "partial_error"
+    ERROR = "error"
+    CANCELLED = "cancelled"
+    INTERRUPTED = "interrupted"
+
+
 # In-memory Autopilot vocabulary (event metadata only, deliberately without a DB CHECK).
 class AutopilotSignal(_StatusEnum):
     """`parse_seat_signal` statuses: the `[CONCILE_STATUS ...]` aliases plus the derived failure signals."""
@@ -261,6 +287,8 @@ UNSUCCESSFUL_WORKFLOW_STATUSES = _values(WorkflowStatus.FAILED, WorkflowStatus.R
 
 VALID_SCHEDULE_STATUSES = _all(ScheduleStatus)
 TERMINAL_SCHEDULE_STATUSES = _values(ScheduleStatus.COMPLETED, ScheduleStatus.CANCELLED, ScheduleStatus.EXPIRED)
+
+VALID_SCHEDULE_RUN_STATUSES = _all(ScheduleRunStatus)
 
 TERMINAL_STATUSES: Dict[StatusEntity, FrozenSet[str]] = {
     StatusEntity.RUN: TERMINAL_RUN_STATUSES,

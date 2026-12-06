@@ -285,7 +285,7 @@ class OrchestratorSlashMixin:
                     cron_expr = " ".join(toks[:5])
                     body = " ".join(toks[5:]).strip()
                 else:
-                    raise ValueError(t("dispatch.syntax", run_locale, command='/schedule cron "<UTC cron>" <prompt>'))
+                    raise ValueError(t("dispatch.syntax", run_locale, command='/schedule cron "<cron, local time>" <prompt>'))
                 created_recs = [
                     self.scheduler.create_schedule(
                         room_id=room_id,

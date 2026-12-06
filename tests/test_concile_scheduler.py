@@ -791,7 +791,9 @@ def test_scheduler_deadline_cancels_the_dispatched_turn(tmp_path):
         orch.scheduler.tick(now=102)
         terminal = orch.scheduler.get_schedule(job["schedule_id"])
         assert terminal["status"] == "needs_reconcile"
-        assert terminal["budget"]["last_run_status"] == "cancelled"
+        history, = orch.scheduler.list_schedule_runs(job["schedule_id"])  # run status lives in the history
+        assert (history["status"], history["run_id"]) == ("cancelled", item["run_id"])
+        assert "last_run_status" not in terminal["budget"]
         assert terminal["budget"]["used_runs"] == 1
     finally:
         adapter.cancelled.set()
@@ -926,6 +928,10 @@ def test_drain_during_scheduler_batch_keeps_second_slot_recoverable(tmp_path):
             assert len(tick.result(timeout=3)) == 1
         assert scheduler.tick(now=102) == []
         pending, = scheduler.list_schedules(status="claimed")
+        assert pending["claim_owner"] == scheduler.owner_id
+        # The claim belongs to the live drained owner until it stops (the worker stops its scheduler when draining).
+        assert ConcileScheduler(log, dispatch).tick(now=102) == []
+        scheduler.stop()
         restarted = ConcileScheduler(log, dispatch)
         resumed, = restarted.tick(now=103)
         assert resumed["claim_run_id"] == pending["last_run_id"]

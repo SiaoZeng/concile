@@ -29,15 +29,14 @@ def test_schema_error_rolls_back_all_ddl_and_retries(tmp_path, monkeypatch, lega
                 INSERT INTO rooms VALUES ('room_old','Preserved','','','[]',1,1);
             """)
         before = conn.execute(schema).fetchall()
-    migrations = list(db_schema.MIGRATIONS)
-    number, name, baseline = migrations[0]
+    (number, name, baseline), *later = db_schema.MIGRATIONS
 
     def broken_baseline(conn):
         baseline(conn)  # every baseline DDL runs, then the migration fails inside its transaction
         conn.execute("CREATE INDEX broken ON missing(column)")
 
     with monkeypatch.context() as patch:
-        patch.setattr(db_schema, "MIGRATIONS", [(number, name, broken_baseline)] + migrations[1:])
+        patch.setattr(db_schema, "MIGRATIONS", [(number, name, broken_baseline), *later])
         with pytest.raises(sqlite3.OperationalError, match="missing"):
             EventLog(db)
     with closing(sqlite3.connect(db)) as conn:

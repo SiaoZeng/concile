@@ -19,7 +19,8 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
-from concile import db_schema
+from concile import db_schema, migrations_003_schedules
+from concile.cron_expr import DetectedTimeZone
 from concile.db_schema import (
     DatabaseNewerError,
     MigrationError,
@@ -40,8 +41,17 @@ BACKUP_NAME = re.compile(r"^concile-\d{8}T\d{6}Z-v0(-\d+)?\.db$")
 # Room columns older releases lack; migration 001 adds them with these column defaults.
 ROOM_COLUMN_DEFAULTS = {"serial_writers": 0, "mcp_profile": "lean", "auto_mode": "off", "auto_max_rounds": 12,
                         "auto_compact": 1}
-LATEST = latest_schema_version()
-ALL_MIGRATIONS = tuple(range(1, LATEST + 1))
+# Schedule columns migration 003 adds, with their values for a schedule that was never claimed or run.
+SCHEDULE_003_DEFAULTS = {"tz": "UTC", "claim_owner": "", "claim_slot": None, "claimed_at": None, "claim_missed": 0,
+                         "used_runs": 0, "used_tokens": 0, "used_usd": 0.0, "used_seconds": 0.0}
+ALL_MIGRATIONS = tuple(number for number, _, _ in db_schema.MIGRATIONS)
+LATEST = ALL_MIGRATIONS[-1]
+
+
+@pytest.fixture(autouse=True)
+def _utc_user_zone(monkeypatch):
+    """Migration 003 sets existing schedules to the detected user zone; pin it so results do not depend on the host."""
+    monkeypatch.setattr(migrations_003_schedules, "detect_user_tz", lambda: DetectedTimeZone("UTC", "fallback"))
 
 
 def _load_fixture(db_path: Path, name: str) -> Path:
@@ -107,7 +117,7 @@ def _mode(path: Path) -> int:
 
 def test_migrations_are_strictly_ascending_and_lock_matches_worker(tmp_path, monkeypatch):
     numbers = [n for n, _, _ in db_schema.MIGRATIONS]
-    assert numbers == sorted(set(numbers)) and numbers[:2] == [1, 2]
+    assert numbers == sorted(set(numbers)) and numbers[:3] == [1, 2, 3]
     assert latest_schema_version() == numbers[-1] == LATEST
     assert owner_lock_path(tmp_path.resolve()) == worker_lock_path(tmp_path)
     baseline = db_schema.MIGRATIONS[0]
@@ -179,6 +189,9 @@ def test_migrated_release_database_has_identical_schema_and_data(tmp_path, fixtu
     # Row counts and values are identical, except for exactly the documented one-time fixes.
     before_rows["rooms"] = sorted(({**ROOM_COLUMN_DEFAULTS, **r} for r in before_rows["rooms"]),
                                   key=lambda r: json.dumps(r, sort_keys=True))
+    before_rows["schedules"] = sorted(({**r, **SCHEDULE_003_DEFAULTS} for r in before_rows["schedules"]),
+                                      key=lambda r: json.dumps(r, sort_keys=True))
+    before_rows["schedule_runs"] = []  # migration 003: new, empty history table
     expected_changes = {"request_dedup", "room_worktree_bindings", "workflow_handovers", "workflows"}
     assert set(after_rows) == set(before_rows)
     for table, rows in before_rows.items():
@@ -233,14 +246,13 @@ def test_backup_is_written_first_with_pre_migration_schema_and_private_modes(tmp
     db = _load_fixture(tmp_path / "concile.db", "db_v1_2_0.sql")
     before_signature = _signature(db)
     before_rows = _rows(db)
-    migrations = list(db_schema.MIGRATIONS)
-    number, name, baseline = migrations[0]
+    (number, name, baseline), *later = db_schema.MIGRATIONS
 
     def failing(conn):
         baseline(conn)
         raise RuntimeError("injected failure after the baseline DDL")
 
-    monkeypatch.setattr(db_schema, "MIGRATIONS", [(number, name, failing)] + migrations[1:])
+    monkeypatch.setattr(db_schema, "MIGRATIONS", [(number, name, failing), *later])
     with pytest.raises(RuntimeError, match="injected"):
         migrate_database(db)
     # The failed migration rolled back completely, but the backup was already taken.
@@ -256,7 +268,7 @@ def test_backup_is_written_first_with_pre_migration_schema_and_private_modes(tmp
         assert schema_signature(conn) == before_signature
     assert _rows(first) == before_rows
 
-    monkeypatch.setattr(db_schema, "MIGRATIONS", migrations)
+    monkeypatch.setattr(db_schema, "MIGRATIONS", [(number, name, baseline), *later])
     result = migrate_database(db)
     assert result.applied == ALL_MIGRATIONS and result.backup_path is not None
     # Backups are never deleted automatically: both copies remain, with distinct names.
@@ -284,11 +296,8 @@ def test_second_start_runs_no_migration_and_no_one_time_fix(tmp_path, monkeypatc
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     rows = _rows(db)
     calls = []
-
-    def recorded(migrate):
-        return lambda c: calls.append(c) or migrate(c)
-
-    monkeypatch.setattr(db_schema, "MIGRATIONS", [(n, name, recorded(m)) for n, name, m in db_schema.MIGRATIONS])
+    monkeypatch.setattr(db_schema, "MIGRATIONS", [(number, name, lambda c, step=step: calls.append(c) or step(c))
+                                                  for number, name, step in db_schema.MIGRATIONS])
 
     state = _file_state(db)
     for _ in range(3):
@@ -370,6 +379,7 @@ def test_obsolete_pre_release_indexes_are_dropped(tmp_path):
     migrate_database(db)
     assert _signature(db) == _fresh_signature(tmp_path)
     after = _rows(db)
+    after["schedules"] = [{k: v for k, v in r.items() if k not in SCHEDULE_003_DEFAULTS} for r in after["schedules"]]
     assert {table: after[table] for table in indexed} == before
     with closing(sqlite3.connect(db)) as conn:
         names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
@@ -460,8 +470,8 @@ def test_unknown_legacy_statuses_are_mapped_logged_and_reported(tmp_path, fixtur
     for table in LEGACY_STATUSES:
         ignored = {"status", "artifacts_json"} if table == "workflows" else {"status"}
 
-        def strip(rows):
-            return sorted(({k: v for k, v in r.items() if k not in ignored} for r in rows),
+        def strip(rows):  # only the columns the release had (migration 003 appends schedule columns)
+            return sorted(({k: v for k, v in r.items() if k not in ignored and k in before[table][0]} for r in rows),
                           key=lambda r: json.dumps(r, sort_keys=True))
 
         assert strip(after[table]) == strip(before[table]), table
@@ -487,22 +497,24 @@ def test_status_check_rebuild_keeps_unknown_columns_and_indexes(tmp_path):
 
 def test_migration_002_failure_keeps_version_1_and_data(tmp_path, monkeypatch):
     db = _load_fixture(tmp_path / "concile.db", "db_v1_1_0.sql")
-    migrations = list(db_schema.MIGRATIONS)
+    baseline, status_checks = db_schema.MIGRATIONS[:2]
+    assert status_checks[0] == 2
 
     def failing(conn):
-        migrations[1][2](conn)
+        status_checks[2](conn)
         raise RuntimeError("injected failure after the status rebuilds")
 
-    monkeypatch.setattr(db_schema, "MIGRATIONS", [migrations[0], (2, migrations[1][1], failing)] + migrations[2:])
+    monkeypatch.setattr(db_schema, "MIGRATIONS", [baseline, (2, status_checks[1], failing)])
     with pytest.raises(RuntimeError, match="injected"):
         migrate_database(db)
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
     assert _status_checks(db) == {table: [] for table, _, _ in STATUS_TABLES}  # rolled back completely
     rows = _rows(db)
-    monkeypatch.setattr(db_schema, "MIGRATIONS", migrations)
-    assert migrate_database(db).applied == ALL_MIGRATIONS[1:]
+    monkeypatch.setattr(db_schema, "MIGRATIONS", [baseline, status_checks])
+    assert migrate_database(db).applied == (2,)
     assert _rows(db) == rows
+    assert _status_checks(db) == {table: [status_check_clause(values)] for table, _, values in STATUS_TABLES}
 
 
 # --------------------------------------------------------------------------- downgrade guard
@@ -619,6 +631,16 @@ def test_concurrent_processes_migrate_exactly_once(tmp_path):
     assert len(list((tmp_path / "backups").iterdir())) == 1
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == LATEST
+
+
+def test_too_old_sqlite_is_refused_before_touching_the_database(tmp_path, monkeypatch):
+    import concile.db_schema as db_schema_mod
+
+    monkeypatch.setattr(db_schema_mod.sqlite3, "sqlite_version_info", (3, 31, 1))
+    db = tmp_path / "concile.db"
+    with pytest.raises(db_schema_mod.MigrationError, match="SQLite >= 3.35"):
+        db_schema_mod.migrate_database(db)
+    assert not db.exists()
 
 
 def test_lock_wait_times_out_with_clear_error(tmp_path):

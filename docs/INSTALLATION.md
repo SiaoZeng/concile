@@ -98,6 +98,10 @@ Normally, the first MCP host invocation automatically starts and connects to the
 
 # Gracefully drain before an upgrade or rollback (rejects new mutations, waits for active work)
 /usr/bin/python3 concile_server.py --drain --data-dir ~/.concile
+
+# Verified database backup (safe while the worker runs) and offline maintenance (see §8)
+/usr/bin/python3 concile_server.py --backup --data-dir ~/.concile
+/usr/bin/python3 concile_server.py --maintenance [--vacuum] --data-dir ~/.concile
 ```
 
 ### How Loopback HTTP Authentication Works
@@ -146,7 +150,7 @@ uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnh
    /usr/bin/python3 concile_server.py --status --data-dir ~/.concile
    ```
 2. Confirm `active_run_count == 0` and `active_goal_count == 0`.
-3. Back up `~/.concile/concile.db` via SQLite online backup (`sqlite3 ~/.concile/concile.db ".backup ~/.concile/concile.db.bak"`).
+3. Back up the database: `/usr/bin/python3 concile_server.py --backup --data-dir ~/.concile` (verified online copy in `~/.concile/backups/`, see [§8](#8-database-upgrades--backups)).
 4. Pull the new Concile version and re-run `./scripts/install.sh --all --no-build`.
 5. Restart the worker (or let your MCP host spawn it automatically on next open).
 6. **Rollback:** Follow the same drain procedure, restore the previous code commit + SQLite backup together (see [§8](#8-database-upgrades--backups) for the automatic pre-migration backups).
@@ -169,6 +173,30 @@ The database schema is versioned (`PRAGMA user_version`). When an updated worker
   Remove the `-wal`/`-shm` files: they belong to the replaced database and must not be applied to the restored one. Then install the matching Concile version (§7) and let your MCP host start the worker again.
 - **Downgrade guard.** A Concile version refuses to open a database that a newer version has already upgraded, and changes nothing (no write, no backup). The worker exits with status 2 and the message (in the configured language): `The database <path> has schema version <n>, but this Concile version supports at most version <m>: the database is newer than this Concile version. Nothing was changed. Upgrade Concile, or restore a backup from <data_dir>/backups.` Either run the newer Concile version again, or restore the backup taken before the upgrade (see above).
 - **Columns from another Concile code line** are kept: the upgrade only adds missing columns to such a table, logs a warning and never drops data.
+
+### Manual backup
+
+```bash
+/usr/bin/python3 concile_server.py --backup --data-dir ~/.concile
+```
+
+Writes `<data_dir>/backups/concile-<UTC timestamp>-v<schema version>.db` with SQLite's online backup API and prints `{"ok": true, "backup_path": ..., "size_bytes": ...}`. It is safe while the worker runs: the copy is one consistent snapshot and writers are not blocked. The backup is a single self-contained file (rollback journal, no `-wal`/`-shm`, directory `0700`, file `0600`); it is reopened read-only and must have the same schema and the same row count in every table as the snapshot, otherwise it is removed and the command fails. Restore it as described above. Exit codes: `0` written and verified, `1` failed, `2` refused (no database in the data directory).
+
+### Maintenance (integrity check, optimize, VACUUM)
+
+```bash
+/usr/bin/python3 concile_server.py --shutdown --data-dir ~/.concile       # maintenance needs the data directory to itself
+/usr/bin/python3 concile_server.py --backup --data-dir ~/.concile         # recommended before --vacuum
+/usr/bin/python3 concile_server.py --maintenance --data-dir ~/.concile    # check + optimize
+/usr/bin/python3 concile_server.py --maintenance --vacuum --data-dir ~/.concile   # also VACUUM (rewrites the file)
+```
+
+- **Owner lock.** `--maintenance` takes the data directory's owner lock (`run/worker.lock`). If a worker, standalone or HTTP server owns the directory, it refuses with exit code `2` and changes nothing: stop the worker with `--shutdown` (repeat `--status` until it fails), run the maintenance, then let your MCP host start the worker again. While maintenance runs, an MCP host cannot start the worker ("Concile worker unavailable"); retry afterwards.
+- **What it does.** `PRAGMA integrity_check` and `PRAGMA foreign_key_check`. Only on a database that passes the integrity check: `PRAGMA incremental_vacuum` (once `auto_vacuum` is `INCREMENTAL`), `VACUUM` with `--vacuum`, `PRAGMA optimize` and a WAL checkpoint. A damaged database is only reported, never written.
+- **auto_vacuum.** Databases created by Concile start with `auto_vacuum=NONE`. Switching to `INCREMENTAL` requires a full `VACUUM`, so it happens only with `--vacuum` (once); without it the report says `"auto_vacuum_switch": "pending"`. Afterwards every `--maintenance` run returns free pages to the file system without a full `VACUUM` (`"not_needed"`).
+- **Nothing is deleted.** Retention is unlimited: maintenance never removes events, runs, goals, interactions, workflows or backups. Foreign key violations (dangling references from old versions) are listed, not repaired.
+- **Report (JSON on stdout).** `ok`, `integrity_ok`, `integrity_check` (up to 100 messages), `foreign_key_violation_count` / `foreign_key_violations`, `schema_version` / `latest_schema_version`, `journal_mode`, `auto_vacuum`, `auto_vacuum_switch` (`pending`, `done`, `not_needed`, `skipped`, `failed`), `vacuumed`, `optimized`, `incremental_vacuum_pages`, `wal_checkpoint`, `before` / `after` (`db_size_bytes`, `wal_size_bytes`, `page_size`, `page_count`, `free_pages`), `backups` (`dir`, `count`, `total_bytes`) and `messages`.
+- **Exit codes.** `0` healthy, `1` integrity check failed (restore the newest verified backup, see above) or the command failed, `2` refused (no database, or another process owns the data directory).
 
 ---
 
