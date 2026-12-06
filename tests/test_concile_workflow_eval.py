@@ -255,12 +255,11 @@ while True:
     elif method in ("session/load", "session/resume"):
         sid = params.get("sessionId") or "eval_acp_1"
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}})
+    elif method == "_session/steering":
+        # opencode's steering extension (advertised as `_meta.steering.supported`).
+        send({"jsonrpc": "2.0", "id": mid, "result": {"outcome": "injected"}})
     elif method == "session/prompt":
         sid = params.get("sessionId") or "eval_acp_1"
-        meta = params.get("_meta") or {}
-        if meta.get("steering"):
-            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "steered": True}})
-            continue
         blocks = params.get("prompt") or []
         txt = blocks[0].get("text", "") if blocks else ""
         send({

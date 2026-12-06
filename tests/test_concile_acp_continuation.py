@@ -384,6 +384,39 @@ def test_elicitation_form_content_enforces_protocol_modes():
     assert rendered == {"mode": "form", **form}  # nothing to render; provider schema untouched
 
 
+# --------------------------------------------------------------------------- opencode steering (1H-a)
+
+
+def test_opencode_steer_uses_session_steering_extension(replay, workspace):
+    """Steering is the `_session/steering` request, not a second `session/prompt` (opencode -32603)."""
+    factory = replay("opencode", "steer_mid_turn", binary="opencode", env_var="CONCILE_OPENCODE_BIN")
+    adapter = AcpAdapter("opencode")
+    first_delta = threading.Event()
+    box: Dict[str, Any] = {}
+
+    def _turn() -> None:
+        try:
+            box["result"] = adapter.run_turn("Refactor the parser", run_key="room_x:opencode",
+                                             workspace_path=str(workspace), access_mode="full-access",
+                                             timeout=120, idle_timeout=120,
+                                             on_delta=lambda *_args: first_delta.set())
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the test thread
+            box["error"] = exc
+
+    thread = threading.Thread(target=_turn, daemon=True, name="acp-1h-steer")
+    thread.start()
+    try:
+        wait_event(first_delta, "first opencode delta")
+        steer = adapter.steer_turn("Focus on the tests first", run_key="room_x:opencode", session_id="ses_oc_st")
+        join_thread(thread, "opencode turn")
+    finally:
+        adapter.close()
+    factory.assert_complete()
+    assert "error" not in box, box.get("error")
+    assert steer["ok"] is True and steer["outcome"] == "injected" and steer["session_id"] == "ses_oc_st"
+    assert box["result"]["response"] == "Working on the parser. Switching to the tests as asked."
+
+
 # --------------------------------------------------------------------------- post-settle continuation
 
 
@@ -479,14 +512,61 @@ def test_continuation_without_handler_is_logged_not_silent(replay, workspace, co
                for r in concile_caplog.records)
 
 
+def test_orchestrator_registers_continuation_handler_on_acp_adapters(tmp_path, monkeypatch):
+    """Default-constructed ACP seat adapters deliver continuations to the orchestrator (1F blocker 1)."""
+    monkeypatch.setenv("CONCILE_DATA_DIR", str(tmp_path / "data"))
+    log = EventLog(db_path=tmp_path / "concile.db")
+    orch = ConcileOrchestrator(event_log=log)
+    try:
+        for adapter in (orch.opencode, orch.acp, orch.hermes_acp):
+            assert isinstance(adapter, AcpAdapter)
+            assert adapter._on_continuation == orch.handle_provider_continuation, adapter.provider_id
+        # The AGY seat adapter forwards to the `AcpClient(provider_id="agy_acp")` it builds per seat.
+        assert isinstance(orch.agy, AgyAdapter)
+        assert orch.agy._on_continuation == orch.handle_provider_continuation
+    finally:
+        orch.close()
+        log.close()
+
+
+def test_orchestrated_turn_continuation_lands_as_seat_reply(replay, orch_factory, workspace):
+    """End to end through `send_message`: the orchestrator dispatches the hermes_acp turn, the agent
+    answers again after `session/prompt` settled, and the late reply lands as a seat `proposal` via
+    the handler the orchestrator registered itself (no manual `set_continuation_handler`)."""
+    gates = ReplayGates(["late_update"])
+    factory = replay("hermes_acp", "orchestrated_continuation", binary="hermes", env_var="CONCILE_HERMES_BIN",
+                     gates=gates)
+    adapter = AcpAdapter("hermes_acp")
+    h = orch_factory(hermes_acp=adapter)
+    try:
+        out = h.orch.send_message(room_id=h.room_id, prompt="@hermes Index the docs in the background",
+                                  wait_seconds=60)
+        assert out.get("run_id")
+        gates.release("late_update")
+        gates.wait_passed("barrier_reply")
+    finally:
+        adapter.close()
+    factory.assert_complete()
+    events = [e for e in h.log.list_events(h.room_id) if e["author_seat"] == "hermes"]
+    assert [e["content"] for e in events] == [
+        "Started the indexing job in the background; I will report when it finishes.",
+        "Background job finished: 3 files indexed.",
+    ]
+    late = events[1]
+    assert late["kind"] == "proposal" and late["metadata"]["continuation"] is True
+    assert late["metadata"]["continuation_end"] == "usage_update"
+    assert late["metadata"]["transport"] == "acp_stdio:hermes_acp"
+    sess = h.log.get_seat_session(h.room_id, "hermes")
+    assert sess["external_thread_id"] == "ses_hm_01" and sess["transport"] == "acp_stdio:hermes_acp"
+
+
 def test_continuation_is_persisted_as_seat_follow_up_reply(replay, orch_factory, workspace):
-    """End to end: hermes background reply -> orchestrator continuation sink -> seat `proposal` event."""
+    """Adapter-level turn -> continuation sink registered by the orchestrator -> seat `proposal` event."""
     gates = ReplayGates(["late_update"])
     factory = replay("hermes_acp", "update_after_settlement", binary="hermes", env_var="CONCILE_HERMES_BIN",
                      gates=gates)
     adapter = AcpAdapter("hermes_acp")
     h = orch_factory(hermes_acp=adapter)
-    adapter.set_continuation_handler(h.orch.handle_provider_continuation)
     h.log.upsert_seat_session(h.room_id, "hermes", external_thread_id="ses_hm_01", transport="acp_stdio:hermes_acp")
     try:
         adapter.run_turn("Index the docs in the background", run_key=f"{h.room_id}:hermes",
@@ -543,7 +623,8 @@ def test_agy_native_acp_background_continuation_reaches_registered_handler(repla
 
     The continuation leaves the `AcpClient` that `AgyAdapter` builds internally, passes the adapter's
     sink (seat `run_key`, seat transport `agy_acp_stdio`) and reaches the handler registered by hand
-    here (orchestrator registration is port task 1Ha), which persists it as the seat's follow-up reply.
+    here (the orchestrator's own registration is covered by the send_message test below), which
+    persists it as the seat's follow-up reply.
     """
     gates = ReplayGates(["late_update"])
     factory = replay("agy_acp", "background_continuation", binary="agy", env_var="CONCILE_AGY_BIN", gates=gates)
@@ -573,6 +654,37 @@ def test_agy_native_acp_background_continuation_reaches_registered_handler(repla
     assert meta["thinking"] == "Reading the build log." and meta["usage"]["used"] == 2400
     sess = h.log.get_seat_session(h.room_id, "agy")
     assert ev["seq"] <= sess["last_projected_seq"] or ev["seq"] in sess["delivered_seqs"]
+
+
+def test_agy_native_acp_orchestrated_continuation_lands_as_seat_reply(replay, orch_factory, workspace, tmp_path):
+    """End to end through `send_message` for the native AGY ACP seat: the orchestrator dispatches the
+    turn to `AgyAdapter.run_acp_turn`, the agent reports its background build after the prompt
+    settled, and the late reply lands as the seat's follow-up `proposal` via the handler the
+    orchestrator registered on `AgyAdapter` itself (no manual `set_continuation_handler`)."""
+    gates = ReplayGates(["late_update"])
+    factory = replay("agy_acp", "orchestrated_continuation", binary="agy", env_var="CONCILE_AGY_BIN", gates=gates)
+    adapter = _agy_native(tmp_path)
+    h = orch_factory(agy=adapter)
+    # The seat runs the session's current model, so the transcript needs no `session/set_model`.
+    room_id = h.log.create_room(title="ACP 1Ha agy", workspace_path=str(workspace),
+                                seat_configs=[dict(_seat("agy", "antigravity"), model="gemini-4-neon")])["room_id"]
+    try:
+        out = h.orch.send_message(room_id=room_id, prompt="@agy Build in the background", wait_seconds=60)
+        assert out.get("run_id") and out["run"]["seat_states"]["agy"]["status"] == "completed", out["run"]
+        gates.release("late_update")
+        gates.wait_passed("barrier_reply")
+    finally:
+        adapter.close()
+    factory.assert_complete()
+    events = [e for e in h.log.list_events(room_id) if e["author_seat"] == "agy"]
+    assert [e["content"] for e in events] == ["Build started in the background.",
+                                              "Background build finished: 0 errors."]
+    late = events[1]
+    assert late["kind"] == "proposal" and late["metadata"]["continuation"] is True
+    assert late["metadata"]["continuation_end"] == "usage_update"
+    assert late["metadata"]["provider"] == "antigravity" and late["metadata"]["transport"] == "agy_acp_stdio"
+    sess = h.log.get_seat_session(room_id, "agy")
+    assert sess["external_thread_id"] == "agy_ses_02" and sess["transport"] == "agy_acp_stdio"
 
 
 def test_agy_native_acp_steering_neither_opens_nor_closes_a_continuation(replay, workspace, tmp_path):

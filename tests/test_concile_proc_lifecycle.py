@@ -59,8 +59,23 @@ _FAKE_SECRET = "fake-value-not-a-secret"
 # --------------------------------------------------------------------------- child_seat_env
 
 
+# Every location a driver's user configuration is read from (`config_referenced_env`).
+CONFIG_LOCATION_VARS = ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG",
+                        "OPENCODE_CONFIG_CONTENT", "PI_CODING_AGENT_DIR", "HERMES_HOME", "HERMES_MANAGED_DIR")
+
+
+def isolate_provider_configs(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
+    """Point every provider config location at an empty temp HOME (the real user's configs must not leak in)."""
+    monkeypatch.setenv("HOME", str(home))
+    for name in CONFIG_LOCATION_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(proc_utils, "_OPENCODE_MANAGED_DIRS", (str(home / "managed-opencode"),))
+    monkeypatch.setattr(proc_utils, "_HERMES_MANAGED_DEFAULT", str(home / "managed-hermes"))
+
+
 @pytest.fixture
-def host_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def host_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    isolate_provider_configs(monkeypatch, tmp_path / "home")
     for name in sorted({n for names in CREDENTIAL_ENV.values() for n in names}):
         monkeypatch.delenv(name, raising=False)
     for name in [n for n in os.environ if n.startswith("CONCILE_")]:
@@ -110,7 +125,7 @@ def test_generic_tool_credentials_and_host_env_are_inherited(host_env):
 
 
 def test_internal_concile_vars_are_scrubbed_and_child_seat_forced(host_env):
-    for driver in ("claude", None):
+    for driver in ("claude", "custom-agent"):
         env = child_seat_env(driver)
         assert [n for n in env if n.startswith("CONCILE_")] == ["CONCILE_CHILD_SEAT"]
         assert env["CONCILE_CHILD_SEAT"] == "1"
@@ -137,15 +152,15 @@ def test_overlay_is_applied_after_scrubbing(host_env):
         child_seat_env("claude", {"BAD": 1})  # type: ignore[dict-item]
 
 
-def test_legacy_positional_overlay_keeps_working(host_env):
-    # Call sites in codex/pi/acp adapters still use `child_seat_env()` / `child_seat_env(extra)`.
-    env = child_seat_env({"EXTRA": "1", "CONCILE_CHILD_SEAT": "0"})
-    assert env["EXTRA"] == "1" and env["CONCILE_CHILD_SEAT"] == "1"
-    assert env["OPENAI_API_KEY"] == env["ANTHROPIC_API_KEY"] == _FAKE_SECRET  # no driver -> no credential denylist
-    assert "CONCILE_DATA_DIR" not in env
-    assert child_seat_env(None)["CONCILE_CHILD_SEAT"] == "1"
+def test_driver_is_mandatory(host_env):
+    # The driver-less legacy forms (`child_seat_env()`, `child_seat_env(overlay)`) skipped the credential
+    # denylist; every spawn site now names its driver, so they are rejected instead of silently unscrubbed.
     with pytest.raises(TypeError):
-        child_seat_env({"A": "1"}, {"B": "2"})
+        child_seat_env()  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        child_seat_env({"EXTRA": "1"})  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        child_seat_env(None)  # type: ignore[arg-type]
 
 
 # --------------------------------------------------------------------------- run_probe

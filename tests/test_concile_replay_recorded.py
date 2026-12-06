@@ -66,27 +66,28 @@ PENDING = list_recorded(RECORDED_PENDING_DIR)
 EXPECTED_RECORDINGS = {
     "codex": {"simple_turn", "cancel_during_streaming", "steer"},
     "agy": {"simple_turn", "cancel_during_streaming"},
+    # Un-parked by port task 1Ha (initialize advertises `clientCapabilities.elicitation`, opencode
+    # steers via `_session/steering`). The two cancelled recordings carry the sota-1.2 summary text:
+    # the recorder derives `summary.error` from Concile's own `TurnCancelledError`, which sota-1.2
+    # localizes (`provider.cancelled`, "turn cancelled.") instead of the v1.x hard-coded
+    # "turn cancelled (cancelled)"; their provider frames are unchanged (see each header `note`).
+    "opencode": {"simple_turn", "cancel_during_streaming", "steer", "opencode_question"},
 }
-# Real ACP recordings made against the v1.1 wave-1 adapters (after 1F/1Ha). They do not replay
-# against the current `AcpClient`, so they are parked instead of being edited (see module doc).
-# Every one of them first fails at entry #1: Concile does not advertise
-# `clientCapabilities.elicitation` in `initialize` (added by port task 1Ha). The further differences
-# observed when that capability is stripped are listed per recording.
-_ACP_V11 = "initialize advertises clientCapabilities.elicitation (port task 1Ha)"
+# Real ACP recordings that do not represent a current Concile path; they are parked instead of
+# being edited (see module doc). Since port task 1Ha the `initialize` frame matches; what remains
+# is listed per recording.
+_AGY_VIA_ACP_ADAPTER = ("recorded via AcpAdapter('agy_acp') (`agy acp --stdio`, the `acp` seat slot); AGY seats now "
+                        "default to AgyAdapter(prefer_acp=True) + lean GEMINI_HOME (`agy acp --gemini-dir ...`), so "
+                        "the recording does not show the launch it is replayed through: re-record with "
+                        "--provider agy_acp")
 _CANCEL_TEXT = ("summary error 'turn cancelled (cancelled)' is the v1.x hard-coded text; sota-1.2 uses the "
                 "localized provider.cancelled ('turn cancelled.')")
-_AGY_VIA_ACP_ADAPTER = ("recorded via AcpAdapter('agy_acp') (`agy acp --stdio`, the `acp` seat slot); AGY seats now "
-                        "default to AgyAdapter(prefer_acp=True) + lean GEMINI_HOME: re-record with --provider agy_acp")
 PENDING_RECORDINGS = {
-    "opencode/simple_turn": _ACP_V11,
-    "opencode/cancel_during_streaming": f"{_ACP_V11}; {_CANCEL_TEXT}",
-    "opencode/steer": f"{_ACP_V11}; steers via `_session/steering` (1Ha) where sota-1.2 sends `session/prompt` "
-                      "with `_meta.steering`, so the transcript ends the process (exit 1)",
-    "opencode/opencode_question": f"{_ACP_V11}; {_CANCEL_TEXT} (the `elicitation/create` -> `decline` round trip "
-                                  "replays since port task 1F)",
-    "agy_acp/simple_turn": f"{_ACP_V11}; {_AGY_VIA_ACP_ADAPTER}",
-    "agy_acp/cancel_during_streaming": f"{_ACP_V11}; {_CANCEL_TEXT}; {_AGY_VIA_ACP_ADAPTER}",
-    "agy_acp/hermes_continuation": f"{_ACP_V11}; {_AGY_VIA_ACP_ADAPTER}",
+    "agy_acp/simple_turn": _AGY_VIA_ACP_ADAPTER,
+    "agy_acp/cancel_during_streaming": f"{_AGY_VIA_ACP_ADAPTER}; {_CANCEL_TEXT}",
+    "agy_acp/hermes_continuation": (f"{_AGY_VIA_ACP_ADAPTER}; the native seat (live permissions) selects a "
+                                    "session/request_permission option where the recorded AcpAdapter answered "
+                                    "`cancelled`"),
 }
 
 

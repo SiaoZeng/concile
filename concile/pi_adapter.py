@@ -66,6 +66,7 @@ from concile.redaction import (
 DeltaCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
 _log = get_logger(__name__)
+_DRIVER = "pi"  # credential-table driver for child_seat_env()
 
 PI_READ_ONLY_TOOLS = "read,grep,find,ls"
 PI_WORKSPACE_EDIT_TOOLS = "read,edit,write,grep,find,ls"
@@ -565,7 +566,7 @@ class PiRpcClient:
                 return
         cmd = self.build_command()
         cwd = self._workspace_path if self._workspace_path and Path(self._workspace_path).is_dir() else None
-        proc_env = child_seat_env(self._env)
+        proc_env = child_seat_env(_DRIVER, self._env)
         proc = subprocess.Popen(
             cmd,
             cwd=cwd,

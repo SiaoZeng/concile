@@ -25,7 +25,13 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 from concile import __version__
 from concile.i18n import current_locale, t
 from concile.log import CRITICAL_CODEX_READER, RateLimiter, get_logger, warn_critical
-from concile.proc_utils import child_seat_env, popen_group_kwargs, terminate_tree, validate_resume_id
+from concile.proc_utils import (
+    child_seat_env,
+    codex_config_path,
+    popen_group_kwargs,
+    terminate_tree,
+    validate_resume_id,
+)
 from concile.redaction import (
     SessionResumeError,
     TurnCancelledError,
@@ -35,6 +41,8 @@ from concile.redaction import (
     redact_text,
     truncate_text,
 )
+
+_DRIVER = "codex"  # credential-table driver for child_seat_env()
 
 DeltaCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
@@ -52,11 +60,7 @@ _BARE_TOML_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def _codex_config_path(config_path: Optional[Path] = None) -> Path:
-    if config_path is not None:
-        return config_path
-    codex_home = (os.environ.get("CODEX_HOME") or "").strip()
-    base = Path(codex_home).expanduser() if codex_home else (Path.home() / ".codex")
-    return base / "config.toml"
+    return config_path if config_path is not None else codex_config_path()
 
 
 def _discover_codex_mcp_names(config_path: Optional[Path] = None) -> List[str]:
@@ -468,7 +472,7 @@ class CodexAppServerClient:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
-            env=child_seat_env(),
+            env=child_seat_env(_DRIVER),
             **popen_group_kwargs(),
         )
         with self._state_lock:
@@ -1848,6 +1852,7 @@ def run_codex_exec_fallback(
                     encoding="utf-8",
                     errors="replace",
                     timeout=max(1, int(timeout)),
+                    env=child_seat_env(_DRIVER),
                 )
             except subprocess.TimeoutExpired as exc:
                 raise TurnTimeoutError(
@@ -1868,7 +1873,7 @@ def run_codex_exec_fallback(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                env=child_seat_env(),
+                env=child_seat_env(_DRIVER),
                 **popen_group_kwargs(),
             )
             if on_proc_started is not None:

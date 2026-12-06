@@ -167,14 +167,21 @@ while True:
                 "configOptions": [{"id": "model-picker", "category": "model", "currentValue": actual}]
             }})
 
+    elif method == "_session/steering":
+        sid = params.get("sessionId") or ""
+        if sid == "sess_oc_idle":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"outcome": "promptRequired", "reason": "noRunningTurn"}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"outcome": "injected"}})
+
     elif method == "session/prompt":
         sid = params.get("sessionId") or "sess_new_1"
         prompt_blocks = params.get("prompt") or []
         prompt_text = prompt_blocks[0].get("text", "") if prompt_blocks else ""
-        meta = params.get("_meta") or {}
-
-        if meta.get("steering"):
-            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "steered": True}})
+        if (params.get("_meta") or {}).get("steering"):
+            # opencode 2.3.2 rejects a second prompt; steering uses `_session/steering` instead.
+            busy = f"Internal error: Session already has an active ACP prompt: {sid}"
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": busy}})
             continue
 
         if "STREAM_RICH" in prompt_text:
@@ -337,6 +344,7 @@ def test_acp_handshake_capabilities_steering_and_sandbox_flag(tmp_path):
                 "clientCapabilities": {
                     "fs": {"readTextFile": False, "writeTextFile": False},
                     "terminal": False,
+                    "elicitation": {"form": {}},
                 },
                 "clientInfo": {"name": "concile", "version": "1.1.0"},
             },
@@ -364,8 +372,9 @@ def test_acp_handshake_capabilities_steering_and_sandbox_flag(tmp_path):
         assert caps_oc["supports_fork_session"] is True
         assert caps_oc["supports_warm_followup"] is True
         steer_res = oc.steer_turn("focus on tests", session_id="sess_oc_1")
-        assert steer_res["ok"] is True
-        assert steer_res["result"]["steered"] is True
+        assert steer_res["ok"] is True and steer_res["outcome"] == "injected"
+        with pytest.raises(RuntimeError, match="noRunningTurn"):
+            oc.steer_turn("too late", session_id="sess_oc_idle")
     finally:
         oc.close()
 
