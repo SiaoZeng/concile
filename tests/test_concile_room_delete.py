@@ -12,6 +12,7 @@ injected idle timeout of the deletion itself, never a sleep.
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -530,8 +531,10 @@ def test_delete_room_barrier_settles_every_effect_of_both_waves_and_the_coordina
     assert reply.get("is_error") is True and reply["text"] == rejected, reply
     # No claim under the barrier: neither a seat turn nor a new Autopilot session, from any owner.
     peer = EffectStore(h.log, "proc_peer_4b0001")
-    assert h.orch.effects.seat_turn(rid, "codex", "run_late").claim() == rejected
-    assert peer.seat_turn(rid, "pi", "run_peer").claim() == rejected
+    with pytest.raises(RoomDeletionRejected, match=re.escape(rejected)):
+        h.orch.effects.seat_turn(rid, "codex", "run_late").claim()
+    with pytest.raises(RoomDeletionRejected, match=re.escape(rejected)):
+        peer.seat_turn(rid, "pi", "run_peer").claim()
     with pytest.raises(RoomDeletionRejected):
         h.log.create_run(room_id=rid, round_id="", mode="chat", prompt_preview="late session",
                          seat_configs=[_seat("codex", "codex")], admission=peer.run_admission(rid, coordinator=True))

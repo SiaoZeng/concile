@@ -3,7 +3,8 @@
 An effect is one unit of room work whose ownership has to outlive the in-memory state of a process:
 
 * `seat.turn.start` (process-bound): one seat turn. Claimed when the seat starts (after the in-process seat
-  lock), settled when it ends, in the transaction that releases the seat's leases (C.6). Its lane
+  lock) in the transaction that acquires its seat lease, settled when it ends in the transaction that
+  releases the seat's leases (C.6), so a seat turn writes no transaction of its own. Its lane
   (`seat_handle`) is the seat handle; a `/btw` sidecar, which by design runs beside the seat's own turn
   in a forked read-only session, claims its own lane `<handle>+btw:<run_id>`.
 * `room.autopilot` (process-bound): one Autopilot session, i.e. the coordinator loop that drives its waves
@@ -37,7 +38,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple, TypeVar
 
 from concile.i18n import t
 from concile.ledger_common import EffectStatus, LeaseConflictError, StatusEntity, transition
@@ -45,6 +46,7 @@ from concile.ledger_leases import OWNER_LEASE_TTL_SECONDS, WALL_CLOCK, LedgerLea
 from concile.log import get_logger
 
 logger = get_logger(__name__)
+T = TypeVar("T")
 
 SEAT_TURN = "seat.turn.start"
 AUTOPILOT = "room.autopilot"
@@ -460,17 +462,29 @@ class SeatTurnClaim:
         self.effect_id: Optional[str] = None
         self.outcome: Optional[str] = None
 
-    def claim(self) -> str:
-        """Claim in its own transaction. Returns '' when claimed, else the refusal text (the room is under its
-        barrier: the seat ends `cancelled` without starting). Raises `EffectBusy` for a lane held by a live peer."""
-        try:
-            with self.store.log._write() as conn:
-                self.effect_id, orphans = self.store._claim_lane_locked(
-                    conn, self.room_id, self.lane, SEAT_TURN, {"run_id": self.run_id}, self.locale)
-        except RoomDeletionRejected as refused:
-            return str(refused)
-        self.store._after(claimed=True, orphans=orphans)
-        return ""
+    def claim(self, acquire: Optional[Callable[[Callable[[sqlite3.Connection], None]], T]] = None) -> Optional[T]:
+        """Claim the lane inside the write transaction `acquire(guard)` opens and return its result (C.2, C.6).
+
+        A seat turn passes its seat-lease acquisition (`acquire_seat_lease(..., guard=guard)`), so claim and
+        lease commit or roll back together; without `acquire` (a `/btw` sidecar takes no seat lease) the claim
+        runs in a transaction of its own. Raises `RoomDeletionRejected` (the room is under its barrier: the
+        seat ends `cancelled` without starting) and `EffectBusy` (the lane is held by a live peer); nothing
+        is claimed when `acquire` raises.
+        """
+        staged: Dict[str, Any] = {}
+
+        def _guard(conn: sqlite3.Connection) -> None:
+            staged["effect_id"], staged["orphans"] = self.store._claim_lane_locked(
+                conn, self.room_id, self.lane, SEAT_TURN, {"run_id": self.run_id}, self.locale)
+
+        if acquire is None:
+            with self.store.log._write(_guard):
+                result: Optional[T] = None
+        else:
+            result = acquire(_guard)
+        self.effect_id = staged["effect_id"]
+        self.store._after(claimed=True, orphans=staged["orphans"])
+        return result
 
     def settle(self, results: Sequence[Dict[str, Any]], release: Callable[[Optional[Callable[[sqlite3.Connection], None]]], Any]) -> None:
         """Release the seat's leases (`release(guard)`) and settle the effect in that one transaction (C.6)."""
