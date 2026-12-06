@@ -2,7 +2,7 @@
 
 * `DRIVERS`: exactly one driver per kind (`codex`, `claude`, `pi`, `antigravity`, `hermes`, `acp`,
   `openai_http`), each a `driver_base.DriverBase`: the native drivers of `_NATIVE_DRIVERS` (Codex 3D, Pi 3E,
-  `openai_http` 3H, whose runtime is bound in place of an adapter) or `LegacyDriver` for the other kinds.
+  ACP 3F, `openai_http` 3H, whose runtime is bound in place of an adapter) or `LegacyDriver` for the other kinds.
 * `build_instance()` never raises (rule A.3/1): a disabled instance, an invalid stored row, an unresolvable
   secret reference, an unsupported CLI version or an internal error yields `Unavailable(reason)` and a log line
   (reasons never contain secret values).
@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from concile.log import get_logger
+from concile.providers.acp.session import AcpProviderDriver
 from concile.providers.base import Capabilities, InstanceSpec, ProbeResult, SeatRef, SeatSession
 from concile.providers.compat import CompatTable
 from concile.providers.drivers import (
@@ -50,6 +51,7 @@ logger = get_logger(__name__)
 _NATIVE_DRIVERS: Mapping[str, Callable[[Any], DriverBase]] = {
     "codex": CodexProviderDriver,
     "pi": PiProviderDriver,
+    "acp": AcpProviderDriver,
     OPENAI_HTTP_KIND: OpenAIHttpDriver,
 }
 

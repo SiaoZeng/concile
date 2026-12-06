@@ -14,7 +14,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import concile
-from concile.acp_adapter import (
+from concile.providers.acp.adapter import (
     ACP_PROTOCOL_VERSION,
     ACP_PROVIDER_PRESETS,
     AcpAdapter,
@@ -23,6 +23,25 @@ from concile.acp_adapter import (
     is_path_within_workspace,
     resolve_acp_access_policy,
 )
+from concile.event_log import EventLog
+from concile.orchestrator import ConcileOrchestrator
+from concile.providers import registry
+from concile.providers.acp import flavors as acp_flavors
+from concile.providers.acp.session import AcpProviderDriver, AcpSeatSession
+from concile.providers.base import (
+    RuntimeRequest,
+    RuntimeRequestResolved,
+    SeatRef,
+    SessionBound,
+    TextSnapshot,
+    TurnInput,
+    TurnStarted,
+    TurnTerminal,
+    UsageReport,
+)
+from concile.providers.drivers import ACP_FLAVORS
+from concile.providers.instances import default_instance_spec
+from concile.providers.registry import Instance
 from concile.redaction import (
     SessionResumeError,
     TurnCancelledError,
@@ -578,7 +597,7 @@ def test_acp_permission_bridge_approve_deny_cancel_timeout_disabled(tmp_path):
 
 def test_acp_read_only_auto_denies_write_execute_mcp(tmp_path, monkeypatch):
     fake = _write_fake_acp_server(tmp_path, "fake_acp_ro", FAKE_ACP_SERVER_SCRIPT)
-    monkeypatch.setattr("concile.acp_adapter.resolve_acp_access_policy", lambda *a, **kw: {"blocked": False})
+    monkeypatch.setattr("concile.providers.acp.adapter.resolve_acp_access_policy", lambda *a, **kw: {"blocked": False})
     adapter = AcpAdapter("agy_acp", command=[str(fake)], approval_bridge_enabled=True)
     try:
         callback_invocations: List[Dict[str, Any]] = []
@@ -630,7 +649,7 @@ def test_acp_workspace_edit_enforces_workspace_boundary(tmp_path, monkeypatch):
 
     # End-to-end ACP permission handler check
     fake = _write_fake_acp_server(tmp_path, "fake_acp_ws", FAKE_ACP_SERVER_SCRIPT)
-    monkeypatch.setattr("concile.acp_adapter.resolve_acp_access_policy", lambda *a, **kw: {"blocked": False})
+    monkeypatch.setattr("concile.providers.acp.adapter.resolve_acp_access_policy", lambda *a, **kw: {"blocked": False})
     adapter = AcpAdapter("agy_acp", command=[str(fake)], approval_bridge_enabled=True)
     try:
         forwarded: List[Dict[str, Any]] = []
@@ -784,3 +803,235 @@ def test_acp_rejects_incompatible_version_and_isolates_concurrent_seat_processes
     finally:
         adapter.close()
         thread.join(4)
+
+
+# --------------------------------------------------------------------------- task 3F: flavors, transport, native sessions
+
+
+# A minimal agent whose `initialize` names `FAKE_AGENT_NAME`; its reply goes on after the prompt settled.
+_LATE_OUTPUT_AGENT = r"""
+import json, os, sys
+NAME = os.environ.get("FAKE_AGENT_NAME", "hermes-agent")
+VERSION = os.environ.get("FAKE_AGENT_VERSION", "0.22.5")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    method, mid, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {},
+                                                      "agentInfo": {"name": NAME, "version": VERSION}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "ses_late"}})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+
+        def update(body):
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": body}})
+
+        update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Started."}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Background done."}})
+        update({"sessionUpdate": "usage_update", "used": 42, "size": 1000})
+"""
+
+
+def test_flavor_table_hooks_and_detection_live_in_one_place():
+    hermes, agy, opencode, generic = (ACP_FLAVORS[n] for n in ("hermes", "agy", "opencode", "generic"))
+    # Hermes is recognised by its `initialize` answer, not by a configuration name.
+    assert acp_flavors.runtime_flavor(ACP_FLAVORS, generic, {"name": "hermes-agent", "version": "0.22.5"}) is hermes
+    assert acp_flavors.runtime_flavor(ACP_FLAVORS, opencode, {"name": "Antigravity ACP Server"}) is agy
+    assert acp_flavors.runtime_flavor(ACP_FLAVORS, generic, {"name": "OpenCode"}) is opencode
+    assert acp_flavors.runtime_flavor(ACP_FLAVORS, hermes, {"name": "my-agent"}) is hermes  # configured flavor
+    assert acp_flavors.runtime_flavor(ACP_FLAVORS, generic, None) is generic
+    # Steering transport per flavor and `initialize` result.
+    assert acp_flavors.negotiate_steering(agy, {"agentInfo": {"name": "Antigravity", "version": "1.5.2"}}, {}) == "prompt"
+    assert acp_flavors.negotiate_steering(agy, {"agentInfo": {"name": "Antigravity", "version": "1.4.9"}}, {}) == ""
+    meta = {"_meta": {"steering": {"supported": True}}}
+    assert acp_flavors.negotiate_steering(generic, meta, {}) == "extension"
+    assert acp_flavors.negotiate_steering(hermes, {}, meta) == "extension"
+    assert acp_flavors.negotiate_steering(generic, {"agentInfo": {"name": "Antigravity", "version": "9.0.0"}}, {}) == ""
+    # The former provider-id flag tables are views of the flavors.
+    assert POST_SETTLE_CONTINUATION_PROVIDERS_VIEW() == {"agy_acp", "hermes_acp"}
+    assert agy.resume_methods == ("session/resume", "session/load") and generic.resume_methods[0] == "session/load"
+    assert acp_flavors.split_model_effort(agy, "gemini-4-neon-high", None) == ("gemini-4-neon", "high")
+    assert acp_flavors.split_model_effort(generic, "my-model-high", "max") == ("my-model-high", "xhigh")
+    assert opencode.cli_models_argv == ("models",) and not generic.command and agy.sandbox_flag == "--sandbox"
+    with pytest.raises(ValueError, match="steering"):
+        acp_flavors.AcpFlavor("x", "X", "", "", frozenset(), "", "never", False, False, False, False, steering="carrier")
+    with pytest.raises(ValueError, match="reply_end_updates"):
+        acp_flavors.AcpFlavor("x", "X", "", "", frozenset(), "", "never", False, True, False, False)
+
+
+def POST_SETTLE_CONTINUATION_PROVIDERS_VIEW() -> set:
+    from concile.providers.acp.adapter import POST_SETTLE_CONTINUATION_PROVIDERS
+
+    return set(POST_SETTLE_CONTINUATION_PROVIDERS)
+
+
+def test_initialize_detection_gives_a_generic_hermes_agent_its_continuations(tmp_path):
+    fake = _write_fake_acp_server(tmp_path, "late_agent", _LATE_OUTPUT_AGENT)
+    delivered: List[Dict[str, Any]] = []
+    client = AcpClient(provider_id="my-hermes", command=[str(fake)], flavor="generic", on_continuation=delivered.append,
+                       env={"FAKE_AGENT_NAME": "hermes-agent"})
+    try:
+        assert client.flavor.name == "generic"  # before `initialize`
+        res = client.run_turn("index", workspace_path=str(tmp_path), access_mode="full-access", timeout=10)
+        assert client.flavor.name == "hermes" and res["response"] == "Started."
+    finally:
+        client.close()  # drains the session lane: the late reply is handled before close returns
+    assert [(d["response"], d["end_reason"], d["session_id"]) for d in delivered] == [
+        ("Background done.", "usage_update", "ses_late")]
+    assert delivered[0]["usage"]["used"] == 42 and delivered[0]["transport"] == "acp_stdio:my-hermes"
+
+
+def test_unknown_agent_keeps_the_generic_flavor_and_drops_late_output(tmp_path):
+    fake = _write_fake_acp_server(tmp_path, "late_agent", _LATE_OUTPUT_AGENT)
+    delivered: List[Dict[str, Any]] = []
+    client = AcpClient(provider_id="my-agent", command=[str(fake)], flavor="generic", on_continuation=delivered.append,
+                       env={"FAKE_AGENT_NAME": "my-agent"})
+    try:
+        res = client.run_turn("index", workspace_path=str(tmp_path), access_mode="full-access", timeout=10)
+        assert client.flavor.name == "generic" and res["response"] == "Started."
+    finally:
+        client.close()
+    assert delivered == []
+
+
+def test_antigravity_agent_behind_another_flavor_steers_with_prompt(tmp_path):
+    fake = _write_fake_acp_server(tmp_path, "agy_like", _LATE_OUTPUT_AGENT)
+    client = AcpClient(provider_id="opencode", command=[str(fake)],
+                       env={"FAKE_AGENT_NAME": "Antigravity", "FAKE_AGENT_VERSION": "1.5.2"})
+    try:
+        caps = client.connect(access_mode="full-access", cwd=str(tmp_path))
+        assert client.flavor.name == "agy" and caps["supports_mid_turn_steering"] is True
+        with pytest.raises(RuntimeError, match="No active ACP"):
+            client.steer_session("ses_late", "too late")  # prompt steering needs a running turn
+    finally:
+        client.close()
+    assert not client.is_connected() and client.flavor.name == "opencode"  # the handshake state left with the process
+
+
+def test_agent_exit_fails_the_pending_request_and_retires_the_connection(tmp_path, monkeypatch):
+    """The shared transport owns the reader: an agent that dies mid-request fails it (never hangs) and the
+    client retires the connection (the transport's stream-failure logging is covered in its own tests)."""
+    from concile.providers.transport.rpc_connection import CONNECTION_CLOSED, RpcConnectionClosed
+
+    fake = _write_fake_acp_server(tmp_path, "dies", 'import sys\nsys.stdin.readline()\nprint("{not json")\nsys.exit(4)\n')
+    client = AcpClient(provider_id="opencode", command=[str(fake)])
+    with pytest.raises(RpcConnectionClosed) as exc_info:
+        client.connect(access_mode="full-access", cwd=str(tmp_path), timeout=5)
+    assert exc_info.value.code == CONNECTION_CLOSED and exc_info.value.exit_code == 4
+    assert not client.is_connected() and client._proc is None
+
+
+class _ScriptedAcpAdapter:
+    """Bound-adapter stand-in: plays a turn through the `AcpAdapter.run_turn` callbacks."""
+
+    def __init__(self, script: Any) -> None:
+        self.script = script
+        self.calls: List[Dict[str, Any]] = []
+
+    def run_turn(self, prompt: str, **kw: Any) -> Dict[str, Any]:
+        self.calls.append({"prompt": prompt, **kw})
+        return self.script(kw)
+
+    def capabilities(self) -> Dict[str, Any]:
+        return {}
+
+    def cancel(self, run_key: str) -> bool:
+        return True
+
+
+def _acp_turn(**kw: Any) -> TurnInput:
+    base = dict(room_id="r", seat="s", run_id="run", run_key="r:s", prompt="hi", workspace_path="/tmp",
+                access_mode="full-access", native_session_id="ses_1")
+    base.update(kw)
+    return TurnInput(**base)
+
+
+def test_acp_instances_open_native_sessions_with_declared_capabilities():
+    assert isinstance(registry.DRIVERS["acp"], AcpProviderDriver)
+    answers: List[Dict[str, Any]] = []
+
+    def script(kw):
+        kw["on_session_bound"]("ses_1", "acp_stdio:hermes_acp")
+        kw["on_delta"]("Hello", "Hello")
+        answers.append(kw["on_permission_request"]({"kind": "user_input", "method": "elicitation/create"}))
+        return {"response": "Hello", "usage": {"inputTokens": 3, "outputTokens": 4, "used": 9}}
+
+    adapter = _ScriptedAcpAdapter(script)  # no `supports_progress_timeout` flag: capabilities stay declared
+    inst = registry.build_instance(default_instance_spec("hermes_acp"), adapter=adapter)
+    assert isinstance(inst, Instance) and inst.capabilities == registry.capabilities_for("hermes_acp")
+    assert inst.capabilities.timeout_policy.progress_deadline is True
+    session = inst.open_session(SeatRef("r", "s"))
+    assert isinstance(session, AcpSeatSession)
+    assert registry.turn_extras(inst, session.caps, {"session_command": "review"}) == {
+        "required_command": "review", "strict_resume": True}
+    assert registry.access_policy(inst, "read-only", approval_bridge_enabled=True)["blocked"] is True
+
+    events: List[Any] = []
+
+    def emit(event: Any) -> None:
+        events.append(event)
+        if isinstance(event, RuntimeRequest):
+            threading.Thread(target=session.respond, args=(event.request_id, "submit"),
+                             kwargs={"answers": {"name": "x"}}).start()
+
+    session.start_turn(_acp_turn(interactive_requests=True, max_timeout_s=0, extras={"strict_resume": True}), emit)
+    assert [type(e) for e in events] == [TurnStarted, SessionBound, TextSnapshot, RuntimeRequest,
+                                         RuntimeRequestResolved, UsageReport, TurnTerminal]
+    assert events[3].kind == "user_input" and answers == [{"decision": "submit", "answers": {"name": "x"}}]
+    assert events[-1].status == "completed" and events[5].usage.input_tokens == 3
+    (call,) = adapter.calls
+    assert call["session_id"] == "ses_1" and call["max_timeout"] == 0 and call["strict_resume"] is True
+    assert "effort" not in call and "mcp_profile" not in call
+    with pytest.raises(ValueError, match="unsupported turn extras"):
+        session.start_turn(_acp_turn(extras={"agent": "x"}), events.append)
+
+
+def test_custom_generic_acp_instance_runs_end_to_end(tmp_path, monkeypatch):
+    """A user-configured ACP agent (`driver=acp`, `flavor=generic`, own command and args, env overlay) runs a
+    seat turn through the orchestrator, the registry and the native ACP session against a fake agent."""
+    monkeypatch.setenv("CONCILE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CONCILE_LANG", "en")
+    fake = _write_fake_acp_server(tmp_path, "my_acp_agent", FAKE_ACP_SERVER_SCRIPT)
+    argv_file, rpc_log = tmp_path / "argv.json", tmp_path / "rpc.jsonl"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    log = EventLog(db_path=tmp_path / "concile.db")
+    orch = ConcileOrchestrator(event_log=log)
+    try:
+        orch.save_provider_instance(
+            instance_id="my-agent", driver="acp", label="My ACP agent",
+            config={"flavor": "generic", "command": str(fake), "args": ["--acp", "--quiet"]},
+            env=[{"name": "FAKE_ACP_MODE", "value": "minimal_no_load"}, {"name": "FAKE_ACP_ARGV", "value": str(argv_file)},
+                 {"name": "FAKE_ACP_LOG", "value": str(rpc_log)}])
+        inst = orch._instance("my-agent")
+        assert isinstance(inst, Instance) and isinstance(inst.driver, AcpProviderDriver)
+        assert isinstance(inst.adapter, AcpAdapter) and inst.adapter.flavor.name == "generic"
+        assert inst.capabilities.post_settle_continuation is False and inst.capabilities.transport == "acp"
+        assert inst.driver.probe(inst.spec).status == "ready"  # custom agents are not version-rated
+        room = log.create_room(title="Custom ACP", workspace_path=str(workspace), seat_configs=[
+            {"handle": "mine", "label": "Mine", "provider": "acp", "instance": "my-agent", "model": "",
+             "effort": "medium", "access_mode": "full-access", "enabled": True}])
+        out = orch.send_message(room_id=room["room_id"], prompt="@mine hello custom agent", wait_seconds=30)
+        deadline = time.monotonic() + 15
+        while log.get_run(out["run_id"])["status"] == "running" and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert log.get_run(out["run_id"])["status"] == "completed"
+        replies = [e for e in log.list_events(room["room_id"]) if e["author_seat"] == "mine"]
+        assert replies and replies[-1]["kind"] == "proposal" and replies[-1]["content"].startswith("ECHO:sess_new_1:")
+        assert json.loads(argv_file.read_text(encoding="utf-8")) == ["--acp", "--quiet"]
+        sess = log.get_seat_session(room["room_id"], "mine")
+        assert sess["external_thread_id"] == "sess_new_1" and sess["transport"] == "acp_stdio:my-agent"
+        methods = [json.loads(line).get("method") for line in rpc_log.read_text(encoding="utf-8").splitlines()]
+        assert methods[:3] == ["initialize", "session/new", "session/prompt"]
+    finally:
+        orch.close()
+        log.close()

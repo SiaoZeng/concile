@@ -597,28 +597,6 @@ def test_owner_process_installs_and_removes_the_owner_sink(tmp_path: Path, monke
 # ------------------------------------------------------------------ swallow sweep: fault injection on newly logged paths
 
 
-class _FakeLineProc:
-    """Minimal `subprocess.Popen` stand-in for the byte-line JSON-RPC readers (ACP, Pi)."""
-
-    def __init__(self, lines: List[bytes], *, explode_after: bool = False) -> None:
-        self._lines = list(lines)
-        self._explode_after = explode_after
-        self.stdout = self
-
-    def readline(self) -> bytes:
-        if self._lines:
-            return self._lines.pop(0)
-        if self._explode_after:
-            raise RuntimeError("injected stdout failure")
-        return b""
-
-    def poll(self) -> int:
-        return 0
-
-    def wait(self, timeout: Any = None) -> int:
-        return 0
-
-
 # Successors of the hand-rolled reader tests: Pi and ACP run on `JsonRpcConnection` (3E/3F), so the guarantees
 # come from the shared transport and are checked end to end on a replayed process (`tests/replay`).
 
@@ -795,25 +773,44 @@ def test_pi_reader_stream_failure_is_a_warning_and_still_fails_pending_requests(
 
 
 def test_acp_reader_stream_failure_is_a_warning_and_still_fails_pending_requests(
-    monkeypatch: pytest.MonkeyPatch, capture_concile_log: _ListHandler
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replay: Any, settlements: List[Any],
+    capture_concile_log: _ListHandler
 ) -> None:
-    import concile.acp_adapter as acp_mod
+    import concile.providers.acp.adapter as acp_mod
 
-    monkeypatch.setattr(acp_mod, "_LOG_LIMITER", _FirstPerKeyLimiter())
-    client = acp_mod.AcpClient(provider_id="opencode", command=["/bin/true"])
-    proc: Any = _FakeLineProc([b"{not json\n"], explode_after=True)
-    client._proc = proc
-    pending_ev = threading.Event()
-    box: Dict[str, Any] = {}
-    client._pending[7] = (pending_ev, box)
+    monkeypatch.setattr(rpc_connection, "_LOG_LIMIT", _FirstPerKeyLimiter())
+    session_new = {"type": "expect_outbound", "match": "subset",
+                   "frame": {"jsonrpc": "2.0", "id": {"$any": True}, "method": "session/new"}}
+    factory = replay(acp_mod, _transcript("opencode", "jsonrpc-stdio", ["<bin>/opencode", "acp"],
+                                          "stdout_breaks_with_two_pending", [
+        {"type": "expect_outbound", "match": "subset",
+         "frame": {"jsonrpc": "2.0", "id": {"$capture": "init"}, "method": "initialize"}},
+        {"type": "emit_inbound", "frame": {"jsonrpc": "2.0", "id": {"$ref": "init"},
+                                           "result": {"protocolVersion": 1, "agentCapabilities": {},
+                                                      "authMethods": [], "agentInfo": {"name": "OpenCode"}}}},
+        {"type": "emit_inbound", "raw": "opencode: warming up (not JSON)"},
+        session_new,
+        session_new,
+        {"type": "emit_inbound", "raw": _BREAK_STDOUT},
+        {"type": "runtime_exit", "trigger": "self", "code": 0},
+    ]), break_stdout=True)
+    client = acp_mod.AcpClient(provider_id="opencode", command=[make_stub_bin(tmp_path / "bin", "opencode")])
+    try:
+        client.connect(access_mode="full-access", cwd=str(tmp_path), timeout=10)
+        # The client's request path of every session method; both requests are in flight when stdout breaks.
+        outcomes = _in_threads(lambda: client._request("session/new", {"cwd": str(tmp_path), "mcpServers": []}),
+                               lambda: client._request("session/new", {"cwd": str(tmp_path), "mcpServers": []}))
+    finally:
+        client.close()
+    factory.assert_complete()
 
-    client._reader_loop(proc)
-
-    records = [r for r in capture_concile_log.records if r.name == "concile.acp_adapter" and r.levelno == logging.WARNING]
-    assert records and "ACP stdout reader loop failed" in records[0].getMessage() and records[0].exc_info is not None
-    assert [r for r in capture_concile_log.records if r.levelno == logging.DEBUG and "non-JSON line" in r.getMessage()]
-    assert pending_ev.is_set() and box["error"]["code"] == -32001
-    assert client._proc is None
+    records = [r for r in capture_concile_log.records if r.name == "concile.providers.transport.rpc_connection"]
+    failures = [r for r in records if "ACP (opencode): stdout reader stopped unexpectedly" in r.getMessage()]
+    assert len(failures) == 1 and failures[0].levelno == logging.WARNING and failures[0].exc_info is not None
+    assert [r for r in records if r.levelno == logging.DEBUG and "non-JSON stdout line" in r.getMessage()]
+    termination = _assert_each_pending_failed_exactly_once(settlements, ["session/new", "session/new"])
+    assert outcomes == [termination, termination] and "process exited" in str(termination)
+    assert not client.is_connected()
 
 
 def test_cancel_watcher_logs_a_failing_cancel_lookup_and_keeps_watching(
