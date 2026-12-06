@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Added
+- **Versioned database migrations (`concile/db_schema.py`, plan task 2A):** `PRAGMA user_version` is the schema version; pending migrations run once each in their own transaction after an automatic backup to `<data_dir>/backups/concile-<UTC>-v<n>.db` (`0600`, never deleted automatically). Baseline migration 001 brings databases created by v1.0.0, v1.0.1, v1.1.0 and v1.2.0 to one identical schema and replaces the ad-hoc `ALTER`/one-time fixes that ran at every start; obsolete pre-1.0 indexes are dropped. A database newer than the running Concile is refused before anything is written (`db.newer_than_app`). Restore instructions: [docs/INSTALLATION.md](docs/INSTALLATION.md).
+
+### Changed
+- The `rooms.default_access_mode` column default is now `read-only` (fail-closed fallback); stored values and the explicit defaults for new rooms and seats are unchanged.
+
 ## [1.2.0] — 2026-12-06
 
 Toyota-style RCA remediation for Antigravity access policies, Turbo-first room defaults, durable `/goal` workspace lease fencing, and actionable cross-room recovery UX.
