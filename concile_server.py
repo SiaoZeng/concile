@@ -23,6 +23,7 @@ from concile.agy_adapter import AgyAdapter
 from concile.catalog_service import compact_catalog_payload
 from concile.claude_adapter import ClaudeCodeAdapter
 from concile.codex_adapter import CodexAdapter
+from concile.db_schema import DatabaseNewerError, migrate_database
 from concile.event_log import EventLog
 from concile.execution_ledger import DedupConflictError, DedupScopeError, GLOBAL_REQUEST_SCOPE
 from concile.hermes_adapter import HermesAdapter
@@ -672,6 +673,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 logger.info("Concile %s owner started (pid=%d, log=%s)",
                           "standalone" if parsed.standalone else "worker", os.getpid(), log_file)
+            try:
+                # Schema migrations (backup first) run here, under the owner flock this process holds;
+                # every later `EventLog` on this data directory finds the current version and only reads it.
+                migrate_database(data_dir / "concile.db", owner_lock_held=True)
+            except DatabaseNewerError as exc:
+                logger.error("%s", exc)
+                sys.stderr.write(f"{exc.localized()}\n")
+                return 2
             orch, srv = _build_local_server(data_dir)
             try:
                 if parsed.standalone:

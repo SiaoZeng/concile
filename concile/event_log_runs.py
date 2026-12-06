@@ -320,7 +320,6 @@ class EventLogRunsMixin:
             return 0
         reaped = 0
         with self._write() as conn:
-            workflow_columns = {column["name"] for column in conn.execute("PRAGMA table_info(workflows)")}
             for run_id in dead_ids:
                 row = conn.execute(
                     "SELECT room_id, round_id, seat_states_json, owner_pid FROM runs WHERE run_id = ? AND status = 'running'",
@@ -350,7 +349,7 @@ class EventLogRunsMixin:
                 run_status = self._summarize_seat_states_status(states.values())
                 # Older workers could exit after all seats replied, leaving a rejected
                 # workflow and its run in disagreement. Only settle proven outcomes.
-                if run_status == "completed" and "driver_run_id" in workflow_columns:
+                if run_status == "completed":
                     workflow = conn.execute(
                         "SELECT workflow_id, status FROM workflows WHERE room_id = ? AND driver_run_id = ?",
                         (row["room_id"], run_id),
