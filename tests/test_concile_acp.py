@@ -13,6 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import concile
 from concile.acp_adapter import (
     ACP_PROTOCOL_VERSION,
     ACP_PROVIDER_PRESETS,
@@ -346,7 +347,7 @@ def test_acp_handshake_capabilities_steering_and_sandbox_flag(tmp_path):
                     "terminal": False,
                     "elicitation": {"form": {}},
                 },
-                "clientInfo": {"name": "concile", "version": "1.1.0"},
+                "clientInfo": {"name": "concile", "version": concile.__version__},
             },
         }
 
