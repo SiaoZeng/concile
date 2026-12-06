@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
 from concile.http_transport import SERVER_VERSION, make_http_server
-from concile.log import get_logger
+from concile.log import LOG_MAX_BYTES, critical_error_counts, get_logger, owner_log_file
 from concile.redaction import redact_text
 
 _log = get_logger(__name__)
@@ -98,6 +98,27 @@ def _check_not_symlink(path: Path, label: str) -> None:
         return
     if stat.S_ISLNK(st.st_mode):
         raise WorkerError(f"Refusing symlink for {label}: {path}")
+
+
+def _rotate_worker_log(log_path: Path, max_bytes: int = LOG_MAX_BYTES) -> None:
+    """Move an oversized raw-stderr capture to ``<name>.1`` before a new worker appends to it.
+
+    Callers hold ``run/startup.lock``, so no other spawner rotates concurrently. A still-exiting
+    old worker keeps writing to its open descriptor, which now points at the ``.1`` file.
+    """
+    _check_not_symlink(log_path, "worker log")
+    try:
+        st = os.lstat(log_path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= max_bytes:
+        return
+    backup = log_path.with_name(log_path.name + ".1")
+    _check_not_symlink(backup, "worker log backup")
+    try:
+        os.replace(log_path, backup)
+    except OSError:
+        _log.warning("rotating %s failed; appending to the oversized file", log_path, exc_info=True)
 
 
 def ensure_private_dir(path: Path) -> Path:
@@ -403,6 +424,8 @@ class WorkerServer:
             "http_url": self._http_url,
             "draining": bool(self.server.is_draining()),
             "scheduler_running": sched_running,
+            "critical_error_counts": critical_error_counts(),
+            "log_file": owner_log_file() or "",
             **self.server.orch.ledger.worker_activity(),
         }
 
@@ -1044,7 +1067,7 @@ def ensure_worker_running(
             cmd.extend(["--http", "--host", str(http_host), "--port", str(int(http_port))])
 
         log_path = run_dir / "worker.log"
-        _check_not_symlink(log_path, "worker log")
+        _rotate_worker_log(log_path)
         env = dict(os.environ)
         env.setdefault("PYTHONUNBUFFERED", "1")
         env["CONCILE_DATA_DIR"] = str(canon)

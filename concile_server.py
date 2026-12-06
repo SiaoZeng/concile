@@ -59,7 +59,7 @@ from concile.http_transport import (  # noqa: F401 (re-exported)
     serve_http,
 )
 from concile import jsonrpc
-from concile.log import get_logger
+from concile.log import get_logger, setup_logging, shutdown_logging
 from concile.mcp_protocol import (
     APP_URI,
     MIME_MCP_APP,
@@ -658,6 +658,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                 sys.stderr.write(f"{busy}\n")
             return 2
         try:
+            # Only the owner-lock holder writes `<data_dir>/logs/concile.log` (rotation is not
+            # multi-process safe); stderr stays the primary sink and captures this refusal too.
+            try:
+                log_file = setup_logging(data_dir)
+            except OSError as exc:
+                _log.warning("owner log file disabled, stderr only: %s", exc)
+            else:
+                _log.info("Concile %s owner started (pid=%d, log=%s)",
+                          "standalone" if parsed.standalone else "worker", os.getpid(), log_file)
             orch, srv = _build_local_server(data_dir)
             try:
                 if parsed.standalone:
@@ -679,6 +688,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             finally:
                 orch.close()
         finally:
+            shutdown_logging()
             os.close(owner_fd)
 
     # Default MCP-stdio mode (`concile_server.py --data-dir <dir>`):
