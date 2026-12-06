@@ -202,3 +202,43 @@ sys.exit(1)
     with pytest.raises(RuntimeError):
         adapter.run_turn("hi", access_mode="read-only", on_session_bound=lambda tid, tr: bound.append((tid, tr)))
     assert bound == [("cl_early_1", "claude_stream_json")]
+
+
+def test_claude_native_seat_session_reports_usage_and_fork_extras(tmp_path):
+    """3G: the native Claude session declares its capabilities and normalizes the stream-json usage."""
+    from concile.providers.base import SeatRef, TurnInput, TurnTerminal, Usage, UsageReport
+    from concile.providers.instances import default_instance_spec
+    from concile.providers.legacy_wrappers import ClaudeSeatSession
+    from concile.providers.registry import Instance, build_instance, capabilities_for, turn_extras
+
+    script = f"""#!{sys.executable}
+import json, sys
+_ = sys.stdin.read()
+fork = "--fork-session" in sys.argv
+print(json.dumps({{"type": "system", "subtype": "init", "session_id": "cl_fork" if fork else "cl_parent", "model": "opus"}}), flush=True)
+print(json.dumps({{"type": "result", "session_id": "cl_fork" if fork else "cl_parent", "is_error": False, "result": "ok",
+                  "total_cost_usd": 0.5, "usage": {{"input_tokens": 7, "output_tokens": 3, "cache_read_input_tokens": 2}}}}), flush=True)
+"""
+    fake_bin = tmp_path / "fake_claude_native"
+    fake_bin.write_text(script, encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    class _NoFlags(ClaudeCodeAdapter):
+        supports_progress_timeout = False  # ignored: the native session uses the driver's declaration
+
+    inst = build_instance(default_instance_spec("claude"), adapter=_NoFlags(claude_bin=str(fake_bin)))
+    assert isinstance(inst, Instance)
+    session = inst.open_session(SeatRef("room", "claude"))
+    assert isinstance(session, ClaudeSeatSession) and session.caps == capabilities_for("claude")
+    assert session.caps.timeout_policy.progress_deadline is True
+    extras = turn_extras(inst, session.caps, {"fork_pending": True, "output_schema": {"type": "object"}})
+    assert extras["fork_session"] is True and extras["json_schema"] == {"type": "object"}
+    events: list = []
+    session.start_turn(TurnInput(room_id="room", seat="claude", run_id="run", run_key="room:claude", prompt="hi",
+                                 workspace_path=str(tmp_path), access_mode="full-access", native_session_id="cl_parent",
+                                 max_timeout_s=0, extras={"fork_session": True}), events.append)
+    (report,) = [e for e in events if isinstance(e, UsageReport)]
+    assert report.usage == Usage(input_tokens=7, output_tokens=3, total_tokens=10, cache_read_tokens=2, cost_usd=0.5)
+    terminal = events[-1]
+    assert isinstance(terminal, TurnTerminal) and terminal.status == "completed"
+    assert terminal.details["thread_id"] == "cl_fork"

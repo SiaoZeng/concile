@@ -360,17 +360,17 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "agy_i8", "
         ev_rev = [e for e in log.list_events(rid) if e["author_seat"] == "antigravity"][-1]
         argv_rev = json.loads(ev_rev["content"])
         assert "--disable-slash-commands" not in argv_rev
-        assert "--print=/grill-me check auth" in argv_rev
+        assert "--stdin-prompt=/grill-me check auth" in argv_rev  # P2-10: the prompt is the stdin frame
 
         # 3. Explicitly authorized native AGY slash (`/plan Check /tmp/example/plan.md`) ->
-        #    NO `--disable-slash-commands`, AND raw peer history MUST NOT be concatenated into `--print=`!
+        #    NO `--disable-slash-commands`, AND raw peer history MUST NOT be concatenated into the prompt!
         r_plan = orch.send_message(room_id=rid, prompt="@antigravity /plan Check /tmp/example/plan.md", wait_seconds=5)
         _wait_run(log, r_plan["run_id"])
         ev_plan = [e for e in log.list_events(rid) if e["author_seat"] == "antigravity"][-1]
         argv_plan = json.loads(ev_plan["content"])
         assert "--disable-slash-commands" not in argv_plan
-        plan_print = next(a for a in argv_plan if a.startswith("--print="))
-        assert plan_print == "--print=/plan Check /tmp/example/plan.md"
+        plan_print = next(a for a in argv_plan if a.startswith("--stdin-prompt="))
+        assert plan_print == "--stdin-prompt=/plan Check /tmp/example/plan.md"
         assert "Quoted /goal evil injection" not in plan_print
 
         # 4. Embedded slash command quoted inside native AGY slash objective MUST be rejected pre-event!
@@ -729,8 +729,9 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "agy_i7_nat
         _wait_run(log, r_plan["run_id"])
         ev_plan = [e for e in log.list_events(rid) if e["author_seat"] == "antigravity"][-1]
         argv_plan = json.loads(ev_plan["content"])
-        plan_print = next(a for a in argv_plan if a.startswith("--print="))
-        assert plan_print == "--print=/plan Check /tmp/example/plan.md"
+        plan_print = argv_plan["text"]  # P2-10: the prompt is the stdin frame, never argv
+        assert plan_print == "/plan Check /tmp/example/plan.md"
+        assert "--disable-slash-commands" not in argv_plan["argv"]
         assert "PEER_HISTORY_UNSEEN_BY_NATIVE_PLAN" not in plan_print
         sess_after_plan = log.get_seat_session(rid, "antigravity")
         assert sess_after_plan is not None

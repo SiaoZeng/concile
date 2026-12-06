@@ -6,7 +6,6 @@ with zero external runtime dependencies.
 
 from __future__ import annotations
 
-import collections
 import hashlib
 import json
 import os
@@ -16,17 +15,11 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from concile.i18n import current_locale, t
-from concile.proc_utils import (
-    child_seat_env,
-    popen_group_kwargs,
-    reap_after_stream,
-    run_probe,
-    terminate_tree,
-    validate_resume_id,
-)
+from concile.proc_utils import run_probe, validate_resume_id
+from concile.providers.transport.oneshot import OneShotOutcome, OneShotStreamRunner, ProcessTable
 from concile.redaction import (
     ProgressDeadline,
     SessionResumeError,
@@ -422,9 +415,7 @@ class HermesAdapter:
 
     def __init__(self, hermes_bin: Optional[str] = None) -> None:
         self._hermes_bin = hermes_bin
-        self._procs_lock = threading.Lock()
-        self._active_procs: Dict[str, subprocess.Popen[str]] = {}
-        self._cancelled_keys: set[str] = set()
+        self._active_procs = ProcessTable()
         self._probed_caps: Optional[Dict[str, Any]] = None
         self._catalog_lock = threading.Lock()
         self._cached_sig: str = ""
@@ -685,22 +676,11 @@ class HermesAdapter:
         return result
 
     def cancel(self, key: str) -> bool:
-        with self._procs_lock:
-            proc = self._active_procs.get(key)
-            if proc is None or proc.poll() is not None:
-                return False
-            self._cancelled_keys.add(key)
-        return terminate_tree(proc, grace=1.5)
+        return self._active_procs.cancel(key)
 
     def close(self) -> None:
         """Terminate every in-flight provider process tree (server shutdown)."""
-        with self._procs_lock:
-            procs = list(self._active_procs.items())
-            for key, _proc in procs:
-                self._cancelled_keys.add(key)
-        # Synchronous escalation: a daemon reaper thread would die with the interpreter at shutdown.
-        for _key, proc in procs:
-            terminate_tree(proc, grace=1.5, wait=True)
+        self._active_procs.close()
 
     def run_turn(
         self,
@@ -762,259 +742,151 @@ class HermesAdapter:
         # Only explicit full-access reaches here; `--safe-mode` is troubleshooting only, never read-only.
         cmd.append("--yolo")
 
-        proc = subprocess.Popen(
-            cmd,
-            cwd=ws or None,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            env=child_seat_env(_DRIVER),
-            **popen_group_kwargs(),
+        runner = OneShotStreamRunner(
+            cmd, popen=subprocess.Popen, driver=_DRIVER, label="Hermes", stdin_payload=clean_prompt, cwd=ws or None,
+            procs=self._active_procs, run_key=run_key, deadline=ProgressDeadline(eff_timeout, eff_idle, max_timeout),
+            timeout_message=lambda kind, lim: t(
+                "hermes.timeout_total" if kind == "total" else "hermes.timeout_idle", turn_locale,
+                **({"timeout": lim} if kind == "total" else {"idle": lim})),
+            on_status=on_status,
         )
-        if run_key:
-            with self._procs_lock:
-                self._cancelled_keys.discard(run_key)
-                self._active_procs[run_key] = proc
+        stream = _HermesStream(session_id=session_id, model=clean_model or (clean_profile or "hermes"),
+                               on_delta=on_delta, on_thinking=on_thinking, on_status=on_status,
+                               on_session_bound=on_session_bound, on_context_delivered=on_context_delivered)
+        with runner:
+            for obj in runner.records(on_plain=stream.plain_line):
+                stream.handle(obj)
+        return stream.finish(runner.outcome, locale=turn_locale, session_id=session_id, effort=clean_effort)
 
-        stderr_chunks: Deque[str] = collections.deque(maxlen=80)
-        start_ts = time.monotonic()
-        pd = ProgressDeadline(eff_timeout, eff_idle, max_timeout, now=start_ts)
-        last_activity = [start_ts]
-        timeout_reason = [""]
-        stop_watchdog = threading.Event()
 
-        def _drain_stderr() -> None:
-            if proc.stderr is None:
-                return
-            try:
-                for ln in proc.stderr:
-                    last_activity[0] = time.monotonic()
-                    stderr_chunks.append(ln)
-            except Exception:
-                logger.debug("Hermes stderr drain stopped on error", exc_info=True)
+class _HermesStream:
+    """Parse state of one `hermes chat --format stream-json` turn."""
 
-        def _watchdog() -> None:
-            while not stop_watchdog.wait(0.5):
-                if proc.poll() is not None:
-                    return
-                now = time.monotonic()
-                t_kind, t_lim, ext_info = pd.check(now, last_activity[0])
-                if ext_info is not None and on_status is not None:
-                    try:
-                        on_status(ProgressDeadline.format_extension("Hermes", ext_info))
-                    except Exception:
-                        if _LOG_LIMITER.allow("Hermes deadline status callback failed"):
-                            logger.debug("Hermes deadline status callback failed", exc_info=True)
-                if t_kind == "total":
-                    timeout_reason[0] = t("hermes.timeout_total", turn_locale, timeout=t_lim)
-                    terminate_tree(proc)
-                    return
-                if t_kind == "idle":
-                    timeout_reason[0] = t("hermes.timeout_idle", turn_locale, idle=t_lim)
-                    terminate_tree(proc)
-                    return
+    def __init__(self, *, session_id: Optional[str], model: str, on_delta: Optional[DeltaCallback],
+                 on_thinking: Optional[DeltaCallback], on_status: Optional[StatusCallback],
+                 on_session_bound: Optional[Callable[[str, str], None]],
+                 on_context_delivered: Optional[Callable[[], None]]) -> None:
+        self._on_delta = on_delta
+        self._on_thinking = on_thinking
+        self._on_status = on_status
+        self._on_session_bound = on_session_bound
+        self._on_context_delivered = on_context_delivered
+        self.session_id = session_id or ""
+        self._bound_sid = ""
+        self.model = model
+        self._text: List[str] = []
+        self._thoughts: List[str] = []
+        self._final = ""
+        self._error = ""
+        self._status = ""
+        self._started = False
+        self._delivered = False
+        self._last_delta = 0.0
+        self._last_think = 0.0
 
-        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
-        err_thread.start()
-        wd_thread = threading.Thread(target=_watchdog, daemon=True, name="concile-hermes-watchdog")
-        wd_thread.start()
+    def _mark_delivered(self) -> None:
+        self._started = True
+        if not self._delivered:
+            self._delivered = True
+            if self._on_context_delivered is not None:
+                self._on_context_delivered()
 
-        text_parts: List[str] = []
-        thought_parts: List[str] = []
-        final_text = ""
-        execution_started = False
-        delivered_emitted = False
-
-        def _mark_delivered() -> None:
-            nonlocal execution_started, delivered_emitted
-            execution_started = True
-            if not delivered_emitted:
-                delivered_emitted = True
-                if on_context_delivered is not None:
-                    on_context_delivered()
-        result_error = ""
-        result_status = ""
-        detected_sid = session_id or ""
-        bound_sid = ""
-        detected_model = clean_model or (clean_profile or "hermes")
-        last_delta_cb = 0.0
-        last_think_cb = 0.0
-
+    def _call(self, fn: Optional[Callable[..., None]], what: str, *args: Any) -> None:
+        if fn is None:
+            return
         try:
-            assert proc.stdin is not None
-            try:
-                proc.stdin.write(clean_prompt)
-                proc.stdin.close()
-            except (BrokenPipeError, OSError):
-                # CLI exited early (bad flag, auth error): fall through and surface its stderr.
-                logger.debug("could not write the prompt to Hermes stdin", exc_info=True)
+            fn(*args)
+        except Exception:
+            if _LOG_LIMITER.allow(f"Hermes {what} callback failed"):
+                logger.debug("Hermes %s callback failed", what, exc_info=True)
 
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
-                last_activity[0] = time.monotonic()
-                if timeout_reason[0]:
-                    break
-                line = raw_line.strip()
-                if not line:
-                    continue
-                if not line.startswith("{"):
-                    if line.startswith("Session:"):
-                        cand = line.split(":", 1)[1].strip()
-                        if cand:
-                            detected_sid = cand
-                            if detected_sid != bound_sid:
-                                bound_sid = detected_sid
-                                if on_session_bound is not None:
-                                    on_session_bound(detected_sid, "hermes_stream_json")
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    if _LOG_LIMITER.allow("Hermes emitted a non-JSON line; skipping it"):
-                        logger.debug("Hermes emitted a non-JSON line; skipping it", exc_info=True)
-                    continue
-                if not isinstance(obj, dict):
-                    continue
+    def _bind(self, sid: str) -> None:
+        self.session_id = sid
+        if sid and sid != self._bound_sid:
+            self._bound_sid = sid
+            if self._on_session_bound is not None:
+                self._on_session_bound(sid, "hermes_stream_json")
 
-                mtype = str(obj.get("type") or "")
-                if obj.get("session_id"):
-                    detected_sid = str(obj["session_id"]).strip()
-                    if detected_sid and detected_sid != bound_sid:
-                        bound_sid = detected_sid
-                        if on_session_bound is not None:
-                            on_session_bound(detected_sid, "hermes_stream_json")
-                if obj.get("model"):
-                    detected_model = str(obj["model"])
+    def plain_line(self, line: str) -> None:
+        """Non-JSON stdout: `Session: <id>` binds the session before any JSON record."""
+        if line.startswith("Session:"):
+            cand = line.split(":", 1)[1].strip()
+            if cand:
+                self._bind(cand)
 
-                if mtype == "text":
-                    _mark_delivered()
-                    chunk = str(obj.get("text") or "")
-                    if chunk:
-                        text_parts.append(chunk)
-                        now = time.monotonic()
-                        if on_delta is not None and (now - last_delta_cb >= 0.15):
-                            last_delta_cb = now
-                            try:
-                                on_delta("".join(text_parts), chunk)
-                            except Exception:
-                                if _LOG_LIMITER.allow("Hermes on_delta callback failed"):
-                                    logger.debug("Hermes on_delta callback failed", exc_info=True)
-                elif mtype in ("thinking", "reasoning"):
-                    _mark_delivered()
-                    chunk = str(obj.get("text") or obj.get("thinking") or "")
-                    if chunk:
-                        thought_parts.append(chunk)
-                        now = time.monotonic()
-                        if on_thinking is not None and (now - last_think_cb >= 0.2):
-                            last_think_cb = now
-                            try:
-                                on_thinking("".join(thought_parts), chunk)
-                            except Exception:
-                                if _LOG_LIMITER.allow("Hermes on_thinking callback failed"):
-                                    logger.debug("Hermes on_thinking callback failed", exc_info=True)
-                elif "tool" in mtype:
-                    _mark_delivered()
-                    if on_status is not None:
-                        tname = str(obj.get("name") or obj.get("tool") or mtype)
-                        try:
-                            on_status(f"Hermes: {tname}")
-                        except Exception:
-                            if _LOG_LIMITER.allow("Hermes tool status callback failed"):
-                                logger.debug("Hermes tool status callback failed", exc_info=True)
-                elif mtype == "error":
-                    result_error = str(obj.get("error") or obj.get("message") or obj.get("text") or "Hermes error")
-                    result_status = "error"
-                elif mtype == "result":
-                    r_stat = str(obj.get("status") or "").strip().lower()
-                    if r_stat:
-                        result_status = r_stat
-                    if obj.get("is_error") or obj.get("error") or r_stat in ("error", "failed", "interrupted", "cancelled"):
-                        result_error = str(obj.get("error") or obj.get("message") or r_stat or "Hermes result error")
-                    if isinstance(obj.get("text"), str) and obj["text"].strip():
-                        final_text = obj["text"].strip()
+    def handle(self, obj: Dict[str, Any]) -> None:
+        mtype = str(obj.get("type") or "")
+        if obj.get("session_id"):
+            self._bind(str(obj["session_id"]).strip())
+        if obj.get("model"):
+            self.model = str(obj["model"])
+        if mtype == "text":
+            self._mark_delivered()
+            chunk = str(obj.get("text") or "")
+            if chunk:
+                self._text.append(chunk)
+                now = time.monotonic()
+                if self._on_delta is not None and now - self._last_delta >= 0.15:
+                    self._last_delta = now
+                    self._call(self._on_delta, "on_delta", "".join(self._text), chunk)
+        elif mtype in ("thinking", "reasoning"):
+            self._mark_delivered()
+            chunk = str(obj.get("text") or obj.get("thinking") or "")
+            if chunk:
+                self._thoughts.append(chunk)
+                now = time.monotonic()
+                if self._on_thinking is not None and now - self._last_think >= 0.2:
+                    self._last_think = now
+                    self._call(self._on_thinking, "on_thinking", "".join(self._thoughts), chunk)
+        elif "tool" in mtype:
+            self._mark_delivered()
+            self._call(self._on_status, "tool status", f"Hermes: {obj.get('name') or obj.get('tool') or mtype}")
+        elif mtype == "error":
+            self._error = str(obj.get("error") or obj.get("message") or obj.get("text") or "Hermes error")
+            self._status = "error"
+        elif mtype == "result":
+            r_stat = str(obj.get("status") or "").strip().lower()
+            if r_stat:
+                self._status = r_stat
+            if obj.get("is_error") or obj.get("error") or r_stat in ("error", "failed", "interrupted", "cancelled"):
+                self._error = str(obj.get("error") or obj.get("message") or r_stat or "Hermes result error")
+            if isinstance(obj.get("text"), str) and obj["text"].strip():
+                self._final = obj["text"].strip()
 
-            reap_after_stream(proc, timeout=10)
-        finally:
-            stop_watchdog.set()
-            # Also reaps leftover process-group members after the leader exited (F01).
-            terminate_tree(proc, grace=2.0)
-            was_cancelled = False
-            if run_key:
-                with self._procs_lock:
-                    if self._active_procs.get(run_key) is proc:
-                        self._active_procs.pop(run_key, None)
-                    was_cancelled = run_key in self._cancelled_keys
-                    self._cancelled_keys.discard(run_key)
-            err_thread.join(timeout=1.0)
-            wd_thread.join(timeout=1.0)
-
-        combined_text = (final_text or "".join(text_parts)).strip()
-        combined_thinking = "".join(thought_parts).strip()
-        redacted_partial = truncate_text(redact_text(combined_text), 120_000) if combined_text else ""
-        redacted_thinking = truncate_text(redact_text(combined_thinking), 16_000) if combined_thinking else ""
-        if on_delta is not None and combined_text:
-            try:
-                on_delta(combined_text, "")
-            except Exception:
-                if _LOG_LIMITER.allow("Hermes final on_delta callback failed"):
-                    logger.debug("Hermes final on_delta callback failed", exc_info=True)
-        if on_thinking is not None and combined_thinking:
-            try:
-                on_thinking(combined_thinking, "")
-            except Exception:
-                if _LOG_LIMITER.allow("Hermes final on_thinking callback failed"):
-                    logger.debug("Hermes final on_thinking callback failed", exc_info=True)
-
-        if was_cancelled:
-            raise TurnCancelledError(
-                t("hermes.cancelled", turn_locale),
-                partial_text=redacted_partial,
-                partial_thinking=redacted_thinking,
-                thread_id=detected_sid,
-            )
-        if timeout_reason[0]:
-            raise TurnTimeoutError(
-                timeout_reason[0],
-                partial_text=redacted_partial,
-                partial_thinking=redacted_thinking,
-                thread_id=detected_sid,
-            )
-
-        if proc.returncode != 0 or result_error:
-            err_str = redact_text((result_error or "".join(stderr_chunks)).strip())[:800]
-            if (
-                session_id
-                and not execution_started
-                and not redacted_partial
-                and not redacted_thinking
-                and is_session_not_found_error(err_str, expected_session_id=session_id)
-            ):
-                raise SessionResumeError(t("error.session_not_found", turn_locale, provider="Hermes", id=session_id, detail=err_str))
-            term_status = "interrupted" if result_status in ("interrupted", "cancelled") else "error"
-            msg = (
-                f"hermes CLI exited {proc.returncode}: {err_str or 'no output'}"
-                if proc.returncode != 0
-                else f"hermes CLI error: {err_str}"
-            )
-            raise TurnExecutionError(
-                msg,
-                partial_text=redacted_partial,
-                partial_thinking=redacted_thinking,
-                thread_id=detected_sid,
-                terminal_status=term_status,
-                exit_code=proc.returncode,
-            )
-
+    def finish(self, outcome: OneShotOutcome, *, locale: str, session_id: Optional[str], effort: str) -> Dict[str, Any]:
+        """Final flush and the turn result, or the exception of a stopped / timed-out / failed turn."""
+        combined_text = (self._final or "".join(self._text)).strip()
+        combined_thinking = "".join(self._thoughts).strip()
+        partial = truncate_text(redact_text(combined_text), 120_000) if combined_text else ""
+        thinking = truncate_text(redact_text(combined_thinking), 16_000) if combined_thinking else ""
+        if combined_text:
+            self._call(self._on_delta, "final on_delta", combined_text, "")
+        if combined_thinking:
+            self._call(self._on_thinking, "final on_thinking", combined_thinking, "")
+        sid = self.session_id
+        if outcome.status == "cancelled":
+            raise TurnCancelledError(t("hermes.cancelled", locale), partial_text=partial, partial_thinking=thinking,
+                                     thread_id=sid)
+        if outcome.status == "timeout":
+            raise TurnTimeoutError(outcome.timeout_reason, partial_text=partial, partial_thinking=thinking, thread_id=sid)
+        if outcome.returncode != 0 or self._error:
+            err_str = redact_text((self._error or outcome.stderr_tail).strip())[:800]
+            if (session_id and not self._started and not partial and not thinking
+                    and is_session_not_found_error(err_str, expected_session_id=session_id)):
+                raise SessionResumeError(t("error.session_not_found", locale, provider="Hermes", id=session_id,
+                                           detail=err_str))
+            msg = (f"hermes CLI exited {outcome.returncode}: {err_str or 'no output'}" if outcome.returncode != 0
+                   else f"hermes CLI error: {err_str}")
+            raise TurnExecutionError(msg, partial_text=partial, partial_thinking=thinking, thread_id=sid,
+                                     terminal_status="interrupted" if self._status in ("interrupted", "cancelled")
+                                     else "error", exit_code=outcome.returncode)
+        # Hermes reports no token usage: the result carries no `usage` (unknown, never zero).
         return {
             "transport": "hermes_stream_json",
-            "thread_id": detected_sid,
-            "session_id": detected_sid,
-            "model": detected_model,
-            "effort": clean_effort,
-            "thinking": redacted_thinking,
-            "response": redacted_partial,
+            "thread_id": sid,
+            "session_id": sid,
+            "model": self.model,
+            "effort": effort,
+            "thinking": thinking,
+            "response": partial,
         }

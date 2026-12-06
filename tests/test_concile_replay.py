@@ -436,8 +436,9 @@ def test_agy_simple_turn_replay(tmp_path, replay_env, workspace):
     assert rec.of("session_bound") == [("conv_agy_01", "agy_stream_json")]
     assert rec.names().count("context_delivered") == 1
     proc = factory.processes[0]
-    assert proc.stdin is None
-    assert proc.argv[-1] == "--print=Say hello" and "--disable-slash-commands" in proc.argv
+    # P2-10: the prompt travels as a stdin frame (the fixture's `expect_outbound`), never on argv.
+    assert not any("Say hello" in arg for arg in proc.argv)
+    assert proc.argv[1:3] == ["--input-format", "stream-json"] and proc.argv[-1] == "--disable-slash-commands"
     # Model resolution shells out to `agy models` via subprocess.run (unscripted -> fallback catalog).
     assert any(call[1:] == ["models"] for call in factory.run_calls)
 

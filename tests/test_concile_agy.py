@@ -246,7 +246,7 @@ def test_agy_partial_text_does_not_mask_nonzero_exit_or_result_error(tmp_path):
 import json, sys
 if sys.argv[1:2] == ["models"]:
     sys.exit(0)
-mode = sys.argv[-1]
+mode = json.loads(sys.stdin.readline())["message"]["content"]  # the prompt frame on stdin
 print(json.dumps({{"event": "init", "conversation_id": "conv_partial_1", "init": {{"model": "gemini-4-neon-high"}}}}), flush=True)
 print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv_partial_1", "step_type": "agent_response", "text_delta": "PARTIAL_WORK_BEFORE_CRASH"}}}}), flush=True)
 if "result_err" in mode:
@@ -391,3 +391,70 @@ sys.exit(1)
     finally:
         orch.close()
         log.close()
+
+
+def test_agy_native_seat_session_one_driver_two_transports(tmp_path):
+    """3G: the native Antigravity session serves both transports; stream-json carries the prompt on stdin."""
+    import pytest
+
+    from concile.providers.base import SeatRef, TurnInput, TurnTerminal, UsageReport
+    from concile.providers.instances import default_instance_spec
+    from concile.providers.legacy_wrappers import AntigravitySeatSession
+    from concile.providers.registry import Instance, build_instance, turn_extras
+
+    script = f"""#!{sys.executable}
+import json, sys
+if sys.argv[1:2] == ["models"]:
+    sys.exit(0)
+prompt = json.loads(sys.stdin.readline())["message"]["content"]
+if "--resume" in sys.argv:
+    sys.stderr.write("Error: conversation conv_gone not found\\n")
+    sys.exit(1)
+print(json.dumps({{"event": "init", "conversation_id": "conv_native", "init": {{"model": "gemini-4-neon-high"}}}}), flush=True)
+result = {{"conversation_id": "conv_native", "status": "SUCCESS", "response": "echo:" + prompt}}
+if "tokens" in prompt:
+    result["usage"] = {{"input_tokens": 4, "output_tokens": 6}}
+print(json.dumps({{"event": "result", "result": result}}), flush=True)
+"""
+    fake_bin = tmp_path / "fake_agy_native"
+    fake_bin.write_text(script, encoding="utf-8")
+    fake_bin.chmod(0o755)
+    stream_adapter = AgyAdapter(agy_bin=str(fake_bin), brain_root=tmp_path / "brain")
+    inst = build_instance(default_instance_spec("antigravity"), adapter=stream_adapter)
+    assert isinstance(inst, Instance)
+    session = inst.open_session(SeatRef("room", "antigravity"))
+    assert isinstance(session, AntigravitySeatSession)
+    assert (session.caps.transport, session.caps.mid_turn_steering, session.caps.warm_followup) == (
+        "stream-json", "never", True)
+    assert turn_extras(inst, session.caps, {"warm": True, "native_slash": False}) == {
+        "allow_slash_commands": False, "warm": True}
+
+    def turn(prompt: str, **kw) -> list:
+        events: list = []
+        session.start_turn(TurnInput(room_id="room", seat="antigravity", run_id="run", run_key="room:antigravity",
+                                     prompt=prompt, workspace_path=str(tmp_path), access_mode="turbo", **kw),
+                           events.append)
+        assert sum(isinstance(e, TurnTerminal) for e in events) == 1
+        return events
+
+    plain = turn("hello")
+    assert plain[-1].status == "completed" and plain[-1].details["response"] == "echo:hello"
+    assert not any(isinstance(e, UsageReport) for e in plain), "no usage in the result: unknown, not zero"
+    counted = turn("tokens please")
+    (report,) = [e for e in counted if isinstance(e, UsageReport)]
+    assert (report.usage.input_tokens, report.usage.output_tokens, report.usage.total_tokens) == (4, 6, 10)
+    lost = turn("again", native_session_id="conv_gone")[-1]
+    assert (lost.status, lost.failure.cls, lost.disposition) == ("failed", "session_lost", "broken")
+    with pytest.raises(ValueError, match="ACP transport"):
+        session.start_turn(TurnInput(room_id="room", seat="antigravity", run_id="run", run_key="room:antigravity",
+                                     prompt="x", workspace_path=str(tmp_path), access_mode="turbo",
+                                     extras={"fork_session": True}), lambda _e: None)
+
+    acp_adapter = AgyAdapter(agy_bin=str(fake_bin), brain_root=tmp_path / "brain", prefer_acp=True)
+    acp_session = build_instance(default_instance_spec("antigravity"), adapter=acp_adapter).open_session(
+        SeatRef("room", "antigravity"))
+    assert isinstance(acp_session, AntigravitySeatSession)
+    assert (acp_session.caps.transport, acp_session.caps.mid_turn_steering) == ("acp", "always")
+    assert turn_extras(inst, acp_session.caps, {"sidecar": True}) == {"sidecar": True}
+    stream_adapter.close()
+    acp_adapter.close()
