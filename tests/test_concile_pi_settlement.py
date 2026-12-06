@@ -24,6 +24,7 @@ for _p in (ROOT, ROOT / "tests"):
 
 from concile import pi_adapter
 from concile.pi_adapter import PiAdapter, PiRpcError
+from concile.providers.pi.protocol import pi_state_is_idle
 from concile.redaction import TurnExecutionError, normalize_workspace_path
 
 from replay.fake_popen import ReplayProcessFactory
@@ -262,7 +263,7 @@ def test_busy_probe_keeps_settlement_pending_until_compaction_ends():
 
 
 def test_get_state_idle_predicate():
-    idle = pi_adapter._pi_state_is_idle
+    idle = pi_state_is_idle
     assert idle(dict(_IDLE)) and idle({})
     assert not idle(dict(_IDLE, isStreaming=True))
     assert not idle(dict(_IDLE, isCompacting=True))

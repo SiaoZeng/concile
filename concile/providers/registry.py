@@ -1,7 +1,7 @@
 """Driver registry and instance building (plan v1.1 Anhang A.1/A.3, pattern M1).
 
 * `DRIVERS`: exactly one driver per kind (`codex`, `claude`, `pi`, `antigravity`, `hermes`, `acp`,
-  `openai_http`), each a `driver_base.DriverBase`: the native drivers of `_NATIVE_DRIVERS` (Codex 3D,
+  `openai_http`), each a `driver_base.DriverBase`: the native drivers of `_NATIVE_DRIVERS` (Codex 3D, Pi 3E,
   `openai_http` 3H, whose runtime is bound in place of an adapter) or `LegacyDriver` for the other kinds.
 * `build_instance()` never raises (rule A.3/1): a disabled instance, an invalid stored row, an unresolvable
   secret reference, an unsupported CLI version or an internal error yields `Unavailable(reason)` and a log line
@@ -41,6 +41,7 @@ from concile.providers.driver_base import DriverBase
 from concile.providers.legacy_wrappers import LegacyDriver
 from concile.providers.openai_http.config import DRIVER_KIND as OPENAI_HTTP_KIND
 from concile.providers.openai_http.driver import OpenAIHttpDriver
+from concile.providers.pi.driver import PiProviderDriver
 
 logger = get_logger(__name__)
 
@@ -48,6 +49,7 @@ logger = get_logger(__name__)
 # `LegacyDriver` (strangler phase). The registry calls the same driver methods for both, never a kind.
 _NATIVE_DRIVERS: Mapping[str, Callable[[Any], DriverBase]] = {
     "codex": CodexProviderDriver,
+    "pi": PiProviderDriver,
     OPENAI_HTTP_KIND: OpenAIHttpDriver,
 }
 
