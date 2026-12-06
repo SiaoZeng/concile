@@ -91,10 +91,10 @@ def test_fresh_database_has_seat_items_with_constraints(tmp_path):
     db = tmp_path / "concile.db"
     with closing(EventLog(db)) as log:
         run = _room_and_run(log, tmp_path)
-    assert latest_schema_version() == 5
+    assert latest_schema_version() >= 5  # 005 created the table; later migrations keep it
     with closing(sqlite3.connect(db)) as conn:
         conn.execute("PRAGMA foreign_keys = ON")
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == latest_schema_version()
         sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'seat_items'").fetchone()[0]
         assert sql == SEAT_ITEMS_DDL
         assert [tuple(fk)[2:7] for fk in conn.execute("PRAGMA foreign_key_list(seat_items)")] == [
@@ -161,7 +161,7 @@ def test_migration_005_moves_items_of_a_v004_database_and_recovery_reaps_its_run
         live = log.get_run("run_v4live")
         odd = log.get_run("run_v4list")
     with closing(sqlite3.connect(db)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == latest_schema_version()
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == run_count
         assert schema_signature(conn) == _fresh_signature(tmp_path)

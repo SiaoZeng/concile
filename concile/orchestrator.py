@@ -26,6 +26,7 @@ from concile.pi_adapter import PiAdapter
 from concile.redaction import normalize_seat_handle
 from concile.scheduler import ConcileScheduler
 from concile.slash_commands import parse_slash_command
+from concile.turns.effects import ROOM_DELETE, EffectStore, EffectWorker
 from concile.workflows import WorkflowEngine
 from concile.worktree_manager import WorktreeManager
 from concile.execution_ledger import StaleLeaseOwnerError
@@ -94,6 +95,10 @@ class ConcileOrchestrator(
         self._owner_id = owner_id or f"proc_{os.getpid()}_{uuid.uuid4().hex[:8]}"
         self._goal_lifecycle_enabled = bool(goal_lifecycle_enabled)
         self._interactive_approvals_enabled = bool(interactive_approvals_enabled)
+        # Persisted control plane (plan Anhang C): this owner's effects and the replay worker (`turns/effects.py`).
+        self.effects = EffectStore(self.log, self._owner_id, on_claim=self._keep_owner_lease_alive,
+                                   on_orphans=lambda: self._effect_worker.kick())
+        self._effect_worker = EffectWorker(self.effects, {ROOM_DELETE: self._replay_room_deletion})
         self._interaction_ttl_seconds = max(0.05, float(interaction_ttl_seconds))
         data_dir = self.log.db_path.parent
         # The one owner of warm provider processes and instance adapters (`providers.pool`, closed in `close()`).

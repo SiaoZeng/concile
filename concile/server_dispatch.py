@@ -11,7 +11,7 @@ from concile.event_log import VALID_ACCESS_MODES
 from concile.event_log_rooms import RoomNotFoundError
 from concile.i18n import normalize_locale, t
 from concile.log import get_logger
-from concile.orchestrator_cancel import RoomDeletionRejected
+from concile.orchestrator_cancel import ROOM_DELETE_IDLE_TIMEOUT_S, RoomDeletionRejected
 from concile.orchestrator_catalog import InstanceRejected
 from concile.providers.drivers import ROOM_STEER_DISPATCH_ACTION, is_valid_instance_id
 from concile.providers.instances import validate_instance
@@ -22,7 +22,6 @@ from concile.slash_commands import parse_slash_command
 logger = get_logger(__name__)
 
 _MAX_WORKFLOW_WAIT_SECONDS = 1810
-_ROOM_DELETE_IDLE_TIMEOUT_SECONDS = 20.0
 # Room-scoped actions that stay available while the room is being deleted (they start no work).
 _ROOM_ACTIONS_ALLOWED_WHILE_DELETING = frozenset({"stop_run"})
 
@@ -82,7 +81,7 @@ class ServerDispatchMixin:
     """Journaled dispatch execution, input validation, and action routing for ConcileServer."""
 
     # Upper bound for a room's seats to become idle before `delete_room` gives up (tests inject less).
-    room_delete_idle_timeout: float = _ROOM_DELETE_IDLE_TIMEOUT_SECONDS
+    room_delete_idle_timeout: float = ROOM_DELETE_IDLE_TIMEOUT_S
 
     def _wait_for_workflow_result(self, reply: Dict[str, Any], args: Dict[str, Any]) -> None:
         data = reply["structured"]
@@ -323,38 +322,12 @@ class ServerDispatchMixin:
             return self._execute_room_action(action, args, room, reserved_request)
 
     def _delete_room(self, rid: str) -> Dict[str, Any]:
-        """Fence the room, stop its runs, and delete it only once no seat can still write into it."""
-        if not self.orch.begin_room_deletion(rid):
-            raise RoomDeletionRejected(t("dispatch.app.room_deleting", room=rid))
-        try:
-            timeout = float(self.room_delete_idle_timeout)
-            # Once fenced, no new run, autopilot session or rolling wave can register for the room, so a
-            # single stop reaches every run that will ever exist (it also cancels autopilot sessions).
-            # Calls admitted before the fence either registered their run already or are refused at
-            # registration; the idle wait covers them, the coordinators and the open wave futures.
-            self.orch.stop_room_run(rid)
-            if not self.orch.wait_room_idle(rid, timeout):
-                logger.warning(
-                    "Room deletion aborted: room %s did not become idle within %.1f s (pending: %s)",
-                    rid, timeout, ", ".join(self.orch.room_idle_blockers(rid)) or "runs of live peer processes",
-                )
-                raise RoomDeletionRejected(t("dispatch.app.room_delete_busy", room=rid, seconds=f"{timeout:g}"))
-            cleanup_errors: List[str] = []
-            try:
-                self.orch.worktrees.prune_worktrees(rid)
-            except Exception as exc:
-                logger.warning("Worktree prune failed during deletion of room %s", rid, exc_info=True)
-                cleanup_errors.append(f"worktrees: {redact_text(str(exc))[:200]}")
-            self.orch.log.delete_room(rid)
-            for step, cleanup in (("seat_locks", self.orch.evict_room_locks),
-                                  ("attachments", self.orch.attachments.cleanup_room_attachments)):
-                try:
-                    cleanup(rid)
-                except Exception as exc:
-                    logger.warning("Cleanup step %s failed after deletion of room %s", step, rid, exc_info=True)
-                    cleanup_errors.append(f"{step}: {redact_text(str(exc))[:200]}")
-        finally:
-            self.orch.end_room_deletion(rid)
+        """Run the orchestrator's deletion plan over the room's `room.delete` barrier (plan Anhang C).
+
+        A refusal (deletion already in progress, room not idle within `room_delete_idle_timeout`) raises
+        `RoomDeletionRejected` before any state change, so the request is journaled as `failed`.
+        """
+        cleanup_errors = self.orch.delete_room(rid, timeout=float(self.room_delete_idle_timeout))
         snap = self.orch.get_snapshot()
         text = (t("dispatch.app.room_deleted_cleanup_failed", room=rid, steps="; ".join(cleanup_errors))
                 if cleanup_errors else t("dispatch.app.room_deleted", room=rid))

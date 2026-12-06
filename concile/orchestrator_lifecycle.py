@@ -1,4 +1,14 @@
-"""Orchestrator shutdown: admission control and the ordered, bounded `close()` (plan v1.1 Anhang C.5).
+"""Orchestrator start-up recovery (plan Anhang C.4), admission control and the ordered, bounded `close()` (C.5).
+
+Start-up (`recover_before_dispatch`, before the owner exposes mutating entry points; when the `EventLog`
+opened, migrations ran and the runs of dead PIDs were reaped (C.4 step 1); the caller starts the scheduler
+afterwards, C.4 step 5):
+
+1. Effects of gone owners (`EffectStore.recover`): process-bound ones `cancelled`, runs still `running`
+   (owner gone by lease, PID reused) interrupted and the owner's non-goal leases released; non-process-bound
+   ones back to ownerless `pending` (C.4 steps 2-3).
+2. Interactions, request journal and goal reconciliation (as before).
+3. The effect worker replays the released non-process-bound effects, e.g. an interrupted room deletion (step 4).
 
 Order (extended for Autopilot rolling waves, delta sota-1.2 §3 1D / T-1):
 
@@ -17,11 +27,15 @@ Order (extended for Autopilot rolling waves, delta sota-1.2 §3 1D / T-1):
    `running` in the database; startup reaping (`EventLog.reap_orphaned_runs`) turns its seats into
    `interrupted` once this process is gone. A second bounded wait (`pool_timeout`) covers jobs that
    were already running.
+5a. Effect worker stopped (bounded join) and this owner's open effects settled deterministically
+   (`EffectStore.settle_owner_shutdown`): process-bound ones (seat turns, Autopilot sessions still open
+   after the waits) `cancelled` with error `shutdown`, non-process-bound ones (a room deletion) released
+   ownerless for replay by the next owner.
 6. Coalescer flushed: buffered seat-run state (`SeatCoalescer.flush_all`) is written.
 7. Sessions closed through the session pool (Anhang C.5 step 6, `providers.pool.SessionPool.close_all`): every
    pooled provider process in parallel, each bounded by 5 s with process-group escalation (SIGKILL), then every
    adapter the pool owns (default instances and the other instances' adapters) in parallel with the same bound.
-8. Lease heartbeat stopped and this owner's leases released.
+8. Lease heartbeat stopped and this owner's leases (its process lease included) released.
 9. Event log closed, but only when the orchestrator created it.
 """
 
@@ -30,7 +44,7 @@ from __future__ import annotations
 import functools
 import threading
 import time
-from typing import Any, Callable, Dict, List, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from concile.i18n import t
 from concile.log import get_logger
@@ -39,6 +53,8 @@ from concile.providers.pool import DEFAULT_CLOSE_TIMEOUT_S
 logger = get_logger(__name__)
 
 _POLL_S = 0.05
+# Heartbeat slot that keeps this owner's process lease alive while it has open effects.
+_OWNER_LEASE_SLOT = "effects:owner-lease"
 
 
 class OrchestratorClosedError(RuntimeError):
@@ -64,6 +80,40 @@ class OrchestratorLifecycleMixin:
     def steer_seat(self, room_id: str, text: str, **kwargs: Any) -> Dict[str, Any]:
         self._raise_if_closed()
         return super().steer_seat(room_id, text, **kwargs)  # type: ignore[misc]
+
+    # ------------------------------------------------------------------ effects: recovery, owner lease, settle
+
+    def recover_before_dispatch(self) -> None:
+        """Start-up recovery in the order of the module docstring (plan Anhang C.4)."""
+        self.effects.recover()
+        super().recover_before_dispatch()  # type: ignore[misc]
+        self._effect_worker.kick()
+
+    _effect_claims = 0  # claims seen by the owner-lease heartbeat slot (instance attribute once set)
+
+    def _keep_owner_lease_alive(self) -> None:
+        """After a claim: the shared lease heartbeat renews the process lease while this owner has open effects."""
+        with self._hb_lock:
+            self._effect_claims += 1
+        self._register_hb_slot(_OWNER_LEASE_SLOT, self._owner_lease_beat)
+
+    def _owner_lease_beat(self) -> List[Any]:
+        with self._hb_lock:
+            seen = self._effect_claims
+        if not self.effects.keep_owner_lease():
+            with self._hb_lock:
+                if self._effect_claims == seen:  # no claim raced the check: nothing left to keep alive
+                    self._hb_slots.pop(_OWNER_LEASE_SLOT, None)
+        return []
+
+    def _settle_effect(self, effect_id: Optional[str], status: str) -> None:
+        """Settle an own effect from a cleanup path (never raises; a failure is logged, shutdown settles it)."""
+        if not effect_id:
+            return
+        try:
+            self.effects.settle(effect_id, status)
+        except Exception:
+            logger.warning("could not settle effect %s as %s", effect_id, status, exc_info=True)
 
     # ------------------------------------------------------------------ adapter ownership (session pool)
 
@@ -164,6 +214,8 @@ class OrchestratorLifecycleMixin:
             pool.shutdown(wait=False, cancel_futures=True)
         if left and self._await_local_work(pool_timeout, interrupted):
             logger.warning("Local runs still active after the close timeouts; closing adapters anyway")
+        self._shutdown_step("Effect worker stop", functools.partial(self._effect_worker.stop, timeout=2.0))  # 5a.
+        self._shutdown_step("Effect settlement", self.effects.settle_owner_shutdown)
         self._shutdown_step("Coalescer flush", self.log.coalescer.flush_all)  # 6.
         self._shutdown_step("Session pool close", functools.partial(  # 7.
             self._session_pool.close_all, timeout=DEFAULT_CLOSE_TIMEOUT_S))
