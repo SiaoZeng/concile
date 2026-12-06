@@ -926,8 +926,11 @@ def _owner_lock(data_dir: Path, timeout: float) -> Iterator[None]:
         os.close(fd)
 
 
-def _backup_database(conn: sqlite3.Connection, data_dir: Path, version: int) -> Path:
-    """Copy the database with `Connection.backup` to `<data_dir>/backups/` (0700 / 0600, never auto-deleted)."""
+def backup_database(conn: sqlite3.Connection, data_dir: Path, version: int) -> Path:
+    """Copy the database with `Connection.backup` to `<data_dir>/backups/` (0700 / 0600, never auto-deleted).
+
+    The copy is the snapshot of `conn`'s open read transaction, if it has one (online-safe while others write).
+    """
     backup_dir = _ensure_private_dir(data_dir / "backups")
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     for attempt in range(1000):
@@ -961,7 +964,7 @@ def _backup_database(conn: sqlite3.Connection, data_dir: Path, version: int) -> 
         except OSError:
             logger.warning("Could not remove the incomplete backup %s", path, exc_info=True)
         raise
-    logger.info("Database backed up to %s before migrating from schema version %d", path, version)
+    logger.info("Database at schema version %d backed up to %s", version, path)
     return path
 
 
@@ -984,7 +987,7 @@ def _apply_pending(db_path: Path, migrations: Sequence[Tuple[int, str, Callable[
         except sqlite3.OperationalError:
             logger.warning("Could not switch %s to WAL journal mode", db_path, exc_info=True)
         has_objects = conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is not None
-        backup = _backup_database(conn, db_path.parent, current) if has_objects else None
+        backup = backup_database(conn, db_path.parent, current) if has_objects else None
         applied: List[int] = []
         for number, name, migrate in migrations:
             if number <= current:
