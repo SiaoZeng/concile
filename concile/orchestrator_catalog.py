@@ -98,6 +98,15 @@ def _revision(payload: Any) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def _revision_token(providers_version: str, fast_sigs: Mapping[str, str], instances_rev: str) -> str:
+    """The catalog revision of its three parts; empty until a catalog was loaded."""
+    if not providers_version and not fast_sigs:
+        return ""
+    raw = json.dumps({"v": providers_version, "s": dict(fast_sigs), "i": instances_rev},
+                     sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def _opt(option: Any, key: str) -> str:
     """Field of an access-mode picker entry (`AccessModeOption` or its `{"id", "label_key"}` dict)."""
     return option[key] if isinstance(option, dict) else getattr(option, key)
@@ -457,11 +466,9 @@ class OrchestratorCatalogMixin:
         token and the UI refetches the catalog only when something moved. Empty until a catalog was loaded."""
         with self._catalog_lock:
             base = self._catalog_version
-        sigs = self._fast_catalog_signatures()
-        if not base and not sigs:
-            return ""
-        raw = json.dumps({"v": base, "s": sigs, "i": self._instances_rev}, sort_keys=True, separators=(",", ":"))
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+        with self._instances_lock:
+            instances_rev = self._instances_rev
+        return _revision_token(base, self._fast_catalog_signatures(), instances_rev)
 
     def _load_provider_entry(self, provider: str, force_refresh: bool) -> Dict[str, Any]:
         adapter = self._adapter_for(provider)
@@ -807,6 +814,12 @@ class OrchestratorCatalogMixin:
         eff_loc = self._effective_locale(locale)
         if force_refresh:
             self._discovery_cache.invalidate()
+        # The revision of this payload is derived from exactly what it carries, never read afterwards: a change
+        # landing while the payload is assembled (a provider refresh, an instance model listing) must show up as
+        # a different `catalog_revision()` in the next snapshot, or the UI (which adopts this token) never
+        # refetches it. The file signatures are read before the providers they describe (a later edit only
+        # costs one extra refetch).
+        fast_sigs = self._fast_catalog_signatures()
         providers = self._get_providers(bool(force_refresh))
         rooms = self.log.list_rooms(limit=30)
         extra_ws = [r["workspace_path"] for r in rooms if r.get("workspace_path")]
@@ -831,13 +844,16 @@ class OrchestratorCatalogMixin:
             lambda: discover_workspaces(extra_ws),
             force_refresh=bool(force_refresh),
         )
+        instances = self.instance_catalog()
+        revision = _revision_token(self._providers_fingerprint(providers), fast_sigs,
+                                   _revision(instances["providerInstances"]))
         return {
             "locale": eff_loc,
             "providers": localized_providers,
-            **self.instance_catalog(),
+            **instances,
             "workspaces": ws_list,
             "slashCommands": slash_catalog,
-            "catalogRevision": self.catalog_revision(),
+            "catalogRevision": revision,
             "catalogAgeSeconds": round(age, 1),
             "refreshing": refreshing,
         }
