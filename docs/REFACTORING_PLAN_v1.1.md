@@ -343,6 +343,8 @@ CREATE TABLE seat_items (
 );
 ```
 
+*Umsetzung 4A (2026-12-07), bewusste Abweichungen:* Schlüssel `(run_id, seat_handle, kind)` mit `kind IN ('text','reasoning','activity')` statt `item_id`/`tool` — der Seat-Zustand kennt pro Seat genau einen Text-, einen Reasoning- und einen Activity-String (aktuelle Statuszeile); Tool-Items liegen als Events vor, nicht im Seat-Zustand. Zusätzlich `partial_event_id`, `checkpoint_seq` (Crash-Recovery, Delta 4A) und `snapshot_seq` (neuester Snapshot gewinnt), `ON DELETE CASCADE` an `runs`. Flush-Fenster bleibt 250 ms (bestehender Wert; die UI liest den Live-Zustand aus dem Speicher, das Fenster betrifft nur die Dauerhaftigkeit), Fehler-Checkpoints und Statuswechsel sofort. Bekanntes Restrisiko: ein langer Einzelstream schreibt sein Item je Flush ganz neu (Gesamtvolumen trotzdem −19 % bis −33 % gegenüber der Vollserialisierung).
+
 Coalescer: 50 ms Flush-Fenster pro Item, Writer bündelt ≤ 64 Upserts pro Transaktion, letzter Snapshot pro Key gewinnt. `runs.seat_states_json` hält nur noch Status, `event_id`, Offsets. Bei `finish_run` wird der Text als Event persistiert; `seat_items` des Runs bleiben (unbegrenzte Aufbewahrung), werden aber nicht mehr doppelt in `runs` gespeichert.
 
 ---
