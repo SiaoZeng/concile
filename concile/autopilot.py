@@ -354,6 +354,18 @@ def _build_progress_signature(
     return "|".join(parts), has_substantive_reason
 
 
+def explicit_stop_decision(*, shutting_down: bool, locale: Optional[str] = None) -> Dict[str, str]:
+    """Terminal `stop_andon` for an explicit stop.
+
+    `shutdown` when the orchestrator is closing or draining (the session can be resumed after the
+    restart), otherwise `user_stop` (a Stop or room deletion requested by the user).
+    """
+    if shutting_down:
+        return {"action": "stop_andon", "reason_code": "shutdown",
+                "reason_text": t("autopilot.stop.shutdown", locale)}
+    return {"action": "stop_andon", "reason_code": "user_stop", "reason_text": t("autopilot.stop.user", locale)}
+
+
 def evaluate_autopilot_round(
     *,
     auto_mode: str,
@@ -369,6 +381,7 @@ def evaluate_autopilot_round(
     prev_stance_key: str = "",
     phase: str = "chat",
     user_cancelled: bool = False,
+    shutting_down: bool = False,
     locale: Optional[str] = None,
     workspace_scan_capped: bool = False,
     artifact_changed: bool = False,
@@ -399,11 +412,9 @@ def evaluate_autopilot_round(
 
     if user_cancelled:
         return {
-            "action": "stop_andon",
+            **explicit_stop_decision(shutting_down=shutting_down, locale=locale),
             "next_targets": [],
             "next_mode": "chat",
-            "reason_code": "user_stop",
-            "reason_text": t("autopilot.stop.user", locale),
             "done_seats": set(done_seats),
             "no_progress_streak": no_progress_streak,
             "stance_key": prev_stance_key,
