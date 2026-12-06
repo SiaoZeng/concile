@@ -202,11 +202,15 @@ class OrchestratorCatalogMixin:
         return str(cfg.get("instance") or cfg.get("provider") or "").strip().lower()
 
     def _seat_instance(self, cfg: Mapping[str, Any]) -> Any:
-        """The instance a seat runs on; an instance of another driver than the seat's provider is unavailable."""
+        """The instance a seat runs on; an instance of another driver than the seat's provider is unavailable.
+
+        `provider` is a default instance id (its driver must match) or a driver without default instance.
+        """
         result = self._instance(self._seat_instance_id(cfg))
         provider = str(cfg.get("provider") or "").strip().lower()
-        if isinstance(result, Instance) and provider in DEFAULT_INSTANCE_BY_ID:
-            if DEFAULT_INSTANCE_BY_ID[provider].driver != result.spec.driver:
+        if isinstance(result, Instance):
+            default = DEFAULT_INSTANCE_BY_ID.get(provider)
+            if (default.driver if default is not None else provider) != result.spec.driver:
                 return Unavailable(result.spec.instance_id, f"instance does not run provider `{provider}`",
                                    result.spec.driver)
         return result

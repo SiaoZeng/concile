@@ -1,7 +1,7 @@
 """Driver registry and instance building (plan v1.1 Anhang A.1/A.3, pattern M1).
 
-* `DRIVERS`: exactly one driver per kind (`codex`, `claude`, `pi`, `antigravity`, `hermes`, `acp`); the
-  OpenAI-compatible HTTP driver is registered by task 3H.
+* `DRIVERS`: exactly one driver per kind (`codex`, `claude`, `pi`, `antigravity`, `hermes`, `acp` over the
+  legacy adapters; `openai_http`, a native driver whose runtime is bound in place of an adapter, task 3H).
 * `build_instance()` never raises (rule A.3/1): a disabled instance, an invalid stored row, an unresolvable
   secret reference, an unsupported CLI version or an internal error yields `Unavailable(reason)` and a log line
   (reasons never contain secret values).
@@ -34,11 +34,17 @@ from concile.providers.drivers import (
 from concile.providers.env import KeychainRunner, SecretRefError, instance_env, resolve_overlay
 from concile.providers.instances import default_instance_spec, spec_from_row, validate_instance
 from concile.providers import legacy_wrappers
-from concile.providers.legacy_wrappers import LegacyDriver, LegacySeatSession, adapter_capabilities
+from concile.providers.legacy_wrappers import LegacyDriver, adapter_capabilities
+from concile.providers.openai_http.config import DRIVER_KIND as OPENAI_HTTP_KIND
+from concile.providers.openai_http.driver import OpenAIHttpDriver
 
 logger = get_logger(__name__)
 
-DRIVERS: Mapping[str, LegacyDriver] = {kind: LegacyDriver(spec) for kind, spec in DRIVER_SPECS.items()}
+# Native drivers (own runtime and seat sessions, no legacy adapter): kind -> driver class.
+_NATIVE_DRIVERS: Mapping[str, Callable[[Any], Any]] = {OPENAI_HTTP_KIND: OpenAIHttpDriver}
+
+DRIVERS: Mapping[str, Any] = {kind: (_NATIVE_DRIVERS[kind](spec) if kind in _NATIVE_DRIVERS else LegacyDriver(spec))
+                              for kind, spec in DRIVER_SPECS.items()}
 
 DEFAULT_INSTANCE_IDS = tuple(d.instance_id for d in DEFAULT_INSTANCES)
 
@@ -48,7 +54,7 @@ class Instance:
     """A startable instance: validated spec, driver, capabilities, child environment, bound adapter."""
 
     spec: InstanceSpec
-    driver: LegacyDriver = field(compare=False, repr=False)
+    driver: Any = field(compare=False, repr=False)  # `LegacyDriver` or a native driver (`_NATIVE_DRIVERS`)
     capabilities: Capabilities = field(compare=False)
     probe: Optional[ProbeResult] = None
     env: Mapping[str, str] = field(default_factory=dict, compare=False, repr=False)  # resolved secrets inside
@@ -58,7 +64,8 @@ class Instance:
     def instance_id(self) -> str:
         return self.spec.instance_id
 
-    def open_session(self, seat: SeatRef) -> LegacySeatSession:
+    def open_session(self, seat: SeatRef) -> Any:
+        """A `SeatSession` (`LegacySeatSession` or the native driver's session) for `seat`."""
         return self.driver.open_session(self, seat)
 
 
@@ -247,7 +254,8 @@ def bind_instance(
     `default_adapters` (keyed by instance id; it must keep its built-in config and take no env overlay, so a
     hand-edited row cannot be silently ignored), every other instance gets a new adapter with its resolved
     overlay, which the caller owns (`created_adapter`, None for default instances or on failure).
-    `create_adapter` defaults to `legacy_wrappers.create_adapter`.
+    `create_adapter` defaults to `legacy_wrappers.create_adapter`; a native driver builds its own runtime
+    (`create_runtime`, resolving its secret references with `environ` / `keychain_runner`).
     """
     instance_id: Any = getattr(row, "instance_id", None) or (row.get("instance_id") if isinstance(row, Mapping) else "")
     driver_kind: Any = getattr(row, "driver", None) or (row.get("driver") if isinstance(row, Mapping) else "")
@@ -263,9 +271,12 @@ def bind_instance(
                                   keychain_runner=keychain_runner), None
         overlay = resolve_overlay(spec.env, environ=environ, keychain_runner=keychain_runner)
         driver = DRIVERS[spec.driver]
-        adapter = (create_adapter or legacy_wrappers.create_adapter)(
-            driver.spec, spec, data_dir=data_dir, approval_bridge_enabled=approval_bridge_enabled,
-            on_change=on_change, overlay=overlay)
+        if spec.driver in _NATIVE_DRIVERS:
+            adapter = driver.create_runtime(spec, environ=environ, keychain_runner=keychain_runner)
+        else:
+            adapter = (create_adapter or legacy_wrappers.create_adapter)(
+                driver.spec, spec, data_dir=data_dir, approval_bridge_enabled=approval_bridge_enabled,
+                on_change=on_change, overlay=overlay)
     except SecretRefError as exc:
         return _unavailable(instance_id, f"secret reference not resolvable: {exc}", driver_kind), None
     except (ValueError, KeyError, TypeError) as exc:
