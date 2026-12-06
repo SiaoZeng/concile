@@ -119,6 +119,7 @@ class ConcileOrchestrator(
             approval_bridge_enabled=self._interactive_approvals_enabled,
         )
         self.worktrees = WorktreeManager(data_dir)
+        self.log.register_git_filter_trust()  # user-owned filter drivers only where no seat sandbox-writes .git
         self.workflows = WorkflowEngine(self.log, self.ledger, resolve_workspace=self._seat_execution_scope)
         self.attachments = attachments or AttachmentStore(data_dir)
         self.scheduler = scheduler or ConcileScheduler(

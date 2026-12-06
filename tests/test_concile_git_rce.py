@@ -40,6 +40,16 @@ from concile.workspace_evidence import (
 from concile.worktree_manager import WorktreeError, WorktreeManager
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def _isolated_filter_trust(monkeypatch):
+    """Each test starts with an uninitialized filter-trust registry (no global driver trusted)."""
+    monkeypatch.setattr(git_utils, "_filter_trust_sources", {})
+
+
+def _no_seat_writes_any_main_work_tree() -> None:
+    git_utils.register_filter_trust_source("test", lambda: [])
 _HOOKS = ("post-checkout", "pre-commit", "post-index-change", "reference-transaction", "post-merge", "pre-auto-gc")
 _ORIGINAL_APP = "def greet():\n    return 'hello'\n"
 
@@ -545,6 +555,7 @@ def _lfs_repo(repo: Path) -> str:
 
 
 def test_global_lfs_style_driver_stays_trusted_in_seat_worktrees(tmp_path, monkeypatch):
+    _no_seat_writes_any_main_work_tree()
     marker_dir = tmp_path / "markers"
     marker_dir.mkdir()
     _global_lfs(tmp_path, monkeypatch, marker_dir)
@@ -565,6 +576,7 @@ def test_global_lfs_style_driver_stays_trusted_in_seat_worktrees(tmp_path, monke
      "global_symlink_into_repo", "local_new_driver"],
 )
 def test_repository_controlled_driver_keys_taint_and_blank_the_driver(tmp_path, monkeypatch, taint):
+    _no_seat_writes_any_main_work_tree()
     marker_dir = tmp_path / "markers"
     marker_dir.mkdir()
     home = _global_lfs(tmp_path, monkeypatch, marker_dir)
@@ -604,6 +616,7 @@ def test_repository_controlled_driver_keys_taint_and_blank_the_driver(tmp_path, 
 
 
 def test_filter_classification_cache_hits_and_invalidates_on_config_change(tmp_path, monkeypatch):
+    _no_seat_writes_any_main_work_tree()
     marker_dir = tmp_path / "markers"
     marker_dir.mkdir()
     _global_lfs(tmp_path, monkeypatch, marker_dir)
@@ -654,3 +667,121 @@ def test_git_without_show_scope_blanks_every_driver(tmp_path, monkeypatch):
     wt = Path(mgr.provision_worktree("room_old", "codex", repo)["worktree_path"])
     assert (wt / "asset.bin").read_text(encoding="utf-8") == "POINTER\n"
     assert _markers(marker_dir) == []
+
+
+# ---------------------------------------------------------------------------- context-dependent trust
+
+
+def _checkout_asset(cwd: Path) -> str:
+    """Re-check out `asset.bin` through the facade; REAL means the global driver's smudge ran."""
+    (cwd / "asset.bin").unlink()
+    rc, _out, err = git_utils.run_git(cwd, ["checkout", "--", "asset.bin"])
+    assert rc == 0, err
+    return (cwd / "asset.bin").read_text(encoding="utf-8").strip()
+
+
+def _seat(handle: str, mode: str) -> Dict[str, object]:
+    return {"handle": handle, "provider": handle, "label": handle, "access_mode": mode, "enabled": True}
+
+
+@pytest.mark.parametrize(
+    "room, expected",
+    [
+        ({"workspace_path": "/w", "seat_configs": [_seat("codex", "workspace-edit")]}, ["/w"]),
+        ({"workspace_path": "/w", "seat_configs": [_seat("codex", "workspace-edit")], "extra_dirs": ["/x"]},
+         ["/w", "/x"]),
+        ({"workspace_path": "/w", "seat_configs": [_seat("codex", "read-only")]}, []),
+        ({"workspace_path": "/w", "seat_configs": [{**_seat("codex", "workspace-edit"), "plan_mode": True}]}, []),
+        ({"workspace_path": "/w", "seat_configs": [_seat("codex", "full-access"), _seat("agy", "turbo")]}, []),
+        ({"workspace_path": "/w", "seat_configs": [_seat("codex", "")], "default_access_mode": "workspace-edit"},
+         ["/w"]),
+        ({"workspace_path": "/w", "seat_configs": [_seat("codex", "some-future-mode")]}, ["/w"]),
+        ({"workspace_path": "/w", "seat_configs": [_seat("codex", "workspace-edit")], "worktree_enabled": True,
+          "extra_dirs": ["/x"]}, []),
+        ({"workspace_path": "/w", "seat_configs": [_seat("codex", "workspace-edit"), _seat("claude", "workspace-edit")],
+          "worktree_enabled": True, "primary_writer": "claude", "extra_dirs": ["/x"]}, ["/w"]),
+        ({"workspace_path": "/w", "seat_configs": [_seat("codex", "workspace-edit")], "worktree_enabled": True,
+          "primary_writer": "claude"}, []),
+        ({"workspace_path": "", "seat_configs": [_seat("codex", "workspace-edit")]}, []),
+    ],
+)
+def test_sandbox_writable_paths_mirror_the_seat_execution_scope(room, expected):
+    from concile.event_log_rooms import sandbox_writable_paths
+
+    assert sandbox_writable_paths(room) == expected
+
+
+def test_global_driver_trust_follows_persisted_seat_scope_across_restarts(tmp_path, monkeypatch):
+    marker_dir = tmp_path / "markers"
+    marker_dir.mkdir()
+    _global_lfs(tmp_path, monkeypatch, marker_dir)
+    repo = tmp_path / "repo"
+    _lfs_repo(repo)
+    db = tmp_path / "data" / "concile.db"
+    db.parent.mkdir()
+
+    log = EventLog(db_path=db)
+    orch = ConcileOrchestrator(event_log=log)
+    try:
+        # Only worktree-isolated writers: the user's global driver keeps working everywhere.
+        rid_a = log.create_room(title="A", workspace_path=str(repo), seat_configs=[_seat("codex", "workspace-edit")],
+                                default_access_mode="read-only")["room_id"]
+        plan = orch.activate_isolation(log.get_room(rid_a), ["codex"], provision=True)
+        wt = Path(plan["worktrees"]["codex"]["worktree_path"])
+        assert _checkout_asset(repo) == "REAL" and _checkout_asset(wt) == "REAL"
+
+        # A sandboxed writer in the main work tree can write `.git`: blank in the repo and its worktrees.
+        rid_b = log.create_room(title="B", workspace_path=str(repo),
+                                seat_configs=[_seat("claude", "workspace-edit")],
+                                default_access_mode="read-only")["room_id"]
+        assert _checkout_asset(repo) == "POINTER" and _checkout_asset(wt) == "POINTER"
+
+        log.set_plan_mode(rid_b, ["claude"], True)  # read-only again: trusted again
+        assert _checkout_asset(repo) == "REAL" and _checkout_asset(wt) == "REAL"
+        log.set_plan_mode(rid_b, ["claude"], False)
+        assert _checkout_asset(repo) == "POINTER"
+    finally:
+        orch.close()
+        log.close()
+
+    # Uninitialized registry (fresh process, no orchestrator yet): fail closed.
+    monkeypatch.setattr(git_utils, "_filter_trust_sources", {})
+    assert _checkout_asset(repo) == "POINTER"
+
+    # Restart on the same DB: the persisted seat scope still decides.
+    log2 = EventLog(db_path=db)
+    orch2 = ConcileOrchestrator(event_log=log2)
+    try:
+        assert _checkout_asset(repo) == "POINTER" and _checkout_asset(wt) == "POINTER"
+        log2.set_plan_mode(rid_b, ["claude"], True)
+        assert _checkout_asset(repo) == "REAL" and _checkout_asset(wt) == "REAL"
+        # A full-access seat is unsandboxed already; it does not withdraw trust.
+        log2.create_room(title="C", workspace_path=str(repo), seat_configs=[_seat("codex", "full-access")],
+                         default_access_mode="read-only")
+        assert _checkout_asset(repo) == "REAL"
+        # A sandboxed writer scoped to a subdirectory still taints the enclosing repository.
+        (repo / "pkg").mkdir()
+        log2.create_room(title="D", workspace_path=str(repo / "pkg"), seat_configs=[_seat("pi", "workspace-edit")],
+                         default_access_mode="read-only")
+        assert _checkout_asset(repo) == "POINTER" and _checkout_asset(wt) == "POINTER"
+    finally:
+        orch2.close()
+        log2.close()
+    # A closed log retires its source: back to fail closed.
+    assert _checkout_asset(repo) == "POINTER"
+
+
+def test_failing_trust_source_blanks_every_driver(tmp_path, monkeypatch):
+    marker_dir = tmp_path / "markers"
+    marker_dir.mkdir()
+    _global_lfs(tmp_path, monkeypatch, marker_dir)
+    repo = tmp_path / "repo"
+    _lfs_repo(repo)
+    git_utils.register_filter_trust_source("ok", lambda: [])
+    assert _checkout_asset(repo) == "REAL"
+
+    def broken():
+        raise RuntimeError("database unavailable")
+
+    git_utils.register_filter_trust_source("broken", broken)
+    assert _checkout_asset(repo) == "POINTER"

@@ -58,9 +58,22 @@ and Git must never turn it into a program that Concile executes. The facade enfo
   location and revalidated on every call by the stat signatures (device, inode, size, mtime,
   ctime) of every config file involved -- local, worktree, global, XDG, system, include targets
   and, for ``includeIf "onbranch:"``, ``HEAD`` -- including files that do not exist yet, so any
-  config change forces a fresh listing. Seat-written ``.gitattributes`` can still route paths
-  through a trusted (user-installed) driver; Git LFS installed with ``--local`` is blanked, so
-  Concile then sees LFS pointer files.
+  config change forces a fresh listing.
+* Even a user-owned driver runs only while no seat has *sandboxed* write access to the
+  repository's main work tree. The answer comes from persisted room/seat configuration
+  (registered via :func:`register_filter_trust_source`; ``EventLog`` recomputes it whenever its
+  change token moves): a seat in ``workspace-edit`` (or any unknown writing mode) whose execution
+  scope is a main workspace -- not its Concile-managed linked worktree -- taints every repository
+  that contains, or is contained in, that workspace (or its ``extra_dirs``), including the
+  repository's linked worktrees, which share its config. ``read-only``/plan-mode seats write
+  nothing; ``full-access``/``turbo`` seats run unsandboxed and can already execute anything as the
+  user, so they add no vector. While the registry is uninitialized (``git_utils`` used
+  standalone) or any source fails, every driver is blanked. This also closes the driver
+  program's own config surface: git-lfs reads ``lfs.customtransfer.*.path``,
+  ``lfs.extension.*`` and credential/ssh settings from ``.git/config``, so a user-owned ``lfs``
+  driver must never run where a sandboxed seat can write that file. Seat-written
+  ``.gitattributes`` (and ``.lfsconfig``) can still route worktree paths through a user-owned
+  driver; Git LFS installed with ``--local`` is blanked, so Concile then sees pointer files.
 * ``status`` and ``diff`` always run with ``--ignore-submodules=dirty`` (inserted by the
   facade; a conflicting caller value is a programming error). Without it Git spawns
   ``git status`` inside every populated submodule -- a nested repository whose config,
@@ -126,7 +139,7 @@ import stat
 import subprocess
 import threading
 from pathlib import Path
-from typing import Callable, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
+from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 from concile.log import RateLimiter, get_logger
 
@@ -191,8 +204,14 @@ _admin_dir_cache: Dict[str, Tuple[str, str]] = {}
 _hooks_allowlist_files: Dict[str, None] = {}
 # allowlist file path -> (stat signature, entries)
 _allowlist_cache: Dict[str, Tuple[Tuple[int, int, int, int, int], Tuple[str, ...]]] = {}
-# location key -> (((config path, stat signature), ...), filter `-c` options)
-_filter_cache: Dict[Tuple[str, ...], Tuple[Tuple[Tuple[str, object], ...], Tuple[str, ...]]] = {}
+# location key -> (((config path, stat signature), ...), ((driver, user-owned), ...))
+_filter_cache: Dict[Tuple[str, ...], Tuple[Tuple[Tuple[str, object], ...], Tuple[Tuple[str, bool], ...]]] = {}
+
+# Provider contract: return the directories in which some seat has *sandboxed* write access to a
+# main work tree (from persisted room/seat config), or None once the source is retired.
+FilterTrustProvider = Callable[[], Optional[Iterable[str]]]
+# source key -> provider (empty registry = never initialized = no global driver is trusted)
+_filter_trust_sources: Dict[str, FilterTrustProvider] = {}
 
 # `git config --show-scope` (needed to tell user-owned from repository-controlled drivers).
 _SHOW_SCOPE_MIN_VERSION = (2, 26)
@@ -241,6 +260,42 @@ def register_hooks_allowlist(path: Union[str, Path]) -> None:
     """Add a Concile-owned hooks allowlist file (see module docstring) to the opt-in sources."""
     with _registry_lock:
         _hooks_allowlist_files[os.path.realpath(str(path))] = None
+
+
+def register_filter_trust_source(key: str, provider: FilterTrustProvider) -> None:
+    """Register (or replace) the source of seat-writable main work trees for filter trust.
+
+    While no source is registered, or any source fails, every filter driver is blanked.
+    """
+    with _registry_lock:
+        _filter_trust_sources[str(key)] = provider
+
+
+def _within(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _seat_writable_roots() -> Optional[FrozenSet[str]]:
+    """Union of all sources' seat-writable directories, or None if unknown (fail closed)."""
+    with _registry_lock:
+        sources = list(_filter_trust_sources.items())
+    roots: Set[str] = set()
+    live = 0
+    for key, provider in sources:
+        try:
+            result = provider()
+        except Exception as exc:
+            if _LIMITER.allow(f"trust-source:{key}"):
+                logger.warning("filter trust source %s failed; blanking every filter driver: %s", key, exc)
+            return None
+        if result is None:
+            with _registry_lock:
+                if _filter_trust_sources.get(key) is provider:
+                    del _filter_trust_sources[key]
+            continue
+        live += 1
+        roots.update(os.path.realpath(os.path.expanduser(str(r))) for r in result if r)
+    return frozenset(roots) if live else None
 
 
 def _spawn(
@@ -566,13 +621,30 @@ def _classify_listing(out: bytes, loc: _Location) -> Tuple[Set[str], Dict[str, b
     return watched, trusted
 
 
+def _driver_options(user_owned: Mapping[str, bool], loc: _Location) -> Tuple[str, ...]:
+    """Blank repository-controlled drivers, and user-owned ones where a seat can write `.git`."""
+    seat_writes_repo = False
+    if any(user_owned.values()):  # only user-owned drivers need the (cached) DB-backed answer
+        writable = _seat_writable_roots()
+        seat_writes_repo = writable is None or any(
+            _within(repo, root) or _within(root, repo) for root in writable for repo in loc.repo_roots
+        )
+    options: List[str] = []
+    for driver in sorted(user_owned):
+        if seat_writes_repo or not user_owned[driver]:
+            options += _blank_driver(driver)
+    return tuple(options)
+
+
 def _filter_overrides(cwd: Path, loc: _Location) -> Tuple[str, ...]:
     """Return `-c` options that blank every filter driver a repository could control.
 
-    A driver is trusted (left untouched, e.g. `git lfs install`'s global `filter.lfs.*`) only
-    if every one of its keys comes from global/system scope in a file outside the repository's
-    work trees and git dirs. Any key from local/worktree scope, an include of such a file, an
-    unknown scope, or a file inside the repository taints the whole driver, which is blanked.
+    A driver is user-owned only if every one of its keys comes from global/system scope in a
+    file outside the repository's work trees and git dirs. Any key from local/worktree scope, an
+    include of such a file, an unknown scope, or a file inside the repository taints the whole
+    driver, which is blanked. A user-owned driver (e.g. `git lfs install`'s global `filter.lfs.*`)
+    still runs only while no seat has sandboxed write access to the repository's main work tree
+    (see `register_filter_trust_source`); otherwise it is blanked too.
     The classification is cached per location and revalidated by stat signatures of every
     config file involved (including absent candidates and include targets), so any config
     change forces a fresh listing.
@@ -586,7 +658,7 @@ def _filter_overrides(cwd: Path, loc: _Location) -> Tuple[str, ...]:
     with _registry_lock:
         hit = _filter_cache.get(cache_key)
     if hit is not None and all(_file_signature(path) == sig for path, sig in hit[0]):
-        return hit[1]
+        return _driver_options(dict(hit[1]), loc)
     known = _config_candidates(loc)
     if hit is not None:
         known |= {path for path, _sig in hit[0]}
@@ -598,11 +670,7 @@ def _filter_overrides(cwd: Path, loc: _Location) -> Tuple[str, ...]:
                 f"cannot list git config (rc={rc}): {err.decode('utf-8', errors='replace').strip()[:200]}"
             )
         watched, trusted = _classify_listing(out, loc)
-        options: List[str] = []
-        for driver in sorted(trusted):
-            if not trusted[driver]:
-                options += _blank_driver(driver)
-        result = tuple(options)
+        result = _driver_options(trusted, loc)
         if not watched <= known:
             known |= watched  # newly seen files: snapshot them too before trusting the listing
             continue
@@ -611,7 +679,10 @@ def _filter_overrides(cwd: Path, loc: _Location) -> Tuple[str, ...]:
         with _registry_lock:
             if len(_filter_cache) >= 256:
                 _filter_cache.clear()
-            _filter_cache[cache_key] = (tuple(sorted(before.items(), key=lambda item: item[0])), result)
+            _filter_cache[cache_key] = (
+                tuple(sorted(before.items(), key=lambda item: item[0])),
+                tuple(sorted(trusted.items())),
+            )
         return result
     return result  # config kept changing: use the latest listing without caching it
 
