@@ -303,49 +303,54 @@ def test_acp_opencode_simple_turn_replay(tmp_path, replay_env, workspace, monkey
     assert factory.processes[0].argv[1:] == ["acp"]
 
 
-def test_acp_opencode_elicitation_create_current_behavior(tmp_path, replay_env, workspace, monkeypatch):
-    """CURRENT behavior: ACP `elicitation/create` is rejected with -32601 and never reaches the user.
+def test_acp_opencode_elicitation_choice_accept_replay(tmp_path, replay_env, workspace, monkeypatch):
+    """ACP `elicitation/create` (form, enum field) reaches the interaction bridge as `user_input`.
 
-    Port task 1F flips this: the request must open a `user_input` interaction (the interaction
-    callback is invoked) and the fixture entry 'elicitation_reply' becomes
-    `{"result": {"action": "accept", "content": {...}}}`. Port task 1Ha additionally makes
-    `initialize` advertise `clientCapabilities.elicitation` (extend the fixture's first frame then).
-    The -32601 frame is asserted by the transcript itself (factory.assert_complete()).
+    The bridge answer `submit` + answers becomes the ACP result `{action: accept, content}` (the
+    exact reply frame is asserted by the transcript via factory.assert_complete()).
     """
     monkeypatch.setenv("CONCILE_OPENCODE_BIN", _bin(tmp_path, "opencode"))
     factory = replay_env(acp_adapter, "elicitation_create", provider="opencode")
     interactions: List[Dict[str, Any]] = []
 
-    def _on_permission(req: Dict[str, Any]) -> Dict[str, Any]:
+    def _on_interaction(req: Dict[str, Any]) -> Dict[str, Any]:
         interactions.append(req)
-        return {"decision": "deny"}
+        return {"decision": "submit", "answers": {"database": "postgres"}}
 
     adapter = AcpAdapter("opencode")
     try:
         res = adapter.run_turn(
             "Set up the database layer", run_key="room_replay:opencode", workspace_path=str(workspace),
-            access_mode="full-access", timeout=120, idle_timeout=120, on_permission_request=_on_permission,
+            access_mode="full-access", timeout=120, idle_timeout=120, on_permission_request=_on_interaction,
         )
     finally:
         adapter.close()
     factory.assert_complete()
-    assert interactions == []
-    assert res["response"] == "I need to know which database to use. No answer received; defaulting to sqlite."
+    assert len(interactions) == 1
+    req = interactions[0]
+    assert req["kind"] == "user_input" and req["method"] == "elicitation/create"
+    assert req["provider_request_id"] == "0" and req["session_id"] == "ses_oc_02"
+    assert req["allowed_decisions"] == ["submit", "decline", "cancel"]
+    assert req["params"]["requestedSchema"]["properties"]["database"]["enum"] == ["postgres", "sqlite"]
+    assert res["response"] == "I need to know which database to use. Configuring postgres."
     assert res["permission_events"] == []
+    assert res["elicitation_events"] == [{"request_id": "0", "mode": "form", "action": "accept", "reason": "submit"}]
 
 
-def test_acp_hermes_update_after_settlement_current_behavior(tmp_path, replay_env, workspace, monkeypatch):
-    """P1-8 CURRENT behavior: a `session/update` after the prompt settled is silently dropped.
+def test_acp_hermes_update_after_settlement_opens_continuation(tmp_path, replay_env, workspace, monkeypatch):
+    """P1-8: output after the prompt settled opens a continuation turn for flagged agents (hermes_acp).
 
-    Port task 1F flips this for agents flagged `post_settle_continuation` (hermes_acp): the late
-    chunk must open a continuation turn instead of vanishing. Then assert the late text is
-    delivered and extend the fixture tail with the continuation frames.
+    The settled turn's result is unchanged; the late chunk (plus the background tool's completion)
+    is delivered once through `on_continuation` when the reply's closing `usage_update` arrives.
+    A bookkeeping-only `usage_update` right after settlement opens nothing.
     """
     monkeypatch.setenv("CONCILE_HERMES_BIN", _bin(tmp_path, "hermes"))
     gates = ReplayGates(["late_update"])
     factory = replay_env(acp_adapter, "update_after_settlement", provider="hermes_acp", gates=gates)
     rec = CallbackRecorder()
-    adapter = AcpAdapter("hermes_acp", on_commands_updated=rec.on_commands_updated)
+    continuations: List[Dict[str, Any]] = []
+    adapter = AcpAdapter("hermes_acp", on_commands_updated=rec.on_commands_updated,
+                         on_continuation=continuations.append)
     try:
         res = adapter.run_turn(
             "Index the docs in the background", run_key="room_replay:hermes", workspace_path=str(workspace),
@@ -354,15 +359,24 @@ def test_acp_hermes_update_after_settlement_current_behavior(tmp_path, replay_en
         )
         # run_turn returned => the turn is settled; only now deliver the background-job update.
         gates.release("late_update")
-        gates.wait_passed("barrier_reply")  # the reader handled the late update before this request
+        gates.wait_passed("barrier_reply")  # the reader handled the continuation before this request
+        delivered_before_close = list(continuations)
     finally:
         adapter.close()
     factory.assert_complete()
     assert res["response"] == "Started the indexing job in the background; I will report when it finishes."
     assert res["stop_reason"] == "end_turn"
     assert [tc["tool_call_id"] for tc in res["tool_calls"]] == ["call_bg_1"]
-    delivered = " ".join(str(args[0]) for args in rec.of("delta"))
-    assert "Background job finished" not in delivered
+    assert "Background job finished" not in " ".join(str(args[0]) for args in rec.of("delta"))
+    assert continuations == delivered_before_close  # closing the adapter delivers nothing twice
+    assert len(continuations) == 1
+    cont = continuations[0]
+    assert cont["run_key"] == "room_replay:hermes" and cont["session_id"] == "ses_hm_01"
+    assert cont["provider"] == "hermes_acp" and cont["transport"] == "acp_stdio:hermes_acp"
+    assert cont["response"] == "Background job finished: 3 files indexed."
+    assert cont["end_reason"] == "usage_update"
+    assert cont["tool_calls"] == [{"tool_call_id": "call_bg_1", "title": "", "kind": "", "status": "completed"}]
+    assert cont["usage"]["used"] == 1234
 
 
 # --------------------------------------------------------------------------- one-shot stream-json
