@@ -2,7 +2,7 @@
   "counts": {
     "concile/acp_adapter.py": {
       "BLE001": 21,
-      "S110": 15
+      "S110": 14
     },
     "concile/agy_adapter.py": {
       "BLE001": 28,
@@ -161,6 +161,6 @@
   "schema": 1,
   "totals": {
     "BLE001": 252,
-    "S110": 144
+    "S110": 143
   }
 }
