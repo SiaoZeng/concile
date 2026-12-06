@@ -1025,7 +1025,6 @@ def test_i11_recheck_codex_read_only_blocked_on_resume_exec_fallback_and_recover
     anchor = capture_workspace_anchor(str(ws))
 
     class _CompletedTurnCodex:
-        supports_daemon_reattach = False
         def is_available(self): return True
         def read_thread(self, tid, include_turns=True):
             return {"thread": {"id": tid, "turns": [{"id": "trn_done_1", "status": "completed"}]}}

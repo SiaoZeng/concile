@@ -227,7 +227,6 @@ def test_scenario_b_worker_crash_before_first_delta_preserves_session_and_zero_s
         conn.execute("UPDATE runs SET owner_pid = 999999 WHERE run_id = ?", (run["run_id"],))
 
     class _ReadOnlyProbeCodex:
-        supports_daemon_reattach = False
         def is_available(self): return True
         def read_thread(self, tid, include_turns=True):
             return {"thread": {"id": tid, "turns": []}}
@@ -288,7 +287,6 @@ def test_scenario_c_worker_kill_after_file_mutation_blocks_replay_and_binds_reco
 
     # Even if provider reports `idle` or `completed`, mutated workspace without verified side-effect proof MUST enter Stage 4 (`needs_reconcile`)!
     class _IdleCodex:
-        supports_daemon_reattach = False
         run_turn_calls = 0
         def is_available(self): return True
         def read_thread(self, tid, include_turns=True):

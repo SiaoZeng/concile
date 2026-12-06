@@ -404,7 +404,7 @@ def test_failed_pi_turn_carries_partial_usage_and_classifies_the_rate_limit(tmp_
 
 
 class _FlaglessPi:
-    """An adapter without the legacy capability flags (`supports_progress_timeout`, ...)."""
+    """A minimal adapter stand-in: capabilities come from the driver, never from adapter attributes."""
 
     def __init__(self) -> None:
         self.calls: List[Dict[str, Any]] = []

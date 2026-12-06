@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import collections
 import json
 import os
 import queue
@@ -16,6 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from concile.providers.acp.adapter import AcpClient, ContinuationCallback
 from concile.agy_profile import prepare_agy_lean_gemini_dir, split_agy_model_effort
+from concile.providers.pool import GROUP_AGY, GROUP_AGY_ACP, Lease, PoolBinding, SessionBusyError, SessionPool
 from concile.i18n import current_locale, t
 from concile.log import RateLimiter, get_logger
 from concile.proc_utils import (
@@ -733,15 +733,31 @@ def parse_agy_models_output(raw: str) -> List[Dict[str, Any]]:
     return out
 
 
-class AgyAdapter:
-    """Drives Google Antigravity CLI (`agy`) as a first-class streaming chat participant."""
+_LABEL = "Antigravity"  # provider label of pooled-session and busy-seat messages
 
-    # P1-C4 explicit capability flags: warm follow-ups via `--input-format stream-json` strictly
-    # after `result` are distinct from true mid-turn steering; native `agy acp` (>= 1.5.0) adds
-    # non-blocking `steersWithPrompt` mid-turn steering and Zero-MCP lean isolation.
-    supports_warm_followup: bool = True
-    supports_progress_timeout: bool = True
-    supports_mcp_profile: bool = True
+
+def _warm_slot_alive(slot: Dict[str, Any]) -> bool:
+    """A pooled stream-json slot is reusable while its `agy` process runs (a slot without one is dropped)."""
+    proc = slot.get("proc")
+    return proc is not None and proc.poll() is None
+
+
+def _close_warm_slot(slot: Dict[str, Any]) -> None:
+    """Close a stream-json slot the pool evicted; waits for a turn still holding the slot lock."""
+    with slot["lock"]:
+        proc, slot["proc"] = slot.get("proc"), None
+    if proc is not None:
+        terminate_tree(proc, grace=0.5, wait=True)
+        close_process_pipes(proc)
+
+
+class AgyAdapter:
+    """Drives Google Antigravity CLI (`agy`) as a first-class streaming chat participant.
+
+    Warm processes live in the `SessionPool`: stream-json follow-up processes (group `agy`, keyed by seat with the
+    launch configuration as fingerprint) and native `agy acp` clients (group `agy_acp`: seat clients keyed by seat
+    with the MCP profile as fingerprint, ephemeral clients for keyless turns and `/btw` sidecars).
+    """
 
     def __init__(
         self,
@@ -773,15 +789,14 @@ class AgyAdapter:
         self._models_fetch_lock = threading.Lock()
         self._models_refreshing = False
         self._active_procs = ProcessTable()
-        self._warm_lock = threading.Lock()
-        self._warm_procs: "collections.OrderedDict[str, Dict[str, Any]]" = collections.OrderedDict()
-        self._max_warm_procs = 16
-        self._warm_idle_ttl_s = 600.0
+        self._pool_binding = PoolBinding()
+        self._warm = self._pool_binding.scope(GROUP_AGY, close=_close_warm_slot, process=lambda slot: slot.get("proc"),
+                                              alive=_warm_slot_alive, label=_LABEL)
+        self._acp = self._pool_binding.scope(GROUP_AGY_ACP, close=AcpClient.close, process=lambda client: client._proc,
+                                             label=_LABEL)
         self._acp_lock = threading.Lock()
-        self._acp_clients: "collections.OrderedDict[str, Tuple[AcpClient, str]]" = collections.OrderedDict()
-        self._acp_active_sessions: Dict[str, str] = {}
+        self._acp_active_sessions: Dict[str, str] = {}  # seat key -> session id of its running ACP turn
         self._acp_sidecar_clients: Dict[str, AcpClient] = {}
-        self._max_acp_clients = 16
         self._on_continuation: Optional[ContinuationCallback] = None
 
     @property
@@ -799,56 +814,20 @@ class AgyAdapter:
     def supports_mid_turn_steering(self) -> bool:
         return self.supports_acp_transport
 
-    def _evict_warm_procs(self, *, exclude_key: str = "") -> None:
-        """Terminate idle or excess warm `agy` stream-json subprocesses outside `_warm_lock`."""
-        now = time.monotonic()
-        to_terminate: List[Any] = []
-        with self._warm_lock:
-            for key, slot in list(self._warm_procs.items()):
-                if key == exclude_key:
-                    continue
-                if int(slot.get("in_use") or 0) > 0 or slot["lock"].locked():
-                    continue
-                proc = slot.get("proc")
-                last_used = float(slot.get("last_used") or 0.0)
-                if proc is None or proc.poll() is not None or (now - last_used) >= self._warm_idle_ttl_s:
-                    self._warm_procs.pop(key, None)
-                    if proc is not None and proc.poll() is None:
-                        to_terminate.append(proc)
-            while len(self._warm_procs) > self._max_warm_procs:
-                evicted = False
-                for key, slot in list(self._warm_procs.items()):
-                    if key == exclude_key or int(slot.get("in_use") or 0) > 0 or slot["lock"].locked():
-                        continue
-                    self._warm_procs.pop(key, None)
-                    proc = slot.get("proc")
-                    if proc is not None and proc.poll() is None:
-                        to_terminate.append(proc)
-                    evicted = True
-                    break
-                if not evicted:
-                    break
-        for proc in to_terminate:
-            try:
-                terminate_tree(proc, grace=0.5, wait=True)
-            except Exception:
-                logger.debug("AGY warm process termination failed during eviction", exc_info=True)
+    def bind_session_pool(self, pool: SessionPool) -> None:
+        """Move the warm processes and ACP clients into the owner's pool (`SessionPool.adopt`)."""
+        self._pool_binding.bind(pool)
 
     def set_approval_bridge_enabled(self, enabled: bool) -> None:
         self._approval_bridge_enabled = bool(enabled)
-        with self._acp_lock:
-            acp_clients = [pair[0] for pair in self._acp_clients.values()]
-        for client in acp_clients:
+        for client in self._acp.resources():
             client.set_approval_bridge_enabled(self._approval_bridge_enabled)
 
     def capabilities(self) -> Dict[str, Any]:
         return {
             "provider": "antigravity",
             "supports_acp_transport": self.supports_acp_transport,
-            "supports_warm_followup": self.supports_warm_followup,
             "supports_mid_turn_steering": self.supports_mid_turn_steering,
-            "supports_native_goal": True,
-            "supports_cli_internal_print": ["model", "usage"],
         }
 
     def _lean_gemini_env(
@@ -875,8 +854,12 @@ class AgyAdapter:
             self._on_continuation = handler
 
     def _continuation_sink(self, run_key: str) -> ContinuationCallback:
-        """Per-seat sink of a seat's `AcpClient`: tag continuations with the seat binding they belong to."""
+        """Per-seat sink of a seat's `AcpClient`: tag continuations with the seat binding they belong to.
+
+        Continuation output is activity of the seat client: its idle deadline in the pool restarts.
+        """
         def _sink(event: Dict[str, Any]) -> None:
+            self._acp.touch(run_key)
             with self._acp_lock:
                 handler = self._on_continuation
             if handler is None:
@@ -888,14 +871,9 @@ class AgyAdapter:
             handler({**event, "run_key": run_key, "transport": "agy_acp_stdio"})
         return _sink
 
-    def _build_acp_client(
-        self,
-        binary: str,
-        mcp_profile: str,
-        *,
-        isolated_app_data: bool = False,
-        on_continuation: Optional[ContinuationCallback] = None,
-    ) -> AcpClient:
+    def _acp_launch(self, binary: str, mcp_profile: str, *, isolated_app_data: bool = False
+                    ) -> Tuple[List[str], Dict[str, str]]:
+        """Command and env overlay of an `agy acp` process (prepares the Zero-MCP lean profile when `lean`)."""
         norm_mcp = "full" if str(mcp_profile or "lean").strip().lower() == "full" else "lean"
         lean_dir, env_overrides = self._lean_gemini_env(norm_mcp, isolated_app_data=isolated_app_data)
         cmd = [binary, "acp"]
@@ -904,6 +882,12 @@ class AgyAdapter:
             cmd.extend(["--gemini-dir", str(lean_dir), "--app-data-dir", app_data])
         else:
             cmd.append("--stdio")
+        return cmd, env_overrides
+
+    def _build_acp_client(self, launch: Tuple[List[str], Dict[str, str]], *,
+                          on_continuation: Optional[ContinuationCallback] = None) -> AcpClient:
+        """A new (unconnected) `agy acp` client; cheap, so the session pool may build it under its lock."""
+        cmd, env_overrides = launch
         return AcpClient(
             provider_id="agy_acp",
             command=cmd,
@@ -912,6 +896,36 @@ class AgyAdapter:
             use_live_permissions=True,
             on_continuation=on_continuation,
         )
+
+    def _lease_acp_client(self, binary: str, clean_key: str, norm_mcp: str, *, ephemeral: bool,
+                          turn_locale: str) -> Lease[AcpClient]:
+        """Lease the seat's pooled `agy acp` client (a fresh one when its MCP profile changed) and mark the turn active.
+
+        F24: a second concurrent turn on the same seat key would share the client and lose track of the first
+        turn's session (steer/cancel); it is refused like `AcpAdapter.run_turn`. Only seat-keyed clients outlive
+        the turn, so only they carry a continuation; an ephemeral client is closed when its lease ends.
+        """
+        launch = self._acp_launch(binary, norm_mcp)
+        sink = None if ephemeral else self._continuation_sink(clean_key)
+        with self._acp_lock:
+            if not ephemeral and clean_key in self._acp_active_sessions:
+                raise RuntimeError(t("provider.turn_already_active", turn_locale, provider=_LABEL))
+            self._acp_active_sessions[clean_key] = ""
+        try:
+            if ephemeral:
+                lease = self._acp.ephemeral(lambda: self._build_acp_client(launch))
+            else:
+                lease = self._acp.acquire(clean_key, lambda: self._build_acp_client(launch, on_continuation=sink),
+                                          fingerprint=norm_mcp, exclusive=True)
+        except BaseException as exc:
+            with self._acp_lock:
+                self._acp_active_sessions.pop(clean_key, None)
+            if isinstance(exc, SessionBusyError):
+                raise RuntimeError(t("provider.turn_already_active", turn_locale, provider=_LABEL)) from exc
+            raise
+        with lease.resource._state_lock:
+            lease.resource._startup_cancelled = False
+        return lease
 
     def run_acp_turn(
         self,
@@ -952,41 +966,8 @@ class AgyAdapter:
         ephemeral = not bool(str(run_key or "").strip())
         cwd = str(Path(workspace_path).resolve()) if workspace_path and Path(workspace_path).is_dir() else None
 
-        evicted: List[AcpClient] = []
-        with self._acp_lock:
-            # F24: a second concurrent turn on the same seat key would share the client and lose
-            # track of the first turn's session (steer/cancel). Reject like `AcpAdapter.run_turn`.
-            if not ephemeral and clean_key in self._acp_active_sessions:
-                raise RuntimeError(t("provider.turn_already_active", turn_locale, provider="Antigravity"))
-            existing = self._acp_clients.get(clean_key) if not ephemeral else None
-            if existing is not None and existing[1] != norm_mcp:
-                self._acp_clients.pop(clean_key, None)
-                evicted.append(existing[0])
-                existing = None
-            if existing is not None:
-                client = existing[0]
-                self._acp_clients.move_to_end(clean_key)
-            else:
-                if not ephemeral and len(self._acp_clients) >= self._max_acp_clients:
-                    idle_key = next((k for k in self._acp_clients if k not in self._acp_active_sessions), None)
-                    if idle_key is not None:
-                        evicted.append(self._acp_clients.pop(idle_key)[0])
-                # Only seat-keyed clients outlive the turn, so only they can carry a continuation;
-                # an ephemeral client is closed as soon as its turn returns.
-                client = self._build_acp_client(
-                    binary, norm_mcp, isolated_app_data=False,
-                    on_continuation=None if ephemeral else self._continuation_sink(clean_key),
-                )
-                if not ephemeral:
-                    self._acp_clients[clean_key] = (client, norm_mcp)
-            with client._state_lock:
-                client._startup_cancelled = False
-            self._acp_active_sessions[clean_key] = ""
-        for old_client in evicted:
-            try:
-                old_client.close()
-            except Exception:
-                logger.debug("could not close the replaced AGY ACP client", exc_info=True)
+        lease = self._lease_acp_client(binary, clean_key, norm_mcp, ephemeral=ephemeral, turn_locale=turn_locale)
+        client = lease.resource
 
         # Pre-flight connect so older `agy` binaries lacking `acp` fall back cleanly before prompt send.
         try:
@@ -994,13 +975,9 @@ class AgyAdapter:
         except Exception as connect_exc:
             with self._acp_lock:
                 self._acp_active_sessions.pop(clean_key, None)
-                if not ephemeral and self._acp_clients.get(clean_key, (None, ""))[0] is client:
-                    self._acp_clients.pop(clean_key, None)
             was_startup_cancel = bool(getattr(client, "_startup_cancelled", False))
-            try:
-                client.close()
-            except Exception:
-                logger.debug("could not close the AGY ACP client after a failed connect", exc_info=True)
+            lease.discard()
+            lease.release()  # closes the client that failed to start
             if was_startup_cancel or isinstance(connect_exc, TurnCancelledError):
                 raise TurnCancelledError(t("agy.cancelled", turn_locale)) from connect_exc
             if fork_session:
@@ -1092,11 +1069,7 @@ class AgyAdapter:
         finally:
             with self._acp_lock:
                 self._acp_active_sessions.pop(clean_key, None)
-            if ephemeral:
-                try:
-                    client.close()
-                except Exception:
-                    logger.debug("could not close the AGY ACP client", exc_info=True)
+            lease.release()  # an ephemeral client is closed here; a seat client stays warm in the pool
 
     def run_acp_stateless_sidecar(
         self,
@@ -1118,7 +1091,9 @@ class AgyAdapter:
         if not binary:
             raise RuntimeError("Antigravity CLI (`agy`) not found on PATH.")
         clean_key = str(run_key or "").strip() or f"sidecar:{time.monotonic_ns()}"
-        client = self._build_acp_client(binary, "lean", isolated_app_data=True)
+        launch = self._acp_launch(binary, "lean", isolated_app_data=True)
+        lease = self._acp.ephemeral(lambda: self._build_acp_client(launch))
+        client = lease.resource
         base_model, norm_effort = split_agy_model_effort(model, effort or "medium")
         with self._acp_lock:
             self._acp_sidecar_clients[clean_key] = client
@@ -1150,10 +1125,7 @@ class AgyAdapter:
         finally:
             with self._acp_lock:
                 self._acp_sidecar_clients.pop(clean_key, None)
-            try:
-                client.close()
-            except Exception:
-                logger.debug("could not close the AGY stateless sidecar client", exc_info=True)
+            lease.release()  # ephemeral: closes the sidecar client
 
     def steer_turn(self, text: str, *, run_key: str = "", session_id: str = "") -> Dict[str, Any]:
         """Mid-turn steering for an active Antigravity ACP turn (`steersWithPrompt`, zero `session/cancel`)."""
@@ -1162,20 +1134,14 @@ class AgyAdapter:
         clean_key = str(run_key or "").strip()
         clean_sid = str(session_id or "").strip()
         client: Optional[AcpClient] = None
-        target_sid = ""
         with self._acp_lock:
             if clean_key:
-                pair = self._acp_clients.get(clean_key)
-                active_sid = self._acp_active_sessions.get(clean_key, "")
-                if pair is not None and active_sid:
-                    client = pair[0]
-                    target_sid = active_sid
-            elif clean_sid:
-                for k, active_sid in self._acp_active_sessions.items():
-                    if active_sid == clean_sid and k in self._acp_clients:
-                        client = self._acp_clients[k][0]
-                        target_sid = active_sid
-                        break
+                key, target_sid = clean_key, self._acp_active_sessions.get(clean_key, "")
+            else:
+                key, target_sid = next(((k, sid) for k, sid in self._acp_active_sessions.items()
+                                        if clean_sid and sid == clean_sid), ("", ""))
+        if key and target_sid:
+            client = self._acp.peek(key)
         if client is None or not target_sid or (clean_sid and clean_sid != target_sid):
             raise RuntimeError("No active Antigravity ACP turn matching target to steer.")
         return client.steer_session(target_sid, text)
@@ -1260,31 +1226,16 @@ class AgyAdapter:
         return {"command": cmd_norm, "transport": "agy_cli_internal_print", "response": redact_text(out_text)}
 
     def reset_warm_session(self, session_key: str) -> None:
-        """Terminate and remove cached warm/ACP `agy` subprocesses (e.g. on `/clear` or session reset)."""
+        """Retire the seat's warm stream-json process and ACP client (e.g. on `/clear` or session reset).
+
+        Idle ones are closed now; one still serving a turn is closed when that turn releases it.
+        """
         if not session_key:
             return
         with self._acp_lock:
-            acp_pair = self._acp_clients.pop(session_key, None)
             self._acp_active_sessions.pop(session_key, None)
-        if acp_pair is not None:
-            try:
-                acp_pair[0].close()
-            except Exception:
-                logger.debug("could not close the AGY warm ACP client on reset", exc_info=True)
-        self._discard_warm_slot(session_key)
-
-    def _discard_warm_slot(self, session_key: str) -> None:
-        """Terminate and forget the warm stream-json process of `session_key` (if any)."""
-        with self._warm_lock:
-            slot = self._warm_procs.pop(session_key, None)
-        if slot is None:
-            return
-        with slot["lock"]:
-            proc = slot.get("proc")
-            slot["proc"] = None
-            if proc is not None:
-                terminate_tree(proc, grace=0.5, wait=True)
-                close_process_pipes(proc)
+        self._acp.discard(session_key)
+        self._warm.discard(session_key)
 
     def run_warm_turn(
         self,
@@ -1324,20 +1275,12 @@ class AgyAdapter:
         cwd = str(Path(workspace_path).resolve()) if workspace_path and Path(workspace_path).is_dir() else None
         model_id = self.resolve_model_id(model, effort)
         norm_mcp = "full" if str(mcp_profile or "lean").strip().lower() == "full" else "lean"
-        identity = (cwd, model_id, effort, mode_norm, norm_mcp)
-        with self._warm_lock:
-            slot = self._warm_procs.get(session_key)
-            if slot is None:
-                slot = {"lock": threading.Lock(), "proc": None, "last_used": time.monotonic(), "in_use": 0}
-                self._warm_procs[session_key] = slot
-            else:
-                slot["last_used"] = time.monotonic()
-                self._warm_procs.move_to_end(session_key)
-            slot["in_use"] = int(slot.get("in_use") or 0) + 1
-        self._evict_warm_procs(exclude_key=session_key)
+        # One process per seat and launch configuration: another configuration gets a fresh process.
+        fingerprint = json.dumps([cwd, model_id, effort, mode_norm, norm_mcp])
+        lease = self._warm.acquire(session_key, lambda: {"lock": threading.Lock(), "proc": None}, fingerprint=fingerprint)
         try:
             return self._run_warm_slot_turn(
-                slot,
+                lease.resource,
                 binary=binary,
                 prompt=prompt,
                 cwd=cwd,
@@ -1345,7 +1288,6 @@ class AgyAdapter:
                 effort=effort,
                 conversation_id=conversation_id,
                 fresh_session=fresh_session,
-                identity=identity,
                 run_key=run_key,
                 mcp_profile=norm_mcp,
                 timeout=timeout,
@@ -1358,9 +1300,7 @@ class AgyAdapter:
                 on_context_delivered=on_context_delivered,
             )
         finally:
-            with self._warm_lock:
-                slot["in_use"] = max(0, int(slot.get("in_use") or 1) - 1)
-                slot["last_used"] = time.monotonic()
+            lease.release()
 
     def _run_warm_slot_turn(
         self,
@@ -1373,7 +1313,6 @@ class AgyAdapter:
         effort: Optional[str],
         conversation_id: Optional[str],
         fresh_session: bool,
-        identity: Tuple[Any, ...],
         run_key: str,
         mcp_profile: str,
         timeout: int,
@@ -1390,7 +1329,6 @@ class AgyAdapter:
             expected_cid = str(conversation_id or "")
             if proc is not None and (
                 proc.poll() is not None
-                or slot.get("identity") != identity
                 or (fresh_session and bool(slot.get("cid")))
                 or (expected_cid and slot.get("cid", "") != expected_cid)
             ):
@@ -1447,7 +1385,7 @@ class AgyAdapter:
                 reader_t = threading.Thread(target=read_lines, args=(proc.stdout, lines), daemon=True)
                 reader_t.start()
                 stderr_tail = StderrTail(proc.stderr, name="agy-warm", max_lines=40, close_on_eof=True).start()
-                slot.update(proc=proc, cid=expected_cid, identity=identity, lines=lines, stderr_tail=stderr_tail, max_step_idx=-1, reader=reader_t)
+                slot.update(proc=proc, cid=expected_cid, lines=lines, stderr_tail=stderr_tail, max_step_idx=-1, reader=reader_t)
             self._active_procs.register(run_key, proc)
             chunks: List[str] = []
             stdout_text_steps: Set[int] = set()
@@ -1752,7 +1690,6 @@ class AgyAdapter:
                     if not delivered_emitted and on_context_delivered:
                         delivered_emitted = True
                         on_context_delivered()
-                    slot["last_used"] = time.monotonic()
                     return {"transport": "agy_warm_stream_json", "thread_id": slot["cid"], "model": model_id,
                             "effort": effort or "", "thinking": redacted_thinking,
                             "response": truncate_text(redact_text(response), 120_000), "usage": result.get("usage") or {}}
@@ -1859,12 +1796,14 @@ class AgyAdapter:
             acp_matches: List[Tuple[AcpClient, str]] = []
             sidecar_matches: List[AcpClient] = []
             with self._acp_lock:
-                for k, sid in list(self._acp_active_sessions.items()):
-                    if k in self._acp_clients and (k == key or k.startswith(key + ":")):
-                        acp_matches.append((self._acp_clients[k][0], sid))
+                active = [(k, sid) for k, sid in self._acp_active_sessions.items() if k == key or k.startswith(key + ":")]
                 for k, client in list(self._acp_sidecar_clients.items()):
                     if k == key or k.startswith(key + ":"):
                         sidecar_matches.append(client)
+            for k, sid in active:
+                seat_client = self._acp.peek(k)
+                if seat_client is not None:
+                    acp_matches.append((seat_client, sid))
             for client, sid in acp_matches:
                 try:
                     outcomes.append(client.cancel_session(sid) if sid else client.abort_connect())
@@ -1879,27 +1818,12 @@ class AgyAdapter:
         return any(outcomes)
 
     def close(self) -> None:
-        """Terminate every in-flight `agy` process tree and ACP client (server shutdown)."""
+        """Terminate every in-flight `agy` process tree, warm process and ACP client (in parallel, bounded)."""
         with self._acp_lock:
             self._acp_active_sessions.clear()
-            acp_clients = [pair[0] for pair in self._acp_clients.values()]
-            self._acp_clients.clear()
-            sidecars = list(self._acp_sidecar_clients.values())
             self._acp_sidecar_clients.clear()
-        for client in (*acp_clients, *sidecars):
-            try:
-                client.close()
-            except Exception:
-                logger.debug("could not close an AGY ACP client during close", exc_info=True)
+        self._pool_binding.close()
         self._active_procs.close()
-        with self._warm_lock:
-            warm_slots = list(self._warm_procs.values())
-            self._warm_procs.clear()
-        for slot in warm_slots:
-            try:
-                terminate_tree(slot["proc"], grace=1.0, wait=True)
-            except Exception:
-                logger.debug("AGY warm slot termination failed during close", exc_info=True)
 
     def run_turn(
         self,
@@ -1937,7 +1861,7 @@ class AgyAdapter:
         # A one-shot command may append to the same conversation outside the
         # warm process. Its next follow-up must reload that updated conversation.
         if run_key:
-            self._discard_warm_slot(run_key)
+            self._warm.discard(run_key)
 
         conversation_id = validate_resume_id(conversation_id, "Antigravity", locale=turn_locale) or None
         clean_prompt = redact_text(prompt)

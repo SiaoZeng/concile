@@ -34,7 +34,6 @@ _SECRET = "sk-test-instance-0123456789abcdef"
 class _FakePi:
     """Pi RPC stand-in: records each turn with the overlay of the instance that owns it."""
 
-    supports_progress_timeout = True
     supports_mid_turn_steering = True
 
     def __init__(self, name: str, overlay: Optional[Mapping[str, str]] = None) -> None:

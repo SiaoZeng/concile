@@ -57,6 +57,7 @@ from concile.providers.acp.policy import (
 )
 from concile.providers.acp.wire import ACP_PROTOCOL_VERSION
 from concile.providers.drivers import ACP_FLAVORS
+from concile.providers.pool import GROUP_ACP, Lease, PoolBinding, SessionBusyError, SessionPool
 from concile.providers.transport.rpc_connection import (
     DEFERRED,
     JsonRpcConnection,
@@ -117,7 +118,6 @@ AcpRpcError = RpcRemoteError
 
 _CLOSE_GRACE = 1.0  # stdin EOF -> SIGTERM -> SIGKILL steps when a connection is retired
 _SESSION_TIMEOUT = 25.0
-_MAX_SEAT_CLIENTS = 32
 _RESPONSE_CHARS = 120_000
 _THINKING_CHARS = 16_000
 
@@ -453,7 +453,6 @@ class AcpClient:
                 "supports_load_session": self._supports_load_session,
                 "supports_resume_session": self._supports_resume_session,
                 "supports_fork_session": self._supports_fork_session,
-                "supports_warm_followup": True,
                 "supports_mid_turn_steering": bool(self._steering),
                 "available_commands": [dict(c) for c in self._available_commands],
                 "connected": connected,
@@ -1406,10 +1405,11 @@ class AcpClient:
 
 
 class AcpAdapter:
-    """Per-instance ACP seat adapter: one `AcpClient` per seat (`run_key`), a shared one for keyless turns."""
+    """Per-instance ACP seat adapter: one pooled `AcpClient` per seat (`run_key`), a shared one for keyless turns.
 
-    supports_daemon_reattach: bool = False
-    supports_progress_timeout: bool = True
+    The seat clients live in the `SessionPool` (group `acp`: LRU cap per instance, idle TTL, global budget); the
+    shared keyless client lives as long as the adapter, which the pool owns.
+    """
 
     def __init__(
         self,
@@ -1436,7 +1436,10 @@ class AcpAdapter:
         self._client = AcpClient(**self._client_options, approval_bridge_enabled=self._approval_bridge_enabled,
                                  on_continuation=self._continuation_sink(""))
         self._active_sessions: Dict[str, str] = {}
-        self._seat_clients: Dict[str, AcpClient] = {}
+        self._pool_binding = PoolBinding()
+        self._seat_clients = self._pool_binding.scope(
+            GROUP_ACP, close=AcpClient.close, process=lambda client: client._proc,
+            label=self._flavor.label if self._flavor.adapter_id else f"ACP ({self._provider_id})")
         self._cli_models_lock = threading.Lock()
         self._cli_models_fetch_lock = threading.Lock()
         self._cli_models_cache: Optional[List[Dict[str, Any]]] = None
@@ -1452,14 +1455,23 @@ class AcpAdapter:
         """The configured flavor (each client refines it from its agent's `initialize`)."""
         return self._flavor
 
+    def bind_session_pool(self, pool: SessionPool) -> None:
+        """Move the seat clients into the owner's pool (`SessionPool.adopt`)."""
+        self._pool_binding.bind(pool)
+
     def set_continuation_handler(self, handler: Optional[ContinuationCallback]) -> None:
         """Register the receiver of post-settle continuation turns (event dict incl. `run_key`)."""
         with self._active_lock:
             self._on_continuation = handler
 
     def _continuation_sink(self, run_key: str) -> ContinuationCallback:
-        """Per-client sink that tags a client's continuation with the seat `run_key` it serves."""
+        """Per-client sink that tags a client's continuation with the seat `run_key` it serves.
+
+        Continuation output is activity of the seat client: its idle deadline in the pool restarts.
+        """
         def _sink(event: Dict[str, Any]) -> None:
+            if run_key:
+                self._seat_clients.touch(run_key)
             with self._active_lock:
                 handler = self._on_continuation
             if handler is None:
@@ -1475,8 +1487,7 @@ class AcpAdapter:
     def set_approval_bridge_enabled(self, enabled: bool) -> None:
         with self._active_lock:
             self._approval_bridge_enabled = bool(enabled)
-            clients = [self._client, *self._seat_clients.values()]
-        for client in clients:
+        for client in [self._client, *self._seat_clients.resources()]:
             client.set_approval_bridge_enabled(enabled)
 
     def resolve_access_policy(self, access_mode: str) -> Dict[str, Any]:
@@ -1488,10 +1499,9 @@ class AcpAdapter:
     def _primary_client(self) -> AcpClient:
         if self._client.is_connected():
             return self._client
-        with self._active_lock:
-            for client in self._seat_clients.values():
-                if client.is_connected():
-                    return client
+        for client in self._seat_clients.resources():
+            if client.is_connected():
+                return client
         return self._client
 
     def capabilities(self) -> Dict[str, Any]:
@@ -1501,8 +1511,7 @@ class AcpAdapter:
         return self._primary_client().available_commands(session_id)
 
     def seat_commands(self, run_key: str, session_id: str) -> List[Dict[str, Any]]:
-        with self._active_lock:
-            client = self._seat_clients.get(run_key)
+        client = self._seat_clients.peek(run_key)
         return client.available_commands(session_id) if client else []
 
     def health(self) -> Dict[str, Any]:
@@ -1512,11 +1521,9 @@ class AcpAdapter:
                 "connected": primary.is_connected(), "capabilities": primary.capabilities()}
 
     def _runtime_discovered_models(self) -> List[Dict[str, Any]]:
-        with self._active_lock:
-            clients = [self._client, *self._seat_clients.values()]
         seen: set = set()
         out: List[Dict[str, Any]] = []
-        for client in clients:
+        for client in [self._client, *self._seat_clients.resources()]:
             for item in client.discovered_models():
                 mid = str(item.get("id") or "").strip()
                 if mid and mid not in seen:
@@ -1580,26 +1587,26 @@ class AcpAdapter:
         label = self._flavor.label if self._flavor.adapter_id else f"ACP ({self._provider_id})"
         return [{"id": self._provider_id, "displayName": label, "defaultEffort": "medium", "efforts": ["medium"]}]
 
-    def _seat_client(self, clean_key: str) -> Tuple[AcpClient, Optional[AcpClient]]:
-        """The seat's client (created on first use; an idle one is evicted at the cap) and the evicted client."""
-        evicted = None
+    def _new_seat_client(self, clean_key: str) -> AcpClient:
+        return AcpClient(**self._client_options, approval_bridge_enabled=self._approval_bridge_enabled,
+                         on_continuation=self._continuation_sink(clean_key))
+
+    def _lease_seat_client(self, clean_key: str) -> Lease[AcpClient]:
+        """Lease the seat's pooled client (created on first use) and mark the seat's turn active.
+
+        The lease is exclusive: a second concurrent turn on the same seat key is refused. It is taken outside
+        `_active_lock` because closing an evicted client delivers its continuations through `_continuation_sink`.
+        """
+        try:
+            lease = self._seat_clients.acquire(clean_key, lambda: self._new_seat_client(clean_key), exclusive=True)
+        except SessionBusyError as exc:
+            raise RuntimeError(t("provider.turn_already_active", None, provider="ACP")) from exc
+        client = lease.resource
+        with client._state_lock:
+            client._startup_cancelled = False
         with self._active_lock:
-            if clean_key in self._active_sessions:
-                raise RuntimeError(t("provider.turn_already_active", None, provider="ACP"))
-            client = self._seat_clients.get(clean_key)
-            if client is None:
-                if len(self._seat_clients) >= _MAX_SEAT_CLIENTS:
-                    idle = next((k for k in self._seat_clients if k not in self._active_sessions), None)
-                    if idle is None:
-                        raise RuntimeError(t("provider.transports_busy", None, provider="ACP"))
-                    evicted = self._seat_clients.pop(idle)
-                client = AcpClient(**self._client_options, approval_bridge_enabled=self._approval_bridge_enabled,
-                                   on_continuation=self._continuation_sink(clean_key))
-                self._seat_clients[clean_key] = client
-            with client._state_lock:
-                client._startup_cancelled = False
             self._active_sessions[clean_key] = ""
-        return client, evicted
+        return lease
 
     def run_turn(
         self,
@@ -1626,9 +1633,8 @@ class AcpAdapter:
         required_command: str = "",
     ) -> Dict[str, Any]:
         clean_key = str(run_key or "").strip()
-        client, evicted = self._seat_client(clean_key) if clean_key else (self._client, None)
-        if evicted is not None:
-            evicted.close()
+        lease = self._lease_seat_client(clean_key) if clean_key else None
+        client = lease.resource if lease is not None else self._client
 
         def _bound(sid: str, transport: str) -> None:
             if clean_key and sid:
@@ -1647,15 +1653,16 @@ class AcpAdapter:
                 on_commands_updated=on_commands_updated, required_command=required_command,
             )
         finally:
-            if clean_key:
+            if lease is not None:
                 with self._active_lock:
                     self._active_sessions.pop(clean_key, None)
+                lease.release()
 
     def steer_turn(self, text: str, *, run_key: str = "", session_id: str = "") -> Dict[str, Any]:
         if run_key:
             with self._active_lock:
                 sid = self._active_sessions.get(run_key)
-                client = self._seat_clients.get(run_key)
+            client = self._seat_clients.peek(run_key)
             if not sid or client is None or (session_id and session_id != sid):
                 raise RuntimeError("No active ACP session matching target to steer.")
         else:
@@ -1666,19 +1673,19 @@ class AcpAdapter:
         if not run_key:
             return False
         with self._active_lock:
-            matches = [(self._seat_clients[k], sid) for k, sid in self._active_sessions.items()
-                       if k in self._seat_clients and (k == run_key or k.startswith(run_key + ":"))]
+            active = [(k, sid) for k, sid in self._active_sessions.items() if k == run_key or k.startswith(run_key + ":")]
+        matches = [(client, sid) for client, sid in ((self._seat_clients.peek(k), sid) for k, sid in active)
+                   if client is not None]
         if not matches:
             return self._client.cancel_session(run_key)
         return any([client.cancel_session(sid) if sid else client.abort_connect() for client, sid in matches])
 
     def close(self) -> None:
+        """Close the seat clients (in parallel, bounded) and the shared keyless client."""
         with self._active_lock:
             self._active_sessions.clear()
-            clients = [self._client, *self._seat_clients.values()]
-            self._seat_clients.clear()
-        for client in clients:
-            client.close()
+        self._pool_binding.close()
+        self._client.close()
 
 
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\))")

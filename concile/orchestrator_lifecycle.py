@@ -18,7 +18,9 @@ Order (extended for Autopilot rolling waves, delta sota-1.2 §3 1D / T-1):
    `interrupted` once this process is gone. A second bounded wait (`pool_timeout`) covers jobs that
    were already running.
 6. Live run states flushed.
-7. Adapters closed (provider process trees terminated synchronously, `terminate_tree(wait=True)`).
+7. Sessions closed through the session pool (Anhang C.5 step 6, `providers.pool.SessionPool.close_all`): every
+   pooled provider process in parallel, each bounded by 5 s with process-group escalation (SIGKILL), then every
+   adapter the pool owns (default instances and the other instances' adapters) in parallel with the same bound.
 8. Lease heartbeat stopped and this owner's leases released.
 9. Event log closed, but only when the orchestrator created it.
 """
@@ -32,6 +34,7 @@ from typing import Any, Callable, Dict, List, Set
 
 from concile.i18n import t
 from concile.log import get_logger
+from concile.providers.pool import DEFAULT_CLOSE_TIMEOUT_S
 
 logger = get_logger(__name__)
 
@@ -61,6 +64,21 @@ class OrchestratorLifecycleMixin:
     def steer_seat(self, room_id: str, text: str, **kwargs: Any) -> Dict[str, Any]:
         self._raise_if_closed()
         return super().steer_seat(room_id, text, **kwargs)  # type: ignore[misc]
+
+    # ------------------------------------------------------------------ adapter ownership (session pool)
+
+    def _register_adapter_hooks(self, adapter: Any) -> None:
+        """Every instance adapter the orchestrator binds is owned by its session pool (sessions, close)."""
+        self._session_pool.adopt(adapter)
+        super()._register_adapter_hooks(adapter)  # type: ignore[misc]
+
+    def _close_adapter(self, adapter: Any) -> None:
+        """An adapter of a changed or removed instance: the pool closes its sessions and the adapter."""
+        self._session_pool.retire(adapter)
+
+    def session_pool_metrics(self) -> Dict[str, Any]:
+        """Sizes and eviction counters of the session pool (`worker/status`)."""
+        return self._session_pool.metrics()
 
     # ------------------------------------------------------------------ shutdown helpers
 
@@ -147,9 +165,8 @@ class OrchestratorLifecycleMixin:
         if left and self._await_local_work(pool_timeout, interrupted):
             logger.warning("Local runs still active after the close timeouts; closing adapters anyway")
         self._shutdown_step("Live state flush", self.log.flush_live_states)  # 6.
-        for adapter in self._all_adapters():  # 7. default instances first, then the other instances
-            if getattr(adapter, "close", None) is not None:
-                self._shutdown_step(f"{type(adapter).__name__}.close()", adapter.close)
+        self._shutdown_step("Session pool close", functools.partial(  # 7.
+            self._session_pool.close_all, timeout=DEFAULT_CLOSE_TIMEOUT_S))
         self._stop_lease_heartbeat()  # 8.
         self._shutdown_step("Lease release", functools.partial(self.ledger.release_owner_leases, self._owner_id))
         if self._owns_log:  # 9.

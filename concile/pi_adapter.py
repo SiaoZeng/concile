@@ -41,7 +41,6 @@ Pure Python 3.9+ standard library — zero external runtime dependencies.
 
 from __future__ import annotations
 
-import collections
 import subprocess
 import threading
 import time
@@ -51,6 +50,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from concile.i18n import current_locale, t
 from concile.log import RateLimiter, get_logger
 from concile.proc_utils import child_seat_env, popen_group_kwargs, validate_resume_id
+from concile.providers.pool import GROUP_PI, Lease, PoolBinding, SessionBusyError, SessionPool
 from concile.providers.pi.protocol import (
     DRIVER,
     EXTENSION_UI_REQUEST,
@@ -565,7 +565,6 @@ class PiRpcClient:
         self._abort_grace_seconds: float = 5.0
         self._cancel_requested: bool = False
         self._models_snapshot: Optional[Tuple[float, List[Dict[str, Any]]]] = None
-        self._last_used: float = time.monotonic()
 
     @property
     def session_id(self) -> str:
@@ -586,6 +585,13 @@ class PiRpcClient:
         with self._state_lock:
             conn = self._conn
         return conn is not None and conn.is_alive()
+
+    @property
+    def process(self) -> Any:
+        """The live `pi --mode rpc` process (the pool's shutdown escalation), None when not running."""
+        with self._state_lock:
+            conn = self._conn
+        return conn.process if conn is not None else None
 
     def stderr_tail(self) -> str:
         with self._state_lock:
@@ -1019,11 +1025,6 @@ class PiRpcClient:
 class PiAdapter:
     """High-level Concile adapter for Pi Coding Agent (`pi --mode rpc`)."""
 
-    supports_daemon_reattach: bool = False
-    # Capabilities come from the native driver (`providers.pi.driver`); this flag only documents the
-    # `max_timeout` parameter of `run_turn` like the other adapters do.
-    supports_progress_timeout: bool = True
-
     def __init__(
         self,
         pi_bin: Optional[str] = None,
@@ -1036,12 +1037,12 @@ class PiAdapter:
         self._env = dict(env) if env else None
 
         self._clients_lock = threading.Lock()
-        # Bounded LRU warm RPC clients keyed by `(session_id, access_mode, workspace_path, session_dir)`
-        self._warm_clients: "collections.OrderedDict[Tuple[str, str, str, str], PiRpcClient]" = collections.OrderedDict()
-        self._max_warm_clients = 16
-        self._warm_idle_ttl_s = 600.0
-        # Refcounts of clients currently executing a turn (protects even `run_key == ""` from eviction).
-        self._in_use_counts: Dict[int, int] = {}
+        # Warm `pi --mode rpc` processes live in the session pool (group `pi`): keyed by Pi session id, with the
+        # launch configuration (access mode, workspace, session dir) as fingerprint; turns without a resumable
+        # session run on ephemeral leases that are keyed once Pi reports the session id.
+        self._pool_binding = PoolBinding()
+        self._warm = self._pool_binding.scope(GROUP_PI, close=PiRpcClient.close, process=lambda c: c.process,
+                                              alive=PiRpcClient.is_alive, label=LABEL)
         # Currently executing clients keyed by `run_key`
         self._active_by_run_key: Dict[str, PiRpcClient] = {}
         self._active_by_session: Dict[str, PiRpcClient] = {}
@@ -1057,21 +1058,22 @@ class PiAdapter:
     def resolve_access_policy(self, access_mode: str) -> Dict[str, Any]:
         return resolve_pi_access_policy(access_mode)
 
+    def bind_session_pool(self, pool: SessionPool) -> None:
+        """Move the warm RPC processes into the owner's pool (`SessionPool.adopt`)."""
+        self._pool_binding.bind(pool)
+
     def capabilities(self) -> Dict[str, Any]:
         return {
             "provider_id": DRIVER,
-            "supports_warm_followup": True,
             "supports_mid_turn_steering": True,
-            "supports_session_resume": True,
-            "supports_session_fork": True,
             "thinking_levels": list(PI_THINKING_LEVELS),
             "available": self.is_available(),
         }
 
     def health(self) -> Dict[str, Any]:
         binary = self._pi_bin or find_pi_bin()
+        warm_count = sum(1 for c in self._warm.resources(keyed_only=True) if c.is_alive())
         with self._clients_lock:
-            warm_count = sum(1 for c in self._warm_clients.values() if c.is_alive())
             active_count = len(self._active_by_run_key)
         return {
             "available": bool(binary),
@@ -1142,40 +1144,6 @@ class PiAdapter:
                 self._models_cache_ok = bool(models)
             return [dict(m) for m in result]
 
-    def _evict_warm_clients(self, *, exclude: Optional[PiRpcClient] = None) -> None:
-        """Close idle or excess warm `pi --mode rpc` subprocesses outside `_clients_lock`."""
-        now = time.monotonic()
-        to_close: List[PiRpcClient] = []
-        with self._clients_lock:
-            active_ids = (
-                {id(c) for c in self._active_by_run_key.values()}
-                | {id(c) for c in self._active_by_session.values()}
-                | {cid for cid, cnt in self._in_use_counts.items() if cnt > 0}
-            )
-            if exclude is not None:
-                active_ids.add(id(exclude))
-            for wk, cand in list(self._warm_clients.items()):
-                if id(cand) in active_ids:
-                    continue
-                if not cand.is_alive() or (now - cand._last_used) >= self._warm_idle_ttl_s:
-                    self._warm_clients.pop(wk, None)
-                    to_close.append(cand)
-            while len(self._warm_clients) > self._max_warm_clients:
-                evicted = False
-                for wk, cand in list(self._warm_clients.items()):
-                    if id(cand) not in active_ids:
-                        self._warm_clients.pop(wk, None)
-                        to_close.append(cand)
-                        evicted = True
-                        break
-                if not evicted:
-                    break
-        for cand in to_close:
-            try:
-                cand.close()
-            except Exception:
-                logger.debug("could not close an evicted Pi warm client", exc_info=True)
-
     def run_turn(
         self,
         prompt: str,
@@ -1215,28 +1183,8 @@ class PiAdapter:
         want_sid = validate_resume_id(session_id, LABEL, locale=turn_locale)
         clean_key = str(run_key or "").strip()
 
-        client: Optional[PiRpcClient] = None
-        if want_sid and not fork_session:
-            warm_key = (want_sid, mode_norm, norm_ws, eff_session_dir)
-            with self._clients_lock:
-                # F05: `PiRpcClient` has a single active-tracker slot; a second concurrent turn on
-                # the same session would steal the first turn's tracker. Reject like ACP does.
-                busy = self._active_by_session.get(want_sid)
-                if busy is not None and busy.is_alive() and self._in_use_counts.get(id(busy), 0) > 0:
-                    raise RuntimeError(t("provider.turn_already_active", turn_locale, provider=LABEL))
-                cand = self._warm_clients.get(warm_key)
-                if cand is not None and cand.is_alive():
-                    if self._in_use_counts.get(id(cand), 0) > 0:
-                        raise RuntimeError(t("provider.turn_already_active", turn_locale, provider=LABEL))
-                    cand._last_used = time.monotonic()
-                    self._warm_clients.move_to_end(warm_key)
-                    self._in_use_counts[id(cand)] = self._in_use_counts.get(id(cand), 0) + 1
-                    client = cand
-                elif cand is not None:
-                    self._warm_clients.pop(warm_key, None)
-
-        if client is None:
-            client = PiRpcClient(
+        def _new_client() -> PiRpcClient:
+            return PiRpcClient(
                 pi_bin=self._pi_bin,
                 workspace_path=norm_ws,
                 access_mode=mode_norm,
@@ -1248,9 +1196,24 @@ class PiAdapter:
                 thinking=eff_thinking or None,
                 env=self._env,
             )
+
+        lease: Lease[PiRpcClient]
+        fingerprint = f"{mode_norm}\n{norm_ws}\n{eff_session_dir}"
+        if want_sid and not fork_session:
             with self._clients_lock:
-                self._in_use_counts[id(client)] = self._in_use_counts.get(id(client), 0) + 1
-        self._evict_warm_clients(exclude=client)
+                # F05: `PiRpcClient` has a single active-tracker slot; a second concurrent turn on the same
+                # session would steal the first turn's tracker. Reject like ACP does (the exclusive lease below
+                # covers the warm process, this check a client another lease bound to the session).
+                busy = self._active_by_session.get(want_sid)
+                if busy is not None and busy.is_alive():
+                    raise RuntimeError(t("provider.turn_already_active", turn_locale, provider=LABEL))
+            try:
+                lease = self._warm.acquire(want_sid, _new_client, fingerprint=fingerprint, exclusive=True)
+            except SessionBusyError as exc:
+                raise RuntimeError(t("provider.turn_already_active", turn_locale, provider=LABEL)) from exc
+        else:
+            lease = self._warm.ephemeral(_new_client, fingerprint=fingerprint)
+        client = lease.resource
 
         bound_sid_box = [""]
 
@@ -1259,12 +1222,8 @@ class PiAdapter:
             if sid:
                 with self._clients_lock:
                     self._active_by_session[sid] = client
-                    if not no_session:
-                        wk = (sid, mode_norm, norm_ws, eff_session_dir)
-                        client._last_used = time.monotonic()
-                        self._warm_clients[wk] = client
-                        self._warm_clients.move_to_end(wk)
-                self._evict_warm_clients(exclude=client)
+                if not no_session:
+                    lease.bind(sid)  # the warm process now answers for this Pi session
             if on_session_bound is not None:
                 on_session_bound(sid, transport)
 
@@ -1294,32 +1253,15 @@ class PiAdapter:
             res["cli_flags"] = list(policy["cli_flags"])
             return res
         finally:
-            client._last_used = time.monotonic()
-            close_client = False
             with self._clients_lock:
-                cid_int = id(client)
-                rem = self._in_use_counts.get(cid_int, 1) - 1
-                if rem <= 0:
-                    self._in_use_counts.pop(cid_int, None)
-                else:
-                    self._in_use_counts[cid_int] = rem
                 if clean_key and self._active_by_run_key.get(clean_key) is client:
                     self._active_by_run_key.pop(clean_key, None)
                 if bound_sid_box[0] and self._active_by_session.get(bound_sid_box[0]) is client:
                     self._active_by_session.pop(bound_sid_box[0], None)
-                if no_session or not client.is_alive():
-                    for wk, wc in list(self._warm_clients.items()):
-                        if wc is client:
-                            self._warm_clients.pop(wk, None)
-                # F04: a client that never got bound into the warm registry (startup/get_state
-                # failure, no `sessionId`, `no_session`) is unreachable by `close()`; reap it now.
-                if rem <= 0 and not any(wc is client for wc in self._warm_clients.values()):
-                    close_client = True
-            if close_client:
-                try:
-                    client.close()
-                except Exception:
-                    logger.warning("pi: closing an unbound RPC client failed", exc_info=True)
+            if no_session:
+                lease.discard()
+            # F04: the pool closes an unbound (ephemeral), retired or exited client when its lease ends.
+            lease.release()
 
     def steer(self, message: str, *, run_key: str = "", session_id: str = "") -> Dict[str, Any]:
         """Send a live mid-turn steering message via Pi RPC `prompt` + `streamingBehavior: "steer"`."""
@@ -1363,10 +1305,8 @@ class PiAdapter:
         return ok
 
     def close(self) -> None:
+        """Close every Pi RPC process of this adapter (warm and running ones), in parallel and bounded."""
         with self._clients_lock:
-            all_clients = set(self._warm_clients.values()) | set(self._active_by_run_key.values()) | set(self._active_by_session.values())
-            self._warm_clients.clear()
             self._active_by_run_key.clear()
             self._active_by_session.clear()
-        for client in all_clients:
-            client.close()
+        self._pool_binding.close()

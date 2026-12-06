@@ -346,7 +346,7 @@ def test_acp_handshake_capabilities_steering_and_sandbox_flag(tmp_path):
         assert caps["supports_load_session"] is True
         assert caps["supports_resume_session"] is True
         assert caps["supports_fork_session"] is False
-        assert caps["supports_warm_followup"] is True
+        assert registry.capabilities_for("agy_acp").warm_followup is True  # declared by the driver
         assert caps["supports_mid_turn_steering"] is False
         assert "--sandbox" in json.loads(argv_file.read_text(encoding="utf-8"))
 
@@ -388,7 +388,7 @@ def test_acp_handshake_capabilities_steering_and_sandbox_flag(tmp_path):
         caps_oc = oc.connect(access_mode="read-only", cwd=str(tmp_path))
         assert caps_oc["supports_mid_turn_steering"] is True
         assert caps_oc["supports_fork_session"] is True
-        assert caps_oc["supports_warm_followup"] is True
+        assert registry.capabilities_for("opencode").warm_followup is True  # declared by the driver
         steer_res = oc.steer_turn("focus on tests", session_id="sess_oc_1")
         assert steer_res["ok"] is True and steer_res["outcome"] == "injected"
         with pytest.raises(RuntimeError, match="noRunningTurn"):
@@ -758,7 +758,7 @@ def test_acp_live_protocol_conformance_handshake(provider_id, expected_steering,
         assert caps["protocol_version"] == 1
         assert isinstance(caps["agent_info"], dict) and caps["agent_info"].get("name")
         assert isinstance(caps["agent_capabilities"], dict)
-        assert caps["supports_warm_followup"] is True
+        assert registry.capabilities_for(provider_id).warm_followup is True  # declared by the driver
         exp = agy_version_supports_prompt_steering(caps["agent_info"]) if expected_steering is None else expected_steering
         assert caps["supports_mid_turn_steering"] is exp
     finally:
@@ -957,7 +957,7 @@ def test_acp_instances_open_native_sessions_with_declared_capabilities():
         answers.append(kw["on_permission_request"]({"kind": "user_input", "method": "elicitation/create"}))
         return {"response": "Hello", "usage": {"inputTokens": 3, "outputTokens": 4, "used": 9}}
 
-    adapter = _ScriptedAcpAdapter(script)  # no `supports_progress_timeout` flag: capabilities stay declared
+    adapter = _ScriptedAcpAdapter(script)  # capabilities are declared by the driver
     inst = registry.build_instance(default_instance_spec("hermes_acp"), adapter=adapter)
     assert isinstance(inst, Instance) and inst.capabilities == registry.capabilities_for("hermes_acp")
     assert inst.capabilities.timeout_policy.progress_deadline is True

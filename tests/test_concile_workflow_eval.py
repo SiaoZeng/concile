@@ -1048,8 +1048,6 @@ def verify_atom_a006(work_dir: Path) -> Dict[str, Any]:
 class _ReadOnlyPostCrashCodex:
     """Stub Codex adapter simulating a provider that reports idle/completed after worker crash."""
 
-    supports_daemon_reattach = False
-
     def __init__(self) -> None:
         self.run_turn_calls = 0
 

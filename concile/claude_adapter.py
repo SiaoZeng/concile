@@ -171,8 +171,6 @@ def resolve_claude_access_policy(access_mode: str, *, approval_bridge_enabled: b
 class ClaudeCodeAdapter:
     """Drives Claude Code CLI (`claude`) as a first-class streaming participant in Concile."""
 
-    supports_progress_timeout: bool = True
-
     def __init__(self, claude_bin: Optional[str] = None, *, approval_bridge_enabled: bool = False) -> None:
         self._claude_bin = claude_bin
         self._approval_bridge_enabled = bool(approval_bridge_enabled)

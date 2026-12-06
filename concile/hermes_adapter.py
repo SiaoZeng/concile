@@ -409,10 +409,6 @@ def resolve_hermes_access_policy(access_mode: str) -> Dict[str, Any]:
 class HermesAdapter:
     """Drives optional local Hermes Agent profiles with `--in`, `--reasoning`, and live NDJSON streaming."""
 
-    supports_warm_followup: bool = False
-    supports_mid_turn_steering: bool = False
-    supports_progress_timeout: bool = True
-
     def __init__(self, hermes_bin: Optional[str] = None) -> None:
         self._hermes_bin = hermes_bin
         self._active_procs = ProcessTable()
@@ -468,9 +464,6 @@ class HermesAdapter:
             "available": bool(cli),
             "supports_stream_json": False,
             "supports_acp": False,
-            "supports_native_goal": False,
-            "supports_warm_followup": False,
-            "supports_mid_turn_steering": False,
         }
         if cli:
             p_chat = run_probe([cli, "chat", "--help"], driver=_DRIVER, timeout=6, runner=subprocess.run)

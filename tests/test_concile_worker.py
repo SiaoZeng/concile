@@ -66,6 +66,9 @@ def test_worker_single_owner_concurrent_startup_handshake_and_standalone_guard(t
         assert status["ok"] is True
         assert status["pid"] == meta1["pid"]
         assert status["protocol_version"] == WORKER_PROTOCOL_VERSION
+        pool = status["session_pool"]  # 3J: sizes and evictions of the session pool
+        assert pool["closed"] is False and pool["sessions"] == 0 and pool["adapters"] >= 8
+        assert set(pool["evictions"]) == {"ttl", "lru", "budget", "config", "dead", "discarded"}
 
         # Wrong data_dir in handshake MUST be rejected!
         wrong_dir = tmp_path / "other_data"

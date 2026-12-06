@@ -368,13 +368,11 @@ print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response
     fake_bin = _write_exec(tmp_path / "fake_agy", fake_agy_code)
     adapter = AgyAdapter(agy_bin=fake_bin, brain_root=tmp_path / "brain")
     try:
-        # Capability flags
-        assert adapter.supports_warm_followup is True
+        # Capabilities: warm follow-ups are declared by the driver; steering is negotiated from the runtime map
+        from concile.providers import registry
+        assert registry.capabilities_for("antigravity").warm_followup is True
         assert adapter.supports_mid_turn_steering is False
-        caps = adapter.capabilities()
-        assert caps["supports_warm_followup"] is True
-        assert caps["supports_mid_turn_steering"] is False
-        assert caps["supports_cli_internal_print"] == ["model", "usage"]
+        assert adapter.capabilities()["supports_mid_turn_steering"] is False
 
         # Two sequential warm turns launched concurrently on same session_key MUST strictly wait for `result` between frames!
         results: Dict[int, Dict[str, Any]] = {}
@@ -863,8 +861,10 @@ sys.exit(0)
     fake_bin = _write_exec(tmp_path / "fake_hermes", fake_hermes_code)
     adapter = HermesAdapter(hermes_bin=fake_bin)
 
-    assert adapter.supports_warm_followup is False
-    assert adapter.supports_mid_turn_steering is False
+    from concile.providers import registry
+    hermes_caps = registry.capabilities_for("hermes")  # declared by the driver, not by adapter flags
+    assert hermes_caps.warm_followup is False and hermes_caps.mid_turn_steering == "never"
+    assert hermes_caps.native_goal == "none"
 
     caps1 = adapter.probe_capabilities()
     assert caps1 == {
@@ -872,9 +872,6 @@ sys.exit(0)
         "available": True,
         "supports_stream_json": True,
         "supports_acp": True,
-        "supports_native_goal": False,
-        "supports_warm_followup": False,
-        "supports_mid_turn_steering": False,
     }
 
     # Cached unless force_refresh=True
@@ -882,8 +879,6 @@ sys.exit(0)
     assert adapter.probe_capabilities(force_refresh=False)["supports_acp"] is True
     caps2 = adapter.probe_capabilities(force_refresh=True)
     assert caps2["supports_acp"] is False
-    assert caps2["supports_warm_followup"] is False
-    assert caps2["supports_mid_turn_steering"] is False
 
 
 # ---------------------------------------------------------------------------
