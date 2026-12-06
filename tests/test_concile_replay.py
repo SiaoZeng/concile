@@ -488,6 +488,22 @@ def test_recorder_scrubber_redacts_secrets_and_local_paths(tmp_path):
     assert out["<workspace>"] == ["nested", "<home>"]
 
 
+
+def test_recorder_scrubber_removes_host_tmp_slug_and_extra_terms(tmp_path):
+    rr = _load_recorder_module()
+    home = tmp_path / "home" / "someuser"
+    home.mkdir(parents=True)
+    scrub = rr.Scrubber(workspace=None, home=str(home), host_names=["build-host-42.example.ts.net", "build-host-42"],
+                        tmp_dirs=[str(tmp_path / "scratch")], extra_terms=["internal-gw-07"])
+    slug = str(home).replace("/", "-")
+    text = (f"host build-host-42 / build-host-42.example.ts.net, scratch {tmp_path / 'scratch'}/x, "
+            f"project dir {slug}-proj, provider internal-gw-07-qwen, word buildings")
+    out = scrub.text(text)
+    for leaked in ("build-host-42", "example.ts.net", "scratch/x", slug, "internal-gw-07", "someuser"):
+        assert leaked not in out, (leaked, out)
+    assert "<host>" in out and "<tmp>/x" in out and "<home-slug>-proj" in out and "<redacted>-qwen" in out
+    assert "word buildings" in out
+
 def _scrub_probe_transcript(home: Path, fake_cred: str) -> str:
     lines = [
         {"type": "transcript_start", "format": 1, "provider": "hermes", "protocol": "stream-json",

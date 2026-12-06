@@ -9,9 +9,11 @@ stdio (Codex app-server, Pi RPC, ACP: opencode / hermes_acp / agy_acp / acp) and
 (Claude, AGY, Hermes). See ``tests/replay/transcript.py`` for the format.
 
 Every recorded string is passed through ``concile.redaction.redact_text`` and then scrubbed of local
-paths: the workspace (and its resolved form) becomes ``<workspace>``, the home directory ``<home>``,
-the provider binary ``<bin>/<name>``. Request ids Concile sends are rewritten to ``$capture`` tokens
-and the provider's responses to ``$ref`` tokens, so the fixture replays with any id counter.
+paths: the workspace (and its resolved form) becomes ``<workspace>``, the home directory ``<home>``
+(and its path slug ``<home-slug>``), temp dirs ``<tmp>``, the machine's host name ``<host>``, every
+``--scrub`` term ``<redacted>``, the provider binary ``<bin>/<name>``. Request ids Concile sends are
+rewritten to ``$capture`` tokens and the provider's responses to ``$ref`` tokens, so the fixture
+replays with any id counter.
 ALWAYS review the output manually for secrets/paths before committing it.
 
 Usage (run with a throwaway workspace; the adapters run in full-access mode there):
@@ -35,8 +37,10 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -80,7 +84,16 @@ MODULE_BY_PROVIDER = {
 class Scrubber:
     """`redact_text` plus replacement of local paths with transcript placeholders."""
 
-    def __init__(self, *, workspace: Optional[str], home: Optional[str], binaries: Sequence[str] = ()) -> None:
+    def __init__(
+        self,
+        *,
+        workspace: Optional[str],
+        home: Optional[str],
+        binaries: Sequence[str] = (),
+        extra_terms: Sequence[str] = (),
+        host_names: Optional[Sequence[str]] = None,
+        tmp_dirs: Optional[Sequence[str]] = None,
+    ) -> None:
         pairs: List[Tuple[str, str]] = []
         for raw in binaries:
             if raw:
@@ -92,6 +105,29 @@ class Scrubber:
             if raw:
                 pairs.append((os.path.realpath(raw), token))
                 pairs.append((str(raw).rstrip("/") or "/", token))
+        if home:
+            # Tools encode paths as slugs (e.g. `/Users/x/proj` -> `-Users-x-proj`); scrub those too.
+            for base in {os.path.realpath(home), str(home).rstrip("/")}:
+                slug = base.replace("/", "-")
+                if len(slug) > 2:
+                    pairs.append((slug, "<home-slug>"))
+        if tmp_dirs is None:
+            tmp_dirs = [tempfile.gettempdir(), "/private/tmp", "/private/var/folders"]
+        for raw in tmp_dirs:
+            if raw:
+                for variant in {os.path.realpath(raw), str(raw).rstrip("/")}:
+                    if variant and variant != "/":
+                        pairs.append((variant, "<tmp>"))
+        if host_names is None:
+            full = socket.gethostname()
+            host_names = [full, full.split(".")[0], socket.getfqdn()]
+        for name in host_names:
+            # Very short names would corrupt ordinary words; real host names are longer.
+            if name and len(name) >= 4 and name.lower() != "localhost":
+                pairs.append((name, "<host>"))
+        for term in extra_terms:
+            if term and len(term) >= 4:
+                pairs.append((term, "<redacted>"))
         # Longest first so nested paths (workspace under home, bin under home) win.
         seen = set()
         self._pairs = []
@@ -234,12 +270,12 @@ class RecordingSubprocessModule(types.ModuleType):
 class Recorder:
     def __init__(self, *, provider: str, scenario: str, workspace: Optional[str], home: Optional[str] = None,
                  binaries: Sequence[str] = (), cli_version: str = "unknown",
-                 popen_impl: Optional[Callable[..., Any]] = None) -> None:
+                 popen_impl: Optional[Callable[..., Any]] = None, scrub_terms: Sequence[str] = ()) -> None:
         self.provider = provider
         self.scenario = scenario
         self.cli_version = cli_version
         self.scrub = Scrubber(workspace=workspace, home=home if home is not None else str(Path.home()),
-                              binaries=binaries)
+                              binaries=binaries, extra_terms=scrub_terms)
         self._popen_impl = popen_impl or _REAL_SUBPROCESS.Popen
         self.recordings: List[_ProcessRecording] = []
         self.processes: List[Any] = []
@@ -510,6 +546,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--linger", type=float, default=None,
                         help="seconds to keep the session open after the turn (default 20 for hermes_continuation)")
     parser.add_argument("--steer-text", default=STEER_TEXT)
+    parser.add_argument("--scrub", action="append", default=[], metavar="TERM",
+                        help="extra literal to replace with <redacted> (e.g. internal host or provider names); "
+                             "repeatable. Host name, temp dirs and home-path slugs are scrubbed automatically")
     args = parser.parse_args(argv)
 
     workspace = Path(args.workspace).expanduser()
@@ -526,7 +565,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     module = importlib.import_module(MODULE_BY_PROVIDER[args.provider])
     recorder = Recorder(provider=args.provider, scenario=args.scenario, workspace=workspace_str,
-                        binaries=[binary], cli_version=probe_version(binary))
+                        binaries=[binary], cli_version=probe_version(binary), scrub_terms=args.scrub)
     recorder.install(module)
     adapter = build_adapter(args.provider, binary)
     summary = run_scenario(adapter, args.provider, args.scenario, prompt=prompt, workspace=workspace_str,
