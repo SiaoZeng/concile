@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import shlex
-import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from concile.event_log import VALID_ACCESS_MODES
+from concile.git_utils import DIFF_SAFETY_OPTIONS, run_git
 from concile.i18n import t
 from concile.orchestrator_common import _MENTION_RE
 from concile.redaction import normalize_seat_handle, redact_text
@@ -338,10 +338,10 @@ class OrchestratorSlashMixin:
                 repo = self.worktrees.inspect_repo(workspace)
                 if repo.get("is_git") and repo.get("git_root"):
                     gr = str(repo["git_root"])
-                    p_st = subprocess.run(["git", "status", "--short"], cwd=gr, capture_output=True, text=True, timeout=15)
-                    p_df = subprocess.run(["git", "diff", "--stat"], cwd=gr, capture_output=True, text=True, timeout=15)
-                    diff_data["git_status"] = redact_text((p_st.stdout or "").strip())
-                    diff_data["diff_stat"] = redact_text((p_df.stdout or "").strip())
+                    rc_st, out_st, _ = run_git(Path(gr), ["status", "--porcelain=v1"], timeout=15)
+                    rc_df, out_df, _ = run_git(Path(gr), ["diff", *DIFF_SAFETY_OPTIONS, "--stat"], timeout=15)
+                    diff_data["git_status"] = redact_text(out_st.decode("utf-8", errors="replace").strip()) if rc_st == 0 else ""
+                    diff_data["diff_stat"] = redact_text(out_df.decode("utf-8", errors="replace").strip()) if rc_df == 0 else ""
                     parts_out.append(t("dispatch.diff_header", run_locale, workspace=gr, status=diff_data["git_status"] or t("value.clean", run_locale)))
                     if diff_data["diff_stat"]:
                         parts_out.append(diff_data["diff_stat"])

@@ -7,9 +7,9 @@ Every injected program only touches a marker file, so "no marker exists" proves 
 Concile never executed it. A positive control proves the same setup does fire under
 plain Git, so the assertions are not vacuous.
 
-Hooks are off by default (decision E-1) and only a `concile.allowHooks` key in the
-repository's own local config file turns them back on; tracked files, includes, clones,
-global config and the process environment cannot.
+Hooks are off by default (decision E-1) and only an entry in Concile's own
+`<data_dir>/git-hooks-allowlist` turns them back on; repository config (local, included,
+tracked, cloned), global config and the process environment cannot.
 """
 
 from __future__ import annotations
@@ -263,6 +263,7 @@ def test_git_env_keeps_only_allowlisted_git_variables():
         "GIT_AUTHOR_NAME": "a",
         "GIT_OPTIONAL_LOCKS": "0",
         "GIT_TERMINAL_PROMPT": "0",
+        "GIT_NO_LAZY_FETCH": "1",
     }
 
 
@@ -334,19 +335,27 @@ def _write_opt_in_file(path: Path, value: str = "true") -> Path:
     return path
 
 
-def test_hooks_opt_in_via_local_config_enables_and_revokes_hooks(tmp_path):
+def _allowlist(data_dir: Path, *entries: str) -> Path:
+    path = data_dir / git_utils.HOOKS_ALLOWLIST_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(f"{e}\n" for e in entries), encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
+def test_hooks_opt_in_via_concile_allowlist_enables_and_revokes_hooks(tmp_path):
     repo, head, marker_dir = _hostile_repo(tmp_path)
+    mgr = WorktreeManager(tmp_path / "data")  # registers <data>/git-hooks-allowlist
     assert _checkout_fires_hook(repo, marker_dir, "default-off") is False
 
-    _git(repo, "config", "--local", "concile.allowHooks", "maybe")  # not a boolean: fail closed
-    assert _checkout_fires_hook(repo, marker_dir, "invalid-value") is False
+    allow = _allowlist(tmp_path / "data", "# comment only", "relative/path/is/ignored")
+    assert _checkout_fires_hook(repo, marker_dir, "no-entry") is False
 
-    _git(repo, "config", "--local", "concile.allowHooks", "true")
+    allow.write_text(f"{repo}  # the work tree root\n", encoding="utf-8")
     assert _checkout_fires_hook(repo, marker_dir, "opted-in") is True
     assert "fsmonitor" not in _markers(marker_dir)  # the opt-in covers hooks only
 
-    # Linked worktrees share the main repository's local config, so the opt-in applies there too.
-    mgr = WorktreeManager(tmp_path / "data")
+    # Linked worktrees resolve to the main repository's common dir, so the opt-in applies there too.
     for marker in marker_dir.iterdir():
         marker.unlink()
     info = mgr.provision_worktree("room_hooks", "codex", repo, base_commit=head)
@@ -354,33 +363,56 @@ def test_hooks_opt_in_via_local_config_enables_and_revokes_hooks(tmp_path):
     wt = Path(info["worktree_path"])
     assert _checkout_fires_hook(wt, marker_dir, "seat-branch") is True
 
-    _git(repo, "config", "--local", "concile.allowHooks", "false")
-    assert _checkout_fires_hook(repo, marker_dir, "opted-out") is False
-    _git(repo, "config", "--local", "concile.allowHooks", "true")
+    # The git common dir itself is an equivalent entry.
+    allow.write_text(f"{repo / '.git'}\n", encoding="utf-8")
+    assert _checkout_fires_hook(repo, marker_dir, "common-dir-entry") is True
+
+    allow.write_text(f"{tmp_path / 'some_other_repo'}\n", encoding="utf-8")
+    assert _checkout_fires_hook(repo, marker_dir, "other-repo") is False
+    allow.write_text(f"{repo}\n", encoding="utf-8")
     assert _checkout_fires_hook(repo, marker_dir, "opted-in-again") is True
-    _git(repo, "config", "--local", "--unset", "concile.allowHooks")
-    assert _checkout_fires_hook(repo, marker_dir, "unset") is False
-    assert _checkout_fires_hook(wt, marker_dir, "seat-unset") is False
+    allow.unlink()
+    assert _checkout_fires_hook(repo, marker_dir, "removed") is False
+    assert _checkout_fires_hook(wt, marker_dir, "seat-removed") is False
 
 
-def test_tracked_or_included_file_cannot_enable_hooks(tmp_path):
+@pytest.mark.parametrize("weakness", ["group_writable", "world_writable", "symlink", "directory"])
+def test_untrusted_allowlist_file_is_ignored(tmp_path, weakness):
     repo, _head, marker_dir = _hostile_repo(tmp_path)
+    data = tmp_path / "data"
+    data.mkdir()
+    WorktreeManager(data)
+    target = data / git_utils.HOOKS_ALLOWLIST_FILENAME
+    if weakness == "symlink":
+        real = _allowlist(tmp_path / "elsewhere", str(repo))
+        target.symlink_to(real)
+    elif weakness == "directory":
+        target.mkdir(parents=True)
+    else:
+        _allowlist(data, str(repo)).chmod(0o620 if weakness == "group_writable" else 0o602)
+    assert _checkout_fires_hook(repo, marker_dir, f"weak-{weakness}") is False
+
+
+def test_repository_config_cannot_enable_hooks(tmp_path):
+    """The pre-1B-2 `concile.allowHooks` key is inert wherever it is set inside the repository."""
+    repo, _head, marker_dir = _hostile_repo(tmp_path)
+    WorktreeManager(tmp_path / "data")
+    _git(repo, "config", "--local", "concile.allowHooks", "true")
     _write_opt_in_file(repo / "concile.gitconfig")
     _git(repo, "add", "concile.gitconfig")
     _git(repo, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "ship an opt-in file")
-    # Even a user who includes repository-controlled files into the local config gains nothing.
     _git(repo, "config", "--local", "include.path", "../concile.gitconfig")
-    _git(repo, "config", "--local", f"includeIf.gitdir:{repo.resolve()}/.git.path", "../concile.gitconfig")
-    # Positive control: plain Git does resolve the included value as true.
+    # Positive control: plain Git does resolve the key as true.
     assert _git(repo, "config", "--bool", "--get", "concile.allowHooks") == "true"
 
-    assert _checkout_fires_hook(repo, marker_dir, "included") is False
+    assert _checkout_fires_hook(repo, marker_dir, "repo-config") is False
 
 
-def test_clone_does_not_carry_the_hooks_opt_in(tmp_path):
+def test_clone_of_an_allowlisted_repository_is_not_allowlisted(tmp_path):
     origin = tmp_path / "origin"
     _init_repo(origin)
-    _git(origin, "config", "--local", "concile.allowHooks", "true")
+    WorktreeManager(tmp_path / "data")
+    _allowlist(tmp_path / "data", str(origin))
     clone = tmp_path / "clone"
     _git(tmp_path, "-c", "core.hooksPath=/dev/null", "clone", "-q", str(origin), str(clone))
     marker_dir = tmp_path / "markers"
@@ -389,17 +421,13 @@ def test_clone_does_not_carry_the_hooks_opt_in(tmp_path):
     hooks_dir.mkdir(exist_ok=True)
     _marker_script(hooks_dir / "post-checkout", marker_dir / "hook_post-checkout")
     _git(clone, "config", "core.hooksPath", str(hooks_dir))
-    proc = subprocess.run(
-        ["git", "config", "--local", "--get", "concile.allowHooks"],
-        cwd=str(clone), capture_output=True, env=_plain_env(), check=False,
-    )
-    assert proc.returncode == 1  # the origin's local config never travelled
 
     assert _checkout_fires_hook(clone, marker_dir, "cloned") is False
 
 
 def test_environment_and_global_config_cannot_enable_hooks(tmp_path, monkeypatch):
     repo, _head, marker_dir = _hostile_repo(tmp_path)
+    WorktreeManager(tmp_path / "data")
     home = tmp_path / "home"
     _write_opt_in_file(home / ".gitconfig")
     _write_opt_in_file(tmp_path / "xdg" / "git" / "config")

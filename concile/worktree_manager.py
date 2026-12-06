@@ -34,8 +34,11 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from concile.git_utils import (
     DIFF_SAFETY_OPTIONS,
+    HOOKS_ALLOWLIST_FILENAME,
     diff_patch,
     end_of_options,
+    register_hooks_allowlist,
+    register_managed_worktrees,
     run_git,
     sha256_bytes,
     validate_commit_id,
@@ -187,6 +190,25 @@ class WorktreeManager:
         self._lock = threading.RLock()
         self._inspect_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
         self._dispatch_cache: Dict[Tuple[str, str, str, str], Tuple[float, str]] = {}
+        # Git calls inside `<worktrees_root>/<room>/<seat>` are pinned to the admin dir that the
+        # main repository recorded in this manager's metadata, never to the seat-writable `.git`
+        # file; the hooks opt-in is read from Concile's own data directory, not repository config.
+        register_managed_worktrees(self.worktrees_root, self._trusted_main_work_tree)
+        register_hooks_allowlist(self.data_dir / HOOKS_ALLOWLIST_FILENAME)
+
+    def _trusted_main_work_tree(self, worktree: Path) -> Optional[Path]:
+        """Return the main repository recorded for a managed worktree directory, or None."""
+        try:
+            meta = self._read_meta(worktree.parent.name, worktree.name)
+        except (WorktreeError, WorktreeSecurityError) as exc:
+            if _LIMITER.allow("trusted_main_meta"):
+                _log.warning("worktrees: no trusted metadata for %s: %s", worktree, exc)
+            return None
+        if not meta or not meta.get("git_root"):
+            return None
+        if os.path.realpath(str(meta.get("worktree_path") or "")) != os.path.realpath(str(worktree)):
+            return None
+        return Path(str(meta["git_root"]))
 
     def _invalidate_caches(self, room_id: Optional[str] = None, seat_handle: Optional[str] = None) -> None:
         clear_git_root_cache()
@@ -735,15 +757,17 @@ class WorktreeManager:
         # Fast top-level ignored probe avoids stalling 10-60s on `--ignored=matching -uall`.
         top_ignored = _has_top_level_ignored(wt_path)
         has_ignored = top_ignored > 0
+        # The facade pins `--ignore-submodules=dirty` (no `git status` spawned inside agent-populated
+        # submodules); prune stays safe because `git worktree remove` refuses worktrees with submodules.
         if has_ignored:
             rc_st, out_st, _ = _run_git(
                 wt_path,
-                ["status", "--porcelain=v1", "--ignore-submodules=none", "-z", "-unormal", "--no-renames"],
+                ["status", "--porcelain=v1", "-z", "-unormal", "--no-renames"],
             )
         else:
             rc_st, out_st, _ = _run_git(
                 wt_path,
-                ["status", "--porcelain=v1", "--ignored=matching", "--ignore-submodules=none", "-z", "-unormal", "--no-renames"],
+                ["status", "--porcelain=v1", "--ignored=matching", "-z", "-unormal", "--no-renames"],
                 timeout=3.0,
             )
             if rc_st != 0:
@@ -751,7 +775,7 @@ class WorktreeManager:
                 has_ignored = True
                 rc_st, out_st, _ = _run_git(
                     wt_path,
-                    ["status", "--porcelain=v1", "--ignore-submodules=none", "-z", "-unormal", "--no-renames"],
+                    ["status", "--porcelain=v1", "-z", "-unormal", "--no-renames"],
                 )
         if rc_st != 0 or rc_head != 0:
             return False, current_head, []

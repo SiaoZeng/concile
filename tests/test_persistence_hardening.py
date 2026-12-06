@@ -256,15 +256,19 @@ def test_run_git_hardens_subprocess_environment(tmp_path, monkeypatch):
     assert (rc, out) == (0, b"ok")
     argv = captured["argv"]
     assert argv[0] == "git"
-    # Hooks are off by default (decision E-1); fsmonitor is always off.
-    assert argv[1:5] == ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
-    assert argv[5:] == ["status", "--porcelain=v1", "-z"]
+    # Hooks are off by default (decision E-1); fsmonitor and submodule recursion are always off.
+    # `tmp_path` is no repository, so there is no work-tree pin and no filter enumeration.
+    assert argv[1:7] == [
+        "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
+    ]
+    assert argv[7:] == ["status", "--ignore-submodules=dirty", "--porcelain=v1", "-z"]
     assert captured["stdin"] is subprocess.DEVNULL
     env = captured["env"]
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
         assert key not in env
     assert env["GIT_OPTIONAL_LOCKS"] == "0"
     assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert env["GIT_NO_LAZY_FETCH"] == "1"
     assert env["GIT_CEILING_DIRECTORIES"] == str(tmp_path)  # discovery limits are preserved
 
     # With input bytes, stdin must not be forced (subprocess.run forbids input+stdin).
