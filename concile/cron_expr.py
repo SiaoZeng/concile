@@ -1,14 +1,27 @@
-"""Cron expression parsing, once-timestamp normalization, and schedule exception types."""
+"""Cron expression parsing, once-timestamp normalization, user time zone detection and schedule errors.
+
+Cron fields are wall-clock fields of the schedule's IANA time zone (plan §1: always the user's zone,
+Anhang B.2). Every computed instant is an epoch-UTC float. Wall times that do not exist (DST gap)
+fire at the next valid instant, i.e. the end of the gap; wall times that occur twice (DST overlap)
+fire only at their first occurrence.
+"""
 
 from __future__ import annotations
 
 import calendar
 import json
 import math
+import os
 import re
 import time
-from datetime import datetime, timedelta, timezone
-from typing import Any, FrozenSet, Optional
+from datetime import datetime, timedelta, timezone, tzinfo
+from typing import Any, FrozenSet, Mapping, NamedTuple, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from concile.log import RateLimiter, get_logger
+
+logger = get_logger(__name__)
+_TZ_WARN_LIMITER = RateLimiter(3600.0)
 
 VALID_SCHEDULE_KINDS = frozenset({"once", "cron"})
 VALID_MISSED_POLICIES = frozenset({"coalesce_one", "skip_missed"})
@@ -42,6 +55,11 @@ _RELATIVE_DELAY_RE = re.compile(
 )
 _EPOCH_RE = re.compile(r"^\d+(?:\.\d+)?$")
 _EXEC_OWNER_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
+# IANA keys such as `UTC`, `Asia/Taipei`, `America/Argentina/Buenos_Aires`, `Etc/GMT+8`.
+_TZ_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+-]{0,63}(?:/[A-Za-z0-9_+-]{1,64}){0,3}$")
+_TZDATA_VARIANT_PREFIXES = ("posix/", "right/")
+UTC_TZ = "UTC"
+LOCALTIME_PATH = "/etc/localtime"
 
 _UNIT_SECONDS = {
     "s": 1.0,
@@ -77,6 +95,124 @@ class ScheduleExpressionError(ValueError):
     """Raised when a `once` timestamp/delay or 5-field `cron` expression is invalid."""
 
 
+class DetectedTimeZone(NamedTuple):
+    """The user's IANA time zone and where it came from (`localtime`, `TZ` or `fallback`)."""
+
+    name: str
+    source: str
+
+    @property
+    def is_fallback(self) -> bool:
+        return self.source == "fallback"
+
+
+def normalize_tz_name(raw: Any) -> str:
+    """Validate an IANA time zone key against the installed tz database; return it unchanged."""
+    name = str(raw or "").strip()
+    if not _TZ_NAME_RE.fullmatch(name) or ".." in name:
+        raise ScheduleExpressionError(f"Invalid time zone: {raw!r}")
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+        raise ScheduleExpressionError(f"Unknown time zone: {raw!r}") from exc
+    return name
+
+
+def _zone_from_tzdata_path(path: str) -> Optional[str]:
+    """`/var/db/timezone/zoneinfo/Asia/Taipei` or `../usr/share/zoneinfo/posix/Europe/Berlin` -> IANA key."""
+    marker = "zoneinfo/"
+    idx = path.rfind(marker)
+    if idx < 0:
+        return None
+    key = path[idx + len(marker):]
+    for prefix in _TZDATA_VARIANT_PREFIXES:
+        if key.startswith(prefix):
+            key = key[len(prefix):]
+    try:
+        return normalize_tz_name(key)
+    except ScheduleExpressionError:
+        logger.debug("tz database path %r does not name a known zone", path, exc_info=True)
+        return None
+
+
+def detect_user_tz(
+    *,
+    localtime_path: str = LOCALTIME_PATH,
+    environ: Optional[Mapping[str, str]] = None,
+) -> DetectedTimeZone:
+    """Detect the user's IANA time zone (plan Anhang B.2).
+
+    1. The `/etc/localtime` symlink target, read with `os.readlink` (the part after `zoneinfo/`).
+    2. The `TZ` environment variable (`Europe/Berlin`, `:Europe/Berlin` or a tz database path).
+    3. `UTC`, with a warning in the log; `--status` reports the fallback as well.
+
+    Every candidate is validated with `zoneinfo.ZoneInfo`. Not cached: a moved laptop picks up the new
+    zone for schedules created afterwards, while existing schedules keep their stored zone.
+    """
+    try:
+        target = os.readlink(localtime_path)
+    except FileNotFoundError:
+        target = ""
+    except OSError:
+        # Not a symlink (e.g. a copied zone file on some Linux images): fall through to `TZ`.
+        logger.debug("%s is not a readable symlink", localtime_path, exc_info=True)
+        target = ""
+    name = _zone_from_tzdata_path(target) if target else None
+    if name:
+        return DetectedTimeZone(name, "localtime")
+    env = os.environ if environ is None else environ
+    raw = str(env.get("TZ") or "").strip()
+    if raw.startswith(":"):
+        raw = raw[1:]
+    if raw:
+        if "zoneinfo/" in raw:
+            name = _zone_from_tzdata_path(raw)
+        else:
+            try:
+                name = normalize_tz_name(raw)
+            except ScheduleExpressionError:
+                logger.debug("TZ=%r is not an IANA time zone", raw, exc_info=True)
+                name = None
+        if name:
+            return DetectedTimeZone(name, "TZ")
+    if _TZ_WARN_LIMITER.allow("utc_fallback"):
+        logger.warning("Could not detect the user's time zone from %s or TZ; schedules use UTC.", localtime_path)
+    return DetectedTimeZone(UTC_TZ, "fallback")
+
+
+def _zone(tz: Optional[str]) -> tzinfo:
+    return ZoneInfo(normalize_tz_name(tz or UTC_TZ))
+
+
+def _wall(ts: float, zone: tzinfo) -> datetime:
+    """Naive wall-clock time of `ts` in `zone`."""
+    return datetime.fromtimestamp(ts, tz=zone).replace(tzinfo=None, fold=0)
+
+
+def local_to_epoch(naive: datetime, zone: tzinfo) -> float:
+    """Epoch-UTC instant of a naive wall-clock time in `zone`.
+
+    DST overlap (the wall time occurs twice): the first occurrence (`fold=0`).
+    DST gap (the wall time does not exist): the next valid instant, i.e. the end of the gap
+    (Europe/Berlin spring-forward: 02:30 -> 03:00 CEST).
+    """
+    naive = naive.replace(tzinfo=None, fold=0)
+    first = naive.replace(tzinfo=zone, fold=0).timestamp()
+    if _wall(first, zone) == naive:
+        return first
+    # Nonexistent: fold=0 applies the offset before the transition, fold=1 the one after; the
+    # transition instant lies between them. Binary search the first second whose wall time is >= naive.
+    second = naive.replace(tzinfo=zone, fold=1).timestamp()
+    lo, hi = math.floor(min(first, second)), math.ceil(max(first, second))
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if _wall(mid, zone) >= naive:
+            hi = mid
+        else:
+            lo = mid
+    return float(hi)
+
+
 def _safe_json_loads(raw: Any, default: Any) -> Any:
     try:
         parsed = json.loads(raw) if isinstance(raw, str) and raw else default
@@ -103,13 +239,13 @@ def normalize_schedule_expr(expr: Any) -> str:
     return text
 
 
-def parse_once_timestamp(expr: Any, *, now: Optional[float] = None) -> float:
+def parse_once_timestamp(expr: Any, *, now: Optional[float] = None, tz: str = UTC_TZ) -> float:
     """Parse a `kind='once'` expression into a UTC epoch timestamp (seconds).
 
     Accepts:
     - Numeric epoch seconds (`int`, `float`, or numeric string)
     - Relative delays (`30s`, `5m`, `2h`, `1d`, `+30s`, `in 5m`)
-    - ISO-8601 timestamps (`2026-11-28T12:00:00Z`, `+00:00`, naive UTC)
+    - ISO-8601 timestamps (`2026-11-28T12:00:00Z`, `+00:00`, or naive = wall time in `tz`)
     """
     base_now = time.time() if now is None else float(now)
     if isinstance(expr, bool):
@@ -147,10 +283,8 @@ def parse_once_timestamp(expr: Any, *, now: Optional[float] = None) -> float:
     except ValueError as exc:
         raise ScheduleExpressionError(f"Invalid `once` schedule expression: {raw!r}") from exc
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    else:
-        dt = dt.astimezone(timezone.utc)
-    return dt.timestamp()
+        return local_to_epoch(dt, _zone(tz))
+    return dt.astimezone(timezone.utc).timestamp()
 
 
 def _parse_cron_field(
@@ -214,10 +348,12 @@ def _parse_cron_field(
 
 
 class CronExpression:
-    """Pure-Python 5-field UTC cron expression (`minute hour dom month dow`)."""
+    """Pure-Python 5-field cron expression (`minute hour dom month dow`) in one IANA time zone."""
 
     __slots__ = (
         "expr",
+        "tz",
+        "_zone",
         "minutes",
         "hours",
         "doms",
@@ -241,8 +377,11 @@ class CronExpression:
         dows: FrozenSet[int],
         dom_wildcard: bool,
         dow_wildcard: bool,
+        tz: str = UTC_TZ,
     ) -> None:
         self.expr = expr
+        self.tz = normalize_tz_name(tz)
+        self._zone = ZoneInfo(self.tz)
         self.minutes = minutes
         self.hours = hours
         self.doms = doms
@@ -255,7 +394,8 @@ class CronExpression:
         self._sorted_months = tuple(sorted(months))
 
     @classmethod
-    def parse(cls, expr: str) -> "CronExpression":
+    def parse(cls, expr: str, tz: str = UTC_TZ) -> "CronExpression":
+        """Parse `expr`; its fields are wall-clock fields of the IANA zone `tz`."""
         norm = normalize_schedule_expr(expr)
         fields = norm.split(" ")
         if len(fields) != 5:
@@ -272,6 +412,7 @@ class CronExpression:
             dows=_parse_cron_field(f_dow, 0, 7, field_name="dow", is_dow=True),
             dom_wildcard=f_dom.startswith("*"),
             dow_wildcard=f_dow.startswith("*"),
+            tz=tz,
         )
         # Fail fast on impossible calendar dates like `0 0 31 2 *`.
         parsed.next_after(0.0)
@@ -287,20 +428,25 @@ class CronExpression:
         return dom_match or dow_match
 
     def matches(self, ts: float) -> bool:
-        dt = datetime.fromtimestamp(float(ts), tz=timezone.utc)
-        return (
-            dt.month in self.months
-            and self._matches_day(dt)
-            and dt.hour in self.hours
-            and dt.minute in self.minutes
-        )
+        """True if the minute containing `ts` is a firing instant (gap and overlap rules included)."""
+        minute = math.floor(float(ts) / 60.0) * 60.0
+        return self.next_after(minute - 1.0) == minute
 
     def next_after(self, after_ts: float) -> float:
-        """Return the earliest UTC epoch timestamp strictly greater than `after_ts`."""
-        base = datetime.fromtimestamp(float(after_ts), tz=timezone.utc)
-        dt = base.replace(second=0, microsecond=0) + timedelta(minutes=1)
-        max_year = dt.year + _MAX_CRON_SEARCH_YEARS
+        """Return the earliest epoch-UTC firing instant strictly greater than `after_ts`."""
+        after = float(after_ts)
+        cur = _wall(after, self._zone).replace(second=0, microsecond=0) + timedelta(minutes=1)
+        max_year = cur.year + _MAX_CRON_SEARCH_YEARS
+        while True:
+            candidate = self._next_wall_match(cur, max_year)
+            ts = local_to_epoch(candidate, self._zone)
+            # A second occurrence of an overlap maps to its (earlier) first occurrence and is skipped here.
+            if ts > after:
+                return ts
+            cur = candidate + timedelta(minutes=1)
 
+    def _next_wall_match(self, dt: datetime, max_year: int) -> datetime:
+        """Earliest naive wall-clock minute >= `dt` whose fields match."""
         while dt.year <= max_year:
             if dt.month not in self.months:
                 next_months = [m for m in self._sorted_months if m > dt.month]
@@ -337,7 +483,7 @@ class CronExpression:
                     dt = dt.replace(minute=0) + timedelta(hours=1)
                 continue
 
-            return dt.timestamp()
+            return dt
 
         raise ScheduleExpressionError(f"Cron expression has no valid calendar match within {_MAX_CRON_SEARCH_YEARS} years: {self.expr!r}")
 
@@ -357,6 +503,6 @@ class CronExpression:
         return count
 
 
-def parse_cron_expression(expr: str) -> CronExpression:
-    """Parse and validate a 5-field UTC cron expression."""
-    return CronExpression.parse(expr)
+def parse_cron_expression(expr: str, tz: str = UTC_TZ) -> CronExpression:
+    """Parse and validate a 5-field cron expression evaluated in the IANA zone `tz`."""
+    return CronExpression.parse(expr, tz)

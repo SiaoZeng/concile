@@ -411,6 +411,8 @@ class WorkerServer:
         self._started_at = 0.0
 
     def _status_payload(self) -> Dict[str, Any]:
+        from concile.scheduler import scheduler_timezone_status  # the worker has it loaded; keeps the proxy light
+
         sched = getattr(getattr(self.server, "orch", None), "scheduler", None)
         sched_running = bool(sched.is_running()) if (sched is not None and callable(getattr(sched, "is_running", None))) else False
         return {
@@ -427,6 +429,7 @@ class WorkerServer:
             "http_url": self._http_url,
             "draining": bool(self.server.is_draining()),
             "scheduler_running": sched_running,
+            "scheduler_timezone": scheduler_timezone_status(),
             "critical_error_counts": critical_error_counts(),
             "log_file": owner_log_file() or "",
             **self.server.orch.ledger.worker_activity(),

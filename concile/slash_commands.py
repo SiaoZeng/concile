@@ -286,9 +286,9 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/schedule ",
         "i18n": {
-            "en": {"usage": "/schedule list | once <delay> <prompt> | cron \"<expr>\" <prompt> | pause|resume|delete <id>", "description": "Manage persistent SQLite timers/crons with sleep coalescing and runtime policy checks.", "badges": ["Concile"]},
-            "zh-TW": {"usage": "/schedule list | once <延遲> <提示> | cron \"<排程>\" <提示> | pause|resume|delete <id>", "description": "管理持久化計時器／排程（具休眠合併與執行期權限檢查）。", "badges": ["Concile"]},
-            "de": {"usage": "/schedule list | once <Dauer> <Prompt> | cron \"<Expr>\" <Prompt> | pause|resume|delete <id>", "description": "Verwaltet persistente Timer/Crons mit Sleep-Coalescing und Laufzeit-Rechteprüfung.", "badges": ["Concile"]},
+            "en": {"usage": "/schedule list | once <delay|local time> <prompt> | cron \"<expr in local time>\" <prompt> | pause|resume|delete <id>", "description": "Manage persistent SQLite timers/crons in your local time zone (DST-aware), with sleep coalescing and runtime policy checks.", "badges": ["Concile"]},
+            "zh-TW": {"usage": "/schedule list | once <延遲|本地時間> <提示> | cron \"<本地時間排程>\" <提示> | pause|resume|delete <id>", "description": "以你的本地時區（含日光節約時間）管理持久化計時器／排程，具休眠合併與執行期權限檢查。", "badges": ["Concile"]},
+            "de": {"usage": "/schedule list | once <Dauer|Ortszeit> <Prompt> | cron \"<Expr in Ortszeit>\" <Prompt> | pause|resume|delete <id>", "description": "Verwaltet persistente Timer/Crons in deiner lokalen Zeitzone (inkl. Sommerzeit), mit Sleep-Coalescing und Laufzeit-Rechteprüfung.", "badges": ["Concile"]},
         },
     },
     {
