@@ -22,6 +22,7 @@ from concile.autopilot import (
 from concile.event_log import EventLog
 from concile.execution_ledger import StaleLeaseOwnerError
 from concile.orchestrator import ConcileOrchestrator
+from concile.providers import registry
 from concile.redaction import SessionResumeError, TurnCancelledError
 
 
@@ -396,7 +397,7 @@ def test_auto_compact_triggers_for_codex_and_agy_and_respects_baseline_and_toggl
                 "modelContextWindow": 258_400,
             },
         )
-        log.upsert_seat_session(rid, "antigravity", external_thread_id="agy-full-1", transport="agy_warm_stream_json")
+        log.upsert_seat_session(rid, "antigravity", external_thread_id="agy-full-1", transport="agy_acp_stdio")
         log.update_seat_session_meta(
             rid,
             "antigravity",
@@ -410,7 +411,6 @@ def test_auto_compact_triggers_for_codex_and_agy_and_respects_baseline_and_toggl
 
         codex_compacts = [0]
         agy_compacts = [0]
-        agy_resets = [0]
 
         def fake_codex(prompt: str, **kw: Any) -> Dict[str, Any]:
             sc = kw.get("slash_command") or {}
@@ -425,40 +425,29 @@ def test_auto_compact_triggers_for_codex_and_agy_and_respects_baseline_and_toggl
                 "usage": {"total_tokens": 316_000_000, "last": {"totalTokens": 42_000}, "modelContextWindow": 258_400},
             }
 
-        def fake_agy_cold(prompt: str, **kw: Any) -> Dict[str, Any]:
-            if prompt.strip() == "/compact" and kw.get("allow_slash_commands"):
+        def fake_agy_acp(prompt: str, **kw: Any) -> Dict[str, Any]:
+            if prompt.strip() == "/compact":
+                # Native ACP compaction: a command in the same session (strict resume), not a model message.
+                assert kw.get("allow_slash_commands") and kw.get("strict_resume")
+                assert kw.get("conversation_id") == "agy-full-1"
                 agy_compacts[0] += 1
-                return {"response": "AGY compacted.", "thread_id": "agy-full-1", "transport": "agy_print", "model": "gemini-4-neon"}
+                return {"response": "", "thread_id": "agy-full-1", "transport": "agy_acp_stdio", "model": "gemini-4-neon"}
             return {
-                "response": "AGY cold reply.",
+                "response": "AGY reply after compact.",
                 "thread_id": "agy-full-1",
-                "transport": "agy_print",
+                "transport": "agy_acp_stdio",
                 "model": "gemini-4-neon",
                 "usage": {"total_tokens": 10_200_000, "cache_read_tokens": 202_100_000},
             }
-
-        def fake_agy_warm(prompt: str, **kw: Any) -> Dict[str, Any]:
-            return {
-                "response": "AGY warm reply after compact.",
-                "thread_id": "agy-full-1",
-                "transport": "agy_warm_stream_json",
-                "model": "gemini-4-neon",
-                "usage": {"total_tokens": 10_200_000, "cache_read_tokens": 202_100_000},
-            }
-
-        def fake_reset_warm(key: str) -> None:
-            agy_resets[0] += 1
 
         monkeypatch.setattr(orch.codex, "run_turn", fake_codex)
-        monkeypatch.setattr(orch.agy, "run_turn", fake_agy_cold)
-        monkeypatch.setattr(orch.agy, "run_warm_turn", fake_agy_warm)
-        monkeypatch.setattr(orch.agy, "reset_warm_session", fake_reset_warm)
+        monkeypatch.setattr(orch.agy, "run_acp_turn", fake_agy_acp)
+        assert orch._seat_instance(_two_seat_configs()[0]).capabilities.native_compact is True
 
         # Turn 1: BOTH seats must auto-compact before answering!
         orch.send_message(room_id=rid, prompt="Continue H-Net", wait_seconds=10)
         assert codex_compacts[0] == 1
         assert agy_compacts[0] == 1
-        assert agy_resets[0] >= 1
 
         # Verify AGY preserved its compact_baseline after Turn 1's cumulative usage update!
         agy_sess = log.get_seat_session(rid, "antigravity")
@@ -602,7 +591,7 @@ def test_auto_compact_cooldown_and_failure_semantics(
             "codex",
             last_usage={"total_tokens": 50_000_000, "last": {"totalTokens": 220_000}, "modelContextWindow": 258_400},
         )
-        log.upsert_seat_session(rid, "antigravity", external_thread_id="agy-fail-1", transport="agy_warm_stream_json")
+        log.upsert_seat_session(rid, "antigravity", external_thread_id="agy-fail-1", transport="agy_acp_stdio")
         log.update_seat_session_meta(
             rid,
             "antigravity",
@@ -622,24 +611,20 @@ def test_auto_compact_cooldown_and_failure_semantics(
                 "usage": {"total_tokens": 50_001_000, "last": {"totalTokens": 221_000}, "modelContextWindow": 258_400},
             }
 
-        def fake_agy_cold(prompt: str, **kw: Any) -> Dict[str, Any]:
+        def fake_agy_acp(prompt: str, **kw: Any) -> Dict[str, Any]:
             if prompt.strip() == "/compact":
                 compact_attempts["antigravity"] += 1
                 raise RuntimeError("agy compact timeout")
-            return {"response": "AGY cold.", "thread_id": "agy-fail-1", "transport": "agy_print", "model": "gemini-4-neon"}
-
-        def fake_agy_warm(prompt: str, **kw: Any) -> Dict[str, Any]:
             return {
                 "response": "AGY answered.",
                 "thread_id": "agy-fail-1",
-                "transport": "agy_warm_stream_json",
+                "transport": "agy_acp_stdio",
                 "model": "gemini-4-neon",
                 "usage": {"total_tokens": 9_950_000, "cache_read_tokens": 200_500_000},
             }
 
         monkeypatch.setattr(orch.codex, "run_turn", fake_codex)
-        monkeypatch.setattr(orch.agy, "run_turn", fake_agy_cold)
-        monkeypatch.setattr(orch.agy, "run_warm_turn", fake_agy_warm)
+        monkeypatch.setattr(orch.agy, "run_acp_turn", fake_agy_acp)
 
         orch.send_message(room_id=rid, prompt="Turn 1", wait_seconds=10)
         assert compact_attempts == {"codex": 1, "antigravity": 1}
@@ -656,6 +641,48 @@ def test_auto_compact_cooldown_and_failure_semantics(
         # Turn 2 immediately within cooldown must NOT re-attempt compact.
         orch.send_message(room_id=rid, prompt="Turn 2", wait_seconds=10)
         assert compact_attempts == {"codex": 1, "antigravity": 1}
+    finally:
+        orch.close()
+        log.close()
+
+
+def test_auto_compact_skips_stream_json_agy_seats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only `agy acp` compacts natively: on stream-json a `/compact` prompt reaches the model as a regular message
+    (agy 1.5.25, verified with real turns, also with `allow_slash_commands` and the `--print=` framing), so the
+    registry declares no native compaction and auto-compact never sends one."""
+    monkeypatch.setenv("CONCILE_AGY_TRANSPORT", "stream-json")
+    caps = registry.capabilities_for("antigravity")
+    assert caps.transport == "stream-json" and caps.native_compact is False
+    agy_debt = {"total_tokens": 25_000_000, "cache_read_tokens": 300_000_000, "last_turn_input_tokens": 400_000}
+    assert should_auto_compact(caps, agy_debt, now=1000.0) == (False, "")
+
+    log = EventLog(tmp_path / "concile.db")
+    orch = ConcileOrchestrator(log)
+    try:
+        room = log.create_room(
+            title="StreamJsonAgy",
+            workspace_path=str(tmp_path),
+            seat_configs=[_two_seat_configs()[0]],  # antigravity only
+            default_access_mode="full-access",
+            auto_compact=True,
+        )
+        rid = room["room_id"]
+        assert orch._seat_instance(_two_seat_configs()[0]).capabilities.native_compact is False
+        log.upsert_seat_session(rid, "antigravity", external_thread_id="agy-sj-1", transport="agy_warm_stream_json")
+        log.update_seat_session_meta(rid, "antigravity", last_usage=dict(agy_debt))
+        prompts: List[str] = []
+
+        def fake_agy(prompt: str, **kw: Any) -> Dict[str, Any]:
+            prompts.append(prompt.strip())
+            return {"response": "AGY answered.", "thread_id": "agy-sj-1", "transport": "agy_warm_stream_json",
+                    "model": "gemini-4-neon", "usage": {"total_tokens": 25_100_000, "cache_read_tokens": 300_100_000}}
+
+        monkeypatch.setattr(orch.agy, "run_turn", fake_agy)
+        monkeypatch.setattr(orch.agy, "run_warm_turn", fake_agy)
+        orch.send_message(room_id=rid, prompt="Keep going", wait_seconds=10)
+        assert prompts and "/compact" not in prompts
+        usage = log.get_seat_session(rid, "antigravity")["last_usage"]
+        assert "compact_baseline" not in usage and "compact_failed_at" not in usage
     finally:
         orch.close()
         log.close()

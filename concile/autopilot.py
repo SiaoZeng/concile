@@ -1018,7 +1018,7 @@ def should_auto_compact(
                 return True, f"{round(last_tok / 1000)}k ctx"
         return False, ""
 
-    # 2. Cumulative session token providers (e.g., legacy Antigravity stream-json)
+    # 2. Cumulative session token counters (a native-compaction seat whose usage reports no context window)
     last_turn_in = _safe_num(last_usage.get("last_turn_input_tokens"))
     if caps.active_context_compaction and active_tokens_threshold > 0 and last_turn_in >= float(active_tokens_threshold):
         return True, f"{round(last_turn_in / 1000)}k/turn"

@@ -5,8 +5,9 @@
   Claude / Hermes / Antigravity 3G, `openai_http` 3H, whose runtime is bound in place of an adapter).
 * `create_adapter`: the one adapter factory of every adapter-backed driver (`DriverBase.bind_runtime`).
 * `build_instance()` never raises (rule A.3/1): a disabled instance, an invalid stored row, an unresolvable
-  secret reference, an unsupported CLI version or an internal error yields `Unavailable(reason)` and a log line
-  (reasons never contain secret values).
+  secret reference, an unsupported CLI version or an internal error yields `Unavailable(code, reason)` and a log
+  line. `code` is one of `instances.REASON_CODES` (the UI localizes it), `reason` an English detail for logs
+  (never a secret value).
 * Read-only accessors: `capabilities_for`, `label_for`, `adapter_id_for`, `instance_ids_where`,
   `access_mode_options_for`. They answer for the default instances (= the legacy provider ids of
   `seat.provider`) without touching the database, and for stored specs.
@@ -41,7 +42,21 @@ from concile.providers.drivers import (
     resolve_instance_id,
 )
 from concile.providers.env import KeychainRunner, SecretRefError, instance_env, resolve_overlay
-from concile.providers.instances import default_instance_spec, spec_from_row, validate_instance
+from concile.providers.instances import (
+    REASON_BIND_FAILED,
+    REASON_CODES,
+    REASON_DEFAULT_MODIFIED,
+    REASON_DISABLED,
+    REASON_INVALID_CONFIG,
+    REASON_SECRET_LITERAL,
+    REASON_SECRET_UNRESOLVED,
+    InstanceReason,
+    SecretLiteralError,
+    default_instance_spec,
+    is_builtin_default,
+    spec_from_row,
+    validate_instance,
+)
 from concile.providers.codex.driver import CodexProviderDriver
 from concile.providers.driver_base import DriverBase
 from concile.providers.oneshot_drivers import AntigravityProviderDriver, ClaudeProviderDriver, HermesProviderDriver
@@ -94,21 +109,56 @@ class Instance:
 
 @dataclass(frozen=True)
 class Unavailable:
+    """An instance that cannot run: a machine-readable `code` (`instances.REASON_CODES`) and an English detail."""
+
     instance_id: str
+    code: str
     reason: str
     driver: str = ""
+
+    def __post_init__(self) -> None:
+        if self.code not in REASON_CODES:
+            raise ValueError(f"unknown instance reason code {self.code!r}")
+
+    @property
+    def explanation(self) -> InstanceReason:
+        """The code with its redacted, length-capped detail (catalog `reason_code` / `reason`, seat policies)."""
+        return InstanceReason.of(self.code, self.reason)
 
 
 BuildResult = Union[Instance, Unavailable]
 
 
-def _unavailable(instance_id: Any, reason: str, driver: Any = "", *, warn: bool = True) -> Unavailable:
+def _unavailable(instance_id: Any, code: str, reason: str, driver: Any = "", *, warn: bool = True) -> Unavailable:
     iid, drv = str(instance_id or "")[:64], str(driver or "")[:64]
     if warn:
-        logger.warning("Provider instance %r is unavailable: %s", iid, reason)
+        logger.warning("Provider instance %r is unavailable (%s): %s", iid, code, reason)
     else:
-        logger.info("Provider instance %r is unavailable: %s", iid, reason)
-    return Unavailable(iid, reason, drv)
+        logger.info("Provider instance %r is unavailable (%s): %s", iid, code, reason)
+    return Unavailable(iid, code, reason, drv)
+
+
+def _validated(spec: Union[InstanceSpec, Mapping[str, Any]]) -> InstanceSpec:
+    """The validated spec of an `InstanceSpec` or a raw `provider_instances` row (raises ValueError/TypeError)."""
+    if isinstance(spec, InstanceSpec):
+        return validate_instance(instance_id=spec.instance_id, driver=spec.driver, label=spec.label,
+                                 config=dict(spec.config), env=list(spec.env), enabled=spec.enabled,
+                                 created_at=spec.created_at, updated_at=spec.updated_at)
+    if isinstance(spec, Mapping):
+        return spec_from_row(spec)
+    raise TypeError(f"expected an InstanceSpec or a provider_instances row, got {type(spec).__name__}")
+
+
+def _invalid(instance_id: Any, exc: Exception, driver: Any) -> Unavailable:
+    """A spec that fails validation: a secret-looking literal, else an invalid config."""
+    code = REASON_SECRET_LITERAL if isinstance(exc, SecretLiteralError) else REASON_INVALID_CONFIG
+    return _unavailable(instance_id, code, f"invalid instance: {exc}", driver)
+
+
+def _internal_error(instance_id: Any, exc: Exception, driver: Any) -> Unavailable:
+    """An unexpected failure (the caller logged it with its traceback): the driver could not bind the instance."""
+    return Unavailable(str(instance_id or "")[:64], REASON_BIND_FAILED, f"internal error ({type(exc).__name__})",
+                       str(driver or "")[:64])
 
 
 def build_instance(
@@ -128,16 +178,15 @@ def build_instance(
     instance_id: Any = getattr(spec, "instance_id", None) or (spec.get("instance_id") if isinstance(spec, Mapping) else "")
     driver_kind: Any = getattr(spec, "driver", None) or (spec.get("driver") if isinstance(spec, Mapping) else "")
     try:
-        if isinstance(spec, InstanceSpec):
-            valid = validate_instance(instance_id=spec.instance_id, driver=spec.driver, label=spec.label,
-                                      config=dict(spec.config), env=list(spec.env), enabled=spec.enabled,
-                                      created_at=spec.created_at, updated_at=spec.updated_at)
-        elif isinstance(spec, Mapping):
-            valid = spec_from_row(spec)
-        else:
-            raise TypeError(f"expected an InstanceSpec or a provider_instances row, got {type(spec).__name__}")
-        if not valid.enabled:
-            return _unavailable(valid.instance_id, "instance is disabled", valid.driver, warn=False)
+        valid = _validated(spec)
+    except (ValueError, TypeError) as exc:
+        return _invalid(instance_id, exc, driver_kind)
+    except Exception as exc:
+        logger.warning("Building provider instance %r failed", str(instance_id)[:64], exc_info=True)
+        return _internal_error(instance_id, exc, driver_kind)
+    if not valid.enabled:
+        return _unavailable(valid.instance_id, REASON_DISABLED, "instance is disabled", valid.driver, warn=False)
+    try:
         driver = DRIVERS[valid.driver]
         caps = driver.bound_capabilities(valid, adapter) if adapter is not None else driver.capabilities(valid)
         family = driver.spec.credential_family(valid.config)
@@ -146,15 +195,16 @@ def build_instance(
         if probe:
             result = driver.probe(valid, compat_table=compat_table)
             if result.status != "ready":
-                return _unavailable(valid.instance_id, result.reason or result.status, valid.driver)
+                return _unavailable(valid.instance_id, REASON_BIND_FAILED, result.reason or result.status, valid.driver)
         return Instance(valid, driver, caps, result, env, adapter)
     except SecretRefError as exc:
-        return _unavailable(instance_id, f"secret reference not resolvable: {exc}", driver_kind)
+        return _unavailable(valid.instance_id, REASON_SECRET_UNRESOLVED, f"secret reference not resolvable: {exc}",
+                            valid.driver)
     except (ValueError, KeyError, TypeError) as exc:
-        return _unavailable(instance_id, f"invalid instance: {exc}", driver_kind)
+        return _unavailable(valid.instance_id, REASON_BIND_FAILED, f"cannot build instance: {exc}", valid.driver)
     except Exception as exc:
-        logger.warning("Building provider instance %r failed", str(instance_id)[:64], exc_info=True)
-        return Unavailable(str(instance_id or "")[:64], f"internal error ({type(exc).__name__})", str(driver_kind or "")[:64])
+        logger.warning("Building provider instance %r failed", str(valid.instance_id)[:64], exc_info=True)
+        return _internal_error(valid.instance_id, exc, valid.driver)
 
 
 def build_instances(rows: Sequence[Mapping[str, Any]], **kwargs: Any) -> Dict[str, BuildResult]:
@@ -253,12 +303,6 @@ def full_access_mode_for(instance: Union[str, InstanceSpec]) -> str:
 # --------------------------------------------------------------------------- bound instances (3B)
 
 
-def _is_builtin_default(spec: InstanceSpec) -> bool:
-    default = DEFAULT_INSTANCE_BY_ID.get(spec.instance_id)
-    return (default is not None and not spec.env
-            and dict(spec.config) == DRIVER_SPECS[default.driver].validate_config(default.config))
-
-
 def create_adapter(
     spec: DriverSpec,
     inst: InstanceSpec,
@@ -315,13 +359,19 @@ def bind_instance(
     instance_id: Any = getattr(row, "instance_id", None) or (row.get("instance_id") if isinstance(row, Mapping) else "")
     driver_kind: Any = getattr(row, "driver", None) or (row.get("driver") if isinstance(row, Mapping) else "")
     try:
-        spec = row if isinstance(row, InstanceSpec) else spec_from_row(row)
-        if not spec.enabled:
-            return _unavailable(spec.instance_id, "instance is disabled", spec.driver, warn=False), None
+        spec = _validated(row)
+    except (ValueError, TypeError) as exc:
+        return _invalid(instance_id, exc, driver_kind), None
+    except Exception as exc:
+        logger.warning("Binding provider instance %r failed", str(instance_id)[:64], exc_info=True)
+        return _internal_error(instance_id, exc, driver_kind), None
+    if not spec.enabled:
+        return _unavailable(spec.instance_id, REASON_DISABLED, "instance is disabled", spec.driver, warn=False), None
+    if spec.instance_id in DEFAULT_INSTANCE_BY_ID and not is_builtin_default(spec):
+        return _unavailable(spec.instance_id, REASON_DEFAULT_MODIFIED, "a default instance keeps its built-in "
+                            "config and env; create another instance for overlays", spec.driver), None
+    try:
         if spec.instance_id in DEFAULT_INSTANCE_BY_ID:
-            if not _is_builtin_default(spec):
-                return _unavailable(spec.instance_id, "a default instance keeps its built-in config and env; "
-                                    "create another instance for overlays", spec.driver), None
             return build_instance(spec, adapter=default_adapters[spec.instance_id], environ=environ,
                                   keychain_runner=keychain_runner), None
         overlay = resolve_overlay(spec.env, environ=environ, keychain_runner=keychain_runner)
@@ -330,13 +380,13 @@ def bind_instance(
             approval_bridge_enabled=approval_bridge_enabled, on_change=on_change, overlay=overlay, environ=environ,
             keychain_runner=keychain_runner)
     except SecretRefError as exc:
-        return _unavailable(instance_id, f"secret reference not resolvable: {exc}", driver_kind), None
+        return _unavailable(spec.instance_id, REASON_SECRET_UNRESOLVED, f"secret reference not resolvable: {exc}",
+                            spec.driver), None
     except (ValueError, KeyError, TypeError) as exc:
-        return _unavailable(instance_id, f"invalid instance: {exc}", driver_kind), None
+        return _unavailable(spec.instance_id, REASON_BIND_FAILED, f"cannot bind instance: {exc}", spec.driver), None
     except Exception as exc:
-        logger.warning("Binding provider instance %r failed", str(instance_id)[:64], exc_info=True)
-        return Unavailable(str(instance_id or "")[:64], f"internal error ({type(exc).__name__})",
-                           str(driver_kind or "")[:64]), None
+        logger.warning("Binding provider instance %r failed", str(spec.instance_id)[:64], exc_info=True)
+        return _internal_error(spec.instance_id, exc, spec.driver), None
     result = build_instance(spec, adapter=adapter, environ=environ, keychain_runner=keychain_runner)
     return result, adapter
 

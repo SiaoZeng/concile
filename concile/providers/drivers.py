@@ -401,12 +401,15 @@ class AntigravityDriver(DriverSpec):
             room_steer=False,
             durable_goal=True,
             native_goal='none',
-            native_compact=True,
+            # Only `agy acp` handles `/compact` as a command (empty reply, same session). On stream-json the prompt
+            # reaches the model as a regular message, even with `allow_slash_commands` and the `--print=` framing
+            # (agy 1.5.25, verified with real turns): the model writes a summary, agy's stored context stays.
+            native_compact=acp,
             mcp_profile=True,
             attachments=False,
             usd_budget=False,
             native_schedules=False,
-            active_context_compaction=True,
+            active_context_compaction=acp,  # qualifies the native auto-compaction above
             structured_output=False,
             slash_payload=False,
             native_slash_expansion=True,

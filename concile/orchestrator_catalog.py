@@ -34,7 +34,6 @@ from concile.providers.instances import (
     REASON_UNKNOWN_INSTANCE,
     InstanceReason,
     InstanceStore,
-    bind_failure_reason,
     default_instance_spec,
     is_builtin_default,
     public_instance,
@@ -134,10 +133,10 @@ class OrchestratorCatalogMixin:
         self._instances: Dict[str, Any] = {}
         self._instance_adapters: Dict[str, Any] = {}  # adapters this orchestrator created for other instances
         # Display state of the stored instances (catalog `providerInstances`), rebuilt with every (re)bind: the
-        # public rows, the reasons of the unavailable ones, the model listings of the non-default instances
-        # (`{"models": [...]}` or `{"error": InstanceReason}`) and a revision token mixed into `catalog_revision`.
+        # public rows (with the reason code of the unavailable ones), the model listings of the non-default
+        # instances (`{"models": [...]}` or `{"error": InstanceReason}`) and a revision token mixed into
+        # `catalog_revision`.
         self._instance_views: List[Dict[str, Any]] = []
-        self._instance_reasons: Dict[str, InstanceReason] = {}
         self._instance_models: Dict[str, Dict[str, Any]] = {}
         self._instance_models_pending: set = set()
         self._instances_rev = ""
@@ -169,7 +168,6 @@ class OrchestratorCatalogMixin:
             previous, old_adapters = dict(self._instances), dict(self._instance_adapters)
             built: Dict[str, Any] = {}
             created: Dict[str, Any] = {}
-            reasons: Dict[str, InstanceReason] = {}
             views: List[Dict[str, Any]] = []
             for row in rows:
                 iid = str(row.get("instance_id") or "")
@@ -189,14 +187,14 @@ class OrchestratorCatalogMixin:
                     self._register_adapter_hooks(adapter)
                 view = {**public_instance(row), "available": isinstance(result, Instance)}
                 if isinstance(result, Unavailable):
-                    reasons[iid] = bind_failure_reason(row, result.reason)
-                    view.update(reason_code=reasons[iid].code, reason=reasons[iid].detail)
+                    reason = result.explanation
+                    view.update(reason_code=reason.code, reason=reason.detail)
                 views.append(view)
             for iid in DEFAULT_INSTANCE_BY_ID:  # never without a default instance (rows are ensured at start)
                 if iid not in built:
                     built[iid] = registry.build_instance(default_instance_spec(iid), adapter=defaults[iid])
             self._instances, self._instance_adapters = built, created
-            self._instance_reasons, self._instance_views = reasons, views
+            self._instance_views = views
             # A rebound or removed instance lists its models again (`_load_instance_models`).
             for iid in [i for i in self._instance_models if built.get(i) is not previous.get(i)]:
                 del self._instance_models[iid]
@@ -231,7 +229,7 @@ class OrchestratorCatalogMixin:
         """The built instance `name` (alias-aware): `Instance`, or `Unavailable` for unknown/unusable ids."""
         iid = resolve_instance_id(name)
         result = self._instances.get(iid)  # replaced as a whole under `_instances_lock`: lock-free reads
-        return result if result is not None else Unavailable(iid, "unknown provider instance")
+        return result if result is not None else Unavailable(iid, REASON_UNKNOWN_INSTANCE, "unknown provider instance")
 
     @staticmethod
     def _seat_instance_id(cfg: Mapping[str, Any]) -> str:
@@ -248,8 +246,8 @@ class OrchestratorCatalogMixin:
         if isinstance(result, Instance):
             default = DEFAULT_INSTANCE_BY_ID.get(provider)
             if (default.driver if default is not None else provider) != result.spec.driver:
-                return Unavailable(result.spec.instance_id, f"instance does not run provider `{provider}`",
-                                   result.spec.driver)
+                return Unavailable(result.spec.instance_id, REASON_DRIVER_MISMATCH,
+                                   f"instance does not run provider `{provider}`", result.spec.driver)
         return result
 
     def _seat_caps(self, cfg: Mapping[str, Any]) -> Any:
@@ -323,17 +321,6 @@ class OrchestratorCatalogMixin:
     def _refresh_instances_revision(self) -> None:
         """Revision of `list_provider_instances()`; it changes `catalog_revision` (call under `_instances_lock`)."""
         self._instances_rev = _revision(self.list_provider_instances())
-
-    def _unavailable_reason(self, inst: Any) -> InstanceReason:
-        """Reason of an `Unavailable` from `_instance` / `_seat_instance` (stored, unknown or of another driver)."""
-        with self._instances_lock:
-            stored = self._instances.get(inst.instance_id)
-            reason = self._instance_reasons.get(inst.instance_id)
-        if stored is inst and reason is not None:
-            return reason
-        if stored is None:
-            return InstanceReason.of(REASON_UNKNOWN_INSTANCE, inst.reason)
-        return InstanceReason.of(REASON_DRIVER_MISMATCH, inst.reason)
 
     # ------------------------------------------------------------------ model listings of non-default instances
 
@@ -681,9 +668,9 @@ class OrchestratorCatalogMixin:
         else:
             # Fail closed: an unknown or unavailable instance runs nothing.
             raw = {"configured_access_mode": mode, **_BLOCKED_POLICY}
-            reason = self._unavailable_reason(inst)
-            if reason.code != REASON_UNKNOWN_INSTANCE:
-                raw["reason"] = t("instance.unavailable", locale, instance=inst.instance_id, reason=t(reason.key, locale))
+            if inst.code != REASON_UNKNOWN_INSTANCE:
+                raw["reason"] = t("instance.unavailable", locale, instance=inst.instance_id,
+                                  reason=t(inst.explanation.key, locale))
         reason_key = str(raw.get("reason_key") or "")
         raw["reason"] = t(reason_key, locale) if reason_key else str(raw.get("reason") or "")
         return raw

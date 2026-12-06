@@ -93,6 +93,7 @@ _LEGACY_PROVIDER_LABELS = {
 }
 _LEGACY_ACP_PROVIDERS = ("opencode", "acp", "hermes_acp")
 _LEGACY_DURABLE_GOAL_PROVIDERS = frozenset({"codex", "antigravity", "claude"})
+# Default instances (antigravity on its default `acp` transport; stream-json has none, see the transport test).
 _LEGACY_AUTO_COMPACT_NATIVE_PROVIDERS = frozenset({"codex", "antigravity"})
 # Provider-name branches of the turn engine before 3B, now capabilities.
 _LEGACY_CAPABILITY_SETS = {
@@ -171,6 +172,12 @@ def test_one_driver_per_kind_and_complete_capabilities():
         caps = DRIVER_SPECS["antigravity"].capabilities({"transport": transport})
         assert caps.transport == transport
         assert caps.mid_turn_steering == ("always" if transport == "acp" else "never")
+        # Corrected value, not the legacy one (which claimed it for both transports): only `agy acp` handles
+        # `/compact` as a command (empty reply, same session). On stream-json the prompt reaches the model as a
+        # regular message, also with `allow_slash_commands` and the pre-3G `--print=` framing (agy 1.5.25, verified
+        # with real turns), so neither native nor active-context compaction is declared there.
+        acp = transport == "acp"
+        assert (caps.native_compact, caps.active_context_compaction) == (acp, acp), transport
 
 
 def test_every_driver_runs_on_the_one_driver_base_mechanism():
@@ -399,15 +406,23 @@ def test_build_instance_never_raises(monkeypatch, concile_caplog):
     for raw in bad_inputs:
         res = build_instance(raw)
         assert isinstance(res, Unavailable) and res.reason and "internal error" not in res.reason, raw
+        assert res.code == "invalid_config", raw
     disabled = build_instance(dataclasses.replace(default_instance_spec("pi"), enabled=False))
-    assert isinstance(disabled, Unavailable) and disabled.reason == "instance is disabled"
+    assert isinstance(disabled, Unavailable) and disabled.reason == "instance is disabled" and disabled.code == "disabled"
+    # A legacy row with a secret-looking literal is reported by its own code (never redacted and re-saved).
+    literal = build_instance({"instance_id": "my-oc", "driver": "acp", "label": "x", "enabled": 1,
+                              "config_json": json.dumps({"flavor": "opencode"}),
+                              "env_json": json.dumps([{"name": "OPENCODE_THEME", "value": "sk-" + "a" * 40}])})
+    assert isinstance(literal, Unavailable) and literal.code == "secret_literal", literal
+    with pytest.raises(ValueError, match="unknown instance reason code"):
+        Unavailable("x", "no-such-code", "detail")
 
     def boom(self, inst):
         raise RuntimeError("driver bug")
 
     monkeypatch.setattr(type(registry.DRIVERS["codex"]), "capabilities", boom)
     res = build_instance(default_instance_spec("codex"))
-    assert isinstance(res, Unavailable) and res.reason == "internal error (RuntimeError)"
+    assert isinstance(res, Unavailable) and res.reason == "internal error (RuntimeError)" and res.code == "bind_failed"
     assert any("Building provider instance" in r.getMessage() and r.exc_info for r in caplog.records)
 
 
@@ -447,6 +462,7 @@ def test_secret_references_resolve_or_make_the_instance_unavailable(host_env, mo
     monkeypatch.delenv("MY_OPENROUTER")
     missing = build_instance(spec)
     assert isinstance(missing, Unavailable) and "MY_OPENROUTER" in missing.reason
+    assert missing.code == "secret_unresolved"
 
     calls: List[List[str]] = []
 
@@ -565,6 +581,7 @@ def test_instance_store_crud(tmp_path):
         built = registry.build_instances(store.rows())
         assert set(built) == set(VALID_PROVIDERS) | {"other"}
         assert isinstance(built["other"], Unavailable) and "only its default instance" in built["other"].reason
+        assert built["other"].code == "invalid_config"
         assert isinstance(built["codex"], Unavailable) and built["codex"].reason == "instance is disabled"
 
 
@@ -596,7 +613,7 @@ def test_compat_gating_makes_old_or_broken_versions_unavailable(tmp_path, monkey
     monkeypatch.setenv("CONCILE_CODEX_BIN", str(cli))
     spec = default_instance_spec("codex")
     res = build_instance(spec, probe=True)
-    assert isinstance(res, Unavailable) and "unsupported" in res.reason
+    assert isinstance(res, Unavailable) and "unsupported" in res.reason and res.code == "bind_failed"
     _fake_cli(tmp_path, "codex", "codex-cli 0.172.0")
     res = build_instance(spec, probe=True)
     assert isinstance(res, Instance) and res.probe.status == "ready" and res.probe.version == "0.172.0"
@@ -783,6 +800,11 @@ def test_antigravity_route_selection():
     assert stream.calls[0][2]["session_key"] == "room1:seat1" and stream.calls[0][2]["fresh_session"] is True
     with pytest.raises(ValueError, match="ACP transport"):
         session.start_turn(_turn(extras={"fork_session": True}), lambda e: None)
+    # No native compaction on stream-json (a `/compact` prompt would reach the model as a message): nothing is sent.
+    sent: List[str] = []
+    with pytest.raises(ValueError, match="no native context compaction"):
+        session.compact(_turn(native_session_id="c1"), None, before_send=sent.append, slash_payload=None)
+    assert sent == [] and [c[0] for c in stream.calls] == ["run_warm_turn", "run_turn"]
 
 
 @pytest.mark.parametrize("exc, status, cls, disposition", [

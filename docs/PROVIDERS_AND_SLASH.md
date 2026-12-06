@@ -1,4 +1,4 @@
-# Providers, Access Modes & Slash Commands — Concile v1.1.0
+# Providers, Access Modes & Slash Commands — Concile
 
 > 🌐 Languages: [English README](../README.md) · [Deutsch](../README.de.md) · [繁體中文（台灣）](../README.zh-TW.md)
 
@@ -10,7 +10,7 @@ Concile enforces **fail-closed access policies**: restricted modes (`read-only`,
 
 | Provider | Transport | `read-only` | `workspace-edit` | `full-access` / `turbo` | Highlights |
 |---|---|---|---|---|---|
-| **Antigravity** (`antigravity`) | `agy` CLI (`stream-json` Turn-1 warm pool) | **Verified** (`--sandbox --settings` deny rules) | Blocked *(no stdio approval bridge)* | `turbo` (default for fresh rooms) | Gemini 4 / Claude models, `--effort`, native `/goal` start, Turn-1 warm streaming pool, live `transcript.jsonl` thinking & step-indexed tool telemetry, Lean/Full MCP settings |
+| **Antigravity** (`antigravity`) | `agy acp` (ACP v1, default); `stream-json` fallback (`transport` config or `CONCILE_AGY_TRANSPORT=stream-json`) | **Verified** (`--sandbox --settings` deny rules) | Blocked *(no stdio approval bridge)* | `turbo` (default for fresh rooms) | Gemini 4 / Claude models, `--effort`, native `/goal` start, live `/steer` and native `/compact` + Auto-Compact on `acp` only, warm streaming follow-ups on `stream-json`, live `transcript.jsonl` thinking & step-indexed tool telemetry, Lean/Full MCP settings |
 | **ChatGPT / Codex** (`codex`) | `codex app-server` (persistent stdio) | Blocked *(external MCP tools)* | Blocked *(external MCP tools)* | `full-access` (default for fresh rooms) | GPT-5.x / 6.x, reasoning effort, native `/goal` lifecycle (clean `usage_limited` lease release), `/compact`, `/review`, `/fork`, `/grill-me`, live `/steer`, attachments, Lean/Full MCP routing |
 | **Claude Code** (`claude`) | `claude` CLI (`stream-json` + host permission bridge) | **Verified** (`--restricted --strict-mcp-config`) | **Verified** (bidirectional approval bridge) | `full-access` | Rolling aliases (`opus`/`sonnet`/`fable`/`haiku`) + `~/.claude/settings.json` / `ANTHROPIC_MODEL` auto-discovery, `--effort`, native `/goal`, `--max-budget-usd`, `--add-dir`, `--fork-session` |
 | **Pi Coding Agent** (`pi`) | `pi --mode rpc` | **Verified** (`--tools read,grep,find,ls --no-mcp --no-extensions`) | Blocked *(no path jail)* | `full-access` | Dynamic RPC model discovery, persistent RPC stream, native live `/steer`, warm LRU+TTL pool |
@@ -25,7 +25,7 @@ Concile enforces **fail-closed access policies**: restricted modes (`read-only`,
 
 ### 1.1 OpenAI-compatible HTTP endpoints (`openai_http`)
 
-Local or remote servers that speak the OpenAI chat-completions API (llama.cpp `llama-server`, MLX servers, Ollama, vLLM, LM Studio, hosted gateways) run as seats through the `openai_http` driver. There is no default instance: create one per endpoint with the app dispatch action `instance_action` (`save`), then give a seat `provider: "openai_http"` and `instance: "<id>"`.
+Local or remote servers that speak the OpenAI chat-completions API (llama.cpp `llama-server`, MLX servers, Ollama, vLLM, LM Studio, hosted gateways) run as seats through the `openai_http` driver. There is no default instance: create one per endpoint in the provider panel or with the app dispatch action `instance_action` (`save`, see §1.2), then give a seat `provider: "openai_http"` and `instance: "<id>"`.
 
 ```json
 {"action": "instance_action", "subaction": "save", "instance_id": "local-llm", "driver": "openai_http",
@@ -49,6 +49,49 @@ Local or remote servers that speak the OpenAI chat-completions API (llama.cpp `l
 - **Failures:** HTTP 429 → `usage_limit` with `Retry-After` as `reset_at`; 401/403 → code `auth`; 5xx, 408/409/425 and network errors are retryable.
 - The connection ignores environment proxies and never follows redirects, so the key and the prompt only reach the configured host.
 
+### 1.2 Provider instances
+
+An **instance** is a configured driver: an id (`[a-z0-9][a-z0-9_-]{0,47}`), a driver, a label, a config validated by the driver, an optional env overlay and an `enabled` flag (table `provider_instances`). A seat runs on its `instance`; without one it runs on its provider's default instance. The seat's `provider` must name the instance's driver, directly or through a default instance id of that driver (`opencode` → `acp`); otherwise the seat is blocked (`driver_mismatch`).
+
+- **Default instances** (`antigravity`, `codex`, `claude`, `hermes`, `opencode`, `pi`, `acp`, `hermes_acp`) are created at startup when missing and never overwritten. They keep their built-in config and take no env overlay; only `label` and `enabled` change, and they can be disabled but not deleted.
+- **Further instances:** the drivers `pi`, `acp` (flavors `opencode`, `agy`, `hermes`, `generic` with `command`/`args`) and `openai_http` (§1.1) accept several instances; `pi` and `acp` also take an env overlay.
+- **Catalog:** `concile_app_catalog` carries every stored instance in any state as `providerInstances` (`instance_id`, `driver`, `label`, `enabled`, `default`, `config`, `env`, `available`, plus `reason_code`/`reason` when unavailable and the `models` of non-default instances, or `models_reason_code`) and every driver's editor description as `providerDrivers` (`driver`, `label`, `multi_instance`, `env_overlay`, `fields`). A field has `name`, `kind` (`text`, `url`, `ref`, `select`, `lines`, `headers`, `bool`, `int`), `required`, `enum` (select), `label_key`/`help_key` (UI i18n) and `default`. The schema is declared next to the driver's validator, which enforces it. The provider panel renders the instance editor from it; instance changes reach open UIs through `catalog_revision`.
+- **Changes:** `concile_app_dispatch` action `instance_action` with `subaction` `save`, `delete` or `enable`, validated before anything is written (rejections are journaled as `failed`). An instance with a running seat refuses changes; an instance a seat references cannot be deleted.
+
+```json
+{"action": "instance_action", "subaction": "save", "instance_id": "pi-work", "driver": "pi", "label": "Pi (work)",
+ "config": {}, "env": [{"name": "PI_API_KEY", "ref": "keychain:pi:work"}, {"name": "PI_THEME", "value": "dark"}]}
+```
+
+**Secrets are stored as references only.** An env entry is `{"name", "value"}` or `{"name", "ref"}`; a reference is `env:NAME` (a variable of the Concile process) or `keychain:SERVICE:ACCOUNT` (macOS keychain via `/usr/bin/security`, 5 s timeout), resolved when the instance is bound and passed only to that instance's child process. Names that look like secrets (`*KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*CREDENTIAL*`) must use a `ref`; internal `CONCILE_*` names are refused. Any literal — an env value or a config string — that secret redaction would alter is refused at save time ("looks like a secret"), so stored values round-trip through the editor verbatim. A row stored before this rule that breaks it is reported unavailable (`secret_literal`) with the value withheld until it is replaced by a reference.
+
+**Reason codes.** An unavailable instance carries a machine-readable code, set by the provider registry where it decides (`registry.Unavailable.code`), and an English `reason` detail for logs (redacted, never a secret value). The UI shows the code's message in EN/DE/zh-TW (`instance.reason.<code>`).
+
+| Code | Meaning |
+|---|---|
+| `disabled` | The instance is disabled. |
+| `invalid_config` | The stored config or env overlay fails validation (unknown key, wrong type, malformed JSON, driver without overlay, …). |
+| `secret_literal` | A stored literal looks like a secret; replace it with an `env:`/`keychain:` reference. |
+| `default_modified` | A default instance was hand-edited to another config or an env overlay. |
+| `secret_unresolved` | An `env:`/`keychain:` reference cannot be resolved. |
+| `driver_mismatch` | The seat's provider is not the instance's driver. |
+| `unknown_instance` | No instance with this id exists. |
+| `bind_failed` | The driver could not build the instance (adapter or runtime error, or a CLI version the compat table rejects). |
+| `models_unavailable` | The model listing of a custom instance failed (the instance itself stays usable). |
+
+### 1.3 Warm process pool
+
+Every warm provider process (Antigravity stream-json follow-ups, `agy acp` seat clients, Pi RPC processes, ACP seat clients) lives in one session pool: a session in use is never evicted; idle sessions are closed by LRU per instance, by a global budget and by an idle TTL. `concile_server.py --status` shows it under `session_pool`. Sizes are read from the environment when Concile starts (invalid values are logged and replaced by the default):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CONCILE_POOL_MAX_SESSIONS` | 64 | Live pooled sessions across all providers and instances |
+| `CONCILE_POOL_IDLE_TTL_S` | 600 | Idle seconds before a session is closed (`0` = never) |
+| `CONCILE_POOL_MAX_AGY` | 16 | Antigravity stream-json warm processes per instance |
+| `CONCILE_POOL_MAX_AGY_ACP` | 16 | Antigravity `agy acp` seat clients per instance |
+| `CONCILE_POOL_MAX_PI` | 16 | Pi RPC processes per instance |
+| `CONCILE_POOL_MAX_ACP` | 32 | ACP seat clients per instance (OpenCode, Hermes ACP, …) |
+
 ---
 
 ## 2. Multi-Seat Routing & Consensus
@@ -67,7 +110,7 @@ Concile uses a unified declarative command registry (`concile/slash_commands.py`
 | Category | Commands | Notes |
 |---|---|---|
 | **Long-Horizon Goals** | `/goal <objective>`, `/goal status`, `/goal pause`, `/goal resume`, `/goal budget ...`, `/goal clear` | Durable goal ledger with lease fencing, budget enforcement, pre-send serial warning for shared folders (suggesting `/worktree enable` for parallel writers), and restart reconciliation. Codex supports full native lifecycle; Claude receives isolated authorized objective; AGY supports start & status. |
-| **Session & History** | `/fork [title]`, `/rewind [seq] [chat\|files]`, `/clear [@seat]`, `/compact [focus]`, `/btw <question>` | `/rewind` shows a confirmation banner with Git baseline verification; `/fork` forks Codex/Claude sessions natively; `/btw` honors leading `@mentions` only, badges live & committed replies, and never interrupts active Autopilot or goals. |
+| **Session & History** | `/fork [title]`, `/rewind [seq] [chat\|files]`, `/clear [@seat]`, `/compact [focus]`, `/btw <question>` | `/rewind` shows a confirmation banner with Git baseline verification; `/fork` forks Codex/Claude sessions natively; `/compact` and Auto-Compact compact natively on Codex and on Antigravity over `agy acp` only (on the `stream-json` fallback agy passes `/compact` to the model as a normal message, so stream-json seats are never auto-compacted); `/btw` honors leading `@mentions` only, badges live & committed replies, and never interrupts active Autopilot or goals. |
 | **Control & Automation** | `/steer <hint>`, `/schedule list\|once\|cron\|pause\|resume\|delete`, `/review [uncommitted\|branch\|commit\|ultrareview]`, `/discuss`, `/stop [@seat]` | `/steer` routes natively to Codex, Pi, and OpenCode; queued seats across all providers accept pre-turn notes via targeted `@seat` messages or inline `Queue note` without workspace-lease collisions; `/schedule` uses journaled admission + conflict checks. |
 | **Planning & Inspection** | `/plan [on\|off\|task]`, `/grill-me`, `/boost`, `/diff`, `/context`, `/usage`, `/tasks`, `/add-dir <path>` | `/grill-me` uses Codex structured interview mode with interactive question cards; `/plan on` toggles read-only planning on verifiable seats. |
 | **Git Worktrees** | `/worktree status\|create\|diff\|apply\|prune\|enable\|disable` | Detached per-seat worktrees on identical `base_commit`, SHA-256 patch preview/apply with drift protection, clean-only prune. |
