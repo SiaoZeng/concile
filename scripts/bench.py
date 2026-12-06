@@ -47,12 +47,46 @@ is ~30 % faster here than 3.9) and the CPU, so timing metrics are only gated whe
 `implementation`, Python major.minor, `machine` and `cpu_model` match the running environment;
 otherwise they are reported as `skipped` with the reason, while counters/bytes stay gated.
 Record the baseline with the interpreter that runs the test gate (`uv run`, see below).
+`--update-baseline` stores the 1/5/15-minute load average in the metadata and warns when the
+1-minute load exceeds `LOAD_WARN`: absolute timings recorded under load are not reproducible.
+
+Interleaved A/B timing gate (`--ab [REF]`, used by `tests/test_concile_bench.py`):
+
+Absolute timings drift with machine load (a shared laptop measured the unchanged baseline code
++15 % slower a few hours after recording it), so the default timing gate compares the current
+working tree (B) against the production code of a reference commit (A, default: the baseline's
+`metadata.git_commit`) measured on the same machine at the same time. REF is checked out into a
+temporary detached `git worktree` under the system temp dir (always removed, also on error or
+Ctrl-C). Both sides are measured with THIS harness, each measurement in a fresh interpreter
+subprocess (`--ab-worker`, imports `concile` from the side's root) so imports, caches and
+allocator state never leak between A and B. Measurements are interleaved A B | B A | A B ... for
+`AB_ROUNDS` rounds (`AB_RUNS` scenario runs each); both measurements of round r run with
+PYTHONHASHSEED = AB_HASH_SEED + r (randomised per-process dict/set layout was the dominant noise
+source: same code vs itself showed up to +22 % with random seeds). Per timing metric:
+
+* timing  : delta = median_r(B_r / A_r) - 1  (paired median ratio; per-side medians are reported)
+            fail if  delta > max(AB_REL_TOL, AB_ABS_FLOOR_MS / median(A))
+            (+10 %; the 1 us floor only absorbs sub-microsecond noise of the ~5 us unchanged poll).
+            A failing scenario is re-measured with fresh interleaved rounds up to `AB_RETRIES`
+            times; the attempt with the lowest delta is kept (a real slowdown fails all).
+* counters/bytes are deterministic and stay gated against `tests/bench_baseline.json` exactly as
+  in `--compare` (in-process, `gate(..., timing=False)`); A vs B values are reported as `info`.
+
+Measured on the M5 Max at load 3.5-5 (10 rounds x 1 run, ~11 s per A/B): same code vs itself
+|delta| <= 8.4 % over 14 repetitions x 5 metrics; injected +20 % slowdown: delta +15.7..+31.6 %.
+
+The harness must be able to drive REF's production code; when a refactoring changes the APIs the
+harness uses, re-record the baseline at the new commit (`--update-baseline` on a committed tree).
+`--inject-slowdown` applies to side B only in `--ab` mode.
 
 Usage (from the repository root, Python 3.9+ stdlib only; `uv run python` = the G-test interpreter):
     uv run python scripts/bench.py --update-baseline  # (re-)record tests/bench_baseline.json
-    uv run python scripts/bench.py --compare          # gate against the baseline, exit 1 on regression
+    uv run python scripts/bench.py --ab               # timing A/B vs baseline commit + counter gate
+    uv run python scripts/bench.py --ab HEAD~3 --rounds 8   # A/B against another commit
+    uv run python scripts/bench.py --compare          # absolute gate against the baseline file
     python3 scripts/bench.py                          # print current metrics as JSON
     python3 scripts/bench.py --compare --inject-slowdown 0.2   # demonstrate that the gate trips
+    python3 scripts/bench.py --ab HEAD --inject-slowdown 0.2   # same code, B slowed: A/B trips
 """
 
 from __future__ import annotations
@@ -63,6 +97,7 @@ import datetime
 import json
 import os
 import platform
+import shutil
 import statistics
 import subprocess
 import sys
@@ -99,6 +134,18 @@ TIMING_ABS_FLOOR_MS = 0.02
 BYTES_REL_TOL = 0.01
 BYTES_ABS_FLOOR = 16
 
+# Interleaved A/B timing gate (see module docstring).
+AB_ROUNDS = 10
+AB_RUNS = 1
+AB_RETRIES = 1
+AB_REL_TOL = 0.10
+AB_ABS_FLOOR_MS = 0.001
+AB_WORKER_TIMEOUT_S = 600
+# PYTHONHASHSEED of round r is AB_HASH_SEED + r for both sides, so each A/B pair shares its layout.
+AB_HASH_SEED = 1
+# 1-minute load average above which `--update-baseline` warns that timings are not reproducible.
+LOAD_WARN = 1.0
+
 PROVIDERS = ("antigravity", "codex", "claude", "hermes", "opencode", "pi", "acp", "hermes_acp")
 SEATS_2 = ("antigravity", "codex")
 SEATS_4 = ("antigravity", "codex", "claude", "hermes")
@@ -125,6 +172,8 @@ METRICS: Dict[str, Tuple[str, str, str, float]] = {
     "catalog_warm_ms": ("timing", "ms", "catalog", 0.0),
 }
 SCENARIOS = ("turn_2seat", "turn_4seat", "poll", "idle", "catalog")
+# Scenarios that produce timing metrics (the idle scenario only yields deterministic counters).
+AB_SCENARIOS = tuple(s for s in SCENARIOS if any(k == "timing" and sc == s for k, _u, sc, _t in METRICS.values()))
 
 
 # --------------------------------------------------------------------------- fakes
@@ -767,6 +816,259 @@ def inject_slowdown(factor: float) -> Iterator[None]:
                 setattr(cls, name, orig)
 
 
+# --------------------------------------------------------------------------- interleaved A/B
+
+# measure(code_root, scenarios, runs, slowdown, hash_seed) -> {metric: {value, ...}}
+MeasureFn = Callable[[Path, Sequence[str], int, float, Optional[int]], Dict[str, Dict[str, Any]]]
+Samples = Dict[str, Dict[str, List[float]]]
+
+
+def _stderr(message: str) -> None:
+    print(message, file=sys.stderr)
+
+
+def ab_order(rounds: int) -> List[str]:
+    """Measurement order A B B A A B ... (`rounds` measurements per side, linear drift cancels)."""
+    order: List[str] = []
+    for r in range(max(1, int(rounds))):
+        order.extend(("A", "B") if r % 2 == 0 else ("B", "A"))
+    return order
+
+
+def ab_tolerance(a_median: float) -> float:
+    """Accepted relative slowdown of B for a timing metric whose median on side A is `a_median`.
+
+    `AB_REL_TOL`, widened so that the absolute slowdown it allows is at least `AB_ABS_FLOOR_MS`.
+    """
+    if a_median <= 0:
+        return float("inf")
+    return max(AB_REL_TOL, AB_ABS_FLOOR_MS / a_median)
+
+
+def ab_ratio(a_vals: Sequence[float], b_vals: Sequence[float]) -> float:
+    """Paired B/A ratio: median over rounds of B_r / A_r; ratio of the medians if not paired.
+
+    The two measurements of a round are adjacent in time and share a hash seed, so the per-round
+    ratio cancels load drift and per-seed layout effects that a ratio of medians keeps.
+    """
+    if a_vals and len(a_vals) == len(b_vals) and all(x > 0 for x in a_vals):
+        return _median([y / x for x, y in zip(a_vals, b_vals)])
+    a_med, b_med = _median(a_vals), _median(b_vals)
+    if a_med > 0:
+        return b_med / a_med
+    return 1.0 if b_med <= 0 else float("inf")
+
+
+def ab_compare(a: Dict[str, List[float]], b: Dict[str, List[float]]) -> List[Dict[str, Any]]:
+    """Compare per-round values of side A (reference) and B (current); one finding per metric.
+
+    A timing metric regresses if its paired median ratio (`ab_ratio`) exceeds 1 + `ab_tolerance`
+    of A's median; `delta_pct` is that ratio in percent, `a`/`b` are the per-side medians. A
+    timing metric measured on only one side is `missing`. Counters, bytes and info metrics are
+    reported (`info`) but not gated here: they are deterministic and gated against the baseline
+    file by `gate(..., timing=False)`.
+    """
+    findings: List[Dict[str, Any]] = []
+    for name in sorted(set(a) | set(b)):
+        kind = METRICS.get(name, ("info", "", "", 0.0))[0]
+        a_vals, b_vals = list(a.get(name) or []), list(b.get(name) or [])
+        a_med = round(_median(a_vals), 4) if a_vals else None
+        b_med = round(_median(b_vals), 4) if b_vals else None
+        ratio = ab_ratio(a_vals, b_vals) if a_vals and b_vals else None
+        delta_pct = None if ratio is None or ratio == float("inf") else round((ratio - 1.0) * 100.0, 2)
+        tol_pct: Optional[float] = None
+        if kind != "timing":
+            status = "info"
+        elif a_med is None or b_med is None or ratio is None:
+            status = "missing"
+        else:
+            tol = ab_tolerance(a_med)
+            tol_pct = None if tol == float("inf") else round(tol * 100.0, 2)
+            if ratio - 1.0 > tol + 1e-9:
+                status = "regressed"
+            elif 1.0 - ratio > tol + 1e-9:
+                status = "improved"
+            else:
+                status = "ok"
+        findings.append({"metric": name, "kind": kind, "a": a_med, "b": b_med, "delta_pct": delta_pct,
+                         "tol_pct": tol_pct, "status": status, "a_values": a_vals, "b_values": b_vals})
+    return findings
+
+
+def _ab_rank(finding: Dict[str, Any]) -> float:
+    """Sort key for keeping the best A/B attempt of a metric (lower = B relatively faster)."""
+    delta = finding.get("delta_pct")
+    return float("inf") if delta is None else float(delta)
+
+
+def measure_in_subprocess(code_root: Path, scenarios: Sequence[str], runs: int, slowdown: float = 0.0,
+                          hash_seed: Optional[int] = None) -> Dict[str, Dict[str, Any]]:
+    """Measure `scenarios` against the production code in `code_root` in a fresh interpreter.
+
+    Runs this harness file with `--ab-worker CODE_ROOT` under the current interpreter, so both
+    A/B sides use the same harness and Python, while `concile` is imported from `code_root`.
+    `hash_seed` sets PYTHONHASHSEED for the worker (dict/set layout is part of per-process noise).
+    """
+    env = dict(os.environ)
+    if hash_seed is not None:
+        env["PYTHONHASHSEED"] = str(int(hash_seed))
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--ab-worker", str(code_root), "--runs", str(int(runs))]
+    for scen in scenarios:
+        cmd += ["--scenario", scen]
+    if slowdown > 0:
+        cmd += ["--inject-slowdown", repr(float(slowdown))]
+    proc = subprocess.run(cmd, cwd=str(code_root), env=env, capture_output=True, text=True,
+                          timeout=AB_WORKER_TIMEOUT_S, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"bench worker for {code_root} failed with exit code {proc.returncode}:\n"
+                           f"{proc.stderr[-4000:]}")
+    return json.loads(proc.stdout)["metrics"]
+
+
+def ab_measure(a_root: Path, b_root: Path, *, rounds: int = AB_ROUNDS, runs: int = AB_RUNS,
+               scenarios: Sequence[str] = AB_SCENARIOS, slowdown_b: float = 0.0, first_seed: int = AB_HASH_SEED,
+               measure: MeasureFn = measure_in_subprocess,
+               log: Callable[[str], None] = lambda _m: None) -> Samples:
+    """Measure A and B interleaved (`ab_order`); return {"A"|"B": {metric: [value per measurement]}}.
+
+    Both measurements of round r run with PYTHONHASHSEED = `first_seed` + r.
+    """
+    samples: Samples = {"A": {}, "B": {}}
+    order = ab_order(rounds)
+    for i, side in enumerate(order, 1):
+        root, slowdown = (a_root, 0.0) if side == "A" else (b_root, slowdown_b)
+        t0 = time.perf_counter()
+        metrics = measure(root, scenarios, runs, slowdown, first_seed + (i - 1) // 2)
+        for name, m in metrics.items():
+            samples[side].setdefault(name, []).append(float(m["value"]))
+        log(f"A/B measurement {i}/{len(order)} ({side}) done in {time.perf_counter() - t0:.1f} s")
+    return samples
+
+
+def ab_run(a_root: Path, b_root: Path, *, rounds: int = AB_ROUNDS, runs: int = AB_RUNS,
+           scenarios: Sequence[str] = AB_SCENARIOS, retries: int = AB_RETRIES, slowdown_b: float = 0.0,
+           measure: MeasureFn = measure_in_subprocess,
+           log: Callable[[str], None] = lambda _m: None) -> List[Dict[str, Any]]:
+    """Interleaved A/B comparison of two code roots, with retries for failing timing scenarios.
+
+    A scenario with a regressed timing metric is re-measured with fresh interleaved rounds up to
+    `retries` times; per failing metric the attempt with the lowest B/A median ratio is kept, so a
+    transient load spike cannot fail the gate while a real slowdown fails every attempt.
+    """
+    kwargs = dict(rounds=rounds, runs=runs, slowdown_b=slowdown_b, measure=measure, log=log)
+    samples = ab_measure(a_root, b_root, scenarios=scenarios, **kwargs)
+    findings = {f["metric"]: f for f in ab_compare(samples["A"], samples["B"])}
+    for attempt in range(max(0, int(retries))):
+        failing = sorted(m for m, f in findings.items() if f["status"] == "regressed")
+        if not failing:
+            break
+        scens = sorted({METRICS[m][2] for m in failing})
+        log(f"A/B retry {attempt + 1}/{retries}: re-measuring {scens} for {failing}")
+        # Fresh seeds: a retry must not replay a layout effect of the failing attempt's seeds.
+        again = ab_measure(a_root, b_root, scenarios=scens, first_seed=AB_HASH_SEED + (attempt + 1) * rounds,
+                           **kwargs)
+        for f in ab_compare(again["A"], again["B"]):
+            if f["metric"] in failing and _ab_rank(f) < _ab_rank(findings[f["metric"]]):
+                findings[f["metric"]] = f
+    return [findings[m] for m in sorted(findings)]
+
+
+def resolve_commit(ref: str) -> str:
+    """Full SHA of `ref` (a commit-ish) in this repository; RuntimeError if unknown."""
+    return _git_checked("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+
+
+def commit_available(ref: Optional[str]) -> bool:
+    """True if this file lives in a git checkout that contains commit `ref` (`git cat-file -e`)."""
+    if not ref or ref == "unknown":
+        return False
+    try:
+        _git_checked("cat-file", "-e", f"{ref}^{{commit}}")
+    except RuntimeError as exc:
+        _stderr(f"bench: reference commit {ref} not available: {exc}")
+        return False
+    return True
+
+
+@contextlib.contextmanager
+def ref_worktree(sha: str, log: Callable[[str], None] = _stderr) -> Iterator[Path]:
+    """Temporary detached `git worktree` of `sha` under the system temp dir; always removed."""
+    holder = Path(tempfile.mkdtemp(prefix="concile-bench-ab-"))
+    path = holder / "ref"
+    try:
+        _git_checked("worktree", "add", "--detach", "--quiet", str(path), sha)
+        yield path
+    finally:
+        remove_worktree(path, holder, log)
+
+
+def worktree_registered(path: Path) -> bool:
+    """True if `path` is listed by `git worktree list` (compared after resolving symlinks)."""
+    target = str(path.resolve())
+    listing = _git_checked("worktree", "list", "--porcelain")
+    return any(line[len("worktree "):] in (target, str(path))
+               for line in listing.splitlines() if line.startswith("worktree "))
+
+
+def remove_worktree(path: Path, holder: Path, log: Callable[[str], None] = _stderr) -> None:
+    """Unregister and delete a worktree created by `ref_worktree` (best effort, every failure logged).
+
+    `git worktree prune` (which touches all stale entries of the shared repository) only runs if
+    the entry is still registered after a failed `git worktree remove` and the directory is gone.
+    """
+    if path.exists():
+        try:
+            _git_checked("worktree", "remove", "--force", str(path))
+        except RuntimeError as exc:
+            log(f"bench: warning: `git worktree remove` failed for {path}: {exc}")
+    try:
+        shutil.rmtree(holder)
+    except FileNotFoundError:
+        log(f"bench: temp dir {holder} already removed")
+    except OSError as exc:
+        log(f"bench: warning: could not delete {holder}: {exc}")
+    try:
+        if not path.exists() and worktree_registered(path):
+            log(f"bench: pruning stale worktree entry for {path}")
+            _git_checked("worktree", "prune")
+    except RuntimeError as exc:
+        log(f"bench: warning: could not unregister worktree {path}: {exc}")
+
+
+def ab_gate(baseline_doc: Dict[str, Any], *, ref: Optional[str] = None, rounds: int = AB_ROUNDS,
+            runs: int = AB_RUNS, scenarios: Sequence[str] = AB_SCENARIOS, retries: int = AB_RETRIES,
+            slowdown_b: float = 0.0, measure: MeasureFn = measure_in_subprocess,
+            log: Callable[[str], None] = lambda _m: None) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Timing gate: interleaved A/B of REF (default: baseline `git_commit`) vs the working tree (ROOT).
+
+    Returns (findings, info) with info = {ref, sha}. Counters are not gated here (see `gate`).
+    """
+    meta = baseline_doc.get("metadata") or {}
+    ref = ref or meta.get("git_commit")
+    if not ref or ref == "unknown":
+        raise RuntimeError("no A/B reference: the baseline metadata has no git_commit; pass a REF")
+    sha = resolve_commit(ref)
+    if ref == meta.get("git_commit") and meta.get("production_code_dirty"):
+        log(f"warning: the baseline was recorded with uncommitted production code; A = {sha[:12]} differs from it")
+    log(f"A/B: A = {sha[:12]} (temporary worktree), B = working tree {ROOT}")
+    with ref_worktree(sha, log=log) as a_root:
+        findings = ab_run(a_root, ROOT, rounds=rounds, runs=runs, scenarios=scenarios, retries=retries,
+                          slowdown_b=slowdown_b, measure=measure, log=log)
+    return findings, {"ref": ref, "sha": sha}
+
+
+def format_ab_findings(findings: Sequence[Dict[str, Any]], a_label: str = "A (ref)",
+                       b_label: str = "B (head)") -> str:
+    """Table of A/B findings: per-side medians, paired delta and accepted tolerance."""
+    fmt = lambda v: "-" if v is None else f"{v:.4f}".rstrip("0").rstrip(".")  # noqa: E731
+    pct = lambda v, sign: "-" if v is None else f"{v:{sign}.1f}%"  # noqa: E731
+    lines = [f"{'metric':<28} {'kind':<8} {a_label:>11} {b_label:>11} {'delta':>9} {'tol':>7}  status"]
+    for f in findings:
+        lines.append(f"{f['metric']:<28} {f['kind']:<8} {fmt(f['a']):>11} {fmt(f['b']):>11} "
+                     f"{pct(f['delta_pct'], '+'):>9} {pct(f['tol_pct'], '+'):>7}  {f['status']}")
+    return "\n".join(lines)
+
+
 # --------------------------------------------------------------------------- baseline I/O
 
 
@@ -776,6 +1078,26 @@ def _git(*args: str) -> str:
                               check=True).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return "unknown"
+
+
+def _git_checked(*args: str) -> str:
+    """Run git in ROOT; return stdout or raise RuntimeError with git's stderr."""
+    try:
+        proc = subprocess.run(["git", *args], cwd=str(ROOT), capture_output=True, text=True, timeout=120,
+                              check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"git {' '.join(args)}: {exc}") from exc
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed ({proc.returncode}): {proc.stderr.strip()}")
+    return proc.stdout.strip()
+
+
+def load_average() -> Optional[List[float]]:
+    """1/5/15-minute load average, or None where the platform has none."""
+    try:
+        return [round(v, 2) for v in os.getloadavg()]
+    except (AttributeError, OSError):
+        return None
 
 
 def _cpu_model() -> str:
@@ -817,9 +1139,21 @@ def metadata() -> Dict[str, Any]:
     }
 
 
-def build_doc(result: Dict[str, Any]) -> Dict[str, Any]:
-    return {"schema": SCHEMA_VERSION, "metadata": metadata(), "metrics": result["metrics"],
+def build_doc(result: Dict[str, Any], load_avg: Optional[List[float]] = None) -> Dict[str, Any]:
+    meta = metadata()
+    if load_avg is not None:
+        meta["load_avg"] = load_avg
+    return {"schema": SCHEMA_VERSION, "metadata": meta, "metrics": result["metrics"],
             "details": result.get("details", {})}
+
+
+def load_warning(load_avg: Optional[List[float]]) -> Optional[str]:
+    """Warning text if the 1-minute load average makes absolute timings unreliable, else None."""
+    if load_avg is None or load_avg[0] <= LOAD_WARN:
+        return None
+    return (f"warning: 1-minute load average {load_avg[0]} > {LOAD_WARN}: timing values recorded now are "
+            f"pessimistic and not reproducible (absolute --compare); the test gate compares timings via "
+            f"interleaved A/B and is unaffected. Re-record on a quiet machine if possible.")
 
 
 def dump(doc: Dict[str, Any]) -> str:
@@ -846,18 +1180,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--update-baseline", action="store_true", help=f"write {BASELINE_PATH.relative_to(ROOT)}")
-    mode.add_argument("--compare", action="store_true", help="compare against the baseline; exit 1 on regression")
+    mode.add_argument("--compare", action="store_true",
+                      help="compare absolute values against the baseline; exit 1 on regression")
+    mode.add_argument("--ab", nargs="?", const="", default=None, metavar="REF",
+                      help="gate counters against the baseline and timings via interleaved A/B of REF "
+                           "(default: the baseline's git_commit) vs the working tree; exit 1 on regression")
+    mode.add_argument("--ab-worker", type=Path, default=None, metavar="CODE_ROOT", help=argparse.SUPPRESS)
     parser.add_argument("--baseline", type=Path, default=BASELINE_PATH, help="baseline path (default: %(default)s)")
-    parser.add_argument("--runs", type=int, default=RUNS, help="independent runs per scenario (default: %(default)s)")
+    parser.add_argument("--runs", type=int, default=None,
+                        help=f"independent runs per scenario (default: {RUNS}; per A/B measurement: {AB_RUNS})")
+    parser.add_argument("--rounds", type=int, default=AB_ROUNDS,
+                        help="--ab: interleaved measurements per side (default: %(default)s)")
+    parser.add_argument("--retries", type=int, default=AB_RETRIES,
+                        help="--ab: re-measurements of a failing timing scenario (default: %(default)s)")
     parser.add_argument("--scenario", action="append", choices=SCENARIOS, help="limit to scenario(s)")
     parser.add_argument("--inject-slowdown", type=float, default=0.0, metavar="FACTOR",
-                        help="gate validation: slow measured entry points by FACTOR (0.2 = +20%%); "
-                             "refused together with --update-baseline")
+                        help="gate validation: slow measured entry points by FACTOR (0.2 = +20%%; side B only "
+                             "with --ab); refused together with --update-baseline")
     args = parser.parse_args(argv)
-    runs = max(1, int(args.runs))
     scenarios = tuple(args.scenario or SCENARIOS)
     if args.inject_slowdown and args.update_baseline:
         parser.error("--inject-slowdown cannot be combined with --update-baseline")
+
+    if args.ab_worker is not None:
+        return _ab_worker(args.ab_worker, scenarios, max(1, int(args.runs or AB_RUNS)), args.inject_slowdown)
+
+    if args.ab is not None:
+        return _ab_main(args, scenarios)
+
+    runs = max(1, int(args.runs or RUNS))
     slowdown = inject_slowdown(args.inject_slowdown) if args.inject_slowdown > 0 else contextlib.nullcontext()
 
     if args.compare:
@@ -869,16 +1220,64 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps({"metrics": current, "findings": findings}, indent=2, sort_keys=True))
         return 1 if failures(findings) else 0
 
+    if args.update_baseline and set(scenarios) != set(SCENARIOS):
+        parser.error("--update-baseline requires all scenarios")
+    load_avg = load_average()  # before measuring: the bench itself adds ~1 to the load
     with slowdown:
         result = measure_all(runs, scenarios)
-    doc = build_doc(result)
+    doc = build_doc(result, load_avg=load_avg)
     if args.update_baseline:
-        if set(scenarios) != set(SCENARIOS):
-            parser.error("--update-baseline requires all scenarios")
+        warning = load_warning(load_avg)
+        if warning:
+            _stderr(warning)
         args.baseline.write_text(dump(doc), encoding="utf-8")
         print(f"wrote {args.baseline}", file=sys.stderr)
     print(dump(doc), end="")
     return 0
+
+
+def _ab_worker(code_root: Path, scenarios: Sequence[str], runs: int, slowdown: float) -> int:
+    """`--ab-worker`: measure the production code in `code_root` with this harness; JSON on stdout."""
+    import importlib
+
+    code_root = code_root.resolve()
+    if "concile" in sys.modules or "concile_server" in sys.modules:
+        raise RuntimeError("bench worker: concile was imported before the code root was selected")
+    sys.path.insert(0, str(code_root))
+    for module in ("concile_server", "concile.orchestrator", "concile.event_log"):
+        origin = Path(importlib.import_module(module).__file__ or "").resolve()
+        if code_root not in origin.parents:
+            raise RuntimeError(f"bench worker: {module} imported from {origin}, expected below {code_root}")
+    ctx = inject_slowdown(slowdown) if slowdown > 0 else contextlib.nullcontext()
+    with ctx:
+        result = measure_all(runs, scenarios)
+    print(json.dumps({"code_root": str(code_root), "metrics": result["metrics"], "details": result["details"]},
+                     sort_keys=True))
+    return 0
+
+
+def _ab_main(args: argparse.Namespace, scenarios: Sequence[str]) -> int:
+    """`--ab [REF]`: counters/bytes against the baseline file (in-process), timings via A/B."""
+    baseline_doc = load_baseline(args.baseline)
+    runs = max(1, int(args.runs or AB_RUNS))
+    counter_findings, counter_current = gate(baseline_doc, runs=RUNS, scenarios=scenarios, timing=False,
+                                             retries=0, log=_stderr)
+    counter_findings = [f for f in counter_findings if f["kind"] != "timing"]
+    timing_scenarios = [s for s in scenarios if s in AB_SCENARIOS]
+    ab_findings: List[Dict[str, Any]] = []
+    info: Dict[str, Any] = {}
+    if timing_scenarios:
+        ab_findings, info = ab_gate(baseline_doc, ref=args.ab or None, rounds=args.rounds, runs=runs,
+                                    scenarios=timing_scenarios, retries=args.retries,
+                                    slowdown_b=args.inject_slowdown, log=_stderr)
+    _stderr("counters/bytes vs " + str(args.baseline) + ":\n" + format_findings(counter_findings))
+    if ab_findings:
+        _stderr(f"\ninterleaved A/B ({args.rounds} rounds x {runs} runs; A = {info['sha'][:12]}, "
+                f"B = working tree):\n" + format_ab_findings(ab_findings))
+    print(json.dumps({"counters": {"findings": counter_findings, "metrics": counter_current},
+                      "ab": {"findings": ab_findings, "rounds": args.rounds, "runs": runs, **info},
+                      "load_avg": load_average()}, indent=2, sort_keys=True))
+    return 1 if failures(counter_findings) or failures(ab_findings) else 0
 
 
 if __name__ == "__main__":

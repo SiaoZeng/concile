@@ -1,7 +1,12 @@
-"""G-perf benchmark gate: compares in-process mock benchmarks against `tests/bench_baseline.json`.
+"""G-perf benchmark gate.
 
-The measurement harness and the comparison rule live in `scripts/bench.py` (see its docstring).
-Re-record the baseline on a quiet machine with `python3 scripts/bench.py --update-baseline`.
+Counters, payload bytes and idle wakeups are deterministic and gated in-process against
+`tests/bench_baseline.json`. Timings are gated via interleaved A/B against the baseline's
+`git_commit` (temporary git worktree, fresh subprocess per measurement), because absolute
+timings drift with machine load. Outside a git checkout that contains the baseline commit the
+timing gate is skipped with a warning. The measurement harness and both comparison rules live in
+`scripts/bench.py` (see its docstring). Re-record the baseline with
+`uv run python scripts/bench.py --update-baseline`.
 """
 
 from __future__ import annotations
@@ -127,6 +132,170 @@ def test_timing_is_only_gated_on_the_recording_interpreter_and_cpu():
     assert ok is False and "python_minor" in reason and "--update-baseline" in reason
 
 
+# --------------------------------------------------------------------------- interleaved A/B (pure logic)
+
+
+def test_ab_order_interleaves_abba():
+    assert bench.ab_order(1) == ["A", "B"]
+    assert bench.ab_order(4) == ["A", "B", "B", "A", "A", "B", "B", "A"]
+
+
+def test_ab_compare_gates_timing_on_paired_ratio_with_floor():
+    a = {
+        "turn_2seat_overhead_ms": [3.0, 3.1, 2.9, 3.0, 3.0],
+        "turn_4seat_overhead_ms": [6.0] * 5,
+        "catalog_warm_ms": [0.3] * 5,
+        "poll_incremental_ms": [0.6] * 5,
+        "poll_unchanged_ms": [0.005] * 5,  # 5 us: the 1 us floor widens the tolerance to 20 %
+        "turn_2seat_write_txns": [25.0] * 5,
+        "poll_incremental_bytes": [14000.0] * 5,
+    }
+    b = {
+        "turn_2seat_overhead_ms": [v * 1.09 for v in a["turn_2seat_overhead_ms"]],  # +9 %: ok
+        "turn_4seat_overhead_ms": [6.0 * 1.12] * 5,  # +12 %: regressed
+        "catalog_warm_ms": [0.3 * 0.8] * 5,  # -20 %: improved
+        "poll_incremental_ms": [0.6, 0.6, 0.6, 1.2, 1.2],  # 2 of 5 rounds disturbed: median ok
+        "poll_unchanged_ms": [0.0059] * 5,  # +18 % but < 1 us
+        "turn_2seat_write_txns": [26.0] * 5,  # counters are reported, gated against the baseline file
+        "poll_incremental_bytes": [14500.0] * 5,
+    }
+    findings = {f["metric"]: f for f in bench.ab_compare(a, b)}
+    status = {m: f["status"] for m, f in findings.items()}
+    assert status == {
+        "turn_2seat_overhead_ms": "ok",
+        "turn_4seat_overhead_ms": "regressed",
+        "catalog_warm_ms": "improved",
+        "poll_incremental_ms": "ok",
+        "poll_unchanged_ms": "ok",
+        "turn_2seat_write_txns": "info",
+        "poll_incremental_bytes": "info",
+    }
+    assert findings["turn_2seat_overhead_ms"]["delta_pct"] == pytest.approx(9.0)
+    assert findings["turn_4seat_overhead_ms"]["tol_pct"] == pytest.approx(10.0)
+    assert findings["poll_unchanged_ms"]["tol_pct"] == pytest.approx(20.0)
+    assert findings["turn_2seat_write_txns"]["a"] == 25.0 and findings["turn_2seat_write_txns"]["b"] == 26.0
+    assert [f["metric"] for f in bench.failures(findings.values())] == ["turn_4seat_overhead_ms"]
+
+    # Above the floor the sub-ms metric is gated like every other timing.
+    b["poll_unchanged_ms"] = [0.0062] * 5  # +24 %, +1.2 us
+    assert {f["metric"] for f in bench.failures(bench.ab_compare(a, b))} == {
+        "turn_4seat_overhead_ms", "poll_unchanged_ms"}
+    # A timing metric measured on one side only fails as `missing`.
+    del b["catalog_warm_ms"]
+    missing = {f["metric"]: f["status"] for f in bench.ab_compare(a, b)}
+    assert missing["catalog_warm_ms"] == "missing"
+
+
+def test_ab_compare_pairs_rounds_so_load_drift_cancels():
+    # Machine load doubles from round 3 on, and a load spike hits only B of round 1; within every
+    # undisturbed round B is 5 % slower than A. Medians per side (1.0 vs 2.1) would claim +110 %.
+    a = [1.0, 1.0, 1.0, 2.0, 2.0]
+    b = [1.05, 2.1, 1.05, 2.1, 2.1]
+    (finding,) = bench.ab_compare({"catalog_warm_ms": a}, {"catalog_warm_ms": b})
+    assert finding["a"] == 1.0 and finding["b"] == 2.1
+    assert finding["status"] == "ok" and finding["delta_pct"] == pytest.approx(5.0)
+    # The same +20 % in every round fails regardless of drift.
+    (slow,) = bench.ab_compare({"catalog_warm_ms": a}, {"catalog_warm_ms": [v * 1.2 for v in a]})
+    assert slow["status"] == "regressed" and slow["delta_pct"] == pytest.approx(20.0)
+
+
+def test_ab_run_interleaves_pairs_seeds_and_retries_only_failing_scenarios():
+    calls = []
+
+    def fake_measure(root, scenarios, runs, slowdown, seed):
+        calls.append((str(root), tuple(scenarios), runs, slowdown, seed))
+        first_attempt = len(calls) <= 4  # 2 rounds x 2 sides
+        out = {}
+        for scen in scenarios:
+            for name, (kind, _unit, s, _tol) in bench.METRICS.items():
+                if s != scen:
+                    continue
+                value = 1.0
+                if str(root) == "B" and name == "turn_2seat_overhead_ms":
+                    value = 1.3  # persistent slowdown: fails every attempt
+                if str(root) == "B" and name == "catalog_warm_ms" and first_attempt:
+                    value = 1.5  # transient spike during the first attempt only
+                out[name] = {"kind": kind, "value": value}
+        return out
+
+    findings = bench.ab_run(Path("A"), Path("B"), rounds=2, runs=1, retries=1, slowdown_b=0.2,
+                            scenarios=("turn_2seat", "catalog"), measure=fake_measure)
+    first = calls[:4]
+    assert [c[0] for c in first] == ["A", "B", "B", "A"]
+    assert [c[4] for c in first] == [bench.AB_HASH_SEED, bench.AB_HASH_SEED,
+                                     bench.AB_HASH_SEED + 1, bench.AB_HASH_SEED + 1]
+    assert {c[3] for c in calls if c[0] == "A"} == {0.0} and {c[3] for c in calls if c[0] == "B"} == {0.2}
+    retry = calls[4:]
+    assert len(retry) == 4 and {c[1] for c in retry} == {("catalog", "turn_2seat")}
+    assert [c[4] for c in retry] == [bench.AB_HASH_SEED + 2] * 2 + [bench.AB_HASH_SEED + 3] * 2  # fresh seeds
+    failed = {f["metric"] for f in bench.failures(findings)}
+    assert failed == {"turn_2seat_overhead_ms"}
+    status = {f["metric"]: f["status"] for f in findings}
+    assert status["catalog_warm_ms"] == "ok"
+
+
+# --------------------------------------------------------------------------- interleaved A/B (git, subprocess)
+
+
+def _require_git_head():
+    if not bench.commit_available("HEAD"):
+        pytest.skip("not running inside a git checkout")
+
+
+@pytest.mark.parametrize("error", [RuntimeError("measurement failed"), KeyboardInterrupt()])
+def test_ab_gate_always_removes_the_reference_worktree(error):
+    _require_git_head()
+    seen = []
+
+    def failing_measure(root, scenarios, runs, slowdown, seed):
+        seen.append(Path(root))
+        assert (Path(root) / "concile" / "orchestrator.py").is_file()
+        assert bench.worktree_registered(Path(root))
+        raise error
+
+    baseline = {"metadata": {"git_commit": "HEAD"}}
+    with pytest.raises(type(error)):
+        bench.ab_gate(baseline, rounds=1, measure=failing_measure)
+    assert len(seen) == 1 and seen[0] != bench.ROOT
+    assert not seen[0].exists() and not seen[0].parent.exists()
+    assert not bench.worktree_registered(seen[0])
+
+
+def test_ab_gate_requires_a_reference_commit():
+    with pytest.raises(RuntimeError, match="no A/B reference"):
+        bench.ab_gate({"metadata": {"git_commit": "unknown"}})
+
+
+def test_ab_same_code_passes_and_injected_slowdown_in_b_is_detected():
+    """Validation of the A/B gate with real subprocess measurements of the working tree vs itself.
+
+    The ~5 us unchanged poll is below the 1 us absolute floor at +20 % and is not required to trip.
+    """
+    same = bench.ab_run(bench.ROOT, bench.ROOT)
+    assert bench.failures(same) == [], bench.format_ab_findings(same)
+
+    # retries=0: a single attempt must already detect it (the retry path is unit-tested above and
+    # would only re-measure the same slowdown, ~12 s).
+    slowed = bench.ab_run(bench.ROOT, bench.ROOT, slowdown_b=0.2, retries=0)
+    report = bench.format_ab_findings(slowed)
+    print(report)
+    flagged = {f["metric"] for f in bench.failures(slowed)}
+    expected = {"turn_2seat_overhead_ms", "turn_4seat_overhead_ms", "poll_incremental_ms", "catalog_warm_ms"}
+    assert expected <= flagged, f"slowdown not detected for {sorted(expected - flagged)}:\n{report}"
+    assert all(f["kind"] == "timing" for f in bench.failures(slowed)), report
+    # A pure timing slowdown leaves the (exactly reproducible) 2-seat transaction count untouched.
+    txns = next(f for f in slowed if f["metric"] == "turn_2seat_write_txns")
+    assert txns["a"] == txns["b"], report
+
+
+def test_update_baseline_records_load_average_and_warns_under_load():
+    doc = bench.build_doc({"metrics": {}, "details": {}}, load_avg=[2.8, 2.6, 2.5])
+    assert doc["metadata"]["load_avg"] == [2.8, 2.6, 2.5]
+    assert "load average 2.8" in (bench.load_warning([2.8, 2.6, 2.5]) or "")
+    assert bench.load_warning([0.4, 0.5, 0.6]) is None
+    assert bench.load_warning(None) is None
+
+
 # --------------------------------------------------------------------------- instrumentation
 
 
@@ -166,21 +335,36 @@ def test_idle_instrument_detects_a_polling_background_thread(monkeypatch):
 # --------------------------------------------------------------------------- the gate
 
 
-def test_benchmark_gate_against_baseline():
+def test_benchmark_counters_against_baseline():
+    """Deterministic metrics (write txns, payload bytes, idle wakeups/pollers) vs the baseline file."""
     baseline = bench.load_baseline()
     assert set(baseline["metrics"]) == set(bench.METRICS), (
         "baseline is stale: re-run scripts/bench.py --update-baseline"
     )
-    messages = []
-    findings, current = bench.gate(baseline, retries=2, log=messages.append)
+    findings, current = bench.gate(baseline, timing=False, retries=0)
+    findings = [f for f in findings if f["kind"] != "timing"]
     report = bench.format_findings(findings)
     print(report)
-    print("\n".join(messages))
-    comparable, reason = bench.timing_comparable(baseline)
-    if not comparable:
-        warnings.warn(reason, stacklevel=2)
     assert current["idle_wakeups"]["value"] == 0, report
-    assert bench.failures(findings) == [], f"G-perf regression against tests/bench_baseline.json:\n{report}"
+    assert bench.failures(findings) == [], f"G-perf counter regression against tests/bench_baseline.json:\n{report}"
+
+
+def test_benchmark_timing_ab_against_baseline_commit():
+    """Timings of the working tree vs the baseline commit, measured interleaved on this machine."""
+    baseline = bench.load_baseline()
+    ref = baseline["metadata"].get("git_commit")
+    if not bench.commit_available(ref):
+        warnings.warn(f"G-perf timing gate skipped: baseline commit {ref!r} is not available in a git checkout "
+                      f"here (counters are still gated); run `scripts/bench.py --ab` where it is", stacklevel=2)
+        return
+    messages: list = []
+    findings, info = bench.ab_gate(baseline, log=messages.append)
+    report = bench.format_ab_findings(findings, a_label=info["sha"][:11], b_label="working tree")
+    print("\n".join(messages))
+    print(report)
+    assert {f["metric"] for f in findings if f["kind"] == "timing"} == {
+        m for m, spec in bench.METRICS.items() if spec[0] == "timing"}
+    assert bench.failures(findings) == [], f"G-perf timing regression vs {info['sha'][:12]} (A/B):\n{report}"
 
 
 def test_gate_detects_injected_twenty_percent_slowdown():
