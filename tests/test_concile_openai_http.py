@@ -629,11 +629,14 @@ def test_custom_instance_models_are_listed_in_the_catalog_cached_and_refreshable
     monkeypatch.setenv("HOME", str(tmp_path))  # workspace discovery reads ~/gh
     orch.save_provider_instance(instance_id="local-llm", driver=DRIVER, label="Local",
                                 config={"base_url": fake.base_url, "api_key_ref": f"env:{_SECRET_ENV}"})
-    cat = orch.get_catalog()  # cold load: the listing runs alongside and lands with a new revision
+    cat = orch.get_catalog()  # cold load: the listing runs alongside, never waited for
     item = _instance_item(orch, "local-llm", lambda i: "models" in i)
     assert [(m["id"], m["displayName"]) for m in item["models"]] == [("local-model", "local-model"),
                                                                        ("second-model", "second-model")]
-    assert orch.catalog_revision() != cat["catalogRevision"]
+    # Either the listing landed before the payload was read (then the payload carries it under the current
+    # revision) or after it (then the revision moved, so the UI refetches) — whichever came first under load.
+    in_payload = next(i for i in cat["providerInstances"] if i["instance_id"] == "local-llm")
+    assert in_payload.get("models") == item["models"] or orch.catalog_revision() != cat["catalogRevision"]
     listed = next(i for i in orch.get_catalog()["providerInstances"] if i["instance_id"] == "local-llm")
     assert listed["models"] == item["models"] and "models_reason_code" not in listed
     gets = _model_gets(fake)
@@ -644,6 +647,37 @@ def test_custom_instance_models_are_listed_in_the_catalog_cached_and_refreshable
     item = _instance_item(orch, "local-llm", lambda i: [m["id"] for m in i.get("models", [])] == ["fresh-model"])
     assert [m["id"] for m in item["models"]] == ["fresh-model"]
     assert _SECRET not in json.dumps(orch.get_catalog())
+
+
+def test_catalog_revision_never_covers_a_change_its_payload_missed(orch_rig, monkeypatch, tmp_path):
+    """A model listing that lands WHILE the catalog payload is assembled must not be hidden behind the returned
+    revision: either the payload carries the models, or the returned revision differs from the current one (the
+    UI adopts `catalogRevision` and refetches only when a snapshot shows a different token). Regression: the
+    revision used to be computed after the payload, so under load it already covered the landed listing while
+    `providerInstances` lacked it, and the UI never refetched."""
+    orch, fake = orch_rig["orch"], orch_rig["fake"]
+    monkeypatch.setenv("HOME", str(tmp_path))
+    orch.save_provider_instance(instance_id="local-llm", driver=DRIVER,
+                                config={"base_url": fake.base_url, "api_key_ref": f"env:{_SECRET_ENV}"})
+    release = threading.Event()
+    real_store, real_instance_catalog = orch._store_instance_models, orch.instance_catalog
+
+    def store_when_released(inst: Any, fut: Any) -> None:
+        assert release.wait(10.0)
+        real_store(inst, fut)
+
+    def instance_catalog_then_listing_lands() -> Dict[str, Any]:
+        payload = real_instance_catalog()  # read before the listing lands ...
+        release.set()
+        _instance_item(orch, "local-llm", lambda i: "models" in i)  # ... which lands mid-assembly
+        return payload
+
+    monkeypatch.setattr(orch, "_store_instance_models", store_when_released)
+    monkeypatch.setattr(orch, "instance_catalog", instance_catalog_then_listing_lands)
+    cat = orch.get_catalog()
+    listed = next(i for i in cat["providerInstances"] if i["instance_id"] == "local-llm")
+    assert "models" not in listed, "precondition: the payload was read before the listing landed"
+    assert orch.catalog_revision() != cat["catalogRevision"], "the returned revision hides the landed listing"
 
 
 def test_failing_or_hanging_model_listing_is_a_reason_and_never_blocks_the_catalog(orch_rig, monkeypatch, tmp_path):

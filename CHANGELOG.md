@@ -25,6 +25,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ### Fixed
 - **Antigravity Auto-Compact only where agy really compacts (plan task 3L):** on the `stream-json` fallback agy passes `/compact` to the model as a normal message (it writes a summary; agy's stored context is not compacted), also with slash commands authorized and with the former `--print=` framing, verified with agy 1.5.25. Native compaction is therefore declared for Antigravity over `agy acp` only (there `/compact` is a command: empty reply, same session); stream-json seats are no longer auto-compacted, so they no longer spend a model turn on a summary that frees nothing nor record a compaction baseline that never happened.
+- **Catalog revision never hides a change the catalog missed (plan task 3N):** `concile_app_catalog` computed `catalogRevision` after assembling the payload, so a provider refresh or an instance model listing landing in between was already covered by the returned token while the payload lacked it; the UI adopts that token and therefore never refetched (e.g. a custom instance stayed without its models until the next unrelated change). The token is now derived from exactly what the payload carries (provider fingerprint, file signatures read before the providers, instance list); a change during assembly shows up as a new revision in the next snapshot.
 
 ## [1.2.0] — 2026-12-06
 
