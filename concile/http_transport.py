@@ -143,6 +143,10 @@ def make_http_server(srv: Any, *, host: str = "127.0.0.1", port: int = 8787) -> 
         # HTTP/1.1 keep-alive: the UI polls several times per second; reusing the TCP connection
         # avoids a connect + new handler thread per request. Every response sets Content-Length.
         protocol_version = "HTTP/1.1"
+        # Concile never speaks HTTP/0.9. With the stdlib default ("HTTP/0.9"), Python 3.9 answers a
+        # malformed request line with a bare body (no status line, no headers), i.e. without the
+        # frame-protection headers that end_headers() adds. HTTP/1.0 keeps them on every error page.
+        default_request_version = "HTTP/1.0"
         timeout = 45  # idle keep-alive sockets release their thread (long-polls are <= 25 s)
         server_version = f"Concile/{SERVER_VERSION}"
 
