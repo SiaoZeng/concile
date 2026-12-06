@@ -25,12 +25,10 @@ import pytest
 
 from concile import proc_utils, redaction, slash_commands
 from concile.acp_adapter import POST_SETTLE_CONTINUATION_PROVIDERS
-from concile.autopilot import AUTO_COMPACT_NATIVE_PROVIDERS
 from concile.db_schema import VALID_ACCESS_MODES, VALID_PROVIDERS
 from concile.event_log import EventLog
 from concile.log import ROOT_LOGGER_NAME
 from concile.orchestrator import ConcileOrchestrator
-from concile.orchestrator_common import _ACCESS_MODES, _ACP_PROVIDERS, _DURABLE_GOAL_PROVIDERS, _PROVIDER_LABELS
 from concile.providers import compat, registry, timeouts
 from concile.providers.base import (
     Capabilities,
@@ -69,6 +67,39 @@ from concile.slash_commands import _COMMAND_SPECS
 from test_concile_proc_lifecycle import isolate_provider_configs
 
 REPO = Path(__file__).resolve().parents[1]
+
+# The provider tables task 3B deleted from `orchestrator_common` / `autopilot` (verbatim), kept here as the
+# characterization the registry must reproduce.
+_RO, _AE, _FULL = {"id": "read-only", "label": "Read-Only"}, {"id": "workspace-edit", "label": "Accept Edits"}, \
+    {"id": "full-access", "label": "Full Access"}
+_WS_WRITE = {"id": "workspace-edit", "label": "Workspace Write"}
+_LEGACY_ACCESS_MODES: Dict[str, List[Dict[str, str]]] = {
+    "antigravity": [_RO, _AE, {"id": "turbo", "label": "Turbo Mode"}],
+    "codex": [_RO, _WS_WRITE, _FULL],
+    "claude": [{"id": "read-only", "label": "Plan (Read-Only)"}, _AE, _FULL],
+    "hermes": [{"id": "read-only", "label": "Read-Only (Unavailable)"},
+               {"id": "workspace-edit", "label": "Workspace Edit (Unavailable)"},
+               {"id": "full-access", "label": "Full Access (Yolo)"}],
+    "opencode": [_RO, _AE, _FULL],
+    "pi": [_RO, _WS_WRITE, _FULL],
+    "acp": [_RO, _AE, _FULL],
+    "hermes_acp": [_RO, _AE, _FULL],
+}
+_LEGACY_PROVIDER_LABELS = {
+    "antigravity": "Antigravity (Gemini / Claude)", "codex": "ChatGPT / Codex", "claude": "Claude Code",
+    "hermes": "Hermes Agent", "opencode": "OpenCode (ACP)", "pi": "Pi Coding Agent (RPC)", "acp": "ACP Agent",
+    "hermes_acp": "Hermes (ACP)",
+}
+_LEGACY_ACP_PROVIDERS = ("opencode", "acp", "hermes_acp")
+_LEGACY_DURABLE_GOAL_PROVIDERS = frozenset({"codex", "antigravity", "claude"})
+_LEGACY_AUTO_COMPACT_NATIVE_PROVIDERS = frozenset({"codex", "antigravity"})
+# Provider-name branches of the turn engine before 3B, now capabilities.
+_LEGACY_CAPABILITY_SETS = {
+    "attachments": {"codex"}, "usd_budget": {"claude"}, "room_steer": {"codex"}, "slash_payload": {"codex"},
+    "structured_output": {"codex", "claude"}, "native_slash_expansion": {"antigravity"},
+    "seat_profiles": {"hermes"}, "skill_discovery": {"codex"}, "agent_discovery": {"antigravity"},
+    "active_context_compaction": {"antigravity"}, "live_catalog": {"hermes", "claude", "acp", "hermes_acp"},
+}
 _SECRET = "sk-test-0123456789abcdef0123456789"
 _STEER = "supports_mid_turn_steering"
 _CAP_VARIANTS = (None, {}, {_STEER: True}, {_STEER: False})
@@ -225,11 +256,15 @@ def test_mid_turn_steering_has_no_drift(prov):
 
 def test_static_tables_have_no_drift():
     for prov in VALID_PROVIDERS:
-        assert registry.label_for(prov) == _PROVIDER_LABELS[prov]
-        assert registry.access_mode_options_for(prov) == _ACCESS_MODES[prov]
-    assert registry.instance_ids_where(lambda c: c.durable_goal) == _DURABLE_GOAL_PROVIDERS
-    assert registry.instance_ids_where(lambda c: c.native_compact) == AUTO_COMPACT_NATIVE_PROVIDERS
-    assert registry.instance_ids_where(lambda c: c.session_commands) == frozenset(_ACP_PROVIDERS)
+        assert registry.label_for(prov) == _LEGACY_PROVIDER_LABELS[prov]
+        assert registry.access_mode_options_for(prov) == _LEGACY_ACCESS_MODES[prov]
+    assert registry.instance_ids_where(lambda c: c.durable_goal) == _LEGACY_DURABLE_GOAL_PROVIDERS
+    assert registry.instance_ids_where(lambda c: c.native_compact) == _LEGACY_AUTO_COMPACT_NATIVE_PROVIDERS
+    assert registry.instance_ids_where(lambda c: c.session_commands) == frozenset(_LEGACY_ACP_PROVIDERS)
+    for field, expected in _LEGACY_CAPABILITY_SETS.items():
+        assert registry.instance_ids_where(lambda c, f=field: getattr(c, f)) == expected, field
+    assert {iid: registry.capabilities_for(iid).native_goal for iid in ("codex", "claude", "antigravity", "pi")} == {
+        "codex": "thread_api", "claude": "slash_prompt", "antigravity": "none", "pi": "none"}
     assert slash_commands._PROVIDER_MIN_VERSIONS == {
         "codex": "0.171.0", "antigravity": "1.5.19", "claude": "2.1.0", "hermes": "0.23.0", "opencode": "2.3.0",
         "pi": "1.6.0"}
@@ -275,7 +310,7 @@ def test_capabilities_match_what_the_orchestrator_derives_today(orch_factory, ag
         assert caps.mcp_profile is bool(getattr(adapter, "supports_mcp_profile", False)), prov
         assert caps.warm_followup is bool(getattr(adapter, "supports_warm_followup", False)
                                           or _caps_map(adapter).get("supports_warm_followup")), prov
-        assert (caps.transport == "acp") is ((prov == "antigravity" and agy_acp) or prov in _ACP_PROVIDERS), prov
+        assert (caps.transport == "acp") is ((prov == "antigravity" and agy_acp) or prov in _LEGACY_ACP_PROVIDERS), prov
         assert caps.emits_turn_started is ("on_turn_started" in params), prov
         assert caps.runtime_requests is bool({"on_permission_request", "on_server_request"} & params), prov
         assert caps.usd_budget is ("max_budget_usd" in params), prov
@@ -292,7 +327,7 @@ def test_capabilities_match_what_the_orchestrator_derives_today(orch_factory, ag
         assert caps.native_schedules is bool(callable(getattr(sched_adapter, "list_native_schedules", None))
                                              or getattr(sched_adapter, "supports_native_scheduler", False)), prov
         # Post-settle continuations: ACP presets in acp_adapter, plus AgyAdapter's embedded `agy_acp` client.
-        expected_post = (registry.adapter_id_for(prov) in POST_SETTLE_CONTINUATION_PROVIDERS if prov in _ACP_PROVIDERS
+        expected_post = (registry.adapter_id_for(prov) in POST_SETTLE_CONTINUATION_PROVIDERS if prov in _LEGACY_ACP_PROVIDERS
                          else prov == "antigravity" and agy_acp)
         assert caps.post_settle_continuation is expected_post, prov
         assert caps.background_activity is (prov == "antigravity" and not agy_acp), prov
@@ -348,7 +383,7 @@ def test_module_graph_including_the_providers_package_is_acyclic():
     for low in ("concile.proc_utils", "concile.redaction", "concile.db_schema", "concile.slash_commands"):
         assert not {m for m in graph[low] if m.startswith("concile.providers.")} - {
             "concile.providers.drivers", "concile.providers.timeouts", "concile.providers.compat",
-            "concile.providers.instances"}, low
+            "concile.providers.instances", "concile.providers.base", "concile.providers.slash_modes"}, low
 
 
 # --------------------------------------------------------------------------- build_instance (rule A.3/1)
@@ -704,11 +739,12 @@ def test_codex_turn_events_and_kwargs():
         kw["on_status"]("Step #1")
         return {"response": "Hello", "thread_id": "thr1", "usage": {"inputTokens": 3, "outputTokens": 4}}
 
-    adapter = _FakeAdapter(script)
+    # Like CodexAdapter, the stand-in declares the flags the legacy turn engine reads from the adapter object.
+    adapter = _FakeAdapter(script, supports_mcp_profile=True, supports_progress_timeout=True)
     events = _run(_session("codex", adapter), _turn(max_timeout_s=0, extras={"goal_mode": True}))
     assert [type(e) for e in events] == [TurnStarted, SessionBound, ContextDelivered, TextSnapshot, TextSnapshot,
                                          TextSnapshot, ToolActivity, UsageReport, TurnTerminal]
-    assert events[0] == TurnStarted("turn1") and events[4] == TextSnapshot("assistant", "Hello")
+    assert events[0] == TurnStarted("turn1", "thr1") and events[4] == TextSnapshot("assistant", "Hello")
     assert events[5] == TextSnapshot("reasoning", "hmm", reasoning=True)
     assert events[7].usage == Usage(3, 4, 7)
     assert events[-1].status == "completed" and events[-1].details["thread_id"] == "thr1"

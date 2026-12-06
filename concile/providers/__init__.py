@@ -7,6 +7,7 @@ Plan v1.1 Anhang A (task 3A). Deliberately import-free: low-level modules (`reda
 Layering (each module only imports the ones above it):
 
 * `base`, `timeouts`: dataclasses and protocols, stdlib only.
+* `slash_modes`: per-provider execution modes of the slash commands and provider-native slash data (pure data).
 * `drivers`: declarative driver specs (capabilities, config validation, credential sets, ACP flavors,
   default instances). Imported by `proc_utils` for the credential table.
 * `compat`, `usage`, `instances`: version compatibility, usage normalization, instance persistence.

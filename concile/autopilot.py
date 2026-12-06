@@ -1,7 +1,8 @@
 """Autonomous multi-round continuation (Autopilot) and Auto-Compact policies for Concile.
 
-Pure Python 3.9+ standard library, strictly acyclic (depends only on `i18n`, `orchestrator_common` and
-`db_schema` for the single `VALID_AUTO_MODES` definition).
+Pure Python 3.9+ standard library, strictly acyclic (depends only on `i18n`, `orchestrator_common`,
+`db_schema` for the single `VALID_AUTO_MODES` definition, and the adapter-free provider leaf
+`providers.drivers` for the Auto-Compact capabilities).
 Implements Jidoka-Andon safety stops, cross-seat Quorum termination, workspace-delta stagnation
 detection, peer-handoff / blocker-discussion routing, and threshold-based Auto-Compact with
 post-compact baseline tracking.
@@ -11,12 +12,14 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from concile.db_schema import VALID_AUTO_MODES
 from concile.i18n import t
 from concile.orchestrator_common import _MENTION_RE
 from concile.log import get_logger
+from concile.providers.base import Capabilities
+from concile.providers.drivers import default_capabilities
 
 logger = get_logger(__name__)
 
@@ -24,9 +27,6 @@ DEFAULT_AUTO_MAX_ROUNDS = 12
 MIN_AUTO_MAX_ROUNDS = 1
 MAX_AUTO_MAX_ROUNDS = 50
 DEFAULT_ROLLING_GRACE_S = 3.0
-
-# Only providers with verified native context compaction (not prompt-template summaries).
-AUTO_COMPACT_NATIVE_PROVIDERS = frozenset({"codex", "antigravity"})
 
 DEFAULT_COMPACT_WINDOW_PCT = 75.0
 DEFAULT_COMPACT_EMERGENCY_PCT = 90.0
@@ -964,7 +964,7 @@ def _safe_num(val: Any) -> float:
 
 
 def should_auto_compact(
-    provider: str,
+    provider: Union[str, Capabilities],
     last_usage: Optional[Dict[str, Any]],
     *,
     last_projected_seq: int = 0,
@@ -975,9 +975,9 @@ def should_auto_compact(
     cooldown_seconds: float = DEFAULT_COMPACT_COOLDOWN_S,
     now: Optional[float] = None,
 ) -> Tuple[bool, str]:
-    """Decide whether a native-compaction seat should auto-compact pre-turn (with anti-loop cooldown)."""
-    prov = str(provider or "").strip().lower()
-    if prov not in AUTO_COMPACT_NATIVE_PROVIDERS:
+    """Decide whether a `native_compact` seat (its `Capabilities` or a default instance id) auto-compacts pre-turn."""
+    caps = provider if isinstance(provider, Capabilities) else default_capabilities(str(provider or ""))
+    if caps is None or not caps.native_compact:
         return False, ""
     if not isinstance(last_usage, dict) or not last_usage:
         return False, ""
@@ -1014,13 +1014,13 @@ def should_auto_compact(
                 return True, f"{round(pct)}% ({round(last_tok / 1000)}k/{round(ctx_win / 1000)}k)"
             # Large 1M+ context windows (e.g. Antigravity ACP) degrade latency well before 75%;
             # cap active context by token count so Carbon/Neon stay fast.
-            if prov == "antigravity" and active_tokens_threshold > 0 and last_tok >= float(active_tokens_threshold):
+            if caps.active_context_compaction and active_tokens_threshold > 0 and last_tok >= float(active_tokens_threshold):
                 return True, f"{round(last_tok / 1000)}k ctx"
         return False, ""
 
     # 2. Cumulative session token providers (e.g., legacy Antigravity stream-json)
     last_turn_in = _safe_num(last_usage.get("last_turn_input_tokens"))
-    if prov == "antigravity" and active_tokens_threshold > 0 and last_turn_in >= float(active_tokens_threshold):
+    if caps.active_context_compaction and active_tokens_threshold > 0 and last_turn_in >= float(active_tokens_threshold):
         return True, f"{round(last_turn_in / 1000)}k/turn"
     total_tok = _safe_num(last_usage.get("total_tokens") or last_usage.get("totalTokens"))
     cache_tok = _safe_num(last_usage.get("cache_read_tokens"))

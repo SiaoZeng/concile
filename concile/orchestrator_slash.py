@@ -11,6 +11,9 @@ from concile.event_log import VALID_ACCESS_MODES
 from concile.git_utils import DIFF_SAFETY_OPTIONS, run_git
 from concile.i18n import t
 from concile.orchestrator_common import _MENTION_RE
+from concile.providers import registry
+from concile.providers.drivers import ROOM_FORK_PENDING_TRANSPORT
+from concile.providers.slash_modes import HOOK_LOCATIONS, NATIVE_AGENTS_RESULT_KEY
 from concile.redaction import normalize_seat_handle, redact_text
 from concile.slash_commands import discover_workspace_skills
 from concile.workflows import WorkflowError
@@ -62,7 +65,7 @@ class OrchestratorSlashMixin:
                     "enforceable": False, "blocked": True, "enforcement": "none",
                     "blocks_file_writes": False, "blocks_shell": False, "blocks_mcp_mutations": False,
                     "reason": t("worktree.reconfigure", locale)}
-        policy = self.resolve_seat_access_policy(seat["provider"], mode, locale=locale)
+        policy = self._seat_access_policy(seat, mode, locale=locale)
         policy["configured_access_mode"] = configured
         return policy
 
@@ -120,8 +123,8 @@ class OrchestratorSlashMixin:
         if name == "fork":
             selected_sessions = [(cfg, self.log.get_seat_session(room_id, cfg["handle"]) or {}) for cfg in targets]
             for cfg, session in selected_sessions:
-                if (cfg["provider"] == "codex" and session.get("external_thread_id")
-                        and not callable(getattr(self.codex, "fork_thread", None))):
+                if (self._seat_room_fork(cfg) == "immediate" and session.get("external_thread_id")
+                        and not registry.can_fork_session(self._seat_instance(cfg))):
                     raise ValueError(t("slash.fork_unavailable", run_locale, seat=cfg["handle"]))
             clean_fork_title = _MENTION_RE.sub("", arg).strip() or None
             forked = self.log.fork_room(room_id, title=clean_fork_title)
@@ -132,24 +135,21 @@ class OrchestratorSlashMixin:
                 fork_status[handle] = "history_only"
                 if not parent_tid:
                     continue
-                if provider == "claude":
-                    self.log.upsert_seat_session(forked["room_id"], handle, transport="claude_fork_pending")
+                room_fork = self._seat_room_fork(cfg)
+                if room_fork == "on_next_turn":
+                    self.log.upsert_seat_session(forked["room_id"], handle, transport=ROOM_FORK_PENDING_TRANSPORT)
                     self.log.update_seat_session_meta(forked["room_id"], handle, parent_thread_id=parent_tid)
                     fork_status[handle] = "pending_first_turn"
-                elif provider == "codex":
+                elif room_fork == "immediate":
                     try:
-                        result = self.codex.fork_thread(parent_tid)
-                        thread = result.get("thread") or result
-                        new_tid = str(thread.get("id") or result.get("thread_id") or "").strip()
-                        if not new_tid or new_tid == parent_tid:
-                            raise ValueError("Provider did not return a new thread ID.")
+                        new_tid = registry.fork_session(self._seat_instance(cfg), parent_tid)
                         self.log.upsert_seat_session(forked["room_id"], handle, external_thread_id=new_tid,
                                                      transport=session.get("transport") or provider)
                         self.log.update_seat_session_meta(forked["room_id"], handle, parent_thread_id=parent_tid)
                         forked_threads[handle] = new_tid
                         fork_status[handle] = "forked"
                     except Exception as exc:
-                        logger.debug("Codex thread fork failed", exc_info=True)
+                        logger.debug("native session fork failed", exc_info=True)
                         fork_status[handle] = "failed"
                         self.log.append_event(forked["room_id"], author_seat="user", kind="system_note",
                                               content=t("slash.fork_failed", run_locale, seat=handle,
@@ -570,7 +570,7 @@ class OrchestratorSlashMixin:
             extra_notes = []
             if name == "mode":
                 for c in targets:
-                    pol = self.resolve_seat_access_policy(c.get("provider", ""), val, locale=run_locale)
+                    pol = self._seat_access_policy(c, val, locale=run_locale)
                     if pol.get("blocked"):
                         extra_notes.append(t("dispatch.seat_unavailable", run_locale, seat=c["handle"], reason=pol.get("reason")))
             suffix = (" — " + "; ".join(extra_notes)) if extra_notes else ""
@@ -588,18 +588,18 @@ class OrchestratorSlashMixin:
             return _note_reply("\n".join(lines), extra={"skills": ws_skills})
 
         if name == "agents":
-            agy_agents = self._safe_call(getattr(self.agy, "list_agents", None), [])
+            native_agents = self._safe_call(getattr(self._default_adapter_with(lambda c: c.agent_discovery), "list_agents", None), [])
             seats_desc = [f"- @{c['handle']} ({c.get('provider')}, model={c.get('model')}, enabled={c.get('enabled')})" for c in room.get("seat_configs") or []]
-            ag_desc = [f"- agy agent `{a['name']}`: {a.get('description', '')}" for a in (agy_agents or [])[:20]]
-            lines = [t("dispatch.agents", run_locale)] + seats_desc + ([t("dispatch.agy_agents", run_locale)] + ag_desc if ag_desc else [])
-            return _note_reply("\n".join(lines), extra={"seats": room.get("seat_configs") or [], "agy_agents": agy_agents})
+            ag_desc = [f"- agy agent `{a['name']}`: {a.get('description', '')}" for a in (native_agents or [])[:20]]
+            lines = [t("dispatch.agents", run_locale)] + seats_desc + ([t("dispatch.native_agents", run_locale)] + ag_desc if ag_desc else [])
+            return _note_reply("\n".join(lines), extra={"seats": room.get("seat_configs") or [], NATIVE_AGENTS_RESULT_KEY: native_agents})
 
         if name == "mcp":
             lines = [t("dispatch.mcp", run_locale)]
             mcp_map: Dict[str, Any] = {}
             for cfg in room.get("seat_configs") or []:
-                pol = self.resolve_seat_access_policy(
-                    cfg.get("provider", ""),
+                pol = self._seat_access_policy(
+                    cfg,
                     cfg.get("access_mode") or room.get("default_access_mode") or "read-only",
                     locale=run_locale,
                 )
@@ -619,7 +619,7 @@ class OrchestratorSlashMixin:
             hooks_found: List[str] = []
             if workspace:
                 ws = Path(workspace)
-                for rel in (".claude/settings.json", ".agents/hooks", ".git/hooks"):
+                for rel in HOOK_LOCATIONS:
                     cand = ws / rel
                     if cand.exists():
                         hooks_found.append(str(cand))

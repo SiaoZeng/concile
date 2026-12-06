@@ -147,8 +147,7 @@ class OrchestratorLifecycleMixin:
         if left and self._await_local_work(pool_timeout, interrupted):
             logger.warning("Local runs still active after the close timeouts; closing adapters anyway")
         self._shutdown_step("Live state flush", self.log.flush_live_states)  # 6.
-        for adapter in (self.agy, self.codex, self.claude, self.hermes, self.opencode, self.pi, self.acp,
-                        self.hermes_acp):  # 7.
+        for adapter in self._all_adapters():  # 7. default instances first, then the other instances
             if getattr(adapter, "close", None) is not None:
                 self._shutdown_step(f"{type(adapter).__name__}.close()", adapter.close)
         self._stop_lease_heartbeat()  # 8.

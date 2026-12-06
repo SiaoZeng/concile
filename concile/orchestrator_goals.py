@@ -27,6 +27,8 @@ from concile.i18n import t
 from concile.redaction import normalize_seat_handle, redact_text
 from concile.workspace_evidence import capture_workspace_anchor, compare_anchors
 from concile.log import get_logger
+from concile.providers import registry
+from concile.providers.registry import Instance
 
 logger = get_logger(__name__)
 
@@ -97,12 +99,34 @@ class OrchestratorGoalMixin:
                 return False
         return True
 
-    @staticmethod
-    def _session_instance(seat):
-        # Only the Hermes CLI dispatches into a seat-selected profile. Other
-        # adapters share one backend instance even when a legacy config contains
-        # a display/profile value.
-        return (seat.get("profile") or "default") if seat.get("provider") == "hermes" else "default"
+    def _session_instance(self, seat):
+        # Only a profile CLI (`seat_profiles`) uses the seat's profile; other seats share one backend per instance.
+        if self._seat_has(seat, lambda caps: caps.seat_profiles):
+            return seat.get("profile") or "default"
+        return "default" if registry.is_default_instance(self._seat_instance_id(seat)) else self._seat_instance_id(seat)
+
+    def _thread_goal_api(self, name: str) -> Any:
+        """Adapter of the instance `name` when it keeps native thread-bound goals (`native_goal == "thread_api"`)."""
+        inst = self._instance(str(name or ""))
+        return inst.adapter if isinstance(inst, Instance) and inst.capabilities.native_goal == "thread_api" else None
+
+    def _goal_resumes_natively(self, provider: str) -> bool:
+        """The goal's provider keeps native goal state (`native_goal != "none"`), so `/goal resume` continues it."""
+        inst = self._instance(provider)
+        return isinstance(inst, Instance) and inst.capabilities.native_goal != "none"
+
+    def _default_thread_goal_api(self) -> Any:
+        inst = next(iter(self._default_instances_with(lambda caps: caps.native_goal == "thread_api")), None)
+        return inst.adapter if inst is not None else None
+
+    def _goal_budget_locked(self, seat: Dict[str, Any]) -> bool:
+        """A durable goal without native goal state runs as one long native command: no budget change while active."""
+        caps = self._seat_caps(seat)
+        return caps is not None and caps.durable_goal and caps.native_goal == "none"
+
+    def _seat_thread_goal_api(self, seat: Dict[str, Any]) -> Any:
+        inst = self._seat_instance(seat)
+        return inst.adapter if isinstance(inst, Instance) and inst.capabilities.native_goal == "thread_api" else None
 
     @contextlib.contextmanager
     def _goal_control_fences(self, goal, seat, thread_id, *, allow_active=False):
@@ -167,11 +191,11 @@ class OrchestratorGoalMixin:
     def _observe_codex_goal_status(self, goal: Dict[str, Any]) -> Dict[str, Any]:
         """Apply a read-only provider sample to its bound goal and ledger revision."""
         tid = goal["external_thread_id"]
-        if (goal["provider"] != "codex" or not tid or goal["status"] in TERMINAL_GOAL_STATUSES
+        if ((goal_api := self._thread_goal_api(goal["provider"])) is None or not tid or goal["status"] in TERMINAL_GOAL_STATUSES
                 or goal["status"] in {"clear_requested", "pause_requested", "needs_reconcile"}):
             return goal
         try:
-            native = self.codex.get_goal(tid).get("goal")
+            native = goal_api.get_goal(tid).get("goal")
         except Exception:
             logger.debug("Codex goal status lookup failed; keeping the ledger state", exc_info=True)
             return self.ledger.get_goal(goal["goal_id"]) or goal
@@ -210,7 +234,7 @@ class OrchestratorGoalMixin:
         client_request_id: str = "",
     ) -> Dict[str, Any]:
         handle = target_seat["handle"]
-        target_provider = str(target_seat.get("provider") or "")
+        goal_api = self._seat_thread_goal_api(target_seat)  # native thread-bound goals (`native_goal == "thread_api"`)
         action = parsed_slash.action
         sess = self.log.get_seat_session(room_id, handle) or {}
         open_goal = self.ledger.get_active_seat_goal(room_id, handle)
@@ -225,7 +249,7 @@ class OrchestratorGoalMixin:
         tid = str(open_goal.get("external_thread_id") or sess.get("external_thread_id") or "")
 
         if action == "status":
-            if target_provider == "codex":
+            if goal_api is not None:
                 open_goal = self._observe_codex_goal_status(open_goal)
             observed = open_goal.get("native_observation") or open_goal
             note = t(
@@ -261,21 +285,21 @@ class OrchestratorGoalMixin:
         if open_goal["status"] == "needs_reconcile":
             raise ValueError(t("goal.needs_reconcile", run_locale, goal_id=gid))
         if tid:
-            bound = self.ledger.get_lease(session_lease_key(target_provider, self._session_instance(target_seat), tid))
+            bound = self.ledger.get_lease(session_lease_key(str(target_seat.get("provider") or ""), self._session_instance(target_seat), tid))
             if bound and (bound["room_id"], bound["seat_handle"]) != (room_id, handle):
                 raise LeaseConflictError("Goal control conflicts with another seat's session lease.")
 
         if action == "budget":
-            if target_provider == "antigravity" and open_goal["status"] == "active":
+            if self._goal_budget_locked(target_seat) and open_goal["status"] == "active":
                 raise ValueError(t("goal.unsupported_provider", run_locale, subcommand="budget", seat=f"@{handle}",
-                                   provider=target_provider))
+                                   provider=str(target_seat.get("provider") or "")))
             bud = dict(parsed_slash.budget or {})
             bt = bud.get("tokens")
             bu = bud.get("usd")
             bs = bud.get("seconds")
-            set_goal_fn = getattr(self.codex, "set_goal", None) if target_provider == "codex" else None
-            with self._goal_control_fences(open_goal, target_seat, tid, allow_active=target_provider == "codex") as fence:
-                if target_provider == "codex" and tid and bt is not None:
+            set_goal_fn = getattr(goal_api, "set_goal", None)
+            with self._goal_control_fences(open_goal, target_seat, tid, allow_active=goal_api is not None) as fence:
+                if goal_api is not None and tid and bt is not None:
                     if not callable(set_goal_fn):
                         raise ValueError("Provider does not support token budget updates.")
                     set_goal_fn(tid, token_budget=int(bt), origin="user")
@@ -315,8 +339,8 @@ class OrchestratorGoalMixin:
                     f"Goal `{gid}` pause requested, but active turn for @{handle} has not stopped yet (status remains `pause_requested`)."
                 )
             with self._goal_control_fences(open_goal, target_seat, tid) as fence:
-                if target_provider == "codex" and tid:
-                    set_goal_fn = getattr(self.codex, "set_goal", None)
+                if goal_api is not None and tid:
+                    set_goal_fn = getattr(goal_api, "set_goal", None)
                     if not callable(set_goal_fn):
                         raise RuntimeError(f"Provider lacks `set_goal` capability for @{handle}; goal remains `pause_requested`.")
                     set_goal_fn(tid, status="paused", origin="user")
@@ -350,8 +374,8 @@ class OrchestratorGoalMixin:
                     f"Goal `{gid}` clear requested, but active turn for @{handle} is still running (status remains `clear_requested`)."
                 )
             with self._goal_control_fences(open_goal, target_seat, tid) as fence:
-                if target_provider == "codex" and tid:
-                    clear_goal_fn = getattr(self.codex, "clear_goal", None)
+                if goal_api is not None and tid:
+                    clear_goal_fn = getattr(goal_api, "clear_goal", None)
                     if not callable(clear_goal_fn):
                         # I10: Missing provider `clear_goal` capability keeps goal visibly `clear_requested`!
                         raise RuntimeError(
@@ -359,7 +383,7 @@ class OrchestratorGoalMixin:
                         )
                     prior = self.ledger.latest_attempt(gid)
                     if (prior and prior["status"] == "outcome_unknown"
-                            and not self._prior_turn_stopped(self._probe_codex_readonly(tid, prior), prior)):
+                            and not self._prior_turn_stopped(self._probe_codex_readonly(tid, prior, goal_api=goal_api), prior)):
                         raise LeaseConflictError("Cannot clear before the previous provider turn has stopped.")
                     # If clear RPC fails or loses ACK, goal stays visibly `clear_requested` (P0-A1 / I10)!
                     clear_goal_fn(tid)
@@ -451,24 +475,16 @@ class OrchestratorGoalMixin:
             ttl_seconds=86_400.0,
         )
 
-    def _probe_codex_readonly(self, thread_id: str, attempt=None) -> Dict[str, Any]:
-        """Stage-1 read-only Codex probes (`thread/read`, `thread/goal/get`, `thread/turns/list`)."""
-        out: Dict[str, Any] = {
-            "probed": False,
-            "turns_observed": False,
-            "goal_observed": False,
-            "thread": None,
-            "goal": None,
-            "turns": [],
-            "active_turn_id": "",
-            "latest_turn_status": "",
-            "error": "",
-        }
+    def _probe_codex_readonly(self, thread_id: str, attempt=None, *, goal_api: Any = None) -> Dict[str, Any]:
+        """Stage-1 read-only thread-goal probes (`thread/read`, `thread/goal/get`, `thread/turns/list`) on `goal_api`."""
+        out: Dict[str, Any] = {"probed": False, "turns_observed": False, "goal_observed": False, "thread": None,
+                               "goal": None, "turns": [], "active_turn_id": "", "latest_turn_status": "", "error": ""}
         if not thread_id:
             return out
-        read_fn = getattr(self.codex, "read_thread", None)
-        get_goal_fn = getattr(self.codex, "get_goal", None)
-        list_turns_fn = getattr(self.codex, "list_turns", None)
+        goal_api = goal_api if goal_api is not None else self._default_thread_goal_api()
+        read_fn = getattr(goal_api, "read_thread", None)
+        get_goal_fn = getattr(goal_api, "get_goal", None)
+        list_turns_fn = getattr(goal_api, "list_turns", None)
         if not (callable(read_fn) or callable(get_goal_fn)):
             return out
         out["probed"] = True
@@ -578,7 +594,7 @@ class OrchestratorGoalMixin:
 
             # 1) Interrupted control requests (`clear_requested` / `pause_requested`)
             if status == "clear_requested":
-                probe = self._probe_codex_readonly(tid, att) if goal.get("provider") == "codex" and tid else {"probed": False}
+                probe = self._probe_codex_readonly(tid, att, goal_api=self._thread_goal_api(goal.get("provider"))) if self._thread_goal_api(goal.get("provider")) is not None and tid else {"probed": False}
                 if (probe.get("goal_observed") and not probe.get("error") and probe.get("goal") is None
                         and (not att or self._prior_turn_stopped(probe, att))):
                     if self.ledger.record_orphan_observation(
@@ -591,7 +607,7 @@ class OrchestratorGoalMixin:
                 continue
 
             if status == "pause_requested":
-                probe = self._probe_codex_readonly(tid, att) if goal.get("provider") == "codex" and tid else {"probed": False}
+                probe = self._probe_codex_readonly(tid, att, goal_api=self._thread_goal_api(goal.get("provider"))) if self._thread_goal_api(goal.get("provider")) is not None and tid else {"probed": False}
                 p_goal = probe.get("goal") if isinstance(probe.get("goal"), dict) else None
                 if (p_goal and str(p_goal.get("status") or "").strip().lower() == "paused"
                         and not probe.get("error") and self._same_codex_goal(goal, p_goal)
@@ -613,7 +629,7 @@ class OrchestratorGoalMixin:
             after_anchor = capture_workspace_anchor(str(before_anchor.get("workspace_path") or workspace), prior_anchor=before_anchor or None)
             effects = (att or {}).get("external_effects") or {}
             diff = compare_anchors(before_anchor, after_anchor, external_effects=effects)
-            probe = self._probe_codex_readonly(tid, att) if goal.get("provider") == "codex" and tid else {"probed": False}
+            probe = self._probe_codex_readonly(tid, att, goal_api=self._thread_goal_api(goal.get("provider"))) if self._thread_goal_api(goal.get("provider")) is not None and tid else {"probed": False}
 
             # Stage 3: Proven clean pre-mutation stop / proven strict read-only completion.
             # I11 Recheck: NEVER infer read-only protection from the room's configured `access_mode` or

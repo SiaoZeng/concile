@@ -12,6 +12,8 @@ import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, TypeVar, cast
 
 from concile.i18n import t
+from concile.providers import registry
+from concile.providers.registry import Instance
 from concile.redaction import normalize_seat_handle, redact_text
 from concile.slash_commands import find_embedded_agy_slash
 from concile.log import RateLimiter, get_logger
@@ -156,7 +158,7 @@ class OrchestratorCancelMixin:
                     for h in handles
                 ):
                     continue
-                agy_native = info.get("agy_native_slash_handles") or set()
+                agy_native = info.get("native_slash_handles") or set()
                 if any(h in agy_native for h in handles):
                     embedded = find_embedded_agy_slash(clean)
                     if embedded:
@@ -271,7 +273,9 @@ class OrchestratorCancelMixin:
             raise ValueError(f"Unknown room_id: {room_id}")
         norm_h = normalize_seat_handle(seat_handle) if seat_handle else ""
         cfg = next((c for c in (room.get("seat_configs") or []) if c.get("handle") == norm_h), None) if norm_h else None
-        provider = str((cfg or {}).get("provider") or "codex")
+        # Without a seat the room-steer instance resolves the running seat itself.
+        inst = self._seat_instance(cfg) if cfg else self._room_steer_instance()
+        provider = str((cfg or {}).get("provider") or (inst.instance_id if isinstance(inst, Instance) else ""))
         if norm_h:
             queued_res = self._attach_queued_seat_guidance(
                 room_id,
@@ -290,31 +294,23 @@ class OrchestratorCancelMixin:
                     "event_id": queued_res["event_id"],
                     "note_count": queued_res["note_count"].get(norm_h, 1),
                 }
-        if provider == "codex":
+        if isinstance(inst, Instance) and inst.capabilities.room_steer:
             return self.steer_codex(
                 room_id,
                 clean,
                 seat_handle=norm_h,
                 run_id=run_id,
                 expected_turn_id=expected_turn_id,
+                instance=inst,
             )
         sess = self.log.get_seat_session(room_id, norm_h) or {} if norm_h else {}
         ext_tid = str(sess.get("external_thread_id") or "")
         run_key = f"{room_id}:{norm_h}" if norm_h else ""
-        if provider == "antigravity":
-            if not getattr(self.agy, "supports_mid_turn_steering", False):
-                raise ValueError("Provider `antigravity` does not support native mid-turn steering.")
-            res = self.agy.steer_turn(clean, run_key=run_key, session_id=ext_tid)
-        elif provider == "pi":
-            res = self.pi.steer_turn(clean, run_key=run_key, session_id=ext_tid)
-        elif provider == "opencode":
-            res = self.opencode.steer_turn(clean, run_key=run_key, session_id=ext_tid)
-        elif provider == "acp":
-            res = self.acp.steer_turn(clean, run_key=run_key, session_id=ext_tid)
-        elif provider == "hermes_acp":
-            res = self.hermes_acp.steer_turn(clean, run_key=run_key, session_id=ext_tid)
-        else:
+        # Negotiated steering is answered by the agent itself; a provider that never steers fails here.
+        if not isinstance(inst, Instance) or inst.capabilities.mid_turn_steering == "never":
             raise ValueError(f"Provider `{provider}` does not support native mid-turn steering.")
+        res = registry.steer(inst, clean, room_id=room_id, seat=norm_h, run_id=run_id, run_key=run_key,
+                             session_id=ext_tid)
         ev = self.log.append_event(
             room_id,
             author_seat="user",
@@ -333,23 +329,19 @@ class OrchestratorCancelMixin:
         seat_handle: str = "",
         run_id: str = "",
         expected_turn_id: str = "",
+        instance: Any = None,
     ) -> Dict[str, Any]:
+        """Live steering through a room-steer instance (default: the first default instance with `room_steer`)."""
         clean = redact_text(str(text or "").strip())
         if not clean:
             raise ValueError("`text` must be non-empty.")
         norm_seat = normalize_seat_handle(seat_handle) if str(seat_handle or "").strip() else ""
-        steer_fn = getattr(self.codex, "steer_turn", None)
-        if callable(steer_fn):
-            res = steer_fn(
-                room_id=room_id,
-                text=clean,
-                seat_handle=norm_seat,
-                run_id=run_id,
-                expected_turn_id=expected_turn_id,
-            )
-        else:
-            res = self.codex.steer_room(room_id, clean)
-        resolved_seat = str(res.get("seat_handle") or norm_seat or "codex")
+        inst = instance if instance is not None else self._room_steer_instance()
+        if not isinstance(inst, Instance):
+            raise ValueError("No provider instance supports room-level live steering.")
+        res = registry.steer(inst, clean, room_id=room_id, seat=norm_seat, run_id=run_id, run_key="", session_id="",
+                             expected_turn_id=expected_turn_id)
+        resolved_seat = str(res.get("seat_handle") or norm_seat or inst.instance_id)
         resolved_run = str(res.get("run_id") or run_id or "")
         ev = self.log.append_event(
             room_id,
@@ -366,13 +358,17 @@ class OrchestratorCancelMixin:
         )
         return {**res, "seat_handle": resolved_seat, "run_id": resolved_run, "event_id": ev["event_id"]}
 
+    def _room_steer_instance(self) -> Any:
+        """The default instance that steers a room without a named seat (`room_steer`), or None."""
+        return next(iter(self._default_instances_with(lambda caps: caps.room_steer)), None)
+
     def _adapter_cancel(self, key: str, active: Dict[str, Any]) -> bool:
         # Provider cancel keys are reused by successive turns on the same seat.
         with active["control_lock"]:
             with self._run_lock:
                 if self._active_seats.get(key) is not active:
                     return False
-            cancel = getattr(self._adapter_for(active["provider"]), "cancel", None)
+            cancel = getattr(self._adapter_for(active.get("instance") or active["provider"]), "cancel", None)
             try:
                 return bool(cancel and cancel(key))
             except Exception:

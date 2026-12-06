@@ -97,14 +97,21 @@ OPENCODE_CREDENTIAL_ENV = _MULTI_PROVIDER_ENV | {"CLAUDE_CODE_OAUTH_TOKEN"}
 # --------------------------------------------------------------------------- access-mode pickers
 
 _PICKER_ACCEPT_EDITS = (
-    AccessModeOption("read-only", "Read-Only"),
-    AccessModeOption("workspace-edit", "Accept Edits"),
-    AccessModeOption("full-access", "Full Access"),
+    AccessModeOption("read-only", "Read-Only", "access.ro"),
+    AccessModeOption("workspace-edit", "Accept Edits", "access.accept_edits"),
+    AccessModeOption("full-access", "Full Access", "access.full"),
 )
 _PICKER_WORKSPACE_WRITE = (
-    AccessModeOption("read-only", "Read-Only"),
-    AccessModeOption("workspace-edit", "Workspace Write"),
-    AccessModeOption("full-access", "Full Access"),
+    AccessModeOption("read-only", "Read-Only", "access.ro"),
+    AccessModeOption("workspace-edit", "Workspace Write", "access.ws_write"),
+    AccessModeOption("full-access", "Full Access", "access.full"),
+)
+# Picker of a provider whose read-only / workspace-edit modes cannot be enforced (Hermes), also the
+# catalog fallback for an id no instance answers to.
+PICKER_UNENFORCED = (
+    AccessModeOption("read-only", "Read-Only (Unavailable)", "access.safe_ro"),
+    AccessModeOption("workspace-edit", "Workspace Edit (Unavailable)", "access.ws_edit"),
+    AccessModeOption("full-access", "Full Access (Yolo)", "access.full_yolo"),
 )
 _FULL_ACCESS_MODES = frozenset({"full-access", "turbo"})  # `turbo` runs as full access where there is no turbo
 
@@ -142,6 +149,9 @@ class DriverSpec:
     kind: str = ""
     label: str = ""
     multi_instance: bool = False
+    # The legacy adapter of the driver applies a per-instance env overlay (`child_seat_env(driver, overlay)`).
+    # Drivers without it accept no `env` entries: an overlay they would silently ignore is rejected.
+    env_overlay: bool = False
     credential_env: FrozenSet[str] = frozenset()
     config_keys: Tuple[str, ...] = ()
 
@@ -166,6 +176,10 @@ class DriverSpec:
     def adapter_id(self, config: Mapping[str, Any], instance_id: str) -> str:
         """The provider id the legacy adapter / policy resolver of this instance uses."""
         return self.kind
+
+    def schedule_instance(self, config: Mapping[str, Any]) -> str:
+        """Default instance whose CLI lists this instance's native schedules ('' = the instance itself)."""
+        return ""
 
 
 class CodexDriver(DriverSpec):
@@ -193,12 +207,22 @@ class CodexDriver(DriverSpec):
             fork_session=False,
             room_fork="immediate",
             session_commands=False,
+            room_steer=True,
             durable_goal=True,
+            native_goal='thread_api',
             native_compact=True,
             mcp_profile=True,
             attachments=True,
             usd_budget=False,
             native_schedules=False,
+            active_context_compaction=False,
+            structured_output=True,
+            slash_payload=True,
+            native_slash_expansion=False,
+            seat_profiles=False,
+            skill_discovery=True,
+            agent_discovery=False,
+            live_catalog=False,
         )
 
 
@@ -211,9 +235,9 @@ class ClaudeDriver(DriverSpec):
         return Capabilities(
             transport="stream-json",
             access_mode_options=(
-                AccessModeOption("read-only", "Plan (Read-Only)"),
-                AccessModeOption("workspace-edit", "Accept Edits"),
-                AccessModeOption("full-access", "Full Access"),
+                AccessModeOption("read-only", "Plan (Read-Only)", "access.plan_ro"),
+                AccessModeOption("workspace-edit", "Accept Edits", "access.accept_edits"),
+                AccessModeOption("full-access", "Full Access", "access.full"),
             ),
             access_modes=frozenset({"read-only", "workspace-edit"}) | _FULL_ACCESS_MODES,
             approval_bridge_modes=frozenset({"workspace-edit"}),
@@ -231,12 +255,22 @@ class ClaudeDriver(DriverSpec):
             fork_session=False,
             room_fork="on_next_turn",
             session_commands=False,
+            room_steer=False,
             durable_goal=True,
+            native_goal='slash_prompt',
             native_compact=False,
             mcp_profile=False,
             attachments=False,
             usd_budget=True,
             native_schedules=False,
+            active_context_compaction=False,
+            structured_output=True,
+            slash_payload=False,
+            native_slash_expansion=False,
+            seat_profiles=False,
+            skill_discovery=False,
+            agent_discovery=False,
+            live_catalog=True,
         )
 
 
@@ -260,9 +294,9 @@ class AntigravityDriver(DriverSpec):
         return Capabilities(
             transport="acp" if acp else "stream-json",
             access_mode_options=(
-                AccessModeOption("read-only", "Read-Only"),
-                AccessModeOption("workspace-edit", "Accept Edits"),
-                AccessModeOption("turbo", "Turbo Mode"),
+                AccessModeOption("read-only", "Read-Only", "access.ro"),
+                AccessModeOption("workspace-edit", "Accept Edits", "access.accept_edits"),
+                AccessModeOption("turbo", "Turbo Mode", "access.turbo"),
             ),
             access_modes=frozenset({"read-only"}) | _FULL_ACCESS_MODES,
             approval_bridge_modes=frozenset(),
@@ -280,12 +314,22 @@ class AntigravityDriver(DriverSpec):
             fork_session=acp,
             room_fork="none",
             session_commands=False,
+            room_steer=False,
             durable_goal=True,
+            native_goal='none',
             native_compact=True,
             mcp_profile=True,
             attachments=False,
             usd_budget=False,
             native_schedules=False,
+            active_context_compaction=True,
+            structured_output=False,
+            slash_payload=False,
+            native_slash_expansion=True,
+            seat_profiles=False,
+            skill_discovery=False,
+            agent_discovery=True,
+            live_catalog=False,
         )
 
 
@@ -297,11 +341,7 @@ class HermesDriver(DriverSpec):
     def capabilities(self, config: Mapping[str, Any]) -> Capabilities:
         return Capabilities(
             transport="oneshot",
-            access_mode_options=(
-                AccessModeOption("read-only", "Read-Only (Unavailable)"),
-                AccessModeOption("workspace-edit", "Workspace Edit (Unavailable)"),
-                AccessModeOption("full-access", "Full Access (Yolo)"),
-            ),
+            access_mode_options=PICKER_UNENFORCED,
             access_modes=_FULL_ACCESS_MODES,
             approval_bridge_modes=frozenset(),
             read_only_enforced=False,
@@ -318,18 +358,30 @@ class HermesDriver(DriverSpec):
             fork_session=False,
             room_fork="none",
             session_commands=False,
+            room_steer=False,
             durable_goal=False,
+            native_goal='none',
             native_compact=False,
             mcp_profile=False,
             attachments=False,
             usd_budget=False,
             native_schedules=True,
+            active_context_compaction=False,
+            structured_output=False,
+            slash_payload=False,
+            native_slash_expansion=False,
+            seat_profiles=True,
+            skill_discovery=False,
+            agent_discovery=False,
+            live_catalog=True,
         )
 
 
 class PiDriver(DriverSpec):
     kind = "pi"
     label = "Pi Coding Agent (RPC)"
+    multi_instance = True
+    env_overlay = True
     credential_env = PI_CREDENTIAL_ENV
 
     def capabilities(self, config: Mapping[str, Any]) -> Capabilities:
@@ -352,12 +404,22 @@ class PiDriver(DriverSpec):
             fork_session=False,
             room_fork="none",
             session_commands=False,
+            room_steer=False,
             durable_goal=False,
+            native_goal='none',
             native_compact=False,
             mcp_profile=False,
             attachments=False,
             usd_budget=False,
             native_schedules=False,
+            active_context_compaction=False,
+            structured_output=False,
+            slash_payload=False,
+            native_slash_expansion=False,
+            seat_profiles=False,
+            skill_discovery=False,
+            agent_discovery=False,
+            live_catalog=False,
         )
 
 
@@ -375,22 +437,25 @@ class AcpFlavor:
     steer_via_prompt: bool
     post_settle_continuation: bool
     native_schedules: bool
+    live_catalog: bool  # models come from the live ACP session (`models_revision`), not from a CLI listing
+    schedule_instance: str = ""  # default instance whose CLI lists the native schedules ('' = this instance)
 
 
 ACP_FLAVORS: Mapping[str, AcpFlavor] = {
     "opencode": AcpFlavor("opencode", "OpenCode (ACP)", "opencode", "opencode", OPENCODE_CREDENTIAL_ENV, "opencode",
                           mid_turn_steering="unless_declined", steer_via_prompt=False,
-                          post_settle_continuation=False, native_schedules=False),
+                          post_settle_continuation=False, native_schedules=False, live_catalog=False),
     # E-5: the legacy provider id `acp` runs `agy acp --stdio` (adapter preset `agy_acp`).
     "agy": AcpFlavor("agy", "ACP Agent", "agy_acp", "antigravity", frozenset(), "antigravity",
                      mid_turn_steering="if_advertised", steer_via_prompt=True,
-                     post_settle_continuation=True, native_schedules=False),
+                     post_settle_continuation=True, native_schedules=False, live_catalog=True),
     "hermes": AcpFlavor("hermes", "Hermes (ACP)", "hermes_acp", "hermes", frozenset(), "hermes",
                         mid_turn_steering="if_advertised", steer_via_prompt=False,
-                        post_settle_continuation=True, native_schedules=True),
+                        post_settle_continuation=True, native_schedules=True, live_catalog=True,
+                        schedule_instance="hermes"),
     "generic": AcpFlavor("generic", "ACP Agent", "", "", frozenset(), "",
                          mid_turn_steering="if_advertised", steer_via_prompt=False,
-                         post_settle_continuation=False, native_schedules=False),
+                         post_settle_continuation=False, native_schedules=False, live_catalog=True),
 }
 
 _MAX_ARGS = 64
@@ -407,6 +472,7 @@ class AcpDriver(DriverSpec):
     kind = "acp"
     label = "ACP Agent"
     multi_instance = True
+    env_overlay = True
     config_keys = ("flavor", "command", "args")
 
     def default_config(self) -> Dict[str, Any]:
@@ -454,12 +520,22 @@ class AcpDriver(DriverSpec):
             fork_session=False,
             room_fork="none",
             session_commands=True,
+            room_steer=False,
             durable_goal=False,
+            native_goal='none',
             native_compact=False,
             mcp_profile=False,
             attachments=False,
             usd_budget=False,
             native_schedules=flavor.native_schedules,
+            active_context_compaction=False,
+            structured_output=False,
+            slash_payload=False,
+            native_slash_expansion=False,
+            seat_profiles=False,
+            skill_discovery=False,
+            agent_discovery=False,
+            live_catalog=flavor.live_catalog,
         )
 
     def credential_family(self, config: Mapping[str, Any]) -> str:
@@ -470,6 +546,9 @@ class AcpDriver(DriverSpec):
 
     def adapter_id(self, config: Mapping[str, Any], instance_id: str) -> str:
         return self.flavor(config).adapter_id or instance_id
+
+    def schedule_instance(self, config: Mapping[str, Any]) -> str:
+        return self.flavor(config).schedule_instance
 
 
 DRIVER_SPECS: Mapping[str, DriverSpec] = {
@@ -504,6 +583,33 @@ DEFAULT_INSTANCE_BY_ID: Mapping[str, DefaultInstance] = {d.instance_id: d for d 
 # `agy_acp` (the ACP adapter preset behind the `acp` instance, also used by AgyAdapter's embedded client).
 INSTANCE_ALIASES: Mapping[str, str] = {"agy": "antigravity", "agy_acp": "acp"}
 
+# `@mention` words that name a provider without being a seat handle (orchestrator_common.parse_mentions).
+MENTION_ALIASES: Mapping[str, str] = {"agy": "antigravity", "gemini": "antigravity", "gpt": "codex",
+                                      "chatgpt": "codex", "openai": "codex"}
+
+# Orchestrator attribute (and constructor keyword) holding the adapter of each default instance, in
+# construction order. Legacy API of `ConcileOrchestrator(agy=..., codex=..., ...)` until 3J's SessionPool.
+LEGACY_ADAPTER_ATTRS: Mapping[str, str] = {
+    "antigravity": "agy",
+    "codex": "codex",
+    "claude": "claude",
+    "hermes": "hermes",
+    "opencode": "opencode",
+    "pi": "pi",
+    "acp": "acp",
+    "hermes_acp": "hermes_acp",
+}
+
+# Legacy dispatch action name of room-level live steering (alias of `steer_seat`, UI wire name).
+ROOM_STEER_DISPATCH_ACTION = "steer_codex"
+
+# Mutating-send method of a one-shot CLI resume (`codex exec resume`): it continues the fenced session, so the
+# turn engine requires the session lease and journals the send before it happens.
+EXEC_RESUME_SEND_METHOD = "codex/exec"
+
+# `seat_sessions.transport` of a seat whose first turn forks the parent session (`room_fork == "on_next_turn"`).
+ROOM_FORK_PENDING_TRANSPORT = "claude_fork_pending"
+
 _INSTANCE_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
 
 
@@ -516,6 +622,18 @@ def resolve_instance_id(name: str) -> str:
     """Map a legacy provider id or alias to its instance id (unknown names are returned unchanged)."""
     key = str(name or "").strip().lower()
     return INSTANCE_ALIASES.get(key, key)
+
+
+def default_capabilities(name: str) -> Optional[Capabilities]:
+    """Capabilities of the default instance `name` (legacy provider id or alias); None for other ids.
+
+    Adapter-free (for the low-level modules `slash_commands` and `autopilot`); the antigravity transport
+    follows `resolve_agy_transport`.
+    """
+    default = DEFAULT_INSTANCE_BY_ID.get(resolve_instance_id(name))
+    if default is None:
+        return None
+    return DRIVER_SPECS[default.driver].capabilities(default.config)
 
 
 # --------------------------------------------------------------------------- credential table (proc_utils)

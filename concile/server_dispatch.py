@@ -12,6 +12,10 @@ from concile.event_log_rooms import RoomNotFoundError
 from concile.i18n import normalize_locale, t
 from concile.log import get_logger
 from concile.orchestrator_cancel import RoomDeletionRejected
+from concile.orchestrator_catalog import InstanceRejected
+from concile.providers.drivers import ROOM_STEER_DISPATCH_ACTION, is_valid_instance_id
+from concile.providers.instances import validate_instance
+from concile.providers.registry import full_access_mode_for
 from concile.redaction import normalize_seat_handle, redact_text
 from concile.slash_commands import parse_slash_command
 
@@ -36,11 +40,42 @@ def _workflow_wait_seconds(args: Dict[str, Any]) -> int:
 
 DISPATCH_ACTIONS = [
     "send", "request_status", "discuss", "create_room", "delete_room", "update_room", "set_room_flags",
-    "fork_room", "copy_room", "update_seats", "set_access_all", "record_decision", "steer_codex", "steer_seat",
+    "fork_room", "copy_room", "update_seats", "set_access_all", "record_decision", ROOM_STEER_DISPATCH_ACTION,
+    "steer_seat",
     "stop_run", "reset_sessions", "set_locale", "resolve_interaction", "reconcile_goals",
     "upload_attachment", "delete_attachment", "worktree_action", "workflow_action", "schedule_action",
+    "instance_action",
 ]
+INSTANCE_SUBACTIONS = ("list", "save", "delete", "enable")
 
+
+
+def _validate_instance_input(args: Dict[str, Any]) -> None:
+    """Pure `instance_action` checks before any write (rejections are journaled as `failed`).
+
+    Messages name fields and env entry names only, never a value (`providers.instances.validate_instance`).
+    """
+    sub = str(args.get("subaction") or "list").strip().lower()
+    if sub not in INSTANCE_SUBACTIONS:
+        raise ValueError(t("dispatch.app.instance.subaction", subaction=repr(redact_text(sub)[:40])))
+    if sub == "list":
+        return
+    iid = args.get("instance_id")
+    if not is_valid_instance_id(iid):
+        raise ValueError(t("dispatch.app.id_invalid", field="instance_id"))
+    if "enabled" in args and not isinstance(args["enabled"], bool):
+        raise ValueError(t("instance.invalid", detail="`enabled` must be a boolean"))
+    if sub != "save":
+        return
+    try:
+        validate_instance(instance_id=iid, driver=args.get("driver"), label=args.get("label") or "",
+                          config=args.get("config"), env=args.get("env"), enabled=args.get("enabled", True))
+    except ValueError as exc:
+        raise ValueError(t("instance.invalid", detail=redact_text(str(exc))[:300])) from None
+
+
+# Action-specific pure input checks (run by `_validate_dispatch_input`).
+_INPUT_CHECKS = {"workflow_action": _workflow_wait_seconds, "instance_action": _validate_instance_input}
 
 
 class ServerDispatchMixin:
@@ -92,7 +127,7 @@ class ServerDispatchMixin:
             return bool(command and (command.name == "stop" or (
                 command.name == "goal" and command.action in {"status", "pause", "clear"})))
         permitted = {"schedule_action": {"list"}, "workflow_action": {"list", "get", "export", "pause", "cancel"},
-                     "worktree_action": {"list", "inspect", "preview_patch"}}
+                     "worktree_action": {"list", "inspect", "preview_patch"}, "instance_action": {"list"}}
         if action in permitted:
             return str(args.get("subaction") or "list").strip().lower() in permitted[action]
         return action in {"stop_run", "copy_room"}
@@ -113,7 +148,7 @@ class ServerDispatchMixin:
             return self._dispatch_receipt(record)
         try:
             reply = self._execute_app_dispatch(args, (request_id, scope))
-        except (RoomDeletionRejected, RoomNotFoundError) as exc:
+        except (RoomDeletionRejected, RoomNotFoundError, InstanceRejected) as exc:
             # Refused before any state change: the outcome is known, so the journal records a failure.
             record = self.orch.ledger.update_request(
                 request_id, scope_room_id=scope, status="failed", result={"error": redact_text(str(exc))[:400]},
@@ -194,8 +229,8 @@ class ServerDispatchMixin:
         """Pure checks run after reservation and before any business operation."""
         if action not in DISPATCH_ACTIONS:
             raise ValueError(t("dispatch.app.action_invalid", action=repr(action)))
-        if action == "workflow_action":
-            _workflow_wait_seconds(args)
+        if action in _INPUT_CHECKS:
+            _INPUT_CHECKS[action](args)
         if action == "set_locale" and not normalize_locale(str(args.get("locale") or "").strip()):
             raise ValueError(t("dispatch.app.locale_invalid", value=repr(args.get("locale") or "")))
         if action in ("send", "record_decision") and not str(args.get("prompt") or "").strip():
@@ -207,6 +242,27 @@ class ServerDispatchMixin:
         if action == "resolve_interaction" and not all(str(args.get(k) or "").strip() for k in ("interaction_id", "decision")):
             raise ValueError(t("dispatch.app.interaction_input"))
 
+    def _instance_action(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Provider-instance CRUD (global scope). Env overlays carry secrets only as references."""
+        sub = str(args.get("subaction") or "list").strip().lower()
+        iid = str(args.get("instance_id") or "").strip().lower()
+        if sub == "save":
+            res: Any = self.orch.save_provider_instance(
+                instance_id=iid, driver=str(args.get("driver") or ""), label=str(args.get("label") or ""),
+                config=args.get("config"), env=args.get("env"), enabled=bool(args.get("enabled", True)))
+        elif sub == "delete":
+            res = {"instance_id": iid, "deleted": self.orch.delete_provider_instance(iid)}
+        elif sub == "enable":
+            res = self.orch.set_provider_instance_enabled(iid, bool(args.get("enabled", True)))
+        else:
+            res = None
+        instances = self.orch.list_provider_instances()
+        with self._state_cache_lock:
+            self._state_cache.clear()
+        self.orch.log._notify_change()
+        return {"text": t(f"dispatch.app.instance.{sub}", instance=iid),
+                "structured": {"action": "instance_action", "subaction": sub, "result": res, "instances": instances}}
+
     def _require_existing_room(self, room_id: str) -> Dict[str, Any]:
         """The room `room_id`, or `RoomNotFoundError` (localized) when no such room exists."""
         room = self.orch.log.get_room(room_id)
@@ -216,14 +272,14 @@ class ServerDispatchMixin:
 
     def _execute_app_dispatch(self, args: Dict[str, Any], reserved_request: tuple[str, str]) -> Dict[str, Any]:
         action = str(args.get("action") or "").strip().lower()
+        if action == "instance_action":  # global: no room
+            return self._instance_action(args)
 
         if action == "set_locale":
             snap_rid = str(args.get("room_id") or "").strip()
             if snap_rid:
                 self._require_existing_room(snap_rid)  # refuse before saving: never snapshot (create) a missing room
-            raw_loc = str(args.get("locale") or "").strip()
-            norm = normalize_locale(raw_loc)
-            saved = self.orch.log.set_locale(norm)
+            saved = self.orch.log.set_locale(normalize_locale(str(args.get("locale") or "").strip()))
             with self._state_cache_lock:
                 self._state_cache.clear()
             snap = self.orch.get_snapshot(snap_rid or None)
@@ -374,7 +430,7 @@ class ServerDispatchMixin:
             for c in room["seat_configs"]:
                 copy = dict(c)
                 if am in ("full-access", "turbo"):
-                    copy["access_mode"] = "turbo" if copy["provider"] == "antigravity" else "full-access"
+                    copy["access_mode"] = full_access_mode_for(copy["provider"])
                 else:
                     copy["access_mode"] = am
                 updated.append(copy)
@@ -392,7 +448,7 @@ class ServerDispatchMixin:
             snap = self.orch.get_snapshot(rid)
             return {"text": t("dispatch.app.decision", event=ev["event_id"]), "structured": {"action": action, "event": ev, **snap}}
 
-        if action in ("steer_codex", "steer_seat"):
+        if action in (ROOM_STEER_DISPATCH_ACTION, "steer_seat"):
             try:
                 res = self.orch.steer_seat(
                     rid,
@@ -657,12 +713,12 @@ class ServerDispatchMixin:
                 if not tgt_cfg or not tgt_cfg.get("enabled"):
                     raise PermissionError(t("dispatch.app.handover_seat"))
                 tgt_prov = tgt_cfg["provider"]
-                if tgt_prov not in ("codex", "claude"):
+                if (tgt_caps := self.orch._seat_caps(tgt_cfg)) is None or tgt_caps.native_goal == "none":  # resumes the goal natively
                     raise ValueError(t("dispatch.app.handover_provider"))
                 if pl.get("target_provider") and str(pl["target_provider"]).strip().lower() != tgt_prov:
                     raise PermissionError(t("dispatch.app.handover_mismatch"))
                 tgt_mode = self.orch._seat_execution_scope(room, tgt_cfg)[1]
-                tgt_pol = self.orch.resolve_seat_access_policy(tgt_prov, tgt_mode)
+                tgt_pol = self.orch._seat_access_policy(tgt_cfg, tgt_mode)
                 tgt_pol["policy_hash"] = self.orch._compute_seat_policy_hash(rid, tgt_cfg["handle"])
                 res = self.orch.workflows.create_handover_interaction(
                     str(pl.get("workflow_id") or ""),
