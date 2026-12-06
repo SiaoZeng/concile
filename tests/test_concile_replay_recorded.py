@@ -18,8 +18,8 @@ a provider session); they wait in `tests/replay/recorded_pending/` with the reas
 they were recorded against is ported).
 
 The recorder's native AGY ACP path (`agy_acp` = `AgyAdapter(prefer_acp=True).run_acp_turn` with the
-lean GEMINI_HOME) has no real recording yet; it is exercised here with the hand-authored
-`fixtures/agy_acp/` transcripts, including a record -> write -> replay round trip.
+lean GEMINI_HOME) has real recordings under `recorded/agy_acp/`; the hand-authored `fixtures/agy_acp/`
+transcripts additionally cover continuations and steering, including a record -> write -> replay round trip.
 
 The second half unit-tests the recorder's privacy pipeline (minimization table, leak audit) and
 the `expect_signal` / `summary` format extensions it relies on.
@@ -72,23 +72,12 @@ EXPECTED_RECORDINGS = {
     # localizes (`provider.cancelled`, "turn cancelled.") instead of the v1.x hard-coded
     # "turn cancelled (cancelled)"; their provider frames are unchanged (see each header `note`).
     "opencode": {"simple_turn", "cancel_during_streaming", "steer", "opencode_question"},
+    # Re-recorded 2026-12-06 through the native path (AgyAdapter(prefer_acp=True), lean GEMINI_HOME).
+    "agy_acp": {"simple_turn", "cancel_during_streaming", "hermes_continuation"},
 }
-# Real ACP recordings that do not represent a current Concile path; they are parked instead of
-# being edited (see module doc). Since port task 1Ha the `initialize` frame matches; what remains
-# is listed per recording.
-_AGY_VIA_ACP_ADAPTER = ("recorded via AcpAdapter('agy_acp') (`agy acp --stdio`, the `acp` seat slot); AGY seats now "
-                        "default to AgyAdapter(prefer_acp=True) + lean GEMINI_HOME (`agy acp --gemini-dir ...`), so "
-                        "the recording does not show the launch it is replayed through: re-record with "
-                        "--provider agy_acp")
-_CANCEL_TEXT = ("summary error 'turn cancelled (cancelled)' is the v1.x hard-coded text; sota-1.2 uses the "
-                "localized provider.cancelled ('turn cancelled.')")
-PENDING_RECORDINGS = {
-    "agy_acp/simple_turn": _AGY_VIA_ACP_ADAPTER,
-    "agy_acp/cancel_during_streaming": f"{_AGY_VIA_ACP_ADAPTER}; {_CANCEL_TEXT}",
-    "agy_acp/hermes_continuation": (f"{_AGY_VIA_ACP_ADAPTER}; the native seat (live permissions) selects a "
-                                    "session/request_permission option where the recorded AcpAdapter answered "
-                                    "`cancelled`"),
-}
+# Real ACP recordings that do not represent a current Concile path are parked in recorded_pending/
+# instead of being edited (see module doc), each with its reason here. None are parked right now.
+PENDING_RECORDINGS: Dict[str, str] = {}
 
 
 def _load_recorder() -> Any:
