@@ -1086,23 +1086,27 @@ class OrchestratorTurnMixin:
             "final_run_id": "",
         }
 
-        run = self.log.create_run(
-            room_id=room_id,
-            run_id=dedup_req_id if scheduled_limits is not None else None,
-            round_id=round_id,
-            mode=mode,
-            prompt_preview=clean_prompt or _autopilot_prompt_override or t("dispatch.discuss_preview", run_locale),
-            seat_configs=targets,
-            goal_id=active_goal_id,
-            expected_workspace=room["workspace_path"],
-            slash_name=(parsed_slash.name if parsed_slash else ""),
-        )
+        # Refused in a room under its deletion barrier; the first run of an Autopilot session claims the
+        # session's `room.autopilot` effect in the same transaction (plan Anhang C.3).
+        admission = self.effects.run_admission(room_id, coordinator=ap_session is not None and _autopilot_session is None,
+                                               locale=run_locale)
+        try:
+            run = self.log.create_run(
+                room_id=room_id, run_id=dedup_req_id if scheduled_limits is not None else None, round_id=round_id,
+                mode=mode,
+                prompt_preview=clean_prompt or _autopilot_prompt_override or t("dispatch.discuss_preview", run_locale),
+                seat_configs=targets, goal_id=active_goal_id, expected_workspace=room["workspace_path"],
+                slash_name=(parsed_slash.name if parsed_slash else ""), admission=admission,
+            )
+        except RoomDeletionRejected as refused:
+            _reject_pre_dispatch(refused)
         run_id = run["run_id"]
         if active_workflow_id:
             try:
                 self.workflows.claim_driver(active_workflow_id, run_id)
             except WorkflowError:
                 self.log.finish_run(run_id, status="cancelled")
+                self.effects.settle(admission.effect_id, "cancelled")
                 raise
         workspace = room.get("workspace_path") or ""
         seat_before_anchors: Dict[str, Dict[str, Any]] = {}
@@ -1199,12 +1203,10 @@ class OrchestratorTurnMixin:
             "locale": run_locale,
         }
         superseded_wakers: List[Any] = []
+        # A barrier raised after `create_run` refuses the run before registration. One raised later still holds:
+        # every seat claims its `seat.turn.start` effect, which a room under its barrier refuses (Anhang C.2).
+        room_deleting = self.is_room_deleting(room_id)
         with self._run_lock:
-            # Deletion admission for every caller (UI dispatch, scheduler jobs, slash resumption, autopilot
-            # rounds and rolling waves): the check shares the critical section with the run and autopilot
-            # session registration, so once `delete_room` fenced the room no new run can register, and every
-            # run registered before the fence is seen (and stopped) by the deletion.
-            room_deleting = room_id in self._room_fence_locked().deleting
             if not room_deleting:
                 self._run_events[run_id] = done_ev
                 self._room_cancel_events.setdefault(room_id, []).append(cancel_ev)
@@ -1238,6 +1240,7 @@ class OrchestratorTurnMixin:
                 self.log.coalescer.update_seat(
                     run_id, cfg["handle"], {"status": "cancelled", "error": rejected_msg, "activity": ""})
             self.log.finish_run(run_id, status="cancelled")
+            self.effects.settle(admission.effect_id, "cancelled")
             _reject_pre_dispatch(RoomDeletionRejected(rejected_msg))
         for cb in superseded_wakers:
             try:
@@ -1525,17 +1528,16 @@ class OrchestratorTurnMixin:
                     }
                 tot_toks = 0
                 turn_cost_usd = 0.0
+                seat_claim = self.effects.seat_turn(room_id, handle, run_id, sidecar=btw_sidecar, locale=run_locale)
                 try:
-                    if _is_seat_cancelled():
-                        stopped = _stop_requested()
+                    refusal = "" if _is_seat_cancelled() else seat_claim.claim()  # `seat.turn.start` (Anhang C.2)
+                    if refusal or _is_seat_cancelled():
+                        stopped = bool(refusal) or _stop_requested()
                         status = "cancelled" if stopped else "interrupted"
                         _finish_unstarted(stopped)
-                        err_text = t("error.cancelled_stop", run_locale)
+                        err_text = refusal or t("error.cancelled_stop", run_locale)
                         self.log.coalescer.update_seat(
-                            run_id,
-                            handle,
-                            {"status": status, "error": err_text, "activity": "", "duration_ms": 0},
-                        )
+                            run_id, handle, {"status": status, "error": err_text, "activity": "", "duration_ms": 0})
                         with res_lock:
                             results.append({"handle": handle, "ok": False, "status": status, "error": err_text, "text": ""})
                         return
@@ -2483,25 +2485,22 @@ class OrchestratorTurnMixin:
                             heartbeat_stop.set()
                             if "hb_slot_id" in locals():
                                 self._unregister_hb_slot(hb_slot_id)
-                            if not hold_for_recovery:
-                                to_release = [
-                                    writer_fence,
-                                    (session_lease["lease_key"], self._owner_id, session_lease["generation"]) if session_lease is not None else None,
-                                    (seat_lease["lease_key"], self._owner_id, seat_lease["generation"]) if seat_lease is not None else None,
-                                ]
-                                try:
-                                    self.ledger.release_leases(to_release)
-                                except Exception:
-                                    logger.debug("could not release the leases of a usage-limited seat", exc_info=True)
+                            to_release = [] if hold_for_recovery else [
+                                writer_fence,
+                                (session_lease["lease_key"], self._owner_id, session_lease["generation"]) if session_lease is not None else None,
+                                (seat_lease["lease_key"], self._owner_id, seat_lease["generation"]) if seat_lease is not None else None,
+                            ]
+                            try:  # lease release and the seat effect's outcome in one transaction (Anhang C.6)
+                                seat_claim.settle(results, lambda g: self.ledger.release_leases(to_release, guard=g))
+                            except Exception:
+                                logger.warning("could not release the leases / settle the effect of a seat", exc_info=True)
                             with self._run_lock:
                                 if self._active_seats.get(run_key, {}).get("run_id") == run_id:
                                     self._active_seats.pop(run_key, None)
-                                    self._notify_room_state_locked()
                     finally:
                         with self._run_lock:
                             if self._active_seats.get(run_key, {}).get("run_id") == run_id:
                                 self._active_seats.pop(run_key, None)
-                                self._notify_room_state_locked()
                         if seat_lock_acquired:
                             seat_lock.release()
 
@@ -2662,7 +2661,6 @@ class OrchestratorTurnMixin:
                         self._inflight_runs.pop(run_id, None)
                         self._run_events.pop(run_id, None)
                         self._cancelled_runs.discard(run_id)
-                        self._notify_room_state_locked()
                         if ap_session is not None:
                             rids_set = ap_session.get("run_ids")
                             if isinstance(rids_set, set):
@@ -2740,11 +2738,8 @@ class OrchestratorTurnMixin:
                         _book_seat_completion(seat_h, seat_res)
 
                 def _on_wave_future_done(fut: Any, cfg_item: Dict[str, Any]) -> None:
-                    try:
-                        if fut.cancelled():
-                            _book_dropped_seat(cfg_item)
-                    finally:
-                        self._release_wave_futures(room_id)
+                    if fut.cancelled():
+                        _book_dropped_seat(cfg_item)
 
                 def _run_seat_rolling(cfg_item: Dict[str, Any]) -> None:
                     seat_h = cfg_item["handle"]
@@ -2797,26 +2792,8 @@ class OrchestratorTurnMixin:
                 if isinstance(all_waves_list, list):
                     all_waves_list.append(wave_obj)
                 detach_ctx["wave_out"] = wave_obj
-                if not self._admit_wave_futures(room_id, len(targets)):
-                    # The room is being deleted: start no seat of this wave. Its seats complete as cancelled
-                    # through the regular completion path, so the coordinator ends as on a user stop while
-                    # the fenced room still exists (the deletion waits for the coordinator).
-                    refused_msg = t("dispatch.app.room_deleting", run_locale, room=room_id)
-                    refused: List[Dict[str, Any]] = []
-                    for c_item in targets:
-                        self.log.coalescer.update_seat(
-                            run_id, c_item["handle"], {"status": "cancelled", "error": refused_msg, "activity": ""})
-                        refused.append({"handle": c_item["handle"], "ok": False, "status": "cancelled",
-                                        "error": refused_msg, "text": ""})
-                    with res_lock:
-                        results.extend(refused)
-                    with state_cond:
-                        for res_it in refused:
-                            completed_queue.append((res_it["handle"], res_it, run_id, _autopilot_round))
-                        wave_obj["remaining"] = 0
-                        waves_to_finalize.append(wave_obj)
-                        state_cond.notify_all()
-                    return wave_obj
+                # Under a room deletion barrier every seat of the wave is refused at its effect claim and
+                # completes as cancelled through the regular path, so the coordinator ends as on a user stop.
                 with state_cond:
                     for c_item in targets:
                         active_seat_waves[c_item["handle"]] = run_id
@@ -2829,7 +2806,6 @@ class OrchestratorTurnMixin:
                         fut.add_done_callback(lambda done, item=c_item: _on_wave_future_done(done, item))
                         wave_obj["futures"].append(fut)
                 except Exception as submit_exc:
-                    self._release_wave_futures(room_id, len(targets) - submitted_count)
                     err_msg = redact_text(str(submit_exc))
                     for c_item in targets[submitted_count:]:
                         uh = c_item["handle"]
@@ -4051,7 +4027,7 @@ class OrchestratorTurnMixin:
                             ap_list.remove(ap_session)
                         if ap_list is not None and not ap_list:
                             self._autopilot_sessions.pop(room_id, None)
-                        self._notify_room_state_locked()
+                    self._settle_effect(admission.effect_id, "cancelled" if ap_cancel_ev.is_set() else "done")
                 done_ev.set()
 
         def _execute_tracked() -> None:
@@ -4084,7 +4060,7 @@ class OrchestratorTurnMixin:
                         self._room_cancel_events.pop(room_id, None)
                     self._inflight_runs.pop(run_id, None)
                     self._run_events.pop(run_id, None)
-                    self._notify_room_state_locked()
+                self._settle_effect(admission.effect_id, "failed")
                 done_ev.set()
                 raise
 

@@ -558,13 +558,18 @@ class LedgerLeaseMixin:
                 rows = conn.execute("SELECT * FROM seat_leases WHERE owner_id != '' ORDER BY acquired_at DESC").fetchall()
         return [self._row_to_lease(r) for r in rows]
 
-    def release_leases(self, fences: Sequence[Optional[Fence]]) -> int:
-        """Release multiple active leases in a single write transaction without waking UI long-polls."""
+    def release_leases(self, fences: Sequence[Optional[Fence]],
+                       guard: Optional[Callable[[sqlite3.Connection], None]] = None) -> int:
+        """Release multiple active leases in a single write transaction without waking UI long-polls.
+
+        `guard` runs in the same transaction (a seat turn settles its effect there, plan Anhang C.6); a
+        guarded release notifies waiters, because a room deletion may wait for that effect.
+        """
         active = [(validate_lease_key(f[0]), f[1], int(f[2])) for f in fences if f is not None]
-        if not active:
+        if not active and guard is None:
             return 0
         released = 0
-        with self.log._write_quiet() as conn:
+        with (self.log._write(guard) if guard is not None else self.log._write_quiet()) as conn:
             for key, owner_id, gen in active:
                 cur = conn.execute(
                     self._RELEASE_LEASE + "WHERE lease_key = ? AND owner_id = ? AND generation = ?",

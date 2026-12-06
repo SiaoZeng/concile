@@ -1,5 +1,5 @@
-"""Active turn steering, adapter cancellation, cancel retry watcher, room stop control, and room
-deletion fencing."""
+"""Active turn steering, adapter cancellation, cancel retry watcher, room stop control, and the room
+deletion plan over the persisted barrier (plan Anhang C)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from concile.providers.registry import Instance
 from concile.redaction import normalize_seat_handle, redact_text
 from concile.slash_commands import find_embedded_agy_slash
 from concile.log import RateLimiter, get_logger
+from concile.turns.effects import AUTOPILOT, SEAT_TURN, RoomDeletionRejected
 
 logger = get_logger(__name__)
 _LOG_LIMITER = RateLimiter(30.0)
@@ -43,28 +44,26 @@ def _strip_leading_target_mentions(text: str, handles: Sequence[str]) -> str:
 
 
 
-class RoomDeletionRejected(RuntimeError):
-    """Room work or a room deletion was refused before any state change."""
+# Upper bound for a room's work to settle before a deletion gives up (`delete_room`; tests inject less).
+ROOM_DELETE_IDLE_TIMEOUT_S = 20.0
+_IDLE_POLL_S = 0.5  # a deletion wait re-checks shutdown at least this often
 
 
-class _RoomDeletionFence:
-    """Per-room deletion fence plus the room work a deletion has to wait for.
+class _RoomWork:
+    """Process-local room work a room deletion joins before it deletes (plan Anhang C).
 
-    `deleting` holds the fenced rooms. The counters track room work that may still write into a room
-    but is invisible in `_inflight_runs`: `admitted` counts calls inside `room_work_admission` (UI
-    dispatches and every `send_message`), `executors` counts launched run executors (`_execute`, which
-    for autopilot includes the coordinator loop between rounds), and `open_waves` counts submitted
-    rolling-wave seat futures that have not finished yet. The fence shares the orchestrator's
-    `_run_lock`, so fence checks and run bookkeeping are one critical section, and `cond` is notified
-    whenever any of this state shrinks.
+    The cross-process part lives in the database: the deletion barrier and every seat turn and Autopilot
+    session are effects (`turns/effects.py`), and runs carry their owner. What only this process knows is
+    counted here: `admitted` calls inside `room_work_admission` (UI dispatches and every `send_message`,
+    which may still write before their run exists) and `executors`, launched run executors (`_execute`,
+    which for Autopilot includes the coordinator loop between waves and writes after its run record was
+    finalized). `cond` shares the orchestrator's `_run_lock` and is notified when a count shrinks.
     """
 
     def __init__(self, lock: threading.Lock) -> None:
         self.cond = threading.Condition(lock)
-        self.deleting: Set[str] = set()
         self.admitted: Dict[str, int] = {}
         self.executors: Dict[str, int] = {}
-        self.open_waves: Dict[str, int] = {}
 
 
 def _count_add(counter: Dict[str, int], key: str, delta: int) -> None:
@@ -73,6 +72,10 @@ def _count_add(counter: Dict[str, int], key: str, delta: int) -> None:
         counter[key] = left
     else:
         counter.pop(key, None)
+
+
+# Blocker label per lane-effect kind (`room_idle_blockers`).
+_EFFECT_LABELS = {SEAT_TURN: "seat_effects", AUTOPILOT: "autopilot_effects"}
 
 
 _F = TypeVar("_F", bound=Callable[..., Any])
@@ -576,121 +579,83 @@ class OrchestratorCancelMixin:
                             logger.warning("cancel watcher failed to propagate a cancel", exc_info=True)
             time.sleep(0.2)
 
-    # ------------------------------------------------------------------ room deletion fencing
-    def _room_fence_locked(self) -> _RoomDeletionFence:
-        """Process-local deletion fence. Caller holds `_run_lock`.
+    # ------------------------------------------------------------------ room deletion (barrier plan, Anhang C)
+    def _room_work_locked(self) -> _RoomWork:
+        """Process-local room work counters. Caller holds `_run_lock`.
 
-        Created on first use because the orchestrator constructor lives outside this mixin; the
-        fence is in-memory admission state and never persisted.
+        Created on first use because the orchestrator constructor lives outside this mixin; never persisted.
         """
-        fence: Optional[_RoomDeletionFence] = getattr(self, "_room_deletion_fence", None)
-        if fence is None:
-            fence = _RoomDeletionFence(self._run_lock)
-            self._room_deletion_fence = fence
-        return fence
+        work: Optional[_RoomWork] = getattr(self, "_room_work", None)
+        if work is None:
+            work = _RoomWork(self._run_lock)
+            self._room_work = work
+        return work
 
     @contextlib.contextmanager
     def room_work_admission(self, room_id: str) -> Iterator[None]:
-        """Admit one piece of room work; refuse it while the room is being deleted.
+        """Admit one piece of room work; refuse it while the room is under its deletion barrier.
 
-        Admitted calls are counted, so a deletion waits until every call that passed this check before
-        the room was fenced has returned (its run, if any, is registered before the fence and stopped by
-        the deletion, or refused at registration).
+        Admitted calls are counted, so a deletion waits until every call that passed this check before the
+        barrier rose has returned (a run it creates afterwards is refused by `create_run` itself).
         """
-        with self._run_lock:
-            fence = self._room_fence_locked()
-            rejected = room_id in fence.deleting
-            if not rejected:
-                _count_add(fence.admitted, room_id, 1)
+        rejected = self.is_room_deleting(room_id)
+        if not rejected:
+            with self._run_lock:
+                _count_add(self._room_work_locked().admitted, room_id, 1)
         if rejected:
             raise RoomDeletionRejected(t("dispatch.app.room_deleting", self._effective_locale(), room=room_id))
         try:
             yield
         finally:
             with self._run_lock:
-                _count_add(fence.admitted, room_id, -1)
-                fence.cond.notify_all()
+                work = self._room_work_locked()
+                _count_add(work.admitted, room_id, -1)
+                work.cond.notify_all()
 
     def begin_room_deletion(self, room_id: str) -> bool:
-        """Fence `room_id` against new work. Returns False when its deletion is already in progress."""
-        with self._run_lock:
-            fence = self._room_fence_locked()
-            if room_id in fence.deleting:
-                return False
-            fence.deleting.add(room_id)
-            return True
+        """Raise the room's `room.delete` barrier. False when a deletion of the room is already in progress."""
+        return self.effects.open_barrier(room_id) is not None
 
     def end_room_deletion(self, room_id: str) -> None:
-        with self._run_lock:
-            self._room_fence_locked().deleting.discard(room_id)
+        """Lift this process's barrier of the room (the deletion gave up); the room accepts work again."""
+        self.effects.lift_barrier(room_id)
 
     def is_room_deleting(self, room_id: str) -> bool:
-        with self._run_lock:
-            return room_id in self._room_fence_locked().deleting
-
-    def _notify_room_state_locked(self) -> None:
-        """Wake `wait_room_idle` after room work state shrank. Caller holds `_run_lock`."""
-        self._room_fence_locked().cond.notify_all()
+        return self.effects.barrier(room_id) is not None
 
     def _track_room_executor(self, room_id: str) -> None:
         """Count a launched run executor of `room_id` until `_release_room_executor`."""
         with self._run_lock:
-            _count_add(self._room_fence_locked().executors, room_id, 1)
+            _count_add(self._room_work_locked().executors, room_id, 1)
 
     def _release_room_executor(self, room_id: str) -> None:
         with self._run_lock:
-            fence = self._room_fence_locked()
-            _count_add(fence.executors, room_id, -1)
-            fence.cond.notify_all()
-
-    def _admit_wave_futures(self, room_id: str, count: int) -> bool:
-        """Reserve `count` rolling-wave seat futures of `room_id`; False (nothing reserved) while it is deleting.
-
-        The reservation precedes the pool submission, so a deletion never misses a wave whose seat
-        futures are about to start.
-        """
-        with self._run_lock:
-            fence = self._room_fence_locked()
-            if room_id in fence.deleting:
-                return False
-            _count_add(fence.open_waves, room_id, max(0, int(count)))
-            return True
-
-    def _release_wave_futures(self, room_id: str, count: int = 1) -> None:
-        with self._run_lock:
-            fence = self._room_fence_locked()
-            _count_add(fence.open_waves, room_id, -max(0, int(count)))
-            fence.cond.notify_all()
+            work = self._room_work_locked()
+            _count_add(work.executors, room_id, -1)
+            work.cond.notify_all()
 
     def _room_idle_blockers_locked(self, room_id: str) -> List[str]:
         """Process-local room work that can still write into `room_id`. Caller holds `_run_lock`."""
-        fence = self._room_fence_locked()
-        prefix = f"{room_id}:"
-        counts = (
-            ("admitted_calls", fence.admitted.get(room_id, 0)),
-            ("run_executors", fence.executors.get(room_id, 0)),
-            ("rolling_wave_futures", fence.open_waves.get(room_id, 0)),
-            ("inflight_runs", sum(1 for info in self._inflight_runs.values() if info.get("room_id") == room_id)),
-            ("autopilot_sessions", len(self._autopilot_sessions.get(room_id) or ())),
-            ("active_seats", sum(
-                1 for key, info in self._active_seats.items()
-                if key.startswith(prefix) or info.get("room_id") == room_id
-            )),
-        )
+        work = self._room_work_locked()
+        counts = (("admitted_calls", work.admitted.get(room_id, 0)), ("run_executors", work.executors.get(room_id, 0)))
         return [f"{name}={n}" for name, n in counts if n]
 
     def room_idle_blockers(self, room_id: str) -> List[str]:
-        """Diagnostic labels (`name=count`) of the local room work `wait_room_idle` still waits for."""
+        """Diagnostic labels (`name=count`) of the room work `wait_room_idle` still waits for."""
         with self._run_lock:
-            return self._room_idle_blockers_locked(room_id)
+            labels = self._room_idle_blockers_locked(room_id)
+        effects = self.effects.room_blockers(room_id)
+        labels += [f"{_EFFECT_LABELS.get(kind, kind)}={n}" for kind, n in sorted(effects.items())]
+        live = sum(1 for pid in self._running_run_owners(room_id).values() if self.log._pid_alive(pid))
+        return labels + ([f"running_runs={live}"] if live else [])
 
     def _room_has_live_writer(self, room_id: str) -> bool:
         """True while a persisted `running` run of the room may still have a live executor.
 
         Rows owned by this process count even without an `_inflight_runs` entry: a call admitted just
-        before the room was fenced persists its run before registering (or refusing) it locally. Only
-        rows whose owner process is gone (the same rows the orphan reaper in
-        `stop_room_run` finalizes) have no writer left and do not block deletion.
+        before the barrier rose persists its run before registering (or refusing) it locally. Only
+        rows whose owner process is gone (the same rows the orphan reaper in `stop_room_run` finalizes)
+        have no writer left and do not block deletion.
         """
         return any(self.log._pid_alive(pid) for pid in self._running_run_owners(room_id).values())
 
@@ -706,16 +671,16 @@ class OrchestratorCancelMixin:
         return {str(row["run_id"]): int(row["owner_pid"] or 0) for row in rows}
 
     def wait_room_idle(self, room_id: str, timeout: float) -> bool:
-        """Block until nothing can still write into `room_id`, or `timeout` seconds elapse.
+        """Block until nothing can still write into `room_id`, or `timeout` seconds elapse (or shutdown).
 
-        Local work is awaited on the fence condition: admitted calls, run executors (including an
-        autopilot coordinator between rounds), open rolling-wave seat futures, in-flight runs, autopilot
-        sessions and active seats (`<room_id>:<seat>` keys) of the room. Runs owned by other live host
-        processes are awaited through the event log change notification (local condition + SQLite
-        `data_version`). Returns True when the room is idle, False on timeout.
+        Local work (admitted calls, run executors) is awaited on the work condition; then the open lane
+        effects of the room (seat turns of every wave and Autopilot coordinators of every process; those of
+        gone owners are settled on the way) and its `running` runs with a live owner, through the event
+        log change notification (local commits + SQLite `data_version`). A barrier does not wait for
+        itself. Returns True when the room is idle, False on timeout.
         """
         deadline = time.monotonic() + max(0.0, float(timeout))
-        while True:
+        while not self._closed:
             # Take the change token before inspecting state so a commit in between is not missed.
             token = self.log.change_token()
             with self._run_lock:
@@ -723,14 +688,75 @@ class OrchestratorCancelMixin:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return False
-                    self._room_fence_locked().cond.wait(remaining)
+                    self._room_work_locked().cond.wait(min(remaining, _IDLE_POLL_S))
                     continue
-            if not self._room_has_live_writer(room_id):
+            if not self.effects.room_blockers(room_id) and not self._room_has_live_writer(room_id):
                 return True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
-            self.log.wait_for_change(token, remaining)
+            self.log.wait_for_change(token, min(remaining, _IDLE_POLL_S))
+        return False
+
+    def delete_room(self, room_id: str, *, timeout: float = ROOM_DELETE_IDLE_TIMEOUT_S) -> List[str]:
+        """Delete a room as a plan over its `room.delete` barrier (plan Anhang C); returns cleanup errors.
+
+        1. Raise the barrier: from now on no run of the room is created and no seat turn or Autopilot session
+           claims its effect (in this or any other process). 2. Stop: cancel queued effects, stop every run
+           and Autopilot session of the room. 3. Wait (<= `timeout`) until the seat effects of all waves, the
+           coordinator effects, the room's runs and the local executors settled, then claim the barrier.
+           4. Delete. On timeout the barrier is lifted, the room stays intact and `RoomDeletionRejected`
+           reports it busy. A crash leaves the barrier open: start-up recovery replays the deletion.
+        """
+        effect_id = self.effects.open_barrier(room_id)
+        if effect_id is None:
+            raise RoomDeletionRejected(t("dispatch.app.room_deleting", self._effective_locale(), room=room_id))
+        try:
+            return self._run_room_deletion(room_id, effect_id, timeout)
+        except BaseException:
+            self.effects.lift_barrier(room_id, effect_id)
+            raise
+
+    def _run_room_deletion(self, room_id: str, effect_id: str, timeout: float) -> List[str]:
+        self.stop_room_run(room_id)
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            if not self.wait_room_idle(room_id, max(0.0, deadline - time.monotonic())):
+                logger.warning("Room deletion aborted: room %s did not become idle within %.1f s (pending: %s)",
+                               room_id, timeout, ", ".join(self.room_idle_blockers(room_id)) or "runs of live peer processes")
+                raise RoomDeletionRejected(t("dispatch.app.room_delete_busy", self._effective_locale(), room=room_id,
+                                             seconds=f"{timeout:g}"))
+            if self.effects.claim_barrier(room_id, effect_id):
+                break
+        cleanup_errors: List[str] = []
+        try:
+            self.worktrees.prune_worktrees(room_id)
+        except Exception as exc:
+            logger.warning("Worktree prune failed during deletion of room %s", room_id, exc_info=True)
+            cleanup_errors.append(f"worktrees: {redact_text(str(exc))[:200]}")
+        self.log.delete_room(room_id)  # the room's effects, its barrier included, go with it
+        for step, cleanup in (("seat_locks", self.evict_room_locks),
+                              ("attachments", self.attachments.cleanup_room_attachments)):
+            try:
+                cleanup(room_id)
+            except Exception as exc:
+                logger.warning("Cleanup step %s failed after deletion of room %s", step, room_id, exc_info=True)
+                cleanup_errors.append(f"{step}: {redact_text(str(exc))[:200]}")
+        return cleanup_errors
+
+    def _replay_room_deletion(self, effect: Dict[str, Any]) -> None:
+        """`EffectWorker` handler: finish a deletion whose owner is gone (crash or shutdown mid-deletion)."""
+        room_id = str(effect["room_id"])
+        logger.info("Replaying the interrupted deletion of room %s (effect %s)", room_id, effect["effect_id"])
+        try:
+            errors = self._run_room_deletion(room_id, str(effect["effect_id"]), ROOM_DELETE_IDLE_TIMEOUT_S)
+        except Exception:
+            logger.warning("Replayed deletion of room %s failed; its barrier is lifted and the room stays",
+                           room_id, exc_info=True)
+            self.effects.lift_barrier(room_id, str(effect["effect_id"]))
+            return
+        logger.info("Replayed deletion of room %s finished%s", room_id,
+                    f" (cleanup errors: {'; '.join(errors)})" if errors else "")
 
     def stop_room_run(self, room_id: str, *, seat_handles: Optional[Sequence[str]] = None,
                       run_id: Optional[str] = None) -> Dict[str, Any]:

@@ -51,8 +51,10 @@ def _init_git_repo(repo: Path) -> None:
     _git(repo, "commit", "-m", "init")
 
 
-def _codex_only_room(log: EventLog, workspace: Path, *, access_mode: str = "full-access") -> dict:
-    room = log.ensure_room(title="Recovery Room", workspace_path=str(workspace))
+def _codex_only_room(log: EventLog, workspace: Path, *, access_mode: str = "full-access", new: bool = False) -> dict:
+    # `ensure_room` without an id reuses the most recent room; `new=True` creates a distinct one.
+    make = log.create_room if new else log.ensure_room
+    room = make(title="Recovery Room", workspace_path=str(workspace))
     seats = []
     for cfg in room["seat_configs"]:
         c = dict(cfg)
@@ -565,8 +567,9 @@ def test_interrupted_control_requests_reconcile_without_dropping_clear_or_pause(
 def test_scenario_e_cross_room_shared_session_blocked_by_fencing_lease(tmp_path):
     db_path = tmp_path / "e.db"
     log = EventLog(db_path=db_path)
-    room1 = _codex_only_room(log, tmp_path, access_mode="full-access")
-    room2 = _codex_only_room(log, tmp_path, access_mode="full-access")
+    room1 = _codex_only_room(log, tmp_path, access_mode="full-access", new=True)
+    room2 = _codex_only_room(log, tmp_path, access_mode="full-access", new=True)
+    assert room1["room_id"] != room2["room_id"]  # cross-room: only the shared provider session collides
 
     # Pre-bind BOTH rooms to the exact same external provider session `thr_shared_e`
     log.upsert_seat_session(room1["room_id"], "codex", external_thread_id="thr_shared_e", transport="codex_app_server")

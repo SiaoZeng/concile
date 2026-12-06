@@ -12,6 +12,10 @@ and review the golden diff in the commit. Interleavings are forced with `ReplayG
 
 from __future__ import annotations
 
+import json
+import os
+import select
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -337,3 +341,113 @@ def test_send_message_autopilot_rolling_wave_two_seats(harness_factory):
     out = h.finish(box)
     assert out["autopilot"]["stop_reason"] == "quorum_done"
     compare_golden("send_message_autopilot_rolling_two_seats", h.snapshot([out], all_runs=True))
+
+
+# A crashed owner: the child process streams a seat turn, persists its partial checkpoint and is SIGKILLed.
+_CRASH_CHILD = r"""
+import json, sys, threading
+root, db, workspace, seats = sys.argv[1:5]
+sys.path[:0] = [root, root + "/tests"]
+from concile.event_log import EventLog
+from concile.orchestrator import ConcileOrchestrator
+from replay.fake_provider import scripted_providers
+from replay.gates import ReplayGates
+
+gates = ReplayGates([])
+providers = scripted_providers(gates)
+providers["codex"].script("stream_until_cancel")
+log = EventLog(db_path=db)
+orch = ConcileOrchestrator(event_log=log, **providers)
+room = log.create_room(title="Characterization", workspace_path=workspace, seat_configs=json.loads(seats),
+                       default_access_mode="read-only")
+out = orch.send_message(room_id=room["room_id"], prompt="@codex Write a long report", wait_seconds=0)
+gates.wait_passed("codex:streaming")
+log.coalescer.flush_all()  # the partial checkpoint a flusher tick would have written before the crash
+print(json.dumps({"room_id": room["room_id"], "run_id": out["run_id"]}), flush=True)
+threading.Event().wait()
+"""
+
+
+def _crashed_owner(tmp_path: Path, workspace: str, db: Path, seats: List[Dict[str, Any]]) -> Dict[str, str]:
+    env = {**os.environ, "CONCILE_DATA_DIR": str(tmp_path / "data"), "CONCILE_LANG": "en"}
+    child = subprocess.Popen([sys.executable, "-c", _CRASH_CHILD, str(ROOT), str(db), workspace, json.dumps(seats)],
+                             stdout=subprocess.PIPE, env=env)
+    try:
+        ready, _, _ = select.select([child.stdout], [], [], 60)
+        line = child.stdout.readline() if ready else b""
+        assert line, f"crash child never reached streaming (exit code {child.poll()})"
+        return json.loads(line)
+    finally:
+        child.kill()  # SIGKILL mid-turn: no shutdown settlement, no lease release
+        child.wait(30)
+        child.stdout.close()
+
+
+def test_send_message_crash_mid_turn_recovered_on_restart(tmp_path, monkeypatch):
+    """Kill the owner during a streaming seat turn, restart, recover (Anhang C.4): effect and run are
+    classified, no claim or lease of the dead owner survives, and the room takes the next turn."""
+    monkeypatch.setenv("CONCILE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CONCILE_LANG", "en")
+    for var in ("CONCILE_TURN_TIMEOUT", "CONCILE_TURN_MAX_TIMEOUT", "CONCILE_IDLE_TIMEOUT", "CONCILE_GOAL_TIMEOUT"):
+        monkeypatch.delenv(var, raising=False)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    workspace = normalize_workspace_path(str(ws))
+    db = tmp_path / "concile.db"
+    crashed = _crashed_owner(tmp_path, workspace, db, [_seat("codex", "codex", "gpt-6.2-sol")])
+    room_id, run_id = crashed["room_id"], crashed["run_id"]
+
+    gates = ReplayGates([])
+    providers = scripted_providers(gates)
+    log = EventLog(db_path=db)
+    orch = ConcileOrchestrator(event_log=log, **providers)
+    try:
+        def _effects() -> List[Dict[str, Any]]:
+            with log._read() as conn:
+                return [dict(r) for r in conn.execute(
+                    "SELECT kind, seat_handle, status, process_bound, owner_id, error FROM effects WHERE room_id = ? "
+                    "ORDER BY created_at", (room_id,))]
+
+        (before,) = _effects()
+        dead_owner = before["owner_id"]
+        assert (before["kind"], before["status"], before["process_bound"]) == ("seat.turn.start", "running", 1)
+        # Opening the event log already reaped the run of the dead PID (C.4 step 1); its claims are still open.
+        assert log.get_run(run_id)["status"] == "error"
+        assert orch.ledger.get_lease(f"owner:{dead_owner}")["owner_id"] == dead_owner
+
+        with log._read() as conn:
+            held = sorted(r[0].split(":", 1)[0] for r in conn.execute(
+                "SELECT lease_key FROM seat_leases WHERE owner_id = ?", (dead_owner,)))
+        assert held == ["owner", "seat", "session", "workspace"]
+        recovered: Dict[str, Any] = {}
+        real_recover = orch.effects.recover
+        monkeypatch.setattr(orch.effects, "recover", lambda: recovered.setdefault("counts", real_recover()))
+        orch.recover_before_dispatch()
+        assert recovered["counts"] == {"cancelled": 1, "replay": 0, "runs_interrupted": 0, "leases_released": 4}
+        (after,) = _effects()
+        assert (after["status"], after["error"], after["owner_id"]) == ("cancelled", "owner_gone", dead_owner)
+        with log._read() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM effects WHERE status IN ('pending', 'running')").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM seat_leases WHERE owner_id = ?", (dead_owner,)).fetchone()[0] == 0
+        run = log.get_run(run_id)
+        assert run["status"] == "error"
+        assert run["seat_states"]["codex"]["status"] == "interrupted"
+        assert run["seat_states"]["codex"]["partial_text"] == "Partial answer"  # the checkpoint survives
+
+        # The room is usable at once: the next turn of the same seat claims it and completes.
+        out = orch.send_message(room_id=room_id, prompt="@codex Try again", wait_seconds=SEND_WAIT)
+        assert out["run"]["status"] == "completed"
+        assert [(e["status"], e["seat_handle"]) for e in _effects()] == [("cancelled", "codex"), ("done", "codex")]
+
+        norm = Normalizer(paths={workspace: "<workspace>", str(tmp_path): "<tmp>"})
+        compare_golden("send_message_crash_mid_turn", {
+            "events": snapshot_events(norm, log.list_events(room_id)),
+            "runs": [snapshot_run(norm, log.get_run(rid)) for rid in (run_id, out["run_id"])],
+            "adapter_calls": norm.value(providers["codex"].calls),
+        })
+    finally:
+        gates.abort()
+        for p in providers.values():
+            p.close()
+        orch.close()
+        log.close()

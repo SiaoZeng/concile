@@ -1,7 +1,10 @@
-"""Room deletion fencing (P0-3) and the fail-closed `default_access_mode` column migration.
+"""Room deletion over the persisted barrier (P0-3, plan Anhang C) and the fail-closed `default_access_mode`
+column migration.
 
-`delete_room` fences the room against new work, stops its runs and deletes it only once no seat can
-still write into it; otherwise it gives up after a timeout and leaves the room intact. Seat turns are
+`delete_room` raises the room's `room.delete` barrier (no new run, seat turn or Autopilot session of the
+room can start), stops its runs and deletes it only once every seat effect, coordinator effect, run and
+local executor of the room settled; otherwise it gives up after a timeout, lifts the barrier and leaves
+the room intact. Seat turns are
 driven by the gate-controlled fake adapters from `tests/replay`; the only timing input is the
 injected idle timeout of the deletion itself, never a sleep.
 """
@@ -30,6 +33,7 @@ from concile.i18n import t
 from concile.orchestrator import ConcileOrchestrator
 from concile.orchestrator_cancel import RoomDeletionRejected
 from concile.redaction import normalize_workspace_path
+from concile.turns.effects import AUTOPILOT, ROOM_DELETE, SEAT_TURN, EffectStore
 
 from replay.fake_provider import ScriptedProvider, scripted_providers
 from replay.gates import ReplayGates, join_thread
@@ -480,8 +484,8 @@ def test_delete_room_during_rolling_wave_waits_for_open_wave_futures(autopilot_f
     rid = h.room_id
     _start_rolling_wave_two(h)
     blockers = h.orch.room_idle_blockers(rid)
-    # Wave 1 @pi and wave 2 @codex are open seat futures of the coordinator's rolling waves.
-    assert "rolling_wave_futures=2" in blockers and "autopilot_sessions=1" in blockers, blockers
+    # Wave 1 @pi and wave 2 @codex hold their seat effects; the coordinator holds its `room.autopilot` effect.
+    assert "seat_effects=2" in blockers and "autopilot_effects=1" in blockers, blockers
 
     box = h.delete_async()
     h.gates.wait_passed("delete:waiting_idle")
@@ -498,6 +502,57 @@ def test_delete_room_during_rolling_wave_waits_for_open_wave_futures(autopilot_f
     assert len(h.providers["codex"].calls) == 2  # no third wave after the stop
     assert len(h.providers["pi"].calls) == 1
     h.assert_room_gone_without_late_writes()
+
+
+def test_delete_room_barrier_settles_every_effect_of_both_waves_and_the_coordinator(autopilot_factory, monkeypatch):
+    """Concurrent deletion vs a rolling wave plus its coordinator: under the barrier nothing new is claimed
+    (this owner or a peer), and the room is deleted only after every seat and coordinator effect settled."""
+    h = autopilot_factory(["codex:hold2", "pi:hold"])
+    rid = h.room_id
+    _start_rolling_wave_two(h)
+    at_delete: List[Dict[str, Any]] = []
+    orig_delete = h.log.delete_room
+
+    def _delete_room(room_id: str, *args: Any, **kwargs: Any) -> Any:
+        with h.log._read() as conn:
+            at_delete.extend(dict(r) for r in conn.execute(
+                "SELECT kind, seat_handle, status, owner_id FROM effects WHERE room_id = ? ORDER BY created_at",
+                (room_id,)))
+        return orig_delete(room_id, *args, **kwargs)
+
+    monkeypatch.setattr(h.log, "delete_room", _delete_room)
+    box = h.delete_async()
+    h.gates.wait_passed("delete:waiting_idle")
+    barrier = h.orch.effects.barrier(rid)
+    assert barrier is not None and barrier["kind"] == ROOM_DELETE and barrier["owner_id"] == h.orch._owner_id
+    rejected = t("dispatch.app.room_deleting", "en", room=rid)
+    reply = h.dispatch(action="send", room_id=rid, prompt="@codex One more thing")
+    assert reply.get("is_error") is True and reply["text"] == rejected, reply
+    # No claim under the barrier: neither a seat turn nor a new Autopilot session, from any owner.
+    peer = EffectStore(h.log, "proc_peer_4b0001")
+    assert h.orch.effects.seat_turn(rid, "codex", "run_late").claim() == rejected
+    assert peer.seat_turn(rid, "pi", "run_peer").claim() == rejected
+    with pytest.raises(RoomDeletionRejected):
+        h.log.create_run(room_id=rid, round_id="", mode="chat", prompt_preview="late session",
+                         seat_configs=[_seat("codex", "codex")], admission=peer.run_admission(rid, coordinator=True))
+
+    h.gates.release("codex:hold2")
+    h.gates.wait_passed("codex:returning#2")
+    assert h.log.get_room(rid) is not None  # @pi's wave-1 seat effect is still running
+    h.gates.release("pi:hold")
+    reply = h.finish_delete(box)
+    assert not reply.get("is_error"), reply
+
+    lanes = {(r["kind"], r["seat_handle"].split(":", 1)[0] if r["seat_handle"] else None, r["status"])
+             for r in at_delete}
+    open_lanes = [r for r in at_delete if r["kind"] != ROOM_DELETE and r["status"] in ("pending", "running")]
+    assert open_lanes == [], at_delete
+    assert {(k, lane) for k, lane, _ in lanes} >= {(SEAT_TURN, "codex"), (SEAT_TURN, "pi"), (AUTOPILOT, "#autopilot"),
+                                                  (ROOM_DELETE, None)}
+    assert [r["status"] for r in at_delete if r["kind"] == ROOM_DELETE] == ["running"]  # claimed, deleted with the room
+    h.assert_room_gone_without_late_writes()
+    with h.log._read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM effects WHERE room_id = ?", (rid,)).fetchone()[0] == 0
 
 
 def test_delete_room_during_rolling_wave_rejects_after_timeout(autopilot_factory):
@@ -566,7 +621,7 @@ def test_delete_room_while_autopilot_coordinator_is_between_rounds(autopilot_fac
     h.orch.send_message(room_id=rid, prompt="Build the parser")
     h.gates.wait_reached(COORD_GATE)
     blockers = h.orch.room_idle_blockers(rid)
-    assert blockers == ["run_executors=1", "autopilot_sessions=1"], blockers
+    assert blockers == ["run_executors=1", "autopilot_effects=1"], blockers
     assert not h.orch._room_has_live_writer(rid)  # the persisted runs alone look idle
 
     box = h.delete_async()

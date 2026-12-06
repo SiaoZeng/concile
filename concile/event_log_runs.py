@@ -41,6 +41,7 @@ from concile.redaction import (
 )
 from concile.log import get_logger
 from concile.turns.coalescer import SeatCoalescer, persist_partial_checkpoints, store_seat_state_changes
+from concile.turns.effects import check_room_barrier_locked
 from concile.turns.seat_items import (
     SeatItem,
     compose_seat_states,
@@ -202,17 +203,28 @@ class EventLogRunsMixin:
             )
             if is_dead:
                 dead_ids.append(row["run_id"])
-        if not dead_ids:
+        return self.reap_runs(dead_ids, require_dead_pid=True)
+
+    def reap_runs(self, run_ids: Sequence[str], *, require_dead_pid: bool = False) -> int:
+        """Interrupt the open seats of `running` runs whose owner is gone and finish them like after a crash.
+
+        The caller proved the owner gone: `reap_orphaned_runs` by PID (re-checked here with
+        `require_dead_pid`), effect recovery by the owner's process lease (`turns/effects.py`).
+        """
+        if not run_ids:
             return 0
+        now = time.time()
+        dead_ids: List[str] = []
         reaped = 0
         with self._write() as conn:
-            for run_id in dead_ids:
+            for run_id in run_ids:
                 row = conn.execute(
                     "SELECT room_id, round_id, seat_states_json, owner_pid FROM runs WHERE run_id = ? AND status = 'running'",
                     (run_id,),
                 ).fetchone()
-                if row is None or self._pid_alive(int(row["owner_pid"] or 0)):
+                if row is None or (require_dead_pid and self._pid_alive(int(row["owner_pid"] or 0))):
                     continue
+                dead_ids.append(run_id)
                 before = load_run_seat_states(conn, run_id, row["seat_states_json"])
                 states = {h: dict(st) if isinstance(st, dict) else st for h, st in before.items()}
                 for handle, st in list(states.items()):
@@ -272,7 +284,10 @@ class EventLogRunsMixin:
         attempt_id: str = "",
         expected_workspace: Optional[str] = None,
         slash_name: str = "",
+        admission: Optional[Any] = None,
     ) -> Dict[str, Any]:
+        """Create a `running` run. `admission(conn, run_id)` runs first in the same transaction (default: refuse
+        a room under its deletion barrier, `turns.effects`); a `committed()` method is called after the commit."""
         rid = validate_id(room_id, "room_id")
         if not rid:
             raise ValueError("`room_id` is required.")
@@ -306,6 +321,10 @@ class EventLogRunsMixin:
         }
         with self._write() as conn:
             self.assert_room_workspace(conn, rid, expected_workspace)
+            if admission is None:
+                check_room_barrier_locked(conn, rid)
+            else:
+                admission(conn, run_id)
             conn.execute(
                 """
                 INSERT INTO runs (
@@ -334,6 +353,8 @@ class EventLogRunsMixin:
             # A new run has no items yet.
             (run,) = self._runs_from_rows(conn, [row], items={})
         self.coalescer.adopt(run_id, rid, run["seat_states"])
+        if admission is not None and callable(getattr(admission, "committed", None)):
+            admission.committed()
         return run
 
     def record_provider_send(self, run_id, seat_handle, method, thread_id, guard) -> None:

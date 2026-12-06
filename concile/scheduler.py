@@ -667,7 +667,7 @@ class ConcileScheduler:
         self._lease_renewed_at = now_wall
 
     def release_owner_lease(self) -> bool:
-        """Release this owner's process lease unless one of its dispatches may be in flight.
+        """Release this owner's process lease unless one of its dispatches may be in flight or it has open effects.
 
         Its remaining `claimed` slots (no side effect yet) become available to other schedulers at once;
         `dispatching` slots keep the lease so nobody re-dispatches them.
@@ -675,9 +675,11 @@ class ConcileScheduler:
         if self._lease_renewed_at == float("-inf"):
             return False  # this instance never held its lease: nothing to release, no write
         with self.log._write_quiet() as conn:
+            # The same process lease proves the owner's open effects alive (`turns/effects.py`, plan Anhang C).
             busy = conn.execute(
-                "SELECT 1 FROM schedules WHERE status = 'dispatching' AND claim_owner = ? LIMIT 1",
-                (self.owner_id,),
+                "SELECT 1 FROM schedules WHERE status = 'dispatching' AND claim_owner = ? "
+                "UNION ALL SELECT 1 FROM effects WHERE owner_id = ? AND status IN ('pending', 'running') LIMIT 1",
+                (self.owner_id, self.owner_id),
             ).fetchone()
             if busy is not None:
                 return False

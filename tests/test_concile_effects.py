@@ -1,0 +1,363 @@
+"""Effects (plan task 4B, Anhang C): migration 006, the claim rule, owner death, recovery and shutdown.
+
+Store-level tests drive `turns.effects.EffectStore` against a real temp `EventLog`; orchestrator-level tests
+use the gate-driven fake adapters from `tests/replay` (no sleeps; timing only from injected timeouts).
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+import time
+from contextlib import closing
+from pathlib import Path
+from typing import Any, Dict, List
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+for _p in (ROOT, ROOT / "tests"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from concile import db_schema
+from concile.db_schema import latest_schema_version, migrate_database, schema_signature
+from concile.event_log import EventLog
+from concile.i18n import t
+from concile.ledger_common import ALLOWED_TRANSITIONS, EffectStatus, InvalidTransition, StatusEntity, transition
+from concile.ledger_leases import WALL_CLOCK
+from concile.migrations_006_effects import EFFECTS_DDL, migrate_006_effects
+from concile.orchestrator import ConcileOrchestrator
+from concile.redaction import normalize_workspace_path
+from concile.turns import effects as fx
+from concile.turns.effects import EffectBusy, EffectStore, EffectWorker, RoomDeletionRejected
+
+from replay.fake_provider import scripted_providers
+from replay.gates import ReplayGates, join_thread
+
+DEAD_PID = 99999999  # above the PID range: `kill(pid, 0)` reports ESRCH
+FIXTURES = ROOT / "tests" / "fixtures"
+
+
+@pytest.fixture(autouse=True)
+def _no_host_sleep(monkeypatch):
+    """Owner death must not depend on whether this machine slept during the last lease TTL."""
+    monkeypatch.setattr(WALL_CLOCK, "jumps_after", lambda _ts: [])
+
+
+def _seat(handle: str, provider: str) -> Dict[str, Any]:
+    return {"handle": handle, "provider": provider, "label": handle.capitalize(), "model": f"{provider}-m1",
+            "effort": "medium", "access_mode": "read-only", "enabled": True}
+
+
+def _room(log: EventLog, tmp_path: Path, seats: List[Dict[str, Any]]) -> str:
+    ws = tmp_path / "ws"
+    ws.mkdir(exist_ok=True)
+    return log.create_room(title="Effects", workspace_path=normalize_workspace_path(str(ws)), seat_configs=seats,
+                           default_access_mode="read-only")["room_id"]
+
+
+def _effects(log: EventLog, room_id: str = "") -> List[Dict[str, Any]]:
+    with log._read() as conn:
+        sql = "SELECT * FROM effects" + (" WHERE room_id = ?" if room_id else "") + " ORDER BY created_at, effect_id"
+        return [dict(r) for r in conn.execute(sql, (room_id,) if room_id else ())]
+
+
+def _expire_owner(log: EventLog, owner: str, *, pid: int = 0) -> None:
+    with log._write() as conn:
+        conn.execute("UPDATE seat_leases SET expires_at = ?, owner_pid = CASE WHEN ? > 0 THEN ? ELSE owner_pid END "
+                     "WHERE lease_key = ?", (time.time() - 1.0 if not pid else time.time() + 60.0, pid, pid,
+                                             f"owner:{owner}"))
+
+
+@pytest.fixture
+def log(tmp_path):
+    with closing(EventLog(db_path=tmp_path / "concile.db")) as event_log:
+        yield event_log
+
+
+# --------------------------------------------------------------------------- migration 006 and status machine
+
+
+def test_fresh_database_has_the_effects_table_with_constraints(log, tmp_path):
+    assert latest_schema_version() == 6
+    with log._read() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert conn.execute("SELECT sql FROM sqlite_master WHERE name = 'effects'").fetchone()[0] == EFFECTS_DDL
+        indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'effects'")}
+        assert {"idx_effects_claim", "idx_effects_owner"} <= indexes
+        plan = " ".join(str(r[-1]) for r in conn.execute(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM effects WHERE status IN ('pending', 'running') AND room_id = ?", ("r",)))
+        assert "idx_effects_claim" in plan
+    rid = _room(log, tmp_path, [_seat("codex", "codex")])
+    insert = ("INSERT INTO effects (effect_id, room_id, seat_handle, kind, status, process_bound, created_at) "
+              "VALUES (?, ?, 'codex', 'seat.turn.start', ?, ?, 1)")
+    with log._write() as conn:
+        for bad in (("e1", rid, "queued", 1), ("e2", rid, "running", 2), ("e3", "room_missing", "running", 1)):
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(insert, bad)
+        conn.execute(insert, ("e4", rid, "running", 1))
+    assert log.delete_room(rid)
+    assert _effects(log) == []  # a room's effects go with it
+
+
+def test_effect_status_machine():
+    table = ALLOWED_TRANSITIONS[StatusEntity.EFFECT]
+    assert table == {"pending": {"running", "cancelled"}, "running": {"done", "failed", "cancelled", "pending"}}
+    for terminal in ("done", "failed", "cancelled"):
+        with pytest.raises(InvalidTransition):
+            transition(StatusEntity.EFFECT, terminal, EffectStatus.RUNNING)
+    with pytest.raises(InvalidTransition):
+        transition(StatusEntity.EFFECT, "pending", "done")  # never settled without a claim
+
+
+def _v005_database(tmp_path: Path, monkeypatch) -> Path:
+    db = tmp_path / "v005" / "concile.db"
+    db.parent.mkdir(parents=True)
+    sql = (FIXTURES / "db_v1_2_0.sql").read_text(encoding="utf-8").replace(
+        "CREATE TABLE IF NOT EXISTS sqlite_sequence(name,seq);\n", "")
+    with closing(sqlite3.connect(db)) as conn:
+        conn.executescript(sql)
+    with monkeypatch.context() as patch:
+        patch.setattr(db_schema, "MIGRATIONS", db_schema.MIGRATIONS[:5])
+        assert migrate_database(db).applied == (1, 2, 3, 4, 5)
+    return db
+
+
+def test_migration_006_upgrades_a_v005_database_without_touching_data(tmp_path, monkeypatch):
+    db = _v005_database(tmp_path, monkeypatch)
+    with closing(sqlite3.connect(db)) as conn:
+        before = {table: conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
+                  for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    result = migrate_database(db)
+    assert (result.from_version, result.to_version, result.applied) == (5, 6, (6,))
+    assert result.backup_path is not None and result.backup_path.exists()
+    with closing(sqlite3.connect(db)) as conn:
+        after = {table: conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
+                 for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        signature = schema_signature(conn)
+    assert after == {**before, "effects": 0}
+    fresh = tmp_path / "fresh" / "concile.db"
+    with closing(EventLog(fresh)):
+        pass
+    with closing(sqlite3.connect(fresh)) as conn:
+        assert signature == schema_signature(conn)
+
+
+def test_migration_006_accepts_an_identical_table_and_refuses_a_foreign_one():
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE rooms (room_id TEXT PRIMARY KEY)")
+    conn.execute(EFFECTS_DDL)
+    migrate_006_effects(conn)
+    assert {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")} >= {
+        "idx_effects_claim", "idx_effects_owner"}
+    other = sqlite3.connect(":memory:")
+    other.execute("CREATE TABLE rooms (room_id TEXT PRIMARY KEY)")
+    other.execute("CREATE TABLE effects (effect_id TEXT PRIMARY KEY, room_id TEXT, state TEXT)")
+    with pytest.raises(RuntimeError, match="different shape"):
+        migrate_006_effects(other)
+
+
+# --------------------------------------------------------------------------- claim rule (C.2)
+
+
+def test_double_claim_of_a_seat_lane_is_refused_across_owners(log, tmp_path):
+    rid = _room(log, tmp_path, [_seat("codex", "codex")])
+    a, b = EffectStore(log, "proc_a_0001"), EffectStore(log, "proc_b_0002")
+    first = a.seat_turn(rid, "codex", "run_1")
+    assert first.claim() == ""
+    with pytest.raises(EffectBusy):
+        b.seat_turn(rid, "codex", "run_2").claim()
+    # Another lane of the same room, a `/btw` sidecar lane and an Autopilot coordinator lane are independent.
+    assert b.seat_turn(rid, "pi", "run_2").claim() == ""
+    assert b.seat_turn(rid, "codex", "run_2", sidecar=True).claim() == ""
+    first.settle([{"handle": "codex", "status": "completed"}], lambda guard: _run_guard(log, guard))
+    assert b.seat_turn(rid, "codex", "run_3").claim() == ""
+    rows = {(r["owner_id"], r["seat_handle"]): r for r in _effects(log, rid)}
+    assert rows[("proc_a_0001", "codex")]["status"] == "done"
+    assert rows[("proc_b_0002", "codex+btw:run_2")]["status"] == "running"
+    assert all(json.loads(r["payload_json"])["run_id"] for r in rows.values())
+
+
+def _run_guard(log: EventLog, guard: Any) -> None:
+    with log._write(guard):
+        pass
+
+
+def test_a_leftover_own_running_effect_is_settled_when_its_lane_is_claimed_again(log, tmp_path, caplog):
+    rid = _room(log, tmp_path, [_seat("codex", "codex")])
+    store = EffectStore(log, "proc_a_0001")
+    leftover = store.seat_turn(rid, "codex", "run_1")
+    assert leftover.claim() == ""
+    assert store.seat_turn(rid, "codex", "run_2").claim() == ""
+    by_run = {json.loads(r["payload_json"])["run_id"]: r for r in _effects(log, rid)}
+    assert (by_run["run_1"]["status"], by_run["run_1"]["error"]) == ("failed", fx.STALE_CLAIM)
+    assert by_run["run_2"]["status"] == "running"
+
+
+def test_barrier_refuses_new_runs_and_claims_and_waits_for_running_effects(log, tmp_path):
+    rid = _room(log, tmp_path, [_seat("codex", "codex")])
+    store = EffectStore(log, "proc_a_0001")
+    seat = store.seat_turn(rid, "codex", "run_1", locale="en")
+    assert seat.claim() == ""
+    barrier = store.open_barrier(rid)
+    assert barrier and store.open_barrier(rid) is None  # one deletion at a time
+    assert store.seat_turn(rid, "pi", "run_2", locale="en").claim() == t("dispatch.app.room_deleting", "en", room=rid)
+    with pytest.raises(RoomDeletionRejected):
+        log.create_run(room_id=rid, round_id="", mode="chat", prompt_preview="late", seat_configs=[_seat("codex", "codex")])
+    with pytest.raises(RoomDeletionRejected):
+        log.create_run(room_id=rid, round_id="", mode="chat", prompt_preview="late", seat_configs=[_seat("codex", "codex")],
+                       admission=store.run_admission(rid, coordinator=True))
+    assert store.room_blockers(rid) == {fx.SEAT_TURN: 1}
+    assert not store.claim_barrier(rid, barrier)  # a seat effect still runs
+    _run_guard(log, lambda conn: store._settle_locked(conn, seat.effect_id, "done"))
+    assert store.room_blockers(rid) == {}
+    assert store.claim_barrier(rid, barrier) and store.claim_barrier(rid, barrier)  # idempotent for its owner
+    assert store.barrier(rid)["status"] == "running"
+    assert store.lift_barrier(rid, barrier)
+    assert store.barrier(rid) is None
+    assert store.seat_turn(rid, "codex", "run_3").claim() == ""
+
+
+def test_barrier_claim_waits_for_older_pending_effects(log, tmp_path):
+    rid = _room(log, tmp_path, [_seat("codex", "codex")])
+    store = EffectStore(log, "proc_a_0001")
+    with log._write() as conn:
+        conn.execute("INSERT INTO effects (effect_id, room_id, seat_handle, kind, status, process_bound, owner_id, "
+                     "created_at) VALUES ('eff_queued', ?, 'codex', 'seat.turn.start', 'pending', 1, ?, 1.0)",
+                     (rid, store.owner_id))
+    barrier = store.open_barrier(rid)
+    assert not store.claim_barrier(rid, barrier)
+    _run_guard(log, lambda conn: conn.execute("UPDATE effects SET status = 'cancelled' WHERE effect_id = 'eff_queued'"))
+    assert store.claim_barrier(rid, barrier)
+
+
+# --------------------------------------------------------------------------- owner death, recovery, shutdown
+
+
+@pytest.mark.parametrize("death", ["lease_expired", "pid_gone", "lease_released"])
+def test_owner_death_releases_process_bound_effects(log, tmp_path, death):
+    rid = _room(log, tmp_path, [_seat("codex", "codex")])
+    gone, live = EffectStore(log, "proc_gone_0001"), EffectStore(log, "proc_live_0002")
+    assert gone.seat_turn(rid, "codex", "run_1").claim() == ""
+    admission = gone.run_admission(rid, coordinator=True)
+    log.create_run(room_id=rid, round_id="", mode="chat", prompt_preview="ap", seat_configs=[_seat("codex", "codex")],
+                   admission=admission)
+    with pytest.raises(EffectBusy):
+        live.seat_turn(rid, "codex", "run_2").claim()  # the owner is alive: its claim holds
+    if death == "lease_expired":
+        _expire_owner(log, gone.owner_id)
+    elif death == "pid_gone":
+        _expire_owner(log, gone.owner_id, pid=DEAD_PID)  # lease still current, but its process is gone
+    else:
+        with log._write() as conn:
+            conn.execute("DELETE FROM seat_leases WHERE lease_key = ?", (f"owner:{gone.owner_id}",))
+    assert live.seat_turn(rid, "codex", "run_2").claim() == ""
+    gone_rows = [r for r in _effects(log, rid) if r["owner_id"] == gone.owner_id]
+    assert {(r["kind"], r["status"], r["error"]) for r in gone_rows} == {
+        (fx.SEAT_TURN, "cancelled", fx.OWNER_GONE), (fx.AUTOPILOT, "cancelled", fx.OWNER_GONE)}
+
+
+def test_a_gone_owners_barrier_is_replayed_by_the_worker(log, tmp_path):
+    rid = _room(log, tmp_path, [_seat("codex", "codex")])
+    gone, live = EffectStore(log, "proc_gone_0001"), EffectStore(log, "proc_live_0002")
+    barrier = gone.open_barrier(rid)
+    assert gone.claim_barrier(rid, barrier)
+    _expire_owner(log, gone.owner_id)
+    kicked: List[bool] = []
+    live.on_orphans = lambda: kicked.append(True)
+    # Still a barrier: the gone owner's deletion was requested, so the room takes no new work.
+    assert live.seat_turn(rid, "codex", "run_1", locale="en").claim() == t("dispatch.app.room_deleting", "en", room=rid)
+    assert live.room_blockers(rid) == {} and kicked
+    row = live.barrier(rid)
+    assert (row["status"], row["owner_id"]) == ("pending", None)
+    replayed: List[str] = []
+    worker = EffectWorker(live, {fx.ROOM_DELETE: lambda effect: (replayed.append(effect["effect_id"]),
+                                                                  live.claim_barrier(rid, effect["effect_id"]),
+                                                                  log.delete_room(rid))})
+    worker.kick()
+    join_thread(worker._thread, "effect worker") if worker._thread is not None else None
+    worker.stop()
+    assert replayed == [barrier] and log.get_room(rid) is None
+
+
+def test_shutdown_settles_the_owners_open_effects_deterministically(log, tmp_path):
+    rid = _room(log, tmp_path, [_seat("codex", "codex")])
+    store = EffectStore(log, "proc_a_0001")
+    assert store.seat_turn(rid, "codex", "run_1").claim() == ""
+    barrier = store.open_barrier(rid)
+    assert store.settle_owner_shutdown() == {"cancelled": 1, "released": 1}
+    rows = {r["kind"]: r for r in _effects(log, rid)}
+    assert (rows[fx.SEAT_TURN]["status"], rows[fx.SEAT_TURN]["error"]) == ("cancelled", fx.SHUTDOWN)
+    assert (rows[fx.ROOM_DELETE]["effect_id"], rows[fx.ROOM_DELETE]["status"], rows[fx.ROOM_DELETE]["owner_id"]) == (
+        barrier, "pending", None)
+    assert not store.settle(rows[fx.SEAT_TURN]["effect_id"], "done")  # a late settle does not resurrect it
+
+
+def test_startup_recovery_classifies_a_gone_owners_effects_runs_and_leases(tmp_path, monkeypatch):
+    monkeypatch.setenv("CONCILE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CONCILE_LANG", "en")
+    log = EventLog(db_path=tmp_path / "concile.db")
+    gates = ReplayGates([])
+    providers = scripted_providers(gates)
+    orch = ConcileOrchestrator(event_log=log, **providers)
+    try:
+        rid = _room(log, tmp_path, [_seat("codex", "codex")])
+        gone = EffectStore(log, "proc_gone_0001")
+        run = log.create_run(room_id=rid, round_id="", mode="chat", prompt_preview="crashed",
+                             seat_configs=[_seat("codex", "codex")])
+        assert gone.seat_turn(rid, "codex", run["run_id"]).claim() == ""
+        orch.ledger.acquire_seat_lease(room_id=rid, seat_handle="codex", owner_id=gone.owner_id, owner_pid=DEAD_PID,
+                                       ttl_seconds=45.0, run_id=run["run_id"])
+        with log._write() as conn:  # the crashed process: still `running`, but its pid is gone
+            conn.execute("UPDATE runs SET owner_pid = ? WHERE run_id = ?", (DEAD_PID, run["run_id"]))
+            conn.execute("UPDATE seat_leases SET owner_pid = ? WHERE lease_key = ?", (DEAD_PID, f"owner:{gone.owner_id}"))
+
+        counts = orch.effects.recover()
+        assert counts == {"cancelled": 1, "replay": 0, "runs_interrupted": 1, "leases_released": 2}
+        (effect,) = [r for r in _effects(log, rid) if r["kind"] == fx.SEAT_TURN]
+        assert (effect["status"], effect["error"]) == ("cancelled", fx.OWNER_GONE)
+        recovered = log.get_run(run["run_id"])
+        assert recovered["status"] == "error"
+        assert recovered["seat_states"]["codex"]["status"] == "interrupted"
+        assert (orch.ledger.get_lease(f"seat:{rid}:codex") or {}).get("owner_id", "") == ""
+        # The room is usable at once: the next claim of the seat succeeds.
+        assert orch.effects.seat_turn(rid, "codex", "run_next").claim() == ""
+    finally:
+        gates.abort()
+        for p in providers.values():
+            p.close()
+        orch.close()
+        log.close()
+
+
+def test_seat_turns_and_the_autopilot_coordinator_record_their_effects(tmp_path, monkeypatch):
+    monkeypatch.setenv("CONCILE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CONCILE_LANG", "en")
+    log = EventLog(db_path=tmp_path / "concile.db")
+    gates = ReplayGates([])
+    providers = scripted_providers(gates)
+    orch = ConcileOrchestrator(event_log=log, **providers)
+    try:
+        rid = _room(log, tmp_path, [_seat("codex", "codex"), _seat("pi", "pi")])
+        out = orch.send_message(room_id=rid, prompt="@codex @pi Review the plan", wait_seconds=60)
+        assert out["run"]["status"] == "completed"
+        rows = _effects(log, rid)
+        assert sorted((r["kind"], r["seat_handle"], r["status"], r["process_bound"]) for r in rows) == [
+            (fx.SEAT_TURN, "codex", "done", 1), (fx.SEAT_TURN, "pi", "done", 1)]
+        assert {json.loads(r["payload_json"])["run_id"] for r in rows} == {out["run_id"]}
+        assert all(r["owner_id"] == orch._owner_id and r["finished_at"] >= r["claimed_at"] for r in rows)
+        # The owner's process lease exists while it claims (and is released on close).
+        assert orch.ledger.get_lease(f"owner:{orch._owner_id}")["owner_id"] == orch._owner_id
+    finally:
+        gates.abort()
+        for p in providers.values():
+            p.close()
+        orch.close()
+    with log._read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM effects WHERE status IN ('pending', 'running')").fetchone()[0] == 0
+        lease = conn.execute("SELECT owner_id FROM seat_leases WHERE lease_key = ?", (f"owner:{orch._owner_id}",)).fetchone()
+        assert lease is None or lease["owner_id"] == ""
+    log.close()
