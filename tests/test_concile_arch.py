@@ -40,7 +40,7 @@ PROVIDER_LITERAL_ALLOWLIST: Dict[str, int] = {
     "concile/claude_adapter.py": 25,
     "concile/hermes_adapter.py": 35,
     # i18n catalog keys (`provider.<id>` labels, provider-specific notices and errors).
-    "concile/i18n.py": 182,
+    "concile/i18n.py": 179,
     # Schema owner: default seats of new rooms, legacy seat inference, the `rooms` column default.
     "concile/db_schema.py": 26,
     # Antigravity lean-profile installer (agy CLI files and names).

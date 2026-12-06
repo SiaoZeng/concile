@@ -456,7 +456,7 @@ def test_new_adapter_i18n_keys_exist_in_all_locales_with_same_placeholders():
     keys = [
         "error.session_not_found", "error.session_id_invalid", "provider.timeout_total",
         "provider.timeout_idle", "provider.cancelled", "provider.turn_already_active",
-        "provider.transports_busy", "policy.blocked_mode", "agy.prompt_too_large",
+        "provider.transports_busy", "policy.blocked_mode",
     ]
 
     def fields(s: str) -> set:
