@@ -12,7 +12,8 @@ import re
 from pathlib import Path
 
 import concile
-from concile import acp_adapter, http_transport
+from concile import http_transport
+from concile.providers.acp import adapter as acp_adapter
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = concile.__version__

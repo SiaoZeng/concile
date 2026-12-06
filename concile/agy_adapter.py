@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from concile.acp_adapter import AcpClient, ContinuationCallback
+from concile.providers.acp.adapter import AcpClient, ContinuationCallback
 from concile.agy_profile import prepare_agy_lean_gemini_dir, split_agy_model_effort
 from concile.i18n import current_locale, t
 from concile.log import RateLimiter, get_logger

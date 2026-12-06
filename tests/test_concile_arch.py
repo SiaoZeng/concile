@@ -33,10 +33,9 @@ _IDENTIFIER_LIKE = re.compile(r"\S+")
 
 # file -> number of identifier-like provider literals it may still contain. MAY ONLY SHRINK.
 PROVIDER_LITERAL_ALLOWLIST: Dict[str, int] = {
-    # Legacy adapters (strangler phase): they move behind native sessions in 3D-3G (3D codex, 3E pi, 3F acp,
-    # 3G claude / hermes / agy). `codex_adapter.py` / `codex_recovery.py` need none (3D: names live in
-    # `concile/providers/codex/`); `pi_adapter.py` takes its names from `providers/pi/protocol.py` since 3E;
-    # `acp_adapter.py` is a temporary alias of `providers/acp/adapter.py` since 3F.
+    # Adapters behind the native drivers (3D codex, 3E pi, 3F acp, 3G claude / hermes / agy). `codex_adapter.py` /
+    # `codex_recovery.py` need none (3D: names live in `concile/providers/codex/`); `pi_adapter.py` takes its
+    # names from `providers/pi/protocol.py` since 3E; the ACP adapter lives in `providers/acp/` since 3F.
     "concile/agy_adapter.py": 58,
     "concile/claude_adapter.py": 25,
     "concile/hermes_adapter.py": 35,

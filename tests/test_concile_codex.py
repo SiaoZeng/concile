@@ -499,7 +499,7 @@ def test_cancel_registered_compaction_prevents_focus_turn(monkeypatch):
 def test_foreign_server_requests_never_attach_to_single_active_turn():
     import pytest
     from concile.codex_adapter import _TurnTracker
-    from concile.acp_adapter import AcpClient
+    from concile.providers.acp.adapter import AcpClient
     from concile.providers.transport import Inbound, RpcHandlerError, ServerRequest
 
     client = CodexAppServerClient(codex_bin="/bin/true")

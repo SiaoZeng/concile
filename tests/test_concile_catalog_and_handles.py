@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import concile_server
-from concile.acp_adapter import AcpAdapter, AcpClient
+from concile.providers.acp.adapter import AcpAdapter, AcpClient
 from concile.claude_adapter import ClaudeCodeAdapter
 from concile.db_schema import sanitize_seat_configs
 from concile.event_log import EventLog

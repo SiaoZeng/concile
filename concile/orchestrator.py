@@ -8,7 +8,7 @@ import threading
 import uuid
 from typing import Any, Dict, List, Optional, Sequence, Set
 
-from concile.acp_adapter import AcpAdapter
+from concile.providers.acp.adapter import AcpAdapter
 from concile.agy_adapter import AgyAdapter
 from concile.providers import registry
 from concile.providers.registry import Instance

@@ -24,12 +24,12 @@ from typing import Any, Dict, List, Optional
 import pytest
 
 from concile import proc_utils, redaction, slash_commands
-from concile.acp_adapter import POST_SETTLE_CONTINUATION_PROVIDERS
 from concile.db_schema import VALID_ACCESS_MODES, VALID_PROVIDERS
 from concile.event_log import EventLog
 from concile.log import ROOT_LOGGER_NAME
 from concile.orchestrator import ConcileOrchestrator
 from concile.providers import compat, registry, timeouts
+from concile.providers.acp.flavors import flavor_for_adapter_id
 from concile.providers.base import (
     Capabilities,
     ContextDelivered,
@@ -322,9 +322,9 @@ def test_capabilities_match_what_the_orchestrator_derives_today(orch_factory, ag
         sched_adapter = orch.hermes if prov == "hermes_acp" else adapter
         assert caps.native_schedules is bool(callable(getattr(sched_adapter, "list_native_schedules", None))
                                              or getattr(sched_adapter, "supports_native_scheduler", False)), prov
-        # Post-settle continuations: ACP presets in acp_adapter, plus AgyAdapter's embedded `agy_acp` client.
-        expected_post = (registry.adapter_id_for(prov) in POST_SETTLE_CONTINUATION_PROVIDERS if prov in _LEGACY_ACP_PROVIDERS
-                         else prov == "antigravity" and agy_acp)
+        # Post-settle continuations: the ACP flavor of the instance, plus AgyAdapter's embedded `agy_acp` client.
+        expected_post = (flavor_for_adapter_id(ACP_FLAVORS, registry.adapter_id_for(prov)).post_settle_continuation
+                         if prov in _LEGACY_ACP_PROVIDERS else prov == "antigravity" and agy_acp)
         assert caps.post_settle_continuation is expected_post, prov
         assert caps.background_activity is (prov == "antigravity" and not agy_acp), prov
     # Live steering of antigravity follows its transport (orchestrator_cancel.py:304-307, catalog caps map).

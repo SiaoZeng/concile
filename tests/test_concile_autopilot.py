@@ -1438,7 +1438,7 @@ def test_all_six_harnesses_support_unlimited_progress_timeout_and_agy_warm_exten
     import math
     import stat
     import sys
-    from concile.acp_adapter import AcpAdapter
+    from concile.providers.acp.adapter import AcpAdapter
     from concile.agy_adapter import AgyAdapter
     from concile.claude_adapter import ClaudeCodeAdapter
     from concile.hermes_adapter import HermesAdapter
@@ -1462,7 +1462,7 @@ def test_all_six_harnesses_support_unlimited_progress_timeout_and_agy_warm_exten
     assert not math.isinf(pd_full.remaining(260_200.0, 1000.0))
 
     # ACP/OpenCode and Pi tracker active_work helpers track in-flight tool_calls cleanly.
-    from concile.acp_adapter import _AcpTurnTracker
+    from concile.providers.acp.adapter import _AcpTurnTracker
     from concile.pi_adapter import _PiTurnTracker
     acp_tr = _AcpTurnTracker(
         session_id="sid-1",

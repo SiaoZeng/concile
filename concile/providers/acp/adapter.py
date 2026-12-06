@@ -55,7 +55,7 @@ from concile.providers.acp.policy import (
     resolve_acp_access_policy,
     tool_call_of,
 )
-from concile.providers.acp.wire import ACP_PROTOCOL_VERSION, normalize_available_commands as _normalize_available_commands
+from concile.providers.acp.wire import ACP_PROTOCOL_VERSION
 from concile.providers.drivers import ACP_FLAVORS
 from concile.providers.transport.rpc_connection import (
     DEFERRED,
@@ -83,9 +83,7 @@ __all__ = [
     "ACP_CLIENT_INFO",
     "ACP_ELICITATION_METHOD",
     "ACP_PROTOCOL_VERSION",
-    "ACP_PROVIDER_PRESETS",
     "ACP_STEERING_METHOD",
-    "POST_SETTLE_CONTINUATION_PROVIDERS",
     "AcpAdapter",
     "AcpClient",
     "AcpRpcError",
@@ -98,9 +96,6 @@ __all__ = [
     "find_acp_command",
     "is_path_within_workspace",
     "resolve_acp_access_policy",
-    # Private names still imported through the temporary `concile.acp_adapter` path by other tests.
-    "_AcpTurnTracker",
-    "_normalize_available_commands",
 ]
 
 DeltaCallback = Callable[[str, str], None]
@@ -125,17 +120,6 @@ _SESSION_TIMEOUT = 25.0
 _MAX_SEAT_CLIENTS = 32
 _RESPONSE_CHARS = 120_000
 _THINKING_CHARS = 16_000
-
-# Read-only views of the flavor table for the scripts (`record_replay`, `live_restart_acp`) and the provider
-# contract test, which still read them through the temporary `concile.acp_adapter` path.
-ACP_PROVIDER_PRESETS: Mapping[str, Mapping[str, Any]] = {
-    f.adapter_id: {"id": f.adapter_id, "display_name": f.label, "command": list(f.command), "binary": f.command[0],
-                   "env_override": f.binary_env, "supports_sandbox": bool(f.sandbox_flag), "sandbox_flag": f.sandbox_flag}
-    for f in ACP_FLAVORS.values() if f.adapter_id and f.command
-}
-POST_SETTLE_CONTINUATION_PROVIDERS = frozenset(
-    f.adapter_id for f in ACP_FLAVORS.values() if f.adapter_id and f.post_settle_continuation)
-
 
 def _find_binary(name: str, env_override: str = "") -> Optional[str]:
     if env_override:

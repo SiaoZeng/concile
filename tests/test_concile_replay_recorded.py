@@ -237,7 +237,7 @@ def test_recorder_builds_the_native_agy_acp_adapter(tmp_path: Path):
 
     adapter = rr.build_adapter("agy_acp", make_stub_bin(tmp_path / "bin", "agy"), data_dir=tmp_path / "data")
     assert isinstance(adapter, AgyAdapter) and adapter.supports_acp_transport
-    assert rr.MODULE_BY_PROVIDER["agy_acp"] == "concile.acp_adapter"  # AcpClient spawns there
+    assert rr.MODULE_BY_PROVIDER["agy_acp"] == "concile.providers.acp.adapter"  # AcpClient spawns there
     with pytest.raises(ValueError, match="data_dir"):
         rr.build_adapter("agy_acp", "agy")
 
@@ -424,10 +424,11 @@ def test_minimization_acp_keeps_parsed_shape_and_aliases_current_model():
     assert applied["acp.model_identity"] >= 2
     assert "m-b" not in json.dumps(res)
     # The adapter's own parsers see the same semantics on the minimized frame.
-    from concile.acp_adapter import AcpClient, _normalize_available_commands
+    from concile.providers.acp.adapter import AcpClient
+    from concile.providers.acp.wire import normalize_available_commands
 
     assert AcpClient._model_option(res) == ("model", "model-1")
-    assert [c["name"] for c in _normalize_available_commands(commands)] == ["compact", "review"]
+    assert [c["name"] for c in normalize_available_commands(commands)] == ["compact", "review"]
 
 
 def test_minimization_codex_account_mcp_and_config_echo():

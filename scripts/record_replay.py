@@ -12,7 +12,7 @@ opencode / hermes_acp / agy_acp / acp) and one-shot stream-json (Claude, AGY, He
 Provider ``agy`` records the legacy one-shot stream-json transport (``AgyAdapter(agy_bin=...)``);
 provider ``agy_acp`` records the default AGY seat transport: native ``agy acp`` driven through
 ``AgyAdapter(prefer_acp=True).run_acp_turn`` with the Zero-MCP lean ``GEMINI_HOME`` profile in a
-throwaway data dir (its ``AcpClient`` spawns from ``concile.acp_adapter``, which is the patched
+throwaway data dir (its ``AcpClient`` spawns from ``concile.providers.acp.adapter``, which is the patched
 module). A silent fallback to stream-json is reported as a failed scenario.
 
 Privacy pipeline (every transcript, live or ``--reprocess``ed, passes all three steps in order):
@@ -109,7 +109,7 @@ DEFAULT_ACCESS_MODE = "full-access"
 MODULE_BY_PROVIDER = {
     "codex": "concile.codex_adapter", "pi": "concile.pi_adapter", "claude": "concile.claude_adapter",
     "agy": "concile.agy_adapter", "hermes": "concile.hermes_adapter",
-    **{p: "concile.acp_adapter" for p in ACP_PROVIDERS},
+    **{p: "concile.providers.acp.adapter" for p in ACP_PROVIDERS},
 }
 
 EXIT_SCENARIO_FAILED = 3
@@ -1200,14 +1200,14 @@ def build_adapter(provider: str, binary: Optional[str], *, data_dir: Optional[Pa
     if provider == "hermes":
         from concile.hermes_adapter import HermesAdapter
         return HermesAdapter(hermes_bin=binary)
-    from concile.acp_adapter import AcpAdapter
+    from concile.providers.acp.adapter import AcpAdapter
     return AcpAdapter(provider, command=[binary, *_acp_args(provider)] if binary else None)
 
 
 def _acp_args(provider: str) -> List[str]:
-    from concile.acp_adapter import ACP_PROVIDER_PRESETS
-    preset = ACP_PROVIDER_PRESETS.get(provider) or {}
-    return list(preset.get("command") or [])[1:]
+    from concile.providers.acp.flavors import flavor_for_adapter_id
+    from concile.providers.drivers import ACP_FLAVORS
+    return list(flavor_for_adapter_id(ACP_FLAVORS, provider).command)[1:]
 
 
 def driver_params(scenario: str, *, prompt: Optional[str] = None, model: Optional[str] = None,

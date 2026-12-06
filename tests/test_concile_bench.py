@@ -388,11 +388,11 @@ def test_production_code_commit_refuses_a_working_tree_that_differs(monkeypatch)
 
 
 def test_arch_report_counts_every_target_provider_id():
-    from concile.acp_adapter import ACP_PROVIDER_PRESETS
     from concile.db_schema import VALID_PROVIDERS
+    from concile.providers.drivers import ACP_FLAVORS
 
     known = set(arch_report.PROVIDER_TOKENS) | set(arch_report.COMPOUND_PROVIDER_IDS)
-    assert set(VALID_PROVIDERS) | set(ACP_PROVIDER_PRESETS) <= known
+    assert set(VALID_PROVIDERS) | {f.adapter_id for f in ACP_FLAVORS.values() if f.adapter_id} <= known
     assert arch_report.provider_tokens("agy_acp_stdio") == ["agy_acp"]
     assert arch_report.provider_tokens("hermes_acp vs hermes") == ["hermes_acp", "hermes"]
     assert arch_report.provider_tokens("antigravity/acp") == ["agy", "acp"]

@@ -13,7 +13,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from concile.acp_adapter import ACP_PROVIDER_PRESETS, AcpAdapter, AcpRpcError, find_acp_command
+from concile.providers.acp.adapter import AcpAdapter, AcpRpcError, find_acp_command
+from concile.providers.drivers import ACP_FLAVORS
 
 
 def error_category(message: str) -> str:
@@ -140,7 +141,7 @@ def run_probe(provider: str, model: str | None = None, *, client_env=None, route
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("provider", choices=sorted(ACP_PROVIDER_PRESETS))
+    parser.add_argument("provider", choices=sorted(f.adapter_id for f in ACP_FLAVORS.values() if f.adapter_id and f.command))
     parser.add_argument("--model")
     options = parser.parse_args()
     outcome = run_probe(options.provider, options.model)

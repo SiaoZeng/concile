@@ -21,7 +21,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from concile.acp_adapter import AcpAdapter
+from concile.providers.acp.adapter import AcpAdapter
 from concile.agy_adapter import AgyAdapter, _AgyBrainMonitor
 from concile.claude_adapter import ClaudeCodeAdapter
 from concile.codex_adapter import CodexAppServerClient, run_codex_exec_fallback
@@ -469,9 +469,10 @@ def test_new_adapter_i18n_keys_exist_in_all_locales_with_same_placeholders():
 
 
 def test_no_hardcoded_german_session_errors_left():
-    for name in ("agy_adapter", "claude_adapter", "codex_adapter", "hermes_adapter", "pi_adapter", "acp_adapter"):
-        src = (REPO_ROOT / "concile" / f"{name}.py").read_text(encoding="utf-8")
-        assert "nicht mehr auffindbar" not in src, name
+    for rel in ("agy_adapter.py", "claude_adapter.py", "codex_adapter.py", "hermes_adapter.py", "pi_adapter.py",
+                "providers/acp/adapter.py"):
+        src = (REPO_ROOT / "concile" / rel).read_text(encoding="utf-8")
+        assert "nicht mehr auffindbar" not in src, rel
 
 
 def test_session_not_found_message_is_localized():
