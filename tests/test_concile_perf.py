@@ -1256,6 +1256,47 @@ console.log('OK');
     assert "OK" in proc.stdout
 
 
+@pytest.mark.skipif(not (_NODE and _ESBUILD.exists()), reason="node/esbuild not available")
+def test_bundle_component_budgets(tmp_path):
+    """Per-component budgets in ui/budget.json (katex, marked, i18n, app, css) hold and are enforced by ui/build.mjs."""
+    bad_budget = tmp_path / "budget.json"
+    bad_budget.write_text(json.dumps({"maxBundleBytes": 1, "components": {"katex": 1}}), encoding="utf-8")
+    node_script = r"""
+import { BUNDLE_COMPONENTS, buildUi, bundleBudgetViolations, readBundleBudget } from './build.mjs';
+
+const { sizes } = await buildUi({ write: false });
+const budget = readBundleBudget();
+const over = {};
+for (const name of BUNDLE_COMPONENTS) {
+  const grown = { totalBytes: sizes.totalBytes, components: { ...sizes.components, [name]: budget.components[name] + 1 } };
+  over[name] = bundleBudgetViolations(grown, budget);
+}
+let badBudgetError = '';
+try { readBundleBudget(process.argv[1]); } catch (err) { badBudgetError = String(err.message); }
+console.log(JSON.stringify({ components: BUNDLE_COMPONENTS, sizes, budget, violations: bundleBudgetViolations(sizes, budget), over, badBudgetError }));
+"""
+    proc = subprocess.run(
+        [_NODE, "--input-type=module", "-e", node_script, str(bad_budget)],
+        cwd=str(ROOT / "ui"),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, f"bundle budget probe failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr[-2000:]}"
+    report = json.loads(proc.stdout.strip().splitlines()[-1])
+    sizes, budget = report["sizes"], report["budget"]
+    assert report["violations"] == [], report["violations"]
+    assert sorted(budget["components"]) == sorted(report["components"]) == sorted(sizes["components"])
+    for name, limit in budget["components"].items():
+        assert 0 < sizes["components"][name] <= limit, (name, sizes["components"][name], limit)
+    assert sum(sizes["components"].values()) <= sizes["totalBytes"] < budget["maxBundleBytes"]
+    # Enforcement: one byte over any component budget is a build-failing violation; a malformed budget is rejected.
+    for name in report["components"]:
+        assert any(f"components.{name}=" in v for v in report["over"][name]), (name, report["over"][name])
+    assert "components must be exactly" in report["badBudgetError"], report["badBudgetError"]
+
+
 def test_stage2_katex_mathml_only_parity_and_bundle_budget():
     ui_dir = Path(__file__).resolve().parents[1] / "ui"
     dist_html = ui_dir / "dist" / "concile.html"

@@ -32,7 +32,8 @@ Repository = "https://github.com/SiaoZeng/concile"
 concile-server = "concile_server:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "pytest-timeout>=2.3", "ruff>=0.15", "mypy>=1.15"]
+# Ruff is pinned to the version the CI gates and scripts/lint_gate.py (RUFF_VERSION) use.
+dev = ["pytest>=8", "pytest-timeout>=2.3", "ruff==0.17.6", "mypy>=1.15"]
 
 [tool.setuptools]
 py-modules = ["concile_server"]
@@ -58,7 +59,10 @@ line-length = 140
 extend-exclude = ["ui/node_modules", "docs/evidence"]
 
 [tool.ruff.lint]
-# Correctness-focused gate. Style rules (E501, UP) are intentionally not enforced yet.
+# Correctness-focused zero-error gate. Style rules (E501, UP) are intentionally not enforced yet.
+# Swallowed exceptions (BLE001, S110, S112) are not selected here yet: scripts/lint_gate.py
+# ratchets them against .ruff-baseline.json (counts may only decrease) until the swallow
+# sweep brings them to zero; then they join `select` and the ratchet is removed.
 select = ["F", "E9", "B", "PLE", "PLW0120", "RUF100", "T10", "EXE"]
 ignore = [
   "B008",   # function calls in defaults are used for dataclass-like factories
