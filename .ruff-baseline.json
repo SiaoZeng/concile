@@ -36,8 +36,7 @@
       "BLE001": 1
     },
     "concile/log.py": {
-      "BLE001": 1,
-      "S110": 1
+      "BLE001": 1
     },
     "concile/orchestrator.py": {
       "BLE001": 5,
@@ -171,6 +170,6 @@
   "schema": 1,
   "totals": {
     "BLE001": 267,
-    "S110": 158
+    "S110": 157
   }
 }

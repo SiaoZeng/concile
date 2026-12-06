@@ -10,4 +10,4 @@ Non-negotiables:
 - **i18n:** every user-facing string needs EN, DE and zh-TW entries (`concile/i18n.py`, `ui/src/i18n.ts`).
 - **UI:** after editing `ui/src`, run `npm --prefix ui run check` and commit the rebuilt `ui/dist/concile.html`. CSP `default-src 'none'` forbids external URLs and `eval`.
 - **Version:** the single source is `concile/__init__.py`. Change it with `scripts/bump_version.py`.
-- **Done means:** `uvx ruff check …`, `compileall` under Python 3.9, `npm --prefix ui run check` and the full pytest suite are all green.
+- **Done means:** `uvx ruff check …`, `uv run --python 3.9 --no-project python scripts/lint_gate.py` (ratchet: blind/silent `except` counts may only fall), `compileall` under Python 3.9, `npm --prefix ui run check` and the full pytest suite are all green.
