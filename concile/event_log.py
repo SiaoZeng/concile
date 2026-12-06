@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Set
+from typing import Callable, Dict, Iterator, List, Optional, Set
 from concile.log import get_logger
 from concile.redaction import normalize_workspace_path  # noqa: F401 (re-exported)
 from concile.db_schema import (  # noqa: F401 (re-exported)
@@ -28,19 +28,13 @@ from concile.db_schema import (  # noqa: F401 (re-exported)
     sanitize_seat_configs,
 )
 from concile.event_log_rooms import EventLogRoomsMixin
-from concile.event_log_runs import (  # noqa: F401 (re-exported)
-    STREAM_FLUSH_INTERVAL,
-    EventLogRunsMixin,
-    _LIVE_IDLE_EVICT_S,
-    _STREAMING_PATCH_KEYS,
-    _is_streaming_patch,
-)
+from concile.event_log_runs import EventLogRunsMixin
+from concile.turns.coalescer import SeatCoalescer
 
 _BUSY_TIMEOUT_S = 15.0
 _POOL_MAX_IDLE = 8
 _FLUSHER_JOIN_TIMEOUT_S = 2.0
 logger = get_logger(__name__)
-# Streaming partials are merged in memory and flushed to SQLite at most this often per run.
 
 
 class EventLog(EventLogRoomsMixin, EventLogRunsMixin):
@@ -64,11 +58,8 @@ class EventLog(EventLogRoomsMixin, EventLogRunsMixin):
         self._watch_conn: Optional[sqlite3.Connection] = None
         self._watch_dv = -1
         self._watch_ts = 0.0
-        self._live_lock = threading.Lock()
-        self._flush_cond = threading.Condition(self._live_lock)
-        self._live_runs: Dict[str, Dict[str, Any]] = {}
-        self._flusher: Optional[threading.Thread] = None
-        self._closed_live = False
+        # Single owner of live seat-run state (streaming partials coalesced, transitions flushed at once).
+        self.coalescer = SeatCoalescer(self)
         self._meta_lock = threading.Lock()
         self._meta_cache: Dict[str, str] = {}
         self._meta_cache_dv = -1
@@ -263,19 +254,11 @@ class EventLog(EventLogRoomsMixin, EventLogRunsMixin):
                     self._change_cond.wait(min(poll_interval, remaining))
 
     def close(self) -> None:
-        """Flush buffered streaming state and close every pooled connection."""
+        """Flush buffered seat-run state, stop its flusher and close every pooled connection."""
         try:
-            self.flush_live_states()
+            self.coalescer.close(_FLUSHER_JOIN_TIMEOUT_S)
         except Exception:
-            logger.warning("flushing live states on close failed", exc_info=True)
-        with self._live_lock:
-            self._closed_live = True
-            self._flush_cond.notify_all()
-            flusher = self._flusher
-        if flusher is not None and flusher is not threading.current_thread() and flusher.is_alive():
-            flusher.join(timeout=_FLUSHER_JOIN_TIMEOUT_S)
-            if flusher.is_alive():
-                logger.warning("live-state flusher thread did not stop within %.1fs", _FLUSHER_JOIN_TIMEOUT_S)
+            logger.warning("closing the seat-run coalescer failed", exc_info=True)
         with self._pool_lock:
             self._closed = True
             idle = list(self._idle)

@@ -244,7 +244,7 @@ class OrchestratorCancelMixin:
                             act = t("status.queued_noted", eff_locale, count=cnt)
                         updates.append((h, act))
             for h, act in updates:
-                self.log.update_run_seat(matched_run_id, h, {"activity": act}, only_if_status="queued")
+                self.log.coalescer.update_seat(matched_run_id, h, {"activity": act}, only_if_status="queued")
 
         return {
             "queued": True,
@@ -483,7 +483,7 @@ class OrchestratorCancelMixin:
                         cancelled_set.add(h)
                         cancel_patches.append(h)
             for h in cancel_patches:
-                self.log.update_run_seat(
+                self.log.coalescer.update_seat(
                     rid,
                     h,
                     {
@@ -697,7 +697,7 @@ class OrchestratorCancelMixin:
     def _running_run_owners(self, room_id: str) -> Dict[str, int]:
         """`run_id -> owner_pid` of the room's `running` runs.
 
-        `owner_pid` is not part of the public run projection (`_row_to_run`), so it is read directly.
+        `owner_pid` is not part of the public run projection (`_runs_from_rows`), so it is read directly.
         """
         with self.log._read() as conn:
             rows = conn.execute(
@@ -814,7 +814,7 @@ class OrchestratorCancelMixin:
             err_msg = t("error.cancelled_stop", run_locale)
             for h, st in states.items():
                 if h in target_set and isinstance(st, dict) and st.get("status") in ("queued", "running", "streaming"):
-                    self.log.update_run_seat(rid_cand, h, {"status": "cancelled", "error": err_msg, "activity": ""})
+                    self.log.coalescer.update_seat(rid_cand, h, {"status": "cancelled", "error": err_msg, "activity": ""})
                     stopped.append(h)
             updated = self.log.get_run(rid_cand) or {}
             rem_active = [

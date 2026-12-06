@@ -641,7 +641,7 @@ def test_close_interrupts_running_seat_and_queued_seat_never_starts(close_harnes
     h.record(monkeypatch, h.providers["codex"], "cancel", "interrupt:codex")
     h.record(monkeypatch, h.orch._pool, "shutdown", "pool.shutdown")
     h.record(monkeypatch, h.orch._coord_pool, "shutdown", "coord_pool.shutdown")
-    h.record(monkeypatch, h.log, "flush_live_states", "flush")
+    h.record(monkeypatch, h.log.coalescer, "flush_all", "flush")
     h.record(monkeypatch, h.providers["codex"], "close", "adapter.close:codex")
     h.record(monkeypatch, h.orch.ledger, "release_owner_leases", "release_leases")
 

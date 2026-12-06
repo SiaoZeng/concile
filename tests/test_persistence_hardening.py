@@ -334,17 +334,17 @@ def test_close_joins_live_state_flusher(tmp_path):
     run = log.create_run(room_id=room["room_id"], round_id="rnd", mode="chat", prompt_preview="p",
                          seat_configs=room["seat_configs"][:1])
     handle = room["seat_configs"][0]["handle"]
-    log.update_run_seat(run["run_id"], handle, {"status": "streaming", "partial_text": "hello"})
-    flusher = log._flusher
+    log.coalescer.update_seat(run["run_id"], handle, {"status": "streaming", "partial_text": "hello"})
+    flusher = log.coalescer.flusher_thread()
     assert flusher is not None and flusher.is_alive()
     log.close()
     assert not flusher.is_alive(), "close() must join the flusher thread"
 
 
 def test_flusher_failures_are_logged_rate_limited(tmp_path, monkeypatch, capture_concile_log):
-    from concile import event_log_runs
+    from concile.turns import coalescer
 
-    monkeypatch.setattr(event_log_runs, "_FLUSH_LIMITER", _FirstPerKeyLimiter())
+    monkeypatch.setattr(coalescer, "_FLUSH_LIMITER", _FirstPerKeyLimiter())
     log = EventLog(db_path=tmp_path / "concile.db")
     try:
         room = log.ensure_room(title="Flush Fail", workspace_path=str(tmp_path))
@@ -354,20 +354,20 @@ def test_flusher_failures_are_logged_rate_limited(tmp_path, monkeypatch, capture
         attempts: List[int] = []
         done = threading.Event()
 
-        def failing_flush(run_id, conn=None):
+        def failing_write(conn, snapshot):
             attempts.append(1)
             if len(attempts) >= 3:
                 done.set()
             raise sqlite3.OperationalError("database is locked")
 
-        monkeypatch.setattr(log, "_flush_run", failing_flush)
-        log.update_run_seat(run["run_id"], handle, {"status": "streaming", "partial_text": "x"})
+        monkeypatch.setattr(log.coalescer, "_write_snapshot", failing_write)
+        log.coalescer.update_seat(run["run_id"], handle, {"status": "streaming", "partial_text": "x"})
         assert done.wait(5.0), "flusher must keep retrying"
-        monkeypatch.delattr(log, "_flush_run")
+        monkeypatch.delattr(log.coalescer, "_write_snapshot")
     finally:
         log.close()
     warnings = [r for r in capture_concile_log.records
-                if r.name == "concile.event_log_runs" and "flush for run" in r.getMessage()]
+                if r.name == "concile.turns.coalescer" and "flush for run" in r.getMessage()]
     assert len(warnings) == 1
 
 

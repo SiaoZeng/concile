@@ -87,6 +87,16 @@
     "runs": 3
   },
   "metrics": {
+    "autopilot_2seat_2round_flusher_bytes": {
+      "kind": "info",
+      "runs": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "unit": "B",
+      "value": 0.0
+    },
     "autopilot_2seat_2round_flusher_txns": {
       "kind": "info",
       "runs": [
@@ -106,6 +116,16 @@
       ],
       "unit": "ms",
       "value": 8.5278
+    },
+    "autopilot_2seat_2round_write_bytes": {
+      "kind": "bytes",
+      "runs": [
+        16415.0,
+        16416.0,
+        16416.0
+      ],
+      "unit": "B",
+      "value": 16416.0
     },
     "autopilot_2seat_2round_write_txns": {
       "kind": "counter",
@@ -187,6 +207,16 @@
       "unit": "ms",
       "value": 0.0108
     },
+    "turn_2seat_flusher_bytes": {
+      "kind": "info",
+      "runs": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "unit": "B",
+      "value": 0.0
+    },
     "turn_2seat_flusher_txns": {
       "kind": "info",
       "runs": [
@@ -207,6 +237,16 @@
       "unit": "ms",
       "value": 3.7207
     },
+    "turn_2seat_write_bytes": {
+      "kind": "bytes",
+      "runs": [
+        7522.0,
+        7526.0,
+        7528.0
+      ],
+      "unit": "B",
+      "value": 7526.0
+    },
     "turn_2seat_write_txns": {
       "kind": "counter",
       "runs": [
@@ -216,6 +256,16 @@
       ],
       "unit": "txns",
       "value": 25.0
+    },
+    "turn_4seat_flusher_bytes": {
+      "kind": "info",
+      "runs": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "unit": "B",
+      "value": 0.0
     },
     "turn_4seat_flusher_txns": {
       "kind": "info",
@@ -236,6 +286,16 @@
       ],
       "unit": "ms",
       "value": 7.6272
+    },
+    "turn_4seat_write_bytes": {
+      "kind": "bytes",
+      "runs": [
+        21114.0,
+        21107.0,
+        21123.0
+      ],
+      "unit": "B",
+      "value": 21114.0
     },
     "turn_4seat_write_txns": {
       "kind": "counter",

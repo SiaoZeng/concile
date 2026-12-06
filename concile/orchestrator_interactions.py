@@ -276,7 +276,7 @@ class OrchestratorInteractionMixin:
                     )
             except Exception:
                 logger.debug("could not mark the goal waiting for the provider interaction", exc_info=True)
-        self.log.update_run_seat(
+        self.log.coalescer.update_seat(
             run_id,
             seat_handle,
             {"activity": f"waiting for {kind} ({iid})"},

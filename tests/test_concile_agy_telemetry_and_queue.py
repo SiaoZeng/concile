@@ -384,8 +384,8 @@ def test_targeted_message_and_steer_attach_to_queued_seat_without_lease_collisio
         assert live_run["seat_states"]["antigravity"].get("queued_note_mode") == ""
 
         # Stale queued-activity guard: only_if_status="queued" MUST NOT overwrite a running seat's activity.
-        log.update_run_seat(run_id, "antigravity", {"activity": "Step #9 · running"})
-        log.update_run_seat(run_id, "antigravity", {"activity": "stale queued msg"}, only_if_status="queued")
+        log.coalescer.update_seat(run_id, "antigravity", {"activity": "Step #9 · running"})
+        log.coalescer.update_seat(run_id, "antigravity", {"activity": "stale queued msg"}, only_if_status="queued")
         assert log.get_run(run_id)["seat_states"]["antigravity"]["activity"] == "Step #9 · running"
 
         # Note event strips redundant leading `@hermes` from note_body while keeping raw_text for UI bubble match.

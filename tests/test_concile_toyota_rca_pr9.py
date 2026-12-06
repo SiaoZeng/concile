@@ -401,11 +401,11 @@ def test_immediate_partial_checkpoint_clean_projection_and_cold_start_floor(tmp_
 
         # 1. Immediate partial checkpoint persists BEFORE sibling finishes and deduplicates in finish_run()
         run = log.create_run(room_id=rid, round_id="rnd_p1", mode="chat", prompt_preview="go", seat_configs=_two_seats())
-        log.update_run_seat(run["run_id"], "codex", {"status": "interrupted", "partial_text": "Codex early work", "error": "stopped"})
-        cp_eid = log.persist_seat_partial_checkpoint(run["run_id"], "codex")
+        log.coalescer.update_seat(run["run_id"], "codex", {"status": "interrupted", "partial_text": "Codex early work", "error": "stopped"})
+        cp_eid = log.coalescer.checkpoint_seat(run["run_id"], "codex")
         assert cp_eid
         ev_later = log.append_event(rid, author_seat="antigravity", kind="proposal", content="AGY later answer")
-        log.update_run_seat(run["run_id"], "antigravity", {"status": "completed", "event_id": ev_later["event_id"]})
+        log.coalescer.update_seat(run["run_id"], "antigravity", {"status": "completed", "event_id": ev_later["event_id"]})
         log.finish_run(run["run_id"], status="partial_error")
 
         evs = log.list_events(rid, limit=50)

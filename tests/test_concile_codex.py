@@ -837,17 +837,17 @@ def test_codex_timeout_env_defaults_and_monotonic_terminal_status_guard(tmp_path
         )
         rid = room["room_id"]
         run = log.create_run(room_id=rid, round_id="rnd_m1", mode="chat", prompt_preview="p", seat_configs=room["seat_configs"])
-        log.update_run_seat(run["run_id"], "codex", {"status": "streaming", "partial_text": "working..."})
-        log.update_run_seat(run["run_id"], "codex", {"status": "interrupted", "error": "Codex exceeded total limit", "partial_text": "working..."})
+        log.coalescer.update_seat(run["run_id"], "codex", {"status": "streaming", "partial_text": "working..."})
+        log.coalescer.update_seat(run["run_id"], "codex", {"status": "interrupted", "error": "Codex exceeded total limit", "partial_text": "working..."})
         # Late streaming delta MUST NOT regress terminal status back to `streaming`!
-        log.update_run_seat(run["run_id"], "codex", {"status": "streaming", "partial_text": "late delta"})
+        log.coalescer.update_seat(run["run_id"], "codex", {"status": "streaming", "partial_text": "late delta"})
         snap_run = log.get_run(run["run_id"])
         assert snap_run["seat_states"]["codex"]["status"] == "interrupted"
         assert snap_run["seat_states"]["codex"]["partial_text"] == "working..."
 
         # Even if a row in SQLite has corrupt `streaming` status alongside an error, finish_run normalizes checkpoint!
         run2 = log.create_run(room_id=rid, round_id="rnd_m2", mode="chat", prompt_preview="p2", seat_configs=room["seat_configs"])
-        log.update_run_seat(run2["run_id"], "codex", {"status": "streaming", "partial_text": "half done", "error": "Timeout 1800s"})
+        log.coalescer.update_seat(run2["run_id"], "codex", {"status": "streaming", "partial_text": "half done", "error": "Timeout 1800s"})
         finished = log.finish_run(run2["run_id"], status="partial_error")
         assert finished["seat_states"]["codex"]["status"] == "error"
         notes = [e for e in log.list_events(rid) if e["kind"] == "system_note" and e["metadata"].get("run_id") == run2["run_id"]]

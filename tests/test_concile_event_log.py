@@ -133,13 +133,13 @@ def test_reap_and_finish_run_persist_deduplicated_partial_checkpoint_and_partial
         # 1. Mixed orphaned run: seat 0 completed, seat 1 was streaming partial text with secret -> partial_error + 1 deduplicated checkpoint
         r_orphan = log.create_run(room_id=rid, round_id="rnd_o", mode="chat", prompt_preview="orphan", seat_configs=seats)
         h0, h1 = seats[0]["handle"], seats[1]["handle"]
-        log.update_run_seat(r_orphan["run_id"], h0, {"status": "completed", "event_id": "evt_done_1", "partial_text": "Done"})
-        log.update_run_seat(
+        log.coalescer.update_seat(r_orphan["run_id"], h0, {"status": "completed", "event_id": "evt_done_1", "partial_text": "Done"})
+        log.coalescer.update_seat(
             r_orphan["run_id"],
             h1,
             {"status": "streaming", "partial_text": f"Halfway analysis token={_SYNTHETIC_SECRET}"},
         )
-        log.flush_live_states()
+        log.coalescer.flush_all()
         con = sqlite3.connect(str(tmp_path / "concile.db"))
         con.execute("UPDATE runs SET owner_pid = 99999999 WHERE run_id = ?", (r_orphan["run_id"],))
         con.commit()
@@ -171,7 +171,7 @@ def test_reap_and_finish_run_persist_deduplicated_partial_checkpoint_and_partial
 
         # 2. finish_run on an errored seat with partial text commits deduplicated partial checkpoint atomically
         r_err = log.create_run(room_id=rid, round_id="rnd_e", mode="chat", prompt_preview="err", seat_configs=seats[:1])
-        log.update_run_seat(
+        log.coalescer.update_seat(
             r_err["run_id"],
             h0,
             {"status": "error", "error": "boom", "partial_text": "Partial before boom", "partial_thinking": "secret chain"},

@@ -2163,8 +2163,8 @@ def test_ver9_auto_mode_off_mid_run_drains_silently_without_waiting_note(
         log.close()
 
 
-def test_bonus_persist_seat_partial_checkpoint_bumps_live_version_and_ux7_plural_i18n(tmp_path: Path) -> None:
-    """UX-1 bonus + UX-7: `persist_seat_partial_checkpoint` invalidates `_overlay_run` cache; EN/DE strings are number-neutral."""
+def test_bonus_checkpoint_seat_bumps_live_version_and_ux7_plural_i18n(tmp_path: Path) -> None:
+    """UX-1 bonus + UX-7: `SeatCoalescer.checkpoint_seat` invalidates the overlay cache; EN/DE strings are number-neutral."""
     log = EventLog(tmp_path / "concile.db")
     try:
         room = log.create_room(
@@ -2181,10 +2181,10 @@ def test_bonus_persist_seat_partial_checkpoint_bumps_live_version_and_ux7_plural
             seat_configs=_two_seat_configs(),
         )
         rid = run["run_id"]
-        log.update_run_seat(rid, "antigravity", {"status": "error", "error": "boom", "partial_text": "partial"})
+        log.coalescer.update_seat(rid, "antigravity", {"status": "error", "error": "boom", "partial_text": "partial"})
         snap1 = log.get_run(rid)
         assert not snap1["seat_states"]["antigravity"].get("partial_event_id")
-        eid = log.persist_seat_partial_checkpoint(rid, "antigravity")
+        eid = log.coalescer.checkpoint_seat(rid, "antigravity")
         assert eid
         snap2 = log.get_run(rid)
         assert snap2["seat_states"]["antigravity"].get("partial_event_id") == eid

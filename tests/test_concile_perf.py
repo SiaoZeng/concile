@@ -138,7 +138,7 @@ def test_streaming_seat_updates_are_coalesced_but_visible_instantly(tmp_path):
         room_id=room["room_id"], round_id="rnd1", mode="chat", prompt_preview="hi", seat_configs=room["seat_configs"][:1]
     )
     handle = room["seat_configs"][0]["handle"]
-    log.update_run_seat(run["run_id"], handle, {"status": "running", "partial_text": ""})
+    log.coalescer.update_seat(run["run_id"], handle, {"status": "running", "partial_text": ""})
 
     writes = []
     orig_write = log._write
@@ -151,7 +151,7 @@ def test_streaming_seat_updates_are_coalesced_but_visible_instantly(tmp_path):
     text = ""
     for i in range(200):
         text += f"tok{i} "
-        log.update_run_seat(run["run_id"], handle, {"status": "streaming", "partial_text": text})
+        log.coalescer.update_seat(run["run_id"], handle, {"status": "streaming", "partial_text": text})
         # Same-process readers see every delta immediately (in-memory overlay).
         assert log.get_run(run["run_id"])["seat_states"][handle]["partial_text"] == text
     assert len(writes) <= 5, f"expected coalesced flushes, got {len(writes)} transactions for 200 deltas"
@@ -166,16 +166,16 @@ def test_streaming_seat_updates_are_coalesced_but_visible_instantly(tmp_path):
         raise AssertionError("peer never observed flushed streaming state")
 
     # Secrets in partials never reach storage/egress.
-    log.update_run_seat(run["run_id"], handle, {"status": "streaming", "partial_text": text + " password=hunter2hunter2"})
+    log.coalescer.update_seat(run["run_id"], handle, {"status": "streaming", "partial_text": text + " password=hunter2hunter2"})
     assert "hunter2hunter2" not in log.get_run(run["run_id"])["seat_states"][handle]["partial_text"]
 
-    log.update_run_seat(run["run_id"], handle, {"status": "completed", "partial_text": "final answer"})
+    log.coalescer.update_seat(run["run_id"], handle, {"status": "completed", "partial_text": "final answer"})
     log.finish_run(run["run_id"], status="completed")
     fin = peer.get_run(run["run_id"])
     assert fin["status"] == "completed"
     assert fin["seat_states"][handle]["status"] == "completed"
     assert fin["seat_states"][handle]["partial_text"] == "final answer"
-    assert run["run_id"] not in log._live_runs
+    assert not log.coalescer.is_live(run["run_id"])
     log.close()
     peer.close()
 
@@ -264,7 +264,7 @@ def test_state_poll_versions_unchanged_long_poll_compact_and_rooms_hash(tmp_path
         # `compact` strips duplicated partials of finished runs only.
         run = log.create_run(room_id=rid, round_id="r9", mode="chat", prompt_preview="p", seat_configs=room["seat_configs"][:1])
         hd = room["seat_configs"][0]["handle"]
-        log.update_run_seat(run["run_id"], hd, {"status": "completed", "partial_text": "LONG FINAL TEXT"})
+        log.coalescer.update_seat(run["run_id"], hd, {"status": "completed", "partial_text": "LONG FINAL TEXT"})
         log.finish_run(run["run_id"], status="completed")
         full = _call(srv, "concile_app_state", {"room_id": rid})
         compact = _call(srv, "concile_app_state", {"room_id": rid, "compact": True})
@@ -701,7 +701,7 @@ def test_long_poll_waking_on_mutation_never_serves_stale_cache_and_compact_prese
         # while keeping full live `partial_text`/`partial_thinking` intact in `active_runs`/`active_run`.
         run = log.create_run(room_id=rid, round_id="r_live", mode="chat", prompt_preview="p", seat_configs=room["seat_configs"][:1])
         hd = room["seat_configs"][0]["handle"]
-        log.update_run_seat(run["run_id"], hd, {"status": "streaming", "partial_text": "LIVE STREAM", "partial_thinking": "LIVE THINK"})
+        log.coalescer.update_seat(run["run_id"], hd, {"status": "streaming", "partial_text": "LIVE STREAM", "partial_thinking": "LIVE THINK"})
         compact_live = _call(srv, "concile_app_state", {"room_id": rid, "compact": True})
         hist_run = next(r for r in compact_live["runs"] if r["run_id"] == run["run_id"])
         act_run = next(r for r in compact_live["active_runs"] if r["run_id"] == run["run_id"])

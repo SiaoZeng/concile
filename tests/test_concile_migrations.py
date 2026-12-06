@@ -33,6 +33,7 @@ from concile.event_log import EventLog
 from concile.i18n import SUPPORTED_LOCALES, t
 from concile.migrations_002_status_checks import REPORT_META_KEY, STATUS_TABLES, status_check_clause
 from concile.migrations_004_provider_instances import PROVIDER_INSTANCES_DDL, migrate_004_provider_instances
+from concile.turns.seat_items import ITEM_STATE_KEYS, load_run_seat_states
 from concile.providers.drivers import DEFAULT_INSTANCES
 from concile.providers.instances import insert_missing_defaults
 from concile.worker import acquire_owner_lock, worker_lock_path
@@ -111,6 +112,19 @@ def _default_instance_rows() -> list:
     return sorted(({"instance_id": d.instance_id, "driver": d.driver, "label": d.label,
                     "config_json": json.dumps(dict(d.config), sort_keys=True), "env_json": "[]", "enabled": 1}
                    for d in DEFAULT_INSTANCES), key=lambda r: r["instance_id"])
+
+
+def _assert_seat_states_composed(db_path: Path, before_runs: list) -> dict:
+    """Migration 005: every run's composed seat states equal its pre-migration `seat_states_json` exactly.
+
+    Returns `{run_id: stored seat_states_json}` after the migration (status parts only)."""
+    with closing(sqlite3.connect(db_path)) as conn:
+        stored = dict(conn.execute("SELECT run_id, seat_states_json FROM runs").fetchall())
+        for row in before_runs:
+            composed = load_run_seat_states(conn, row["run_id"], stored[row["run_id"]])
+            assert composed == json.loads(row["seat_states_json"]), row["run_id"]
+            assert not ITEM_STATE_KEYS & {k for st in json.loads(stored[row["run_id"]]).values() for k in st}
+    return stored
 
 
 def _file_state(db_path: Path) -> dict:
@@ -209,6 +223,13 @@ def test_migrated_release_database_has_identical_schema_and_data(tmp_path, fixtu
     # Migration 004: new table holding exactly the default instances (timestamps = migration time).
     assert _without_timestamps(after_rows["provider_instances"]) == _default_instance_rows()
     before_rows["provider_instances"] = after_rows["provider_instances"]
+    # Migration 005: seat items move to `seat_items` (the releases stored only empty ones, so no row); the
+    # composed seat states are unchanged and `seat_states_json` keeps the status parts.
+    assert after_rows["seat_items"] == []
+    before_rows["seat_items"] = []
+    stored_states = _assert_seat_states_composed(db, before_rows["runs"])
+    before_rows["runs"] = sorted(({**r, "seat_states_json": stored_states[r["run_id"]]} for r in before_rows["runs"]),
+                                 key=lambda r: json.dumps(r, sort_keys=True))
     expected_changes = {"request_dedup", "room_worktree_bindings", "workflow_handovers", "workflows"}
     assert set(after_rows) == set(before_rows)
     for table, rows in before_rows.items():
@@ -483,9 +504,12 @@ def test_unknown_legacy_statuses_are_mapped_logged_and_reported(tmp_path, fixtur
     for table, (legacy, _) in LEGACY_STATUSES.items():
         assert any(r.levelno == logging.WARNING and str(changed[table]) in r.getMessage()
                    and repr(legacy) in r.getMessage() for r in caplog.records), table
-    # Every other column is unchanged (migration 001 only moves the staged handover payload out of workflows).
+    # Every other column is unchanged (migration 001 only moves the staged handover payload out of workflows,
+    # migration 005 the seat items out of `runs.seat_states_json`, composed back unchanged).
+    _assert_seat_states_composed(db, before["runs"])
     for table in LEGACY_STATUSES:
-        ignored = {"status", "artifacts_json"} if table == "workflows" else {"status"}
+        ignored = {"status", "artifacts_json"} if table == "workflows" else (
+            {"status", "seat_states_json"} if table == "runs" else {"status"})
 
         def strip(rows):  # only the columns the release had (migration 003 appends schedule columns)
             return sorted(({k: v for k, v in r.items() if k not in ignored and k in before[table][0]} for r in rows),

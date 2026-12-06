@@ -405,8 +405,10 @@ class AutopilotDeleteHarness(DeleteHarness):
                 return orig(*args, **kwargs)
             return _call
 
-        for name in ("create_run", "update_run_seat", "finish_run"):
+        for name in ("create_run", "finish_run"):
             monkeypatch.setattr(self.log, name, _recording(name, getattr(self.log, name)))
+        monkeypatch.setattr(self.log.coalescer, "update_seat",
+                            _recording("update_seat", self.log.coalescer.update_seat))
         orig_append = _recording("append_event", self.log.append_event)
 
         def _append_event(*args: Any, **kwargs: Any) -> Dict[str, Any]:
