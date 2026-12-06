@@ -522,6 +522,16 @@ def test_concurrent_processes_migrate_exactly_once(tmp_path):
         assert conn.execute("PRAGMA user_version").fetchone()[0] == LATEST
 
 
+def test_too_old_sqlite_is_refused_before_touching_the_database(tmp_path, monkeypatch):
+    import concile.db_schema as db_schema_mod
+
+    monkeypatch.setattr(db_schema_mod.sqlite3, "sqlite_version_info", (3, 31, 1))
+    db = tmp_path / "concile.db"
+    with pytest.raises(db_schema_mod.MigrationError, match="SQLite >= 3.35"):
+        db_schema_mod.migrate_database(db)
+    assert not db.exists()
+
+
 def test_lock_wait_times_out_with_clear_error(tmp_path):
     db = _load_fixture(tmp_path / "concile.db", "db_v1_2_0.sql")
     holder = acquire_owner_lock(tmp_path, "test-holder")

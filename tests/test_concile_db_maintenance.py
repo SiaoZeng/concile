@@ -30,14 +30,23 @@ from concile.worker import WorkerServer, acquire_owner_lock
 BACKUP_NAME = re.compile(r"^concile-\d{8}T\d{6}Z-v\d+(-\d+)?\.db$")
 
 
-def _make_db(data_dir: Path, *, runs: int = 3) -> Path:
-    """A real Concile database (migrated schema) with a room and some runs."""
+def _make_db(data_dir: Path, *, runs: int = 3, legacy: bool = False) -> Path:
+    """A real Concile database (migrated schema) with a room and some runs.
+
+    ``legacy=True`` converts it to `auto_vacuum=NONE`, the state of databases created before new
+    databases started with `INCREMENTAL` (i.e. existing user databases).
+    """
     data_dir.mkdir(parents=True, exist_ok=True)
     db = data_dir / "concile.db"
     with closing(EventLog(db)) as log:
         room_id = log.ensure_room(workspace_path=str(data_dir))["room_id"]
         for i in range(runs):
             log.create_run(room_id=room_id, round_id="", mode="chat", prompt_preview=f"fixture {i}", seat_configs=[])
+    if legacy:
+        with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+            conn.execute("PRAGMA auto_vacuum = NONE")
+            conn.execute("VACUUM")
+            assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
     return db
 
 
@@ -162,9 +171,18 @@ def test_missing_database_is_refused_and_never_created(tmp_path):
 # --------------------------------------------------------------------------- maintenance
 
 
+def test_new_databases_start_with_incremental_auto_vacuum(tmp_path):
+    db = _make_db(tmp_path / "data")
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+    report = maintenance(tmp_path / "data")
+    assert report["ok"] is True and report["auto_vacuum"] == "incremental"
+    assert report["auto_vacuum_switch"] == "not_needed"
+
+
 def test_maintenance_report_and_auto_vacuum_switch_only_with_vacuum(tmp_path):
     data_dir = tmp_path / "data"
-    db = _make_db(data_dir)
+    db = _make_db(data_dir, legacy=True)
     backup(data_dir)
     backup(data_dir)
     _add_free_pages(db)
@@ -265,7 +283,7 @@ def test_integrity_failure_reports_exit_1_and_changes_nothing(tmp_path):
 
 def test_maintenance_refused_while_worker_owns_data_dir_but_backup_works(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("CONCILE_DATA_DIR", str(tmp_path))
-    db = _make_db(tmp_path)
+    db = _make_db(tmp_path, legacy=True)
     log = EventLog(db)
     orch = ConcileOrchestrator(event_log=log)
     worker = WorkerServer(tmp_path, concile_server.ConcileServer(orch))
@@ -310,7 +328,7 @@ def test_cli_exit_codes_and_flag_validation(tmp_path, monkeypatch, capsys):
     assert "No Concile database" in capsys.readouterr().err
     assert not (tmp_path / "concile.db").exists()
 
-    _make_db(tmp_path)
+    _make_db(tmp_path, legacy=True)
     assert concile_server.main(["--maintenance", "--data-dir", str(tmp_path)]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["ok"] is True and report["auto_vacuum_switch"] == "pending"

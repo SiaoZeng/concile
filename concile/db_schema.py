@@ -478,6 +478,10 @@ _LEGACY_WRITER_REJECTIONS: Tuple[str, ...] = (
 )
 
 
+# `UPDATE ... RETURNING` (scheduler claims, migration 003) needs SQLite 3.35.
+MIN_SQLITE_VERSION = (3, 35, 0)
+
+
 class MigrationError(RuntimeError):
     """Raised when the database cannot be brought to the schema version of this code."""
 
@@ -984,11 +988,15 @@ def _apply_pending(db_path: Path, migrations: Sequence[Tuple[int, str, Callable[
             raise DatabaseNewerError(db_path, current, target)
         if current == target:
             return MigrationResult(current, current, (), None)
+        has_objects = conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is not None
+        if not has_objects:
+            # Only possible before the first table exists: new databases can return free pages
+            # incrementally (`--maintenance`); existing ones switch with `--maintenance --vacuum`.
+            conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
         try:
             conn.execute("PRAGMA journal_mode = WAL")
         except sqlite3.OperationalError:
             logger.warning("Could not switch %s to WAL journal mode", db_path, exc_info=True)
-        has_objects = conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is not None
         backup = backup_database(conn, db_path.parent, current) if has_objects else None
         applied: List[int] = []
         for number, name, migrate in migrations:
@@ -1028,6 +1036,11 @@ def migrate_database(
     path = Path(db_path).expanduser()
     if path.is_symlink():
         raise ValueError(f"Refusing symlinked Concile database: {path}")
+    if sqlite3.sqlite_version_info < MIN_SQLITE_VERSION:
+        raise MigrationError(
+            "Concile needs SQLite >= %s (UPDATE ... RETURNING for atomic claims); this Python links SQLite %s."
+            % (".".join(map(str, MIN_SQLITE_VERSION)), sqlite3.sqlite_version)
+        )
     migrations = list(MIGRATIONS)
     target = _validated(migrations)
     current = _peek_user_version(path)
