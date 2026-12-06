@@ -7,6 +7,7 @@ import json
 import sqlite3
 import time
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
@@ -19,6 +20,7 @@ from concile.db_schema import (
     default_seat_configs,
     sanitize_seat_configs,
 )
+from concile.git_utils import register_filter_trust_source
 from concile.i18n import normalize_locale, t
 from concile.redaction import (
     VALID_EVENT_KINDS,
@@ -32,12 +34,44 @@ from concile.redaction import (
 )
 from concile.workspace_evidence import capture_rewind_base
 
+
 class RoomNotFoundError(ValueError):
     """An existing room was addressed by id, but no room with that id exists (never created or deleted).
 
     Access paths raise it instead of creating the room, so a request that arrives after `delete_room`
     cannot resurrect the deleted room under its old id.
     """
+
+
+# Access modes whose seats run without a provider sandbox: they can already execute arbitrary code
+# as the user, so a filter driver Concile runs on their behalf adds no new capability.
+_UNSANDBOXED_ACCESS_MODES = frozenset({"full-access", "turbo"})
+
+
+def sandbox_writable_paths(room: Dict[str, Any]) -> List[str]:
+    """Return the room's main-work-tree directories that some seat may write *inside a sandbox*.
+
+    Mirrors `_seat_execution_scope`: a seat writes the main workspace (plus `extra_dirs`) when
+    worktree isolation is off, or when it is the non-Git `primary_writer`; with per-seat worktrees
+    it writes only its Concile-managed linked worktree. `read-only`/plan-mode seats write nothing
+    and full-access seats are unsandboxed. Every other mode (workspace-edit or anything unknown)
+    counts as a sandboxed writer, enabled or not, so enabling a seat never outruns this answer.
+    """
+    workspace = str(room.get("workspace_path") or "")
+    if not workspace:
+        return []
+    isolated = bool(room.get("worktree_enabled"))
+    primary = str(room.get("primary_writer") or "")
+    for seat in room.get("seat_configs") or []:
+        mode = "read-only" if seat.get("plan_mode") else str(
+            seat.get("access_mode") or room.get("default_access_mode") or ""
+        )
+        if mode == "read-only" or mode in _UNSANDBOXED_ACCESS_MODES:
+            continue
+        if isolated and (not primary or seat.get("handle") != primary):
+            continue  # linked worktree, or clamped to read-only behind the primary writer
+        return [workspace, *([] if isolated else list(room.get("extra_dirs") or []))]
+    return []
 
 
 class EventLogRoomsMixin:
@@ -181,6 +215,35 @@ class EventLogRoomsMixin:
                 return None
             has_run = self._has_running(conn, rid)
         return self._row_to_room(row, has_running=has_run)
+
+    def sandbox_writable_workspaces(self) -> Optional[List[str]]:
+        """All persisted directories a sandboxed seat may write in a main work tree (None once closed).
+
+        Recomputed from the `rooms` table whenever `change_token()` moves (any commit, from any
+        connection or process), so every room, seat, access-mode, workspace or worktree change is
+        reflected on the next Git call and the answer survives restarts.
+        """
+        if self._closed:
+            return None
+        token = self.change_token()
+        cached = getattr(self, "_sandbox_writable_cache", None)
+        if cached is not None and cached[0] == token and not token.startswith("x."):
+            return cached[1]
+        with self._read() as conn:
+            rows = conn.execute("SELECT * FROM rooms").fetchall()
+        paths = sorted({p for row in rows for p in sandbox_writable_paths(self._row_to_room(row))})
+        self._sandbox_writable_cache = (token, paths)
+        return paths
+
+    def register_git_filter_trust(self) -> None:
+        """Make this log the source that decides whether user-owned Git filter drivers may run."""
+        ref = weakref.ref(self)
+
+        def provider() -> Optional[List[str]]:
+            log = ref()
+            return None if log is None else log.sandbox_writable_workspaces()
+
+        register_filter_trust_source(f"event_log:{self.db_path}", provider)
 
     def latest_room(self) -> Optional[Dict[str, Any]]:
         with self._read() as conn:
