@@ -9,6 +9,12 @@ becomes ``runtime_exit``. Supported transports: JSON-RPC over stdio (Codex app-s
 opencode / hermes_acp / agy_acp / acp) and one-shot stream-json (Claude, AGY, Hermes). See
 ``tests/replay/transcript.py`` for the format.
 
+Provider ``agy`` records the legacy one-shot stream-json transport (``AgyAdapter(agy_bin=...)``);
+provider ``agy_acp`` records the default AGY seat transport: native ``agy acp`` driven through
+``AgyAdapter(prefer_acp=True).run_acp_turn`` with the Zero-MCP lean ``GEMINI_HOME`` profile in a
+throwaway data dir (its ``AcpClient`` spawns from ``concile.acp_adapter``, which is the patched
+module). A silent fallback to stream-json is reported as a failed scenario.
+
 Privacy pipeline (every transcript, live or ``--reprocess``ed, passes all three steps in order):
 
 1. Scrubbing: every string goes through ``concile.redaction.redact_text`` and local paths are
@@ -80,8 +86,8 @@ for _p in (ROOT, ROOT / "tests"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from concile.redaction import redact_text  # noqa: E402
-from replay.transcript import TranscriptError, dump_transcript, load_transcript  # noqa: E402
+from concile.redaction import redact_text
+from replay.transcript import TranscriptError, dump_transcript, load_transcript
 
 _REAL_SUBPROCESS = subprocess
 ACP_PROVIDERS = ("opencode", "hermes_acp", "agy_acp", "acp")
@@ -1091,7 +1097,8 @@ def probe_version(binary: Optional[str]) -> str:
         return "unknown"
 
 
-def build_adapter(provider: str, binary: Optional[str]) -> Any:
+def build_adapter(provider: str, binary: Optional[str], *, data_dir: Optional[Path] = None) -> Any:
+    """The adapter exactly as Concile builds it for `provider` (`data_dir`: AGY lean profile root)."""
     if provider == "codex":
         from concile.codex_adapter import CodexAdapter
         return CodexAdapter(codex_bin=binary, approval_bridge_enabled=False)
@@ -1104,6 +1111,11 @@ def build_adapter(provider: str, binary: Optional[str]) -> Any:
     if provider == "agy":
         from concile.agy_adapter import AgyAdapter
         return AgyAdapter(agy_bin=binary)
+    if provider == "agy_acp":
+        from concile.agy_adapter import AgyAdapter
+        if data_dir is None:
+            raise ValueError("agy_acp needs a throwaway data_dir for the lean GEMINI_HOME profile")
+        return AgyAdapter(agy_bin=binary, prefer_acp=True, data_dir=data_dir)
     if provider == "hermes":
         from concile.hermes_adapter import HermesAdapter
         return HermesAdapter(hermes_bin=binary)
@@ -1155,10 +1167,13 @@ def run_scenario(adapter: Any, provider: str, scenario: str, *, prompt: str, wor
         kwargs.update(run_key=run_key, access_mode=access_mode)
     box: Dict[str, Any] = {}
 
+    # AGY's native ACP transport has its own entry point; `run_turn` would be the stream-json path.
+    turn_fn = adapter.run_acp_turn if provider == "agy_acp" else adapter.run_turn
+
     def _turn() -> None:
         try:
-            box["result"] = adapter.run_turn(prompt, **kwargs)
-        except Exception as exc:  # noqa: BLE001 - recorded sessions may legitimately end in cancel/errors
+            box["result"] = turn_fn(prompt, **kwargs)
+        except Exception as exc:  # recorded sessions may legitimately end in cancel/errors
             box["error"] = f"{type(exc).__name__}: {redact_text(str(exc))[:300]}"
 
     worker = threading.Thread(target=_turn, daemon=True, name=f"record-replay-turn-{provider}")
@@ -1187,6 +1202,12 @@ def run_scenario(adapter: Any, provider: str, scenario: str, *, prompt: str, wor
         close = getattr(adapter, "close", None)
         if callable(close):
             close()
+    result = box.get("result")
+    if provider == "agy_acp" and isinstance(result, dict) and result.get("transport") != "agy_acp_stdio":
+        # run_acp_turn falls back to stream-json when `agy acp` fails to start; that run is neither
+        # native ACP nor recorded (it spawns from agy_adapter), so the scenario failed.
+        return {"ok": False, "error": f"native ACP fell back to transport {result.get('transport')!r}",
+                "action": box.get("action")}
     return {"ok": "result" in box, "error": box.get("error", ""), "action": box.get("action")}
 
 
@@ -1278,16 +1299,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     recorder = Recorder(provider=args.provider, scenario=args.scenario, workspace=workspace_str,
                         binaries=[binary], cli_version=probe_version(binary), scrub_terms=args.scrub)
     recorder.install(module)
-    adapter = build_adapter(args.provider, binary)
+    # Throwaway Concile data dir (AGY lean GEMINI_HOME); never the user's ~/.concile.
+    data_dir = Path(tempfile.mkdtemp(prefix="concile-rec-data-"))
     try:
-        summary = run_scenario(adapter, args.provider, args.scenario, prompt=driver["prompt"],
-                               workspace=workspace_str, model=driver["model"], access_mode=driver["access_mode"],
-                               timeout=args.timeout, steer_text=driver["steer_text"],
-                               settle=(lambda: time.sleep(linger)) if linger > 0 else None)
-    except ScenarioError as exc:
-        print(f"scenario failed: {exc}", file=sys.stderr)
-        return EXIT_SCENARIO_FAILED
-    recorder.wait_all()
+        adapter = build_adapter(args.provider, binary, data_dir=data_dir)
+        try:
+            summary = run_scenario(adapter, args.provider, args.scenario, prompt=driver["prompt"],
+                                   workspace=workspace_str, model=driver["model"], access_mode=driver["access_mode"],
+                                   timeout=args.timeout, steer_text=driver["steer_text"],
+                                   settle=(lambda: time.sleep(linger)) if linger > 0 else None)
+        except ScenarioError as exc:
+            print(f"scenario failed: {exc}", file=sys.stderr)
+            return EXIT_SCENARIO_FAILED
+        recorder.wait_all()
+    finally:
+        # The lean profile only holds symlinks into ~/.gemini; rmtree removes links, not targets.
+        shutil.rmtree(data_dir, onerror=lambda _fn, path, exc: print(
+            f"record_replay: could not remove {path}: {exc[1]}", file=sys.stderr))
     try:
         written = recorder.write(Path(args.out), summary=summary, driver=driver, audit=audit)
     except LeakAuditError as exc:

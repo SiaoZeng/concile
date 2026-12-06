@@ -16,4 +16,6 @@ Modules:
 Hand-authored fixtures live in `fixtures/<provider>/<scenario>.ndjson`. Real provider recordings,
 produced (or `--reprocess`ed) by `scripts/record_replay.py` and minimized + leak-audited there, live
 in `recorded/<provider>/<scenario>.ndjson` and are replayed by `test_concile_replay_recorded.py`.
+Recordings that no longer replay against the current adapters wait in `recorded_pending/` (leak-
+audited, not replayed) until they are re-recorded or the adapter change they depend on is ported.
 """

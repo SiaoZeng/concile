@@ -45,11 +45,16 @@ class ScriptedProvider:
         self._turn_counter = 0
 
     # ------------------------------------------------------------------ scripting
-    def script(self, mode: str = "reply", *, text: Optional[str] = None) -> "ScriptedProvider":
-        """Queue the behaviour of the next turn: reply | stream_until_cancel | wait_steer | approval."""
+    def script(self, mode: str = "reply", *, text: Optional[str] = None,
+               gate: Optional[str] = None) -> "ScriptedProvider":
+        """Queue the behaviour of the next turn: reply | stream_until_cancel | wait_steer | approval.
+
+        `gate` replaces the shared `<name>:before_return` gate for this turn only, so one turn can be
+        held while a later turn of the same adapter (a `/btw` sidecar, a rolling wave) returns.
+        """
         if mode not in ("reply", "stream_until_cancel", "wait_steer", "approval"):
             raise ValueError(mode)
-        self._scripts.append({"mode": mode, "text": text})
+        self._scripts.append({"mode": mode, "text": text, "gate": gate})
         return self
 
     # ------------------------------------------------------------------ adapter surface
@@ -112,7 +117,7 @@ class ScriptedProvider:
         with self._lock:
             self._turn_counter += 1
             turn_no = self._turn_counter
-            script = self._scripts.pop(0) if self._scripts else {"mode": "reply", "text": None}
+            script = self._scripts.pop(0) if self._scripts else {"mode": "reply", "text": None, "gate": None}
             self.calls.append({
                 "prompt": prompt,
                 "mode": script["mode"],
@@ -121,7 +126,7 @@ class ScriptedProvider:
             })
         tid = str(kw.get("thread_id") or kw.get("session_id") or kw.get("conversation_id") or f"{self.name}_thread_1")
         turn_id = f"{self.name}_turn_{turn_no}"
-        cb = lambda name: kw.get(name)  # noqa: E731
+        cb = lambda name: kw.get(name)
         if cb("on_session_bound"):
             kw["on_session_bound"](tid, f"{self.name}_fake")
         if cb("on_turn_started"):
@@ -129,6 +134,7 @@ class ScriptedProvider:
         if cb("on_context_delivered"):
             kw["on_context_delivered"]()
         self.gates.mark(f"{self.name}:entered")
+        self.gates.mark(f"{self.name}:entered#{turn_no}")
         text = script["text"] or self.default_text
         mode = script["mode"]
         if mode == "stream_until_cancel":
@@ -165,8 +171,9 @@ class ScriptedProvider:
             text = f"approval decision: {decision.get('decision')}"
         if cb("on_delta"):
             kw["on_delta"](text, text)
-        self.gates.before(f"{self.name}:before_return")
+        self.gates.before(script.get("gate") or f"{self.name}:before_return")
         self.gates.mark(f"{self.name}:returning")
+        self.gates.mark(f"{self.name}:returning#{turn_no}")
         return {
             "transport": f"{self.name}_fake",
             "thread_id": tid,

@@ -22,19 +22,19 @@ for _p in (ROOT, ROOT / "tests"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from concile import acp_adapter, agy_adapter, claude_adapter, codex_adapter, hermes_adapter, pi_adapter  # noqa: E402
-from concile.acp_adapter import AcpAdapter  # noqa: E402
-from concile.agy_adapter import AgyAdapter  # noqa: E402
-from concile.claude_adapter import ClaudeCodeAdapter  # noqa: E402
-from concile.codex_adapter import CodexAdapter  # noqa: E402
-from concile.hermes_adapter import HermesAdapter  # noqa: E402
-from concile.pi_adapter import PiAdapter  # noqa: E402
-from concile.redaction import TurnCancelledError, TurnExecutionError, normalize_workspace_path  # noqa: E402
+from concile import acp_adapter, agy_adapter, claude_adapter, codex_adapter, hermes_adapter, pi_adapter
+from concile.acp_adapter import AcpAdapter
+from concile.agy_adapter import AgyAdapter
+from concile.claude_adapter import ClaudeCodeAdapter
+from concile.codex_adapter import CodexAdapter
+from concile.hermes_adapter import HermesAdapter
+from concile.pi_adapter import PiAdapter
+from concile.redaction import TurnCancelledError, TurnExecutionError, normalize_workspace_path
 
-from replay.fake_popen import ReplayProcessFactory  # noqa: E402
-from replay.gates import ReplayGates, join_thread  # noqa: E402
-from replay.harness import CallbackRecorder, isolate_env, make_stub_bin  # noqa: E402
-from replay.transcript import (  # noqa: E402
+from replay.fake_popen import ReplayProcessFactory
+from replay.gates import ReplayGates, join_thread
+from replay.harness import CallbackRecorder, isolate_env, make_stub_bin
+from replay.transcript import (
     TranscriptError,
     list_fixtures,
     load_fixture,
@@ -86,7 +86,7 @@ def test_every_fixture_parses_and_is_well_formed():
         assert tr.scenario == path.stem, f"{path}: scenario must equal file name"
         assert tr.provider == path.parent.name, f"{path}: provider must equal directory name"
         providers.add(tr.provider)
-    assert {"codex", "pi", "opencode", "hermes_acp", "claude", "agy", "hermes"} <= providers
+    assert {"codex", "pi", "opencode", "hermes_acp", "claude", "agy", "agy_acp", "hermes"} <= providers
 
 
 _START = (
@@ -188,7 +188,7 @@ def _run_in_thread(fn: Any) -> Dict[str, Any]:
     def _target() -> None:
         try:
             box["result"] = fn()
-        except BaseException as exc:  # noqa: BLE001 - surfaced to the test thread
+        except BaseException as exc:  # surfaced to the test thread
             box["error"] = exc
 
     th = threading.Thread(target=_target, daemon=True, name="replay-test-turn")
@@ -245,8 +245,9 @@ def test_pi_steer_during_streaming_replay(tmp_path, replay_env, workspace):
 def test_pi_agent_end_then_auto_retry_current_behavior(tmp_path, replay_env, workspace):
     """P1-7 CURRENT behavior: the 80 ms `agent_end` heuristic settles the turn before Pi's retry.
 
-    Wave-1 task 1E flips this test: with `agent_settled` + `get_state` settlement the turn must
-    wait for the retried attempt. Then release the gate BEFORE joining and assert
+    Still true on the sota-1.2 line (`pi_adapter` keeps the 80 ms fallback). Port task 1E flips
+    this test: with `agent_settled` + `get_state` settlement the turn must wait for the retried
+    attempt. Then release the gate BEFORE joining and assert
     `response == "Recovered answer after retry."` with no TurnExecutionError (and add the
     `get_state` probe frames to the fixture).
     """
@@ -303,10 +304,11 @@ def test_acp_opencode_simple_turn_replay(tmp_path, replay_env, workspace, monkey
 def test_acp_opencode_elicitation_create_current_behavior(tmp_path, replay_env, workspace, monkeypatch):
     """CURRENT behavior: ACP `elicitation/create` is rejected with -32601 and never reaches the user.
 
-    Wave-1 task 1F flips this: the request must open a `user_input` interaction (the interaction
+    Port task 1F flips this: the request must open a `user_input` interaction (the interaction
     callback is invoked) and the fixture entry 'elicitation_reply' becomes
-    `{"result": {"action": "accept", "content": {...}}}`. The -32601 frame is asserted by the
-    transcript itself (factory.assert_complete()).
+    `{"result": {"action": "accept", "content": {...}}}`. Port task 1Ha additionally makes
+    `initialize` advertise `clientCapabilities.elicitation` (extend the fixture's first frame then).
+    The -32601 frame is asserted by the transcript itself (factory.assert_complete()).
     """
     monkeypatch.setenv("CONCILE_OPENCODE_BIN", _bin(tmp_path, "opencode"))
     factory = replay_env(acp_adapter, "elicitation_create", provider="opencode")
@@ -333,7 +335,7 @@ def test_acp_opencode_elicitation_create_current_behavior(tmp_path, replay_env, 
 def test_acp_hermes_update_after_settlement_current_behavior(tmp_path, replay_env, workspace, monkeypatch):
     """P1-8 CURRENT behavior: a `session/update` after the prompt settled is silently dropped.
 
-    Wave-1 task 1F flips this for agents flagged `post_settle_continuation` (hermes_acp): the late
+    Port task 1F flips this for agents flagged `post_settle_continuation` (hermes_acp): the late
     chunk must open a continuation turn instead of vanishing. Then assert the late text is
     delivered and extend the fixture tail with the continuation frames.
     """
@@ -422,6 +424,64 @@ def test_agy_simple_turn_replay(tmp_path, replay_env, workspace):
     assert proc.argv[-1] == "--print=Say hello" and "--disable-slash-commands" in proc.argv
     # Model resolution shells out to `agy models` via subprocess.run (unscripted -> fallback catalog).
     assert any(call[1:] == ["models"] for call in factory.run_calls)
+
+
+def _agy_native_acp(tmp_path: Path) -> AgyAdapter:
+    """AGY seat as the sota-1.2 orchestrator runs it: native `agy acp` with the lean GEMINI_HOME."""
+    return AgyAdapter(agy_bin=_bin(tmp_path, "agy"), brain_root=tmp_path / "agy_brain", prefer_acp=True,
+                      data_dir=tmp_path / "data")
+
+
+def _assert_lean_launch(tmp_path: Path, factory: ReplayProcessFactory, workspace: Path) -> None:
+    proc = factory.processes[0]
+    lean = tmp_path / "data" / "agy-lean-gemini"
+    header_argv = [a.replace("<data>", str(tmp_path / "data")) for a in proc.transcript.header["argv"]]
+    assert proc.argv[1:] == header_argv[1:]
+    assert proc.env_markers == {"GEMINI_HOME": str(lean), "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+    assert (lean / "config" / "mcp_config.json").read_text(encoding="utf-8").strip() == '{"mcpServers":{}}'
+    assert proc.child_seat_env and proc.cwd == str(workspace)
+
+
+def test_agy_native_acp_simple_turn_replay(tmp_path, replay_env, workspace):
+    # The AcpClient spawns from `concile.acp_adapter`; patching `agy_adapter.subprocess` would miss it.
+    factory = replay_env(acp_adapter, "simple_turn", provider="agy_acp")
+    adapter = _agy_native_acp(tmp_path)
+    rec = CallbackRecorder()
+    assert adapter.supports_acp_transport and adapter.supports_mid_turn_steering
+    try:
+        res = adapter.run_acp_turn(
+            "Say hello", run_key="room_replay:agy", workspace_path=str(workspace), access_mode="full-access",
+            timeout=120, idle_timeout=120, on_delta=rec.on_delta, on_session_bound=rec.on_session_bound,
+        )
+    finally:
+        adapter.close()
+    factory.assert_complete()
+    assert res["transport"] == "agy_acp_stdio" and res["thread_id"] == "agy_ses_01"
+    assert res["response"] == "Hello from Antigravity." and res["model"] == "gemini-4-neon"
+    assert rec.of("session_bound") == [("agy_ses_01", "agy_acp_stdio")]
+    _assert_lean_launch(tmp_path, factory, workspace)
+
+
+def test_agy_native_acp_steers_with_prompt_replay(tmp_path, replay_env, workspace):
+    """Antigravity ACP >= 1.5.0 steers with a second `session/prompt` (no `session/cancel`, no `_meta`)."""
+    factory = replay_env(acp_adapter, "steer_with_prompt", provider="agy_acp")
+    adapter = _agy_native_acp(tmp_path)
+    rec = CallbackRecorder()
+    try:
+        box = _run_in_thread(lambda: adapter.run_acp_turn(
+            "Refactor the parser", run_key="room_replay:agy", workspace_path=str(workspace),
+            access_mode="full-access", timeout=120, idle_timeout=120, on_delta=rec.on_delta,
+        ))
+        rec.wait_for("delta", lambda full, _chunk: full == "Working")
+        steer = adapter.steer_turn("Focus on tests", run_key="room_replay:agy")
+        join_thread(box["thread"], "agy native ACP steered turn")
+    finally:
+        adapter.close()
+    factory.assert_complete()
+    assert "error" not in box, box.get("error")
+    assert steer == {"ok": True, "session_id": "agy_ses_01", "steered": True}
+    assert box["result"]["response"] == "Working on tests."
+    _assert_lean_launch(tmp_path, factory, workspace)
 
 
 def test_hermes_simple_turn_replay(tmp_path, replay_env, workspace):

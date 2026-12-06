@@ -106,6 +106,7 @@
           "partial_text": "Partial answer",
           "partial_thinking": "",
           "provider": "codex",
+          "queued_note_mode": "",
           "status": "cancelled",
           "thread_id": "codex_thread_1",
           "transport": "codex_fake",

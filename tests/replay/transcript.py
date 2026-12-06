@@ -70,6 +70,10 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 FORMAT_VERSION = 1
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 RECORDED_DIR = Path(__file__).resolve().parent / "recorded"
+# Real recordings that do NOT replay against the current adapters (recorded on a later adapter
+# state); kept for re-enabling/re-recording, leak-audited but not replayed. See
+# `tests/test_concile_replay_recorded.py::PENDING_RECORDINGS` for the reason per recording.
+RECORDED_PENDING_DIR = Path(__file__).resolve().parent / "recorded_pending"
 
 PROTOCOLS = ("jsonrpc-stdio", "pi-rpc", "stream-json")
 STDIN_FRAMINGS = ("lines", "eof", "none")
@@ -392,9 +396,9 @@ def list_fixtures() -> List[Path]:
 _COMPANION_RE = re.compile(r"-\d+$")
 
 
-def list_recorded() -> List[Path]:
-    """Primary real recordings `recorded/<provider>/<scenario>.ndjson` (``-2``/``-3`` companions excluded)."""
-    return sorted(p for p in RECORDED_DIR.glob("*/*.ndjson") if not _COMPANION_RE.search(p.stem))
+def list_recorded(root: Path = RECORDED_DIR) -> List[Path]:
+    """Primary real recordings `<root>/<provider>/<scenario>.ndjson` (``-2``/``-3`` companions excluded)."""
+    return sorted(p for p in root.glob("*/*.ndjson") if not _COMPANION_RE.search(p.stem))
 
 
 def load_recorded_group(primary: Union[str, Path]) -> List[Transcript]:

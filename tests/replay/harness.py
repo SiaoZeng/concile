@@ -88,7 +88,15 @@ class CallbackRecorder:
 
 
 def isolate_env(monkeypatch: Any, tmp_path: Path) -> None:
-    """Point provider config lookups at empty temp dirs (never the user's ~/.codex etc.)."""
+    """Point provider config lookups at empty temp dirs (never the user's ~/.codex etc.).
+
+    HOME is redirected too: the AGY lean profile (`prepare_agy_lean_gemini_dir`) links entries of
+    ``~/.gemini`` into the per-test data dir and must not see the real home directory.
+    """
+    # Distinctive name: the recorder's leak audit treats the home directory's name as a user name.
+    home = tmp_path / "replayhome"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
     codex_home = tmp_path / "codex_home"
     codex_home.mkdir(exist_ok=True)
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
@@ -97,5 +105,7 @@ def isolate_env(monkeypatch: Any, tmp_path: Path) -> None:
     brain.mkdir(exist_ok=True)
     monkeypatch.setenv("CONCILE_AGY_BRAIN_ROOT", str(brain))
     monkeypatch.setenv("CONCILE_LANG", "en")
-    for var in ("CONCILE_PI_BIN", "CONCILE_AGY_BIN", "CONCILE_OPENCODE_BIN", "CONCILE_HERMES_BIN"):
+    for var in ("CONCILE_PI_BIN", "CONCILE_AGY_BIN", "CONCILE_OPENCODE_BIN", "CONCILE_HERMES_BIN",
+                # AGY transport/profile overrides would silently switch the adapter path under test.
+                "CONCILE_AGY_TRANSPORT", "CONCILE_AGY_LEAN_HOME"):
         monkeypatch.delenv(var, raising=False)

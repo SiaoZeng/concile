@@ -24,15 +24,16 @@ for _p in (ROOT, ROOT / "tests"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from concile.event_log import EventLog  # noqa: E402
-from concile.orchestrator import ConcileOrchestrator  # noqa: E402
-from concile.redaction import normalize_workspace_path  # noqa: E402
+from concile.event_log import EventLog
+from concile.orchestrator import ConcileOrchestrator
+from concile.redaction import normalize_workspace_path
 
-from replay.fake_provider import ScriptedProvider, scripted_providers  # noqa: E402
-from replay.gates import ReplayGates, join_thread  # noqa: E402
-from replay.normalize import Normalizer, compare_golden, snapshot_events, snapshot_run  # noqa: E402
+from replay.fake_provider import ScriptedProvider, scripted_providers
+from replay.gates import ReplayGates, join_thread
+from replay.normalize import Normalizer, compare_golden, snapshot_events, snapshot_run
 
 SEND_WAIT = 60  # send_message(wait_seconds=...) blocks on the run's done event; this is only a guard
+_DISPATCH_EXTRAS = ("live_steered", "queued_guidance", "autopilot")
 
 
 def _seat(handle: str, provider: str, model: str, access: str = "full-access") -> Dict[str, Any]:
@@ -42,7 +43,8 @@ def _seat(handle: str, provider: str, model: str, access: str = "full-access") -
 
 class Harness:
     def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, gates: Optional[List[str]] = None,
-                 serial_writers: bool = False, seats: Optional[List[Dict[str, Any]]] = None) -> None:
+                 serial_writers: bool = False, seats: Optional[List[Dict[str, Any]]] = None,
+                 auto_mode: str = "off", auto_max_rounds: int = 12) -> None:
         monkeypatch.setenv("CONCILE_DATA_DIR", str(tmp_path / "data"))
         monkeypatch.setenv("CONCILE_LANG", "en")  # goldens contain localized notes
         for var in ("CONCILE_TURN_TIMEOUT", "CONCILE_TURN_MAX_TIMEOUT", "CONCILE_IDLE_TIMEOUT", "CONCILE_GOAL_TIMEOUT"):
@@ -55,7 +57,7 @@ class Harness:
         self.log = EventLog(db_path=tmp_path / "concile.db")
         self.orch = ConcileOrchestrator(event_log=self.log, **self.providers)
         self.interactions: List[str] = []
-        self._interaction_ev = threading.Event()
+        self._send_threads: List[threading.Thread] = []
         room = self.log.create_room(
             title="Characterization",
             workspace_path=self.workspace,
@@ -63,6 +65,8 @@ class Harness:
             or [_seat("codex", "codex", "gpt-6.2-sol"), _seat("pi", "pi", "anthropic/claude-sonnet-4-5")],
             default_access_mode="read-only",
             serial_writers=serial_writers,
+            auto_mode=auto_mode,
+            auto_max_rounds=auto_max_rounds,
         )
         self.room_id = room["room_id"]
         self.norm = Normalizer(paths={self.workspace: "<workspace>", str(tmp_path): "<tmp>"})
@@ -74,6 +78,10 @@ class Harness:
             ev = orig_append(*args, **kwargs)
             self.gates.mark(f"event:{ev.get('author_seat')}:{ev.get('kind')}")
             self.gates.mark(f"event:{ev.get('author_seat')}")
+            meta = ev.get("metadata") if isinstance(ev.get("metadata"), dict) else {}
+            if meta.get("reason_code"):
+                # Autopilot notes (`waiting_inflight`, `rolling_work`, `quorum_done`, ...).
+                self.gates.mark(f"note:{meta['reason_code']}")
             return ev
 
         monkeypatch.setattr(self.log, "append_event", _append_event)
@@ -94,10 +102,11 @@ class Harness:
             try:
                 box["result"] = self.orch.send_message(room_id=self.room_id, prompt=prompt, wait_seconds=SEND_WAIT,
                                                        **kwargs)
-            except BaseException as exc:  # noqa: BLE001 - re-raised in the test thread
+            except BaseException as exc:  # re-raised in the test thread
                 box["error"] = exc
 
         box["thread"] = threading.Thread(target=_run, daemon=True, name="characterization-send")
+        self._send_threads.append(box["thread"])
         box["thread"].start()
         return box
 
@@ -108,15 +117,27 @@ class Harness:
             raise box["error"]
         return box["result"]
 
-    def snapshot(self, dispatched: List[Dict[str, Any]]) -> Dict[str, Any]:
-        runs = [self.log.get_run(d["run_id"]) for d in dispatched if d.get("run_id")]
+    def _run_ids(self, dispatched: List[Dict[str, Any]], events: List[Dict[str, Any]], all_runs: bool) -> List[str]:
+        """Dispatched runs, plus (all_runs) every run an event references, in first-reference order."""
+        ids = [str(d["run_id"]) for d in dispatched if d.get("run_id")]
+        if all_runs:
+            ids += [str(e["metadata"]["run_id"]) for e in events
+                    if isinstance(e.get("metadata"), dict) and e["metadata"].get("run_id")]
+        return list(dict.fromkeys(ids))
+
+    def snapshot(self, dispatched: List[Dict[str, Any]], *, all_runs: bool = False) -> Dict[str, Any]:
+        events = self.log.list_events(self.room_id)
+        runs = [self.log.get_run(rid) for rid in self._run_ids(dispatched, events, all_runs)]
         for run in runs:
             assert run is not None and run["status"] != "running", f"run still running: {run}"
         interactions = self.orch.ledger.list_pending_interactions(self.room_id, include_terminal=True)
         return {
-            "dispatch": [self.norm.value({k: d.get(k) for k in ("run_id", "round_id", "targets", "question_event_id")})
-                         for d in dispatched],
-            "events": snapshot_events(self.norm, self.log.list_events(self.room_id)),
+            "dispatch": [self.norm.value({
+                **{k: d.get(k) for k in ("run_id", "round_id", "targets", "question_event_id")},
+                # Pre-dispatch routing outcomes (live-steer, queued guidance) and the Autopilot summary.
+                **{k: d[k] for k in _DISPATCH_EXTRAS if d.get(k) is not None},
+            }) for d in dispatched],
+            "events": snapshot_events(self.norm, events),
             "runs": [snapshot_run(self.norm, r) for r in runs],
             "interactions": [self.norm.value({
                 "interaction_id": it.get("interaction_id"),
@@ -140,6 +161,9 @@ class Harness:
         for p in self.providers.values():
             p.close()
         self.orch.close()
+        # A failed scenario may leave send_message running; join it so no thread outlives the test.
+        for thread in self._send_threads:
+            join_thread(thread, "send_message (teardown)")
         self.log.close()
 
 
@@ -249,3 +273,67 @@ def test_send_message_discuss(harness_factory):
     out = h.finish(box)
     assert out["run"]["mode"] == "discuss"
     compare_golden("send_message_discuss", h.snapshot([out]))
+
+
+def test_send_message_live_steer_one_busy_seat(harness_factory):
+    """A targeted chat message to the ONE seat that is busy is routed to `steer_seat` (no second run)."""
+    h = harness_factory(gates=["codex:before_return"])
+    h.providers["codex"].script("wait_steer")
+    box = h.send_async("@codex Refactor the module")
+    h.gates.wait_passed("codex:streaming")
+    steered = h.orch.send_message(room_id=h.room_id, prompt="@codex Focus on the parser", wait_seconds=SEND_WAIT)
+    assert steered.get("live_steered") is True
+    h.gates.release("codex:before_return")
+    out = h.finish(box)
+    assert out["run"]["status"] == "completed"
+    assert steered["run_id"] == out["run_id"]
+    assert len(h.providers["codex"].calls) == 1
+    compare_golden("send_message_live_steer_one_busy_seat", h.snapshot([out, steered]))
+
+
+def test_send_message_btw_sidecar_while_seat_busy(harness_factory):
+    """`/btw` to a busy seat whose read-only mode is enforced runs as a stateless sidecar turn."""
+    h = harness_factory(gates=["codex:hold"],
+                        seats=[_seat("codex", "codex", "gpt-6.2-sol", access="read-only"),
+                               _seat("pi", "pi", "anthropic/claude-sonnet-4-5")])
+    codex = h.providers["codex"]
+    codex.script("reply", text="Main review answer", gate="codex:hold")
+    codex.script("reply", text="parse() returns an AST")
+    box = h.send_async("@codex Review the module")
+    h.gates.wait_reached("codex:hold")
+    side = h.orch.send_message(room_id=h.room_id, prompt="@codex /btw What does parse() return?",
+                               wait_seconds=SEND_WAIT)
+    # The sidecar finished while the main turn is still held at its gate.
+    assert h.gates.passed("codex:returning#2") and not h.gates.passed("codex:returning#1")
+    h.gates.release("codex:hold")
+    out = h.finish(box)
+    assert out["run"]["status"] == "completed" and side["run"]["status"] == "completed"
+    assert [c["mode"] for c in codex.calls] == ["reply", "reply"]
+    compare_golden("send_message_btw_sidecar", h.snapshot([out, side]))
+
+
+def test_send_message_autopilot_rolling_wave_two_seats(harness_factory):
+    """Autopilot `complete` with two seats: @codex rolls into wave 2 while @pi is still in flight.
+
+    Sequence forced by gates: wave 1 @codex `continue` (rolling_work → wave 2 for @codex only),
+    wave 2 @codex `done` (waiting_inflight on @pi), then @pi returns `done` and the late result is
+    synced before quorum. The coalescing grace window is disabled so no wall-clock timing decides
+    which completions share a batch.
+    """
+    h = harness_factory(gates=["pi:hold"], auto_mode="complete", auto_max_rounds=5)
+    h.orch._autopilot_rolling_grace_s = 0.0
+    codex, pi = h.providers["codex"], h.providers["pi"]
+    done = '[CONCILE_STATUS status=done reason="{}"]'
+    codex.default_text = "Synced.\n" + done.format("late result integrated")
+    pi.default_text = "Synced.\n" + done.format("late result integrated")
+    codex.script("reply", text='Parser drafted.\n[CONCILE_STATUS status=continue reason="write the parser tests next"]')
+    codex.script("reply", text="Tests written.\n" + done.format("parser and tests complete"))
+    pi.script("reply", text="Docs updated.\n" + done.format("documentation complete"), gate="pi:hold")
+    box = h.send_async("Build the parser and document it")
+    h.gates.wait_reached("pi:hold")
+    h.gates.wait_passed("note:waiting_inflight")
+    assert h.gates.passed("codex:returning#2") and not h.gates.passed("pi:returning")
+    h.gates.release("pi:hold")
+    out = h.finish(box)
+    assert out["autopilot"]["stop_reason"] == "quorum_done"
+    compare_golden("send_message_autopilot_rolling_two_seats", h.snapshot([out], all_runs=True))

@@ -141,6 +141,7 @@
           "partial_text": "approval decision: approve",
           "partial_thinking": "",
           "provider": "codex",
+          "queued_note_mode": "",
           "status": "completed",
           "thread_id": "codex_thread_1",
           "transport": "codex_fake",

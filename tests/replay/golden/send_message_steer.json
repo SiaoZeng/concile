@@ -132,6 +132,7 @@
           "partial_text": "Revised after steer: Focus on the parser",
           "partial_thinking": "",
           "provider": "codex",
+          "queued_note_mode": "",
           "status": "completed",
           "thread_id": "codex_thread_1",
           "transport": "codex_fake",

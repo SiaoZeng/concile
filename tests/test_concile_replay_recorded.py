@@ -12,6 +12,15 @@ and asserts that
 - the replay is deterministic (no sleeps; ordering comes from the transcript and `Event` gates)
   and finishes within `MAX_FIXTURE_SECONDS`.
 
+Recordings that cannot replay against the CURRENT adapters are not edited to fit (that would fake
+a provider session); they wait in `tests/replay/recorded_pending/` with the reason recorded in
+`PENDING_RECORDINGS`, stay leak-audited, and are re-recorded (or moved back once the adapter change
+they were recorded against is ported).
+
+The recorder's native AGY ACP path (`agy_acp` = `AgyAdapter(prefer_acp=True).run_acp_turn` with the
+lean GEMINI_HOME) has no real recording yet; it is exercised here with the hand-authored
+`fixtures/agy_acp/` transcripts, including a record -> write -> replay round trip.
+
 The second half unit-tests the recorder's privacy pipeline (minimization table, leak audit) and
 the `expect_signal` / `summary` format extensions it relies on.
 """
@@ -33,16 +42,17 @@ for _p in (ROOT, ROOT / "tests"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from concile.redaction import normalize_workspace_path  # noqa: E402
+from concile.redaction import normalize_workspace_path
 
-from replay.fake_popen import ReplayProcessFactory  # noqa: E402
-from replay.gates import GateTimeout  # noqa: E402
-from replay.harness import isolate_env, make_stub_bin  # noqa: E402
-from replay.transcript import (  # noqa: E402
-    RECORDED_DIR,
+from replay.fake_popen import ReplayProcessFactory
+from replay.gates import GateTimeout
+from replay.harness import isolate_env, make_stub_bin
+from replay.transcript import (
+    RECORDED_PENDING_DIR,
     Transcript,
     TranscriptError,
     list_recorded,
+    load_fixture,
     load_recorded_group,
     parse_transcript,
 )
@@ -52,11 +62,31 @@ MAX_FIXTURE_SECONDS = 2.0
 GUARD_TIMEOUT = 20
 SETTLE_LABEL = "replay:last_inbound"
 RECORDED = list_recorded()
+PENDING = list_recorded(RECORDED_PENDING_DIR)
 EXPECTED_RECORDINGS = {
     "codex": {"simple_turn", "cancel_during_streaming", "steer"},
     "agy": {"simple_turn", "cancel_during_streaming"},
-    "opencode": {"simple_turn", "cancel_during_streaming", "steer", "opencode_question"},
-    "agy_acp": {"simple_turn", "cancel_during_streaming", "hermes_continuation"},
+}
+# Real ACP recordings made against the v1.1 wave-1 adapters (after 1F/1Ha). They do not replay
+# against the current `AcpClient`, so they are parked instead of being edited (see module doc).
+# Every one of them first fails at entry #1: Concile does not advertise
+# `clientCapabilities.elicitation` in `initialize` (added by port task 1Ha). The further differences
+# observed when that capability is stripped are listed per recording.
+_ACP_V11 = "initialize advertises clientCapabilities.elicitation (port task 1Ha)"
+_CANCEL_TEXT = ("summary error 'turn cancelled (cancelled)' is the v1.x hard-coded text; sota-1.2 uses the "
+                "localized provider.cancelled ('turn cancelled.')")
+_AGY_VIA_ACP_ADAPTER = ("recorded via AcpAdapter('agy_acp') (`agy acp --stdio`, the `acp` seat slot); AGY seats now "
+                        "default to AgyAdapter(prefer_acp=True) + lean GEMINI_HOME: re-record with --provider agy_acp")
+PENDING_RECORDINGS = {
+    "opencode/simple_turn": _ACP_V11,
+    "opencode/cancel_during_streaming": f"{_ACP_V11}; {_CANCEL_TEXT}",
+    "opencode/steer": f"{_ACP_V11}; steers via `_session/steering` (1Ha) where sota-1.2 sends `session/prompt` "
+                      "with `_meta.steering`, so the transcript ends the process (exit 1)",
+    "opencode/opencode_question": f"{_ACP_V11}; expects `elicitation/create` to be answered (port task 1F), "
+                                  "sota-1.2 rejects it with -32601",
+    "agy_acp/simple_turn": f"{_ACP_V11}; {_AGY_VIA_ACP_ADAPTER}",
+    "agy_acp/cancel_during_streaming": f"{_ACP_V11}; {_CANCEL_TEXT}; {_AGY_VIA_ACP_ADAPTER}",
+    "agy_acp/hermes_continuation": f"{_ACP_V11}; {_AGY_VIA_ACP_ADAPTER}",
 }
 
 
@@ -103,7 +133,7 @@ def _replay(path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict
     driver = primary.header["metadata"]["driver"]
     started = time.monotonic()
     try:
-        adapter = rr.build_adapter(primary.provider, binary)
+        adapter = rr.build_adapter(primary.provider, binary, data_dir=tmp_path / "data")
         summary = rr.run_scenario(
             adapter, primary.provider, primary.scenario,
             prompt=driver["prompt"].replace("<workspace>", workspace), workspace=workspace,
@@ -116,7 +146,8 @@ def _replay(path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict
     finally:
         factory.close()
     return {"summary": rr.summary_with_placeholders(summary, {"<workspace>": workspace}),
-            "expected": primary.summary, "elapsed": elapsed, "processes": len(factory.processes)}
+            "expected": primary.summary, "elapsed": elapsed, "processes": len(factory.processes),
+            "argv": [[a.replace(workspace, "<workspace>") for a in proc.argv[1:]] for proc in factory.processes]}
 
 
 # --------------------------------------------------------------------------- recorded fixtures
@@ -136,23 +167,113 @@ def test_recorded_fixture_inventory_and_metadata():
         assert scenarios <= found.get(provider, set()), (provider, found.get(provider))
 
 
-@pytest.mark.parametrize("path", RECORDED, ids=[f"{p.parent.name}/{p.stem}" for p in RECORDED])
+def test_pending_recordings_are_inventoried_with_a_reason():
+    found = {f"{p.parent.name}/{p.stem}" for p in PENDING}
+    assert found == set(PENDING_RECORDINGS), "every parked recording needs a documented reason (and vice versa)"
+    assert not found & {f"{p.parent.name}/{p.stem}" for p in RECORDED}
+
+
+@pytest.mark.parametrize("path", RECORDED + PENDING, ids=[f"{p.parent.parent.name}/{p.parent.name}/{p.stem}"
+                                                          for p in RECORDED + PENDING])
 def test_recorded_fixture_passes_leak_audit(path: Path):
     # Machine-independent rules only: host/user names are checked on the recording machine at
     # record/reprocess time; on a CI host they would match ordinary words (e.g. a user "runner").
     audit = rr.LeakAudit(host_names=[], user_names=[])
     for transcript_path in sorted(path.parent.glob(f"{path.stem}*.ndjson")):
         text = transcript_path.read_text(encoding="utf-8")
-        assert audit.scan_text(text, str(transcript_path.relative_to(RECORDED_DIR))) == []
+        assert audit.scan_text(text, str(transcript_path.relative_to(path.parent.parent))) == []
 
 
 @pytest.mark.parametrize("path", RECORDED, ids=[f"{p.parent.name}/{p.stem}" for p in RECORDED])
 def test_recorded_fixture_replays_through_scenario_driver(path: Path, tmp_path: Path,
                                                           monkeypatch: pytest.MonkeyPatch):
     out = _replay(path, tmp_path, monkeypatch)
+    group = load_recorded_group(path)
     assert out["summary"] == out["expected"]
-    assert out["processes"] == len(load_recorded_group(path))
+    assert out["processes"] == len(group)
+    if group[0].protocol == "stream-json":
+        # A one-shot CLI's whole request is its argv: the recording is only valid for the current
+        # adapter if it launches the CLI exactly as recorded (flags, model, permissions, prompt).
+        assert out["argv"] == [tr.header["argv"][1:] for tr in group]
     assert out["elapsed"] < MAX_FIXTURE_SECONDS, f"{path.name}: replay took {out['elapsed']:.2f}s"
+
+
+# --------------------------------------------------------------------------- native AGY ACP recorder path
+
+
+def _agy_acp_driver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transcripts: List[Transcript], scenario: str,
+                    *, prompt: str, steer_text: str = rr.STEER_TEXT, recorder: Any = None) -> Dict[str, Any]:
+    """Run the recorder's `agy_acp` scenario driver against transcript-driven fake `agy acp` processes."""
+    isolate_env(monkeypatch, tmp_path)
+    ws = tmp_path / "ws"
+    ws.mkdir(exist_ok=True)
+    workspace = normalize_workspace_path(str(ws))
+    factory = ReplayProcessFactory(transcripts, placeholders={"<workspace>": workspace})
+    module = importlib.import_module(rr.MODULE_BY_PROVIDER["agy_acp"])
+    if recorder is None:
+        factory.install(monkeypatch, module)
+    else:
+        recorder._popen_impl = factory.popen_class
+        monkeypatch.setattr(module, "subprocess", rr.RecordingSubprocessModule(recorder))
+    binary = make_stub_bin(tmp_path / "bin", rr.BINARY_BY_PROVIDER["agy_acp"])
+    try:
+        adapter = rr.build_adapter("agy_acp", binary, data_dir=tmp_path / "data")
+        summary = rr.run_scenario(adapter, "agy_acp", scenario, prompt=prompt, workspace=workspace, model=None,
+                                  access_mode="full-access", timeout=GUARD_TIMEOUT, steer_text=steer_text)
+        factory.assert_complete()
+    finally:
+        factory.close()
+    return {"summary": summary, "factory": factory, "workspace": workspace}
+
+
+def test_recorder_builds_the_native_agy_acp_adapter(tmp_path: Path):
+    from concile.agy_adapter import AgyAdapter
+
+    adapter = rr.build_adapter("agy_acp", make_stub_bin(tmp_path / "bin", "agy"), data_dir=tmp_path / "data")
+    assert isinstance(adapter, AgyAdapter) and adapter.supports_acp_transport
+    assert rr.MODULE_BY_PROVIDER["agy_acp"] == "concile.acp_adapter"  # AcpClient spawns there
+    with pytest.raises(ValueError, match="data_dir"):
+        rr.build_adapter("agy_acp", "agy")
+
+
+@pytest.mark.parametrize("scenario, fixture, steer_text, action", [
+    ("simple_turn", "simple_turn", rr.STEER_TEXT, None),
+    ("steer", "steer_with_prompt", "Focus on tests", True),
+])
+def test_agy_acp_scenario_driver_runs_the_native_acp_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                          scenario: str, fixture: str, steer_text: str,
+                                                          action: Optional[bool]):
+    tr = load_fixture("agy_acp", fixture)
+    prompt = next(e["frame"]["params"]["prompt"][0]["text"] for e in tr.entries
+                  if e["type"] == "expect_outbound" and e.get("label") == "session_prompt")
+    out = _agy_acp_driver(tmp_path, monkeypatch, [tr], scenario, prompt=prompt, steer_text=steer_text)
+    assert out["summary"] == {"ok": True, "error": "", "action": action}
+    assert out["factory"].processes[0].env_markers["GEMINI_HOME"] == str(tmp_path / "data" / "agy-lean-gemini")
+
+
+def test_agy_acp_recording_round_trip_is_scrubbed_and_replayable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    recorder = rr.Recorder(provider="agy_acp", scenario="simple_turn", workspace=None, home=str(tmp_path / "h"),
+                           binaries=[str(tmp_path / "bin" / "agy")], cli_version="agy 1.5.2-test")
+    recorder.scrub = rr.Scrubber(workspace=str(tmp_path / "ws"), home=str(tmp_path / "h"),
+                                 binaries=[str(tmp_path / "bin" / "agy")], tmp_dirs=[str(tmp_path)], host_names=[])
+    first = _agy_acp_driver(tmp_path, monkeypatch, [load_fixture("agy_acp", "simple_turn")], "simple_turn",
+                            prompt="Say hello", recorder=recorder)
+    assert first["summary"] == {"ok": True, "error": "", "action": None}
+    recorder.wait_all(GUARD_TIMEOUT)
+    driver = rr.driver_params("simple_turn", prompt="Say hello")
+    out = recorder.write(tmp_path / "rec" / "agy_acp" / "simple_turn.ndjson", summary=first["summary"], driver=driver,
+                         audit=rr.LeakAudit(host_names=[], user_names=[]))[0]
+    text = out.read_text(encoding="utf-8")
+    assert str(tmp_path) not in text
+    recorded = parse_transcript(text, source=str(out))
+    assert recorded.header["argv"] == ["<bin>/agy", "acp", "--gemini-dir", "<tmp>/data/agy-lean-gemini",
+                                       "--app-data-dir", "antigravity-cli"]
+    assert recorded.entries[-1] == {"type": "runtime_exit", "trigger": "stdin_eof", "code": 0}
+    # The written recording replays through the same driver with the same outcome.
+    replay_tmp = tmp_path / "replay"
+    replay_tmp.mkdir()
+    again = _agy_acp_driver(replay_tmp, monkeypatch, [recorded], "simple_turn", prompt="Say hello")
+    assert again["summary"] == recorded.summary
 
 
 # --------------------------------------------------------------------------- format extensions

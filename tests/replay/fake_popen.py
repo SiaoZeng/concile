@@ -11,6 +11,9 @@ and other modules stay untouched, so concurrent tests are unaffected.
 The fake uses real OS pipes, so the adapters' reader threads, text/binary modes, line buffering and
 EOF semantics behave exactly as with a real child. Each fake process runs two daemon threads:
 a stdin reader (frames outbound lines into a queue) and a driver (executes the transcript in order).
+`ReplayProcessFactory.close()` stops and JOINS both threads of every process (the stdin reader is
+woken through a private pipe even when the adapter never closes stdin), so no harness thread
+outlives its test (pytest runs with ``error::PytestUnhandledThreadExceptionWarning``).
 
 `proc_utils.terminate_tree()` works unchanged: fake PIDs start above every platform's PID limit, so
 ``os.getpgid`` raises ``ProcessLookupError`` and the helper falls back to ``proc.terminate()`` /
@@ -24,6 +27,7 @@ import itertools
 import json
 import os
 import queue
+import select
 import signal
 import subprocess
 import threading
@@ -36,6 +40,8 @@ from .transcript import Transcript, TranscriptError, match_frame, materialize, s
 _REAL_SUBPROCESS = subprocess
 # Above PID_MAX on macOS (99999) and Linux (<= 4194304): never collides with a real process.
 _PID_BASE = 5_000_000
+# Non-secret environment overlays adapters add per launch (AGY lean profile); see `FakePopen.env_markers`.
+ENV_MARKERS = ("GEMINI_HOME", "AGY_CLI_DISABLE_AUTO_UPDATE")
 _pid_counter = itertools.count(1)
 _pid_lock = threading.Lock()
 
@@ -76,8 +82,10 @@ class FakePopen:
         self.argv: List[str] = [str(a) for a in (args if isinstance(args, (list, tuple)) else [args])]
         self.cwd = str(cwd) if cwd is not None else None
         self.start_new_session = bool(start_new_session)
-        # Never keep the environment (it may hold credentials); only the seat marker matters.
+        # Never keep the environment (it may hold credentials); only the seat marker and the
+        # allow-listed, non-secret launch overlays in `ENV_MARKERS` are kept for assertions.
         self.child_seat_env = bool(env and env.get("CONCILE_CHILD_SEAT") == "1")
+        self.env_markers: Dict[str, str] = {k: str(env[k]) for k in ENV_MARKERS if env and k in env}
         self.pid = _next_pid()
         self.returncode: Optional[int] = None
         self.signals: List[int] = []
@@ -94,6 +102,10 @@ class FakePopen:
         self._signalled = threading.Event()
         self._outq: "queue.Queue[Tuple[str, Any, str]]" = queue.Queue()
         self._teardown = False
+        self._threads: List[threading.Thread] = []
+        # Self-pipe that wakes the stdin reader on teardown (see `stop_threads`).
+        self._wake_r: Optional[int] = None
+        self._wake_w: Optional[int] = None
 
         transcript = factory._take_transcript(self.argv)
         self.transcript = transcript
@@ -148,10 +160,13 @@ class FakePopen:
 
         factory._register(self)
         if self._child_stdin_r is not None:
-            threading.Thread(target=self._stdin_reader, daemon=True,
-                             name=f"replay-stdin-{transcript.provider}-{self.pid}").start()
-        threading.Thread(target=self._drive, daemon=True,
-                         name=f"replay-driver-{transcript.provider}-{self.pid}").start()
+            self._wake_r, self._wake_w = os.pipe()
+            self._threads.append(threading.Thread(target=self._stdin_reader, daemon=True,
+                                                  name=f"replay-stdin-{transcript.provider}-{self.pid}"))
+        self._threads.append(threading.Thread(target=self._drive, daemon=True,
+                                              name=f"replay-driver-{transcript.provider}-{self.pid}"))
+        for thread in self._threads:
+            thread.start()
 
     # ------------------------------------------------------------------ Popen API
     def poll(self) -> Optional[int]:
@@ -235,12 +250,16 @@ class FakePopen:
 
     def _stdin_reader(self) -> None:
         fd = self._child_stdin_r
-        assert fd is not None
+        wake = self._wake_r
+        assert fd is not None and wake is not None
         framing = self.transcript.stdin_framing
         buf = b""
         try:
             while True:
                 try:
+                    ready, _, _ = select.select([fd, wake], [], [])
+                    if wake in ready:
+                        break  # teardown: stop reading even though the adapter kept stdin open
                     chunk = os.read(fd, 65536)
                 except OSError:
                     break
@@ -449,7 +468,7 @@ class FakePopen:
                 self._gates.mark(entry.get("label"))
             self.cursor = len(entries)
             self.completed = True
-        except Exception as exc:  # noqa: BLE001 - harness bug: surface it instead of hanging the adapter
+        except Exception as exc:  # harness bug: surface it instead of hanging the adapter
             self._fail(f"{self.transcript.source}: replay driver crashed: {exc!r}")
         finally:
             if self.returncode is None:
@@ -458,6 +477,31 @@ class FakePopen:
     def teardown_kill(self) -> None:
         self._teardown = True
         self.kill()
+
+    def stop_threads(self, timeout: float = DEFAULT_TIMEOUT) -> List[str]:
+        """Wake and join this process' harness threads; returns the names of threads still alive.
+
+        Call after the process exited or was killed (the driver then has nothing left to wait for).
+        """
+        if self._wake_w is not None:
+            try:
+                os.write(self._wake_w, b"x")
+            except OSError:
+                pass
+        stuck = []
+        for thread in self._threads:
+            thread.join(timeout)
+            if thread.is_alive():
+                stuck.append(thread.name)
+        if not stuck:
+            for fd in (self._wake_r, self._wake_w):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            self._wake_r = self._wake_w = None
+        return stuck
 
 
 class ReplaySubprocessModule(types.ModuleType):
@@ -556,11 +600,15 @@ class ReplayProcessFactory:
             raise AssertionError("replay incomplete:\n- " + "\n- ".join(problems))
 
     def close(self) -> None:
-        """Teardown: kill fake processes that are still alive and unblock every gate."""
-        for proc in list(self.processes):
+        """Teardown: kill fake processes that are still alive, unblock every gate, join all threads."""
+        procs = list(self.processes)
+        for proc in procs:
             if proc.returncode is None:
                 proc.teardown_kill()
         self.gates.abort()
+        stuck = [name for proc in procs for name in proc.stop_threads()]
+        if stuck:
+            raise AssertionError(f"replay harness threads did not stop: {stuck}")
 
 
 def install(monkeypatch: Any, factory: ReplayProcessFactory, *modules: types.ModuleType) -> ReplayProcessFactory:
