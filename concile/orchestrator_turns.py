@@ -1530,7 +1530,24 @@ class OrchestratorTurnMixin:
                 turn_cost_usd = 0.0
                 seat_claim = self.effects.seat_turn(room_id, handle, run_id, sidecar=btw_sidecar, locale=run_locale)
                 try:
-                    refusal = "" if _is_seat_cancelled() else seat_claim.claim()  # `seat.turn.start` (Anhang C.2)
+                    refusal = ""
+                    if not _is_seat_cancelled():
+                        # The lane's `seat.turn.start` effect is claimed in the transaction that acquires the
+                        # stage-1 cross-process fencing lease (`seat:<room>:<seat>`), so both commit or neither
+                        # (Anhang C.2/C.6); a `/btw` sidecar takes no seat lease and claims on its own.
+                        # I6: Never blindly reclaim an expired lease; require verified dead PID + no open attempt!
+                        s_key = seat_lease_key(room_id, handle)
+                        can_reclaim_seat = (lambda _cur, k=s_key: self._can_safely_reclaim_expired_lease(k)) if not seat_goal_id else False
+                        try:
+                            seat_lease = seat_claim.claim(None if btw_sidecar else lambda guard: self.ledger.acquire_seat_lease(
+                                room_id=room_id, seat_handle=handle, owner_id=self._owner_id, owner_pid=os.getpid(),
+                                ttl_seconds=45.0, run_id=run_id, attempt_id=seat_attempt_id,
+                                reclaim_expired=can_reclaim_seat, guard=guard))
+                        except RoomDeletionRejected as refused:
+                            refusal = str(refused)
+                        except (LeaseConflictError, LeaseExpiredNeedsRecoveryError):  # incl. `EffectBusy`
+                            _finish_unstarted(False)
+                            raise
                     if refusal or _is_seat_cancelled():
                         stopped = bool(refusal) or _stop_requested()
                         status = "cancelled" if stopped else "interrupted"
@@ -1543,25 +1560,6 @@ class OrchestratorTurnMixin:
                         return
 
                     if not btw_sidecar:
-                        # Acquire stage-1 cross-process fencing lease (`seat:<room>:<seat>`).
-                        # I6: Never blindly reclaim an expired lease; require verified dead PID + no open attempt!
-                        s_key = seat_lease_key(room_id, handle)
-                        can_reclaim_seat = (lambda _cur, k=s_key: self._can_safely_reclaim_expired_lease(k)) if not seat_goal_id else False
-                        try:
-                            seat_lease = self.ledger.acquire_seat_lease(
-                                room_id=room_id,
-                                seat_handle=handle,
-                                owner_id=self._owner_id,
-                                owner_pid=os.getpid(),
-                                ttl_seconds=45.0,
-                                run_id=run_id,
-                                attempt_id=seat_attempt_id,
-                                reclaim_expired=can_reclaim_seat,
-                            )
-                        except (LeaseConflictError, LeaseExpiredNeedsRecoveryError):
-                            _finish_unstarted(False)
-                            raise
-
                         seat_fence = (seat_lease["lease_key"], self._owner_id, seat_lease["generation"])
                         # `/btw` on a seat whose read-only mode is NOT enforceable is a potential
                         # writer and therefore takes the workspace writer fence like any other turn.

@@ -319,7 +319,7 @@ class LedgerLeaseMixin:
         run_id: str = "",
         attempt_id: str = "",
         reclaim_expired: Any = False,
-        control_goal_id: str = "",
+        control_goal_id: str = "", guard: Optional[Callable[[sqlite3.Connection], None]] = None,
     ) -> Dict[str, Any]:
         key = validate_lease_key(lease_key)
         rid = validate_id(room_id, "room_id")
@@ -330,7 +330,7 @@ class LedgerLeaseMixin:
         if not clean_owner:
             raise ValueError("`owner_id` is required.")
         ttl = max(0.05, float(ttl_seconds))
-        with self.log._write() as conn:
+        with self.log._write(guard) as conn:  # `guard`: e.g. the seat's effect claim (Anhang C.6)
             now, _ = WALL_CLOCK.observe()
             expires = now + ttl
             candidates = conn.execute(
@@ -495,7 +495,9 @@ class LedgerLeaseMixin:
         external_thread_id: str = "",
         reclaim_expired: Any = False,
         control_goal_id: str = "",
+        guard: Optional[Callable[[sqlite3.Connection], None]] = None,
     ) -> Dict[str, Any]:
+        """Acquire `seat:<room>:<seat>`; `guard(conn)` runs first in the same transaction (the effect claim)."""
         return self._acquire_lease_key(
             lease_key=seat_lease_key(room_id, seat_handle),
             room_id=room_id,
@@ -508,6 +510,7 @@ class LedgerLeaseMixin:
             attempt_id=attempt_id,
             reclaim_expired=reclaim_expired,
             control_goal_id=control_goal_id,
+            guard=guard,
         )
 
     def bind_session_lease(

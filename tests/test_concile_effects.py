@@ -7,6 +7,8 @@ use the gate-driven fake adapters from `tests/replay` (no sleeps; timing only fr
 from __future__ import annotations
 
 import json
+import os
+import re
 import sqlite3
 import sys
 import time
@@ -24,8 +26,10 @@ for _p in (ROOT, ROOT / "tests"):
 from concile import db_schema
 from concile.db_schema import latest_schema_version, migrate_database, schema_signature
 from concile.event_log import EventLog
+from concile.execution_ledger import ExecutionLedger
 from concile.i18n import t
-from concile.ledger_common import ALLOWED_TRANSITIONS, EffectStatus, InvalidTransition, StatusEntity, transition
+from concile.ledger_common import (ALLOWED_TRANSITIONS, EffectStatus, InvalidTransition, LeaseConflictError,
+                                   StatusEntity, transition)
 from concile.ledger_leases import WALL_CLOCK
 from concile.migrations_006_effects import EFFECTS_DDL, migrate_006_effects
 from concile.orchestrator import ConcileOrchestrator
@@ -167,14 +171,14 @@ def test_double_claim_of_a_seat_lane_is_refused_across_owners(log, tmp_path):
     rid = _room(log, tmp_path, [_seat("codex", "codex")])
     a, b = EffectStore(log, "proc_a_0001"), EffectStore(log, "proc_b_0002")
     first = a.seat_turn(rid, "codex", "run_1")
-    assert first.claim() == ""
+    first.claim()
     with pytest.raises(EffectBusy):
         b.seat_turn(rid, "codex", "run_2").claim()
     # Another lane of the same room, a `/btw` sidecar lane and an Autopilot coordinator lane are independent.
-    assert b.seat_turn(rid, "pi", "run_2").claim() == ""
-    assert b.seat_turn(rid, "codex", "run_2", sidecar=True).claim() == ""
+    b.seat_turn(rid, "pi", "run_2").claim()
+    b.seat_turn(rid, "codex", "run_2", sidecar=True).claim()
     first.settle([{"handle": "codex", "status": "completed"}], lambda guard: _run_guard(log, guard))
-    assert b.seat_turn(rid, "codex", "run_3").claim() == ""
+    b.seat_turn(rid, "codex", "run_3").claim()
     rows = {(r["owner_id"], r["seat_handle"]): r for r in _effects(log, rid)}
     assert rows[("proc_a_0001", "codex")]["status"] == "done"
     assert rows[("proc_b_0002", "codex+btw:run_2")]["status"] == "running"
@@ -186,12 +190,38 @@ def _run_guard(log: EventLog, guard: Any) -> None:
         pass
 
 
+def test_seat_claim_shares_the_seat_lease_transaction(log, tmp_path):
+    """Claim and seat lease commit together (C.6): a refused lease leaves no claim, a refused claim no lease."""
+    rid = _room(log, tmp_path, [_seat("codex", "codex")])
+    ledger = ExecutionLedger(log)
+    peer, store = EffectStore(log, "proc_peer_0001"), EffectStore(log, "proc_a_0002")
+
+    def _acquire(owner: str, run_id: str) -> Any:
+        return lambda guard: ledger.acquire_seat_lease(room_id=rid, seat_handle="codex", owner_id=owner,
+                                                      owner_pid=os.getpid(), ttl_seconds=45.0, run_id=run_id,
+                                                      guard=guard)
+
+    held = ledger.acquire_seat_lease(room_id=rid, seat_handle="codex", owner_id=peer.owner_id, owner_pid=os.getpid(),
+                                     ttl_seconds=45.0, run_id="run_peer")  # a peer holds the lease, not the lane
+    claim = store.seat_turn(rid, "codex", "run_1")
+    with pytest.raises(LeaseConflictError):
+        claim.claim(_acquire(store.owner_id, "run_1"))
+    assert claim.effect_id is None and _effects(log, rid) == []  # rolled back with the lease
+    assert ledger.release_lease(held["lease_key"], peer.owner_id, held["generation"])
+
+    lease = claim.claim(_acquire(store.owner_id, "run_1"))
+    assert lease["owner_id"] == store.owner_id and claim.effect_id
+    with pytest.raises(EffectBusy):  # the lane is busy: the peer's lease attempt is rolled back as well
+        peer.seat_turn(rid, "codex", "run_2").claim(_acquire(peer.owner_id, "run_2"))
+    assert ledger.get_lease(f"seat:{rid}:codex")["owner_id"] == store.owner_id
+
+
 def test_a_leftover_own_running_effect_is_settled_when_its_lane_is_claimed_again(log, tmp_path, caplog):
     rid = _room(log, tmp_path, [_seat("codex", "codex")])
     store = EffectStore(log, "proc_a_0001")
     leftover = store.seat_turn(rid, "codex", "run_1")
-    assert leftover.claim() == ""
-    assert store.seat_turn(rid, "codex", "run_2").claim() == ""
+    leftover.claim()
+    store.seat_turn(rid, "codex", "run_2").claim()
     by_run = {json.loads(r["payload_json"])["run_id"]: r for r in _effects(log, rid)}
     assert (by_run["run_1"]["status"], by_run["run_1"]["error"]) == ("failed", fx.STALE_CLAIM)
     assert by_run["run_2"]["status"] == "running"
@@ -201,10 +231,11 @@ def test_barrier_refuses_new_runs_and_claims_and_waits_for_running_effects(log, 
     rid = _room(log, tmp_path, [_seat("codex", "codex")])
     store = EffectStore(log, "proc_a_0001")
     seat = store.seat_turn(rid, "codex", "run_1", locale="en")
-    assert seat.claim() == ""
+    seat.claim()
     barrier = store.open_barrier(rid)
     assert barrier and store.open_barrier(rid) is None  # one deletion at a time
-    assert store.seat_turn(rid, "pi", "run_2", locale="en").claim() == t("dispatch.app.room_deleting", "en", room=rid)
+    with pytest.raises(RoomDeletionRejected, match=re.escape(t("dispatch.app.room_deleting", "en", room=rid))):
+        store.seat_turn(rid, "pi", "run_2", locale="en").claim()
     with pytest.raises(RoomDeletionRejected):
         log.create_run(room_id=rid, round_id="", mode="chat", prompt_preview="late", seat_configs=[_seat("codex", "codex")])
     with pytest.raises(RoomDeletionRejected):
@@ -218,7 +249,7 @@ def test_barrier_refuses_new_runs_and_claims_and_waits_for_running_effects(log, 
     assert store.barrier(rid)["status"] == "running"
     assert store.lift_barrier(rid, barrier)
     assert store.barrier(rid) is None
-    assert store.seat_turn(rid, "codex", "run_3").claim() == ""
+    store.seat_turn(rid, "codex", "run_3").claim()
 
 
 def test_barrier_claim_waits_for_older_pending_effects(log, tmp_path):
@@ -241,7 +272,7 @@ def test_barrier_claim_waits_for_older_pending_effects(log, tmp_path):
 def test_owner_death_releases_process_bound_effects(log, tmp_path, death):
     rid = _room(log, tmp_path, [_seat("codex", "codex")])
     gone, live = EffectStore(log, "proc_gone_0001"), EffectStore(log, "proc_live_0002")
-    assert gone.seat_turn(rid, "codex", "run_1").claim() == ""
+    gone.seat_turn(rid, "codex", "run_1").claim()
     admission = gone.run_admission(rid, coordinator=True)
     log.create_run(room_id=rid, round_id="", mode="chat", prompt_preview="ap", seat_configs=[_seat("codex", "codex")],
                    admission=admission)
@@ -254,7 +285,7 @@ def test_owner_death_releases_process_bound_effects(log, tmp_path, death):
     else:
         with log._write() as conn:
             conn.execute("DELETE FROM seat_leases WHERE lease_key = ?", (f"owner:{gone.owner_id}",))
-    assert live.seat_turn(rid, "codex", "run_2").claim() == ""
+    live.seat_turn(rid, "codex", "run_2").claim()
     gone_rows = [r for r in _effects(log, rid) if r["owner_id"] == gone.owner_id]
     assert {(r["kind"], r["status"], r["error"]) for r in gone_rows} == {
         (fx.SEAT_TURN, "cancelled", fx.OWNER_GONE), (fx.AUTOPILOT, "cancelled", fx.OWNER_GONE)}
@@ -269,7 +300,8 @@ def test_a_gone_owners_barrier_is_replayed_by_the_worker(log, tmp_path):
     kicked: List[bool] = []
     live.on_orphans = lambda: kicked.append(True)
     # Still a barrier: the gone owner's deletion was requested, so the room takes no new work.
-    assert live.seat_turn(rid, "codex", "run_1", locale="en").claim() == t("dispatch.app.room_deleting", "en", room=rid)
+    with pytest.raises(RoomDeletionRejected, match=re.escape(t("dispatch.app.room_deleting", "en", room=rid))):
+        live.seat_turn(rid, "codex", "run_1", locale="en").claim()
     assert live.room_blockers(rid) == {} and kicked
     row = live.barrier(rid)
     assert (row["status"], row["owner_id"]) == ("pending", None)
@@ -286,7 +318,7 @@ def test_a_gone_owners_barrier_is_replayed_by_the_worker(log, tmp_path):
 def test_shutdown_settles_the_owners_open_effects_deterministically(log, tmp_path):
     rid = _room(log, tmp_path, [_seat("codex", "codex")])
     store = EffectStore(log, "proc_a_0001")
-    assert store.seat_turn(rid, "codex", "run_1").claim() == ""
+    store.seat_turn(rid, "codex", "run_1").claim()
     barrier = store.open_barrier(rid)
     assert store.settle_owner_shutdown() == {"cancelled": 1, "released": 1}
     rows = {r["kind"]: r for r in _effects(log, rid)}
@@ -308,7 +340,7 @@ def test_startup_recovery_classifies_a_gone_owners_effects_runs_and_leases(tmp_p
         gone = EffectStore(log, "proc_gone_0001")
         run = log.create_run(room_id=rid, round_id="", mode="chat", prompt_preview="crashed",
                              seat_configs=[_seat("codex", "codex")])
-        assert gone.seat_turn(rid, "codex", run["run_id"]).claim() == ""
+        gone.seat_turn(rid, "codex", run["run_id"]).claim()
         orch.ledger.acquire_seat_lease(room_id=rid, seat_handle="codex", owner_id=gone.owner_id, owner_pid=DEAD_PID,
                                        ttl_seconds=45.0, run_id=run["run_id"])
         with log._write() as conn:  # the crashed process: still `running`, but its pid is gone
@@ -324,7 +356,7 @@ def test_startup_recovery_classifies_a_gone_owners_effects_runs_and_leases(tmp_p
         assert recovered["seat_states"]["codex"]["status"] == "interrupted"
         assert (orch.ledger.get_lease(f"seat:{rid}:codex") or {}).get("owner_id", "") == ""
         # The room is usable at once: the next claim of the seat succeeds.
-        assert orch.effects.seat_turn(rid, "codex", "run_next").claim() == ""
+        orch.effects.seat_turn(rid, "codex", "run_next").claim()
     finally:
         gates.abort()
         for p in providers.values():
