@@ -79,6 +79,9 @@ source: same code vs itself showed up to +22 % with random seeds). Per timing me
 
 Measured on the M5 Max at load 3.5-5 (10 rounds x 1 run, ~11 s per A/B): same code vs itself
 |delta| <= 8.4 % over 14 repetitions x 5 metrics; injected +20 % slowdown: delta +15.7..+31.6 %.
+Re-measured on the sota-1.2 line (6 timing metrics incl. Autopilot, load 4.2-5.1 with six other
+agents running, ~40 s per A/B): production-identical code vs itself -1.4..+9.4 % over 3 A/B runs
+(18 deltas; one retry needed); injected +20 % slowdown: +15.8..+26.1 %, all 6 flagged without retry.
 
 The harness must be able to drive REF's production code; when a refactoring changes the APIs the
 harness uses, re-record the baseline at the new commit (`--update-baseline` on a committed tree).
