@@ -18,7 +18,7 @@ import re
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from concile.i18n import DEFAULT_LOCALE, normalize_locale
 from concile.log import get_logger
@@ -221,9 +221,9 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "required_access": "any",
         "insert": "/compact",
         "i18n": {
-            "en": {"usage": "/compact [focus]", "description": "Summarize context and free memory (AGY native + Codex thread/compact/start).", "badges": ["AGY native", "Codex native"]},
-            "zh-TW": {"usage": "/compact [焦點]", "description": "壓縮摘要上下文並釋放記憶空間（AGY 原生 + Codex thread/compact/start）。", "badges": ["AGY 原生", "Codex 原生"]},
-            "de": {"usage": "/compact [Fokus]", "description": "Kontext zusammenfassen und Speicher freigeben (AGY nativ + Codex thread/compact/start).", "badges": ["AGY nativ", "Codex nativ"]},
+            "en": {"usage": "/compact [focus]", "description": "Summarize context and free memory (native on Codex thread/compact/start and AGY over agy acp; other seats get a summary prompt).", "badges": ["Codex native", "AGY acp native"]},
+            "zh-TW": {"usage": "/compact [焦點]", "description": "壓縮摘要上下文並釋放記憶空間（Codex thread/compact/start 與 AGY 經 agy acp 為原生；其他成員改用摘要提示）。", "badges": ["Codex 原生", "AGY acp 原生"]},
+            "de": {"usage": "/compact [Fokus]", "description": "Kontext zusammenfassen und Speicher freigeben (nativ bei Codex thread/compact/start und AGY über agy acp; andere Seats erhalten einen Zusammenfassungs-Prompt).", "badges": ["Codex nativ", "AGY acp nativ"]},
         },
     },
     {
@@ -762,6 +762,23 @@ _SHARED_ACP_MODES: Dict[str, Dict[str, str]] = {
     spec["name"]: slash_modes.share_acp_modes(spec["provider_modes"]) for spec in _COMMAND_SPECS}
 
 COMMAND_SPECS_BY_NAME: Dict[str, Dict[str, Any]] = {spec["name"]: spec for spec in _COMMAND_SPECS}
+_GATED_SPEC_INDEXES: Tuple[int, ...] = tuple(
+    i for i, spec in enumerate(_COMMAND_SPECS) if spec["name"] in slash_modes.NATIVE_REQUIRES)
+
+
+def seat_execution_kind(name: str, provider: str, caps: Optional[Capabilities]) -> Optional[str]:
+    """How the built-in command `name` runs on a seat of `provider` whose instance has `caps` (None: unsupported).
+
+    The one per-seat decision (catalog `seat_capabilities`, dispatch, compaction accounting): the provider's mode
+    (`slash_modes.PROVIDER_MODES`) resolved against the bound instance's verified capabilities.
+    """
+    return slash_modes.resolve_mode(name, (_SHARED_ACP_MODES.get(name) or {}).get(provider), caps)
+
+
+def expands_natively(name: str, provider: str, caps: Optional[Capabilities]) -> bool:
+    """Whether the seat's CLI expands `/name` itself (sent as the bare command, Antigravity's `AGY_NATIVE_SLASH`)."""
+    return (caps is not None and caps.native_slash_expansion and name in AGY_NATIVE_SLASH
+            and seat_execution_kind(name, provider, caps) == "native")
 
 
 def _parse_skill_frontmatter(skill_md: Path) -> Tuple[str, str]:
@@ -917,7 +934,70 @@ def _spec_to_localized_entry(spec: Dict[str, Any], locale: str, *, worktrees_ena
 
 def get_slash_commands(locale: Optional[str] = None, *, worktrees_enabled: bool = True) -> List[Dict[str, Any]]:
     loc = normalize_locale(locale) or DEFAULT_LOCALE
-    return [_spec_to_localized_entry(spec, loc, worktrees_enabled=worktrees_enabled) for spec in _COMMAND_SPECS]
+    entries = [_spec_to_localized_entry(spec, loc, worktrees_enabled=worktrees_enabled) for spec in _COMMAND_SPECS]
+    # A capability-gated native mode shows what each provider's default instance runs (`seat_capabilities`
+    # resolves the room's seat instances).
+    for idx in _GATED_SPEC_INDEXES:
+        entries[idx]["provider_modes"] = slash_modes.resolve_modes(
+            entries[idx]["name"], entries[idx]["provider_modes"], default_capabilities)
+    return entries
+
+
+def _annotate_seat_matrix(
+    entries: List[Dict[str, Any]],
+    seat_configs: Sequence[Dict[str, Any]],
+    effective_policies: Mapping[str, Dict[str, Any]],
+    instance_caps: Optional[Mapping[str, Optional[Capabilities]]],
+) -> None:
+    """Per-seat capability matrix (`seat_capabilities`) of every catalog entry (see `build_capability_catalog`)."""
+    seats = [(str(cfg.get("handle") or ""), str(cfg.get("provider") or "")) for cfg in seat_configs]
+    # Only a capability-gated built-in mode differs per seat from the provider's default-instance mode.
+    gated_modes: Dict[str, Dict[str, Optional[str]]] = {}
+    for name in (slash_modes.NATIVE_REQUIRES if instance_caps is not None else ()):
+        gated_modes[name] = {
+            h: seat_execution_kind(name, prov, instance_caps[h] if h in instance_caps else default_capabilities(prov))
+            for h, prov in seats}
+    for entry in entries:
+        p_modes = entry.get("provider_modes") or {}
+        seat_modes = gated_modes.get(entry["name"])  # a built-in name is never a dynamic entry's (renamed on collision)
+        sessions = entry.get("seat_sessions")
+        available = entry.get("available", True)
+        seat_caps: Dict[str, Dict[str, Any]] = {}
+        any_ok = False
+        for h, prov in seats:
+            mode = seat_modes[h] if seat_modes is not None else p_modes.get(prov)
+            pol = effective_policies.get(h) or {}
+            if not mode or (sessions and h not in sessions):
+                seat_caps[h] = {
+                    "execution_kind": "unavailable",
+                    "available": False,
+                    "reason": f"Not supported on {prov}",
+                }
+            elif mode == "native_ui_only":
+                seat_caps[h] = {
+                    "execution_kind": "native_ui_only",
+                    "available": False,
+                    "reason": entry.get("native_ui_hint") or "Native UI only",
+                }
+            elif pol.get("blocked") and not entry.get("is_control"):
+                seat_caps[h] = {
+                    "execution_kind": mode,
+                    "available": False,
+                    "reason": str(pol.get("reason") or "Access mode blocked"),
+                }
+            else:
+                seat_caps[h] = {
+                    "execution_kind": mode,
+                    "available": bool(available),
+                    "min_version": _PROVIDER_MIN_VERSIONS.get(prov, ""),
+                }
+                if available:
+                    any_ok = True
+        entry["seat_capabilities"] = seat_caps
+        if entry["execution_kind"] == "native_ui_only":
+            entry["available"] = False
+        elif not any_ok and any(c.get("enabled") for c in seat_configs):
+            entry["mixed_or_unavailable"] = True
 
 
 def build_capability_catalog(
@@ -931,8 +1011,14 @@ def build_capability_catalog(
     agy_agents: Optional[Sequence[Dict[str, Any]]] = None,
     include_home_hermes: bool = True,
     worktrees_enabled: bool = True,
+    instance_caps: Optional[Mapping[str, Optional[Capabilities]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Build the merged, collision-safe, seat-aware declarative command palette (P1-C2)."""
+    """Build the merged, collision-safe, seat-aware declarative command palette (P1-C2).
+
+    `instance_caps` (handle -> capabilities of the seat's bound instance, None when unavailable) resolves the
+    built-in commands' per-seat execution kind (`seat_execution_kind`); a seat missing from it is resolved
+    against its provider's default instance.
+    """
     loc = normalize_locale(locale) or DEFAULT_LOCALE
     entries = get_slash_commands(loc, worktrees_enabled=worktrees_enabled)
     by_name: Dict[str, Dict[str, Any]] = {e["name"]: e for e in entries}
@@ -1029,48 +1115,8 @@ def build_capability_catalog(
         entries.append(entry)
         by_name[final_name] = entry
 
-    # Annotate per-seat capability matrix when seat_configs are supplied
     if seat_configs:
-        for entry in entries:
-            p_modes = entry.get("provider_modes") or {}
-            seat_caps: Dict[str, Dict[str, Any]] = {}
-            any_ok = False
-            for cfg in seat_configs:
-                h = str(cfg.get("handle") or "")
-                prov = str(cfg.get("provider") or "")
-                mode = p_modes.get(prov)
-                pol = (effective_policies or {}).get(h) or {}
-                if not mode or (entry.get("seat_sessions") and h not in entry["seat_sessions"]):
-                    seat_caps[h] = {
-                        "execution_kind": "unavailable",
-                        "available": False,
-                        "reason": f"Not supported on {prov}",
-                    }
-                elif mode == "native_ui_only":
-                    seat_caps[h] = {
-                        "execution_kind": "native_ui_only",
-                        "available": False,
-                        "reason": entry.get("native_ui_hint") or "Native UI only",
-                    }
-                elif pol.get("blocked") and not entry.get("is_control"):
-                    seat_caps[h] = {
-                        "execution_kind": mode,
-                        "available": False,
-                        "reason": str(pol.get("reason") or "Access mode blocked"),
-                    }
-                else:
-                    seat_caps[h] = {
-                        "execution_kind": mode,
-                        "available": bool(entry.get("available", True)),
-                        "min_version": _PROVIDER_MIN_VERSIONS.get(prov, ""),
-                    }
-                    if entry.get("available", True):
-                        any_ok = True
-            entry["seat_capabilities"] = seat_caps
-            if entry["execution_kind"] == "native_ui_only":
-                entry["available"] = False
-            elif not any_ok and any(c.get("enabled") for c in seat_configs):
-                entry["mixed_or_unavailable"] = True
+        _annotate_seat_matrix(entries, seat_configs, effective_policies or {}, instance_caps)
     return entries
 
 
@@ -1509,7 +1555,10 @@ def format_prompt_for_provider(
     provider: str = "",
     slash: Optional[ParsedSlashCommand], caps: Optional[Capabilities] = None,
 ) -> str:
-    """Adapt a projected prompt to the seat instance's `caps` (default: those of the default instance `provider`)."""
+    """Adapt a projected prompt to the seat instance's `caps` (default: those of the default instance `provider`).
+
+    `provider` is the seat's provider id: its slash modes, resolved against `caps`, decide a native expansion.
+    """
     if slash is None:
         return projected_text
     caps = caps if caps is not None else default_capabilities(provider)
@@ -1521,7 +1570,7 @@ def format_prompt_for_provider(
 
     # Antigravity (`agy --print`) scans the entire `--print` payload when slash expansion is active (I8 / D4).
     # Pass ONLY the validated native command (NEVER concatenated raw peer history!) and reject embedded slash quotes.
-    if caps is not None and caps.native_slash_expansion and slash.name in AGY_NATIVE_SLASH:
+    if expands_natively(slash.name, provider, caps):
         if slash.name == "goal" and slash.escaped:
             raise ValueError(
                 "Escaped `/goal -- <objective>` is unavailable on Antigravity native `--print` transport "
