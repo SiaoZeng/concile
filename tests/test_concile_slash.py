@@ -266,15 +266,9 @@ def test_codex_app_server_client_invokes_native_goal_and_compact_rpcs():
             return {}
         if method == "thread/compact/start":
             tid = params["threadId"]
-            client._handle_incoming({"method": "turn/started", "params": {"threadId": tid, "turn": {"id": "cmp_1"}}})
-            client._handle_incoming({
-                "method": "item/completed",
-                "params": {"threadId": tid, "turnId": "cmp_1", "item": {"type": "contextCompaction", "id": "ic_1"}},
-            })
-            client._handle_incoming({
-                "method": "turn/completed",
-                "params": {"threadId": tid, "turn": {"id": "cmp_1", "status": "completed", "items": []}},
-            })
+            client._handle_notification("turn/started", {"threadId": tid, "turn": {"id": "cmp_1"}})
+            client._handle_notification("item/completed", {"threadId": tid, "turnId": "cmp_1", "item": {"type": "contextCompaction", "id": "ic_1"}})
+            client._handle_notification("turn/completed", {"threadId": tid, "turn": {"id": "cmp_1", "status": "completed", "items": []}})
             return {}
         if method == "turn/start":
             # Immediately complete tracker

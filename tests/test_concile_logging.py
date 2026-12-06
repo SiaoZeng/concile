@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import stat
@@ -374,69 +373,92 @@ def test_warn_critical_counts_every_failure_but_respects_the_limiter(capture_con
     assert "probe x (critical_path=scheduler_tick, failures=" in records[0].getMessage()
 
 
-class _FakeCodexProc:
-    def __init__(self, stdout: Any) -> None:
-        self.stdout = stdout
+class _ExplodingCodexProc:
+    """`subprocess.Popen` stand-in whose stdout fails once the client sent its first frame (`initialize`)."""
 
-    def poll(self) -> int:
-        return 0
+    pid = 5_999_999  # above every PID limit: `terminate_tree` falls back to terminate()/kill()
 
+    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+        self._sent = threading.Event()
+        self.returncode: Optional[int] = None
+        self.stdin = self
+        self.stdout = self
+        self.stderr = None
 
-class _ExplodingStdout:
-    def __iter__(self) -> "_ExplodingStdout":
-        return self
+    def write(self, data: bytes) -> int:
+        self._sent.set()
+        return len(data)
 
-    def __next__(self) -> str:
+    def flush(self) -> None:
+        return None
+
+    def readline(self, *_args: Any) -> bytes:
+        self._sent.wait(5)
         raise RuntimeError("injected codex stdout failure")
 
+    def close(self) -> None:
+        return None
 
-def test_codex_reader_stream_failure_is_logged_counted_and_still_fails_pending(capture_concile_log: _ListHandler) -> None:
+    def poll(self) -> Optional[int]:
+        return self.returncode
+
+    def wait(self, timeout: Any = None) -> int:
+        self.returncode = 0
+        return 0
+
+    def terminate(self) -> None:
+        self.returncode = -15
+
+    kill = terminate
+
+
+def test_codex_reader_stream_failure_is_logged_counted_and_still_fails_pending(
+    monkeypatch: pytest.MonkeyPatch, capture_concile_log: _ListHandler
+) -> None:
+    import concile.codex_adapter as codex_mod
+
+    monkeypatch.setattr(codex_mod.subprocess, "Popen", _ExplodingCodexProc)
     client = CodexAppServerClient(codex_bin="/bin/true")
-    proc: Any = _FakeCodexProc(_ExplodingStdout())
-    pending_ev = threading.Event()
-    box: dict = {}
-    client._proc = proc
-    client._pending[1] = (pending_ev, box)
     before = critical_error_counts()[CRITICAL_CODEX_READER]
 
-    client._reader_loop(proc)
+    with pytest.raises(RuntimeError) as failed:
+        client.connect()
 
-    records = [r for r in capture_concile_log.records if r.name == "concile.codex_adapter" and r.levelno == logging.WARNING]
+    records = [r for r in capture_concile_log.records
+               if r.name == "concile.providers.transport.rpc_connection" and r.levelno == logging.WARNING]
     assert records and records[0].exc_info is not None
     assert "reader stopped unexpectedly" in records[0].getMessage()
     assert critical_error_counts()[CRITICAL_CODEX_READER] == before + 1
-    # Control flow unchanged: the finally block still fails in-flight requests and drops the process.
-    assert pending_ev.is_set() and box["error"]["code"] == -32001
-    assert client._proc is None
+    # The in-flight `initialize` request fails with the connection's termination and the client drops it.
+    assert "process exited" in str(failed.value)
+    assert client._conn is None and not client.is_connected()
 
 
 def test_codex_reader_isolates_bad_messages_counts_each_and_keeps_reading(
     monkeypatch: pytest.MonkeyPatch, capture_concile_log: _ListHandler
 ) -> None:
     import concile.codex_adapter as codex_mod
+    from concile.providers.transport import Notification
 
     monkeypatch.setattr(codex_mod, "_READER_LOG_LIMIT", _FirstPerKeyLimiter())
     client = CodexAppServerClient(codex_bin="/bin/true")
-    lines = [json.dumps({"method": "poison/a"}), json.dumps({"method": "poison/b"}), json.dumps({"method": "good"})]
-    proc: Any = _FakeCodexProc(iter(line + "\n" for line in lines))
-    client._proc = proc
     handled: List[str] = []
 
-    def _handle(msg: Dict[str, Any]) -> None:
-        if str(msg.get("method")).startswith("poison/"):
+    def _handle(method: str, params: Any) -> None:
+        if method.startswith("poison/"):
             raise KeyError("injected malformed frame")
-        handled.append(str(msg.get("method")))
+        handled.append(method)
 
-    monkeypatch.setattr(client, "_handle_incoming", _handle)
+    monkeypatch.setattr(client, "_handle_notification", _handle)
     before = critical_error_counts()[CRITICAL_CODEX_READER]
 
-    client._reader_loop(proc)
+    for method in ("poison/a", "poison/b", "turn/started"):
+        client._on_notification(Notification(method, {"threadId": "t"}, "t"))  # what a dispatch lane runs
 
-    assert handled == ["good"], "per-message isolation (F06) must keep the shared reader alive"
+    assert handled == ["turn/started"], "per-message isolation (F06) must keep dispatching"
     assert critical_error_counts()[CRITICAL_CODEX_READER] == before + 2
     records = [r for r in capture_concile_log.records if r.name == "concile.codex_adapter" and "dropped malformed message" in r.getMessage()]
     assert len(records) == 1 and records[0].exc_info is not None, "logging stays rate-limited"
-    assert not [r for r in capture_concile_log.records if "reader stopped unexpectedly" in r.getMessage()]
 
 
 def test_scheduler_tick_failure_is_logged_and_counted(tmp_path: Path, capture_concile_log: _ListHandler) -> None:
