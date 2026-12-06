@@ -27,6 +27,7 @@ from concile.autopilot import (
     with_compact_baseline,
     with_compact_failure_cooldown,
 )
+from concile.event_log_rooms import RoomNotFoundError
 from concile.execution_ledger import (
     LeaseConflictError,
     LeaseError,
@@ -39,7 +40,7 @@ from concile.execution_ledger import (
     session_lease_key,
 )
 from concile.i18n import t, use_locale
-from concile.orchestrator_cancel import _strip_leading_target_mentions
+from concile.orchestrator_cancel import RoomDeletionRejected, _strip_leading_target_mentions, room_admitted
 from concile.orchestrator_common import (
     _ACP_PROVIDERS,
     _DURABLE_GOAL_PROVIDERS,
@@ -255,6 +256,7 @@ class OrchestratorTurnMixin:
                 return DEFAULT_ROLLING_GRACE_S
         return DEFAULT_ROLLING_GRACE_S
 
+    @room_admitted
     def send_message(
         self,
         *,
@@ -287,7 +289,7 @@ class OrchestratorTurnMixin:
     ) -> Dict[str, Any]:
         room = self.log.get_room(room_id)
         if room is None:
-            raise ValueError(f"Unknown room_id: {room_id}")
+            raise RoomNotFoundError(t("room.not_found", self._effective_locale(), room=room_id))
 
         if attachment_ids is not None and (
             not isinstance(attachment_ids, (list, tuple)) or any(not isinstance(aid, str) for aid in attachment_ids)
@@ -400,6 +402,11 @@ class OrchestratorTurnMixin:
 
         if not targets:
             _reject_pre_dispatch(ValueError(t("error.no_active_seats", run_locale)))
+        # Queued guidance and the auto-live-steer below write into the room and return before run
+        # registration, so the deletion fence is checked here too; the admission of this call
+        # (`room_admitted`) makes the deletion wait for whatever passed this check before the fence.
+        if self.is_room_deleting(room_id):
+            _reject_pre_dispatch(RoomDeletionRejected(t("dispatch.app.room_deleting", run_locale, room=room_id)))
 
         # Targeted follow-up addressed solely to seat(s) currently queued in an active serial run
         # attaches cleanly as pre-turn guidance instead of colliding with the active workspace lease.
@@ -1196,28 +1203,45 @@ class OrchestratorTurnMixin:
         }
         superseded_wakers: List[Any] = []
         with self._run_lock:
-            self._run_events[run_id] = done_ev
-            self._room_cancel_events.setdefault(room_id, []).append(cancel_ev)
-            if ap_session is not None:
-                if _autopilot_round == 1:
-                    # Mark prior autopilot sessions as superseded (never `cancel_ev`!) so active
-                    # turns finish cleanly without spurious `turn/interrupt` or false `user_stop`.
-                    for prev_ap in self._autopilot_sessions.get(room_id, ()):
-                        sup_ev = prev_ap.get("superseded_ev")
-                        if sup_ev is not None:
-                            sup_ev.set()
-                        else:
-                            prev_ap["cancel_ev"].set()
-                        cb = prev_ap.get("wakeup_cb")
-                        if callable(cb):
-                            superseded_wakers.append(cb)
-                    ap_session["run_id"] = run_id
-                    ap_session.setdefault("run_ids", set()).add(run_id)
-                    self._autopilot_sessions.setdefault(room_id, []).append(ap_session)
-                else:
-                    ap_session["run_id"] = run_id
-                    ap_session.setdefault("run_ids", set()).add(run_id)
-            self._inflight_runs[run_id] = inflight_entry
+            # Deletion admission for every caller (UI dispatch, scheduler jobs, slash resumption, autopilot
+            # rounds and rolling waves): the check shares the critical section with the run and autopilot
+            # session registration, so once `delete_room` fenced the room no new run can register, and every
+            # run registered before the fence is seen (and stopped) by the deletion.
+            room_deleting = room_id in self._room_fence_locked().deleting
+            if not room_deleting:
+                self._run_events[run_id] = done_ev
+                self._room_cancel_events.setdefault(room_id, []).append(cancel_ev)
+                if ap_session is not None:
+                    if _autopilot_round == 1:
+                        # Mark prior autopilot sessions as superseded (never `cancel_ev`!) so active
+                        # turns finish cleanly without spurious `turn/interrupt` or false `user_stop`.
+                        for prev_ap in self._autopilot_sessions.get(room_id, ()):
+                            sup_ev = prev_ap.get("superseded_ev")
+                            if sup_ev is not None:
+                                sup_ev.set()
+                            else:
+                                prev_ap["cancel_ev"].set()
+                            cb = prev_ap.get("wakeup_cb")
+                            if callable(cb):
+                                superseded_wakers.append(cb)
+                        ap_session["run_id"] = run_id
+                        ap_session.setdefault("run_ids", set()).add(run_id)
+                        self._autopilot_sessions.setdefault(room_id, []).append(ap_session)
+                    else:
+                        ap_session["run_id"] = run_id
+                        ap_session.setdefault("run_ids", set()).add(run_id)
+                self._inflight_runs[run_id] = inflight_entry
+        if room_deleting:
+            # Nothing was started: close the persisted run and its reserved attempts so the deletion
+            # does not wait for a writer that never existed.
+            rejected_msg = t("dispatch.app.room_deleting", run_locale, room=room_id)
+            for attempt in seat_attempts.values():
+                self.ledger.update_attempt(attempt["attempt_id"], status="cancelled", ended=True)
+            for cfg in targets:
+                self.log.update_run_seat(
+                    run_id, cfg["handle"], {"status": "cancelled", "error": rejected_msg, "activity": ""})
+            self.log.finish_run(run_id, status="cancelled")
+            _reject_pre_dispatch(RoomDeletionRejected(rejected_msg))
         for cb in superseded_wakers:
             try:
                 cb()
@@ -2659,10 +2683,12 @@ class OrchestratorTurnMixin:
                             with self._run_lock:
                                 if self._active_seats.get(run_key, {}).get("run_id") == run_id:
                                     self._active_seats.pop(run_key, None)
+                                    self._notify_room_state_locked()
                     finally:
                         with self._run_lock:
                             if self._active_seats.get(run_key, {}).get("run_id") == run_id:
                                 self._active_seats.pop(run_key, None)
+                                self._notify_room_state_locked()
                         if seat_lock_acquired:
                             seat_lock.release()
 
@@ -2823,6 +2849,7 @@ class OrchestratorTurnMixin:
                         self._inflight_runs.pop(run_id, None)
                         self._run_events.pop(run_id, None)
                         self._cancelled_runs.discard(run_id)
+                        self._notify_room_state_locked()
                         if ap_session is not None:
                             rids_set = ap_session.get("run_ids")
                             if isinstance(rids_set, set):
@@ -2907,6 +2934,26 @@ class OrchestratorTurnMixin:
                 if isinstance(all_waves_list, list):
                     all_waves_list.append(wave_obj)
                 detach_ctx["wave_out"] = wave_obj
+                if not self._admit_wave_futures(room_id, len(targets)):
+                    # The room is being deleted: start no seat of this wave. Its seats complete as cancelled
+                    # through the regular completion path, so the coordinator ends as on a user stop while
+                    # the fenced room still exists (the deletion waits for the coordinator).
+                    refused_msg = t("dispatch.app.room_deleting", run_locale, room=room_id)
+                    refused: List[Dict[str, Any]] = []
+                    for c_item in targets:
+                        self.log.update_run_seat(
+                            run_id, c_item["handle"], {"status": "cancelled", "error": refused_msg, "activity": ""})
+                        refused.append({"handle": c_item["handle"], "ok": False, "status": "cancelled",
+                                        "error": refused_msg, "text": ""})
+                    with res_lock:
+                        results.extend(refused)
+                    with state_cond:
+                        for res_it in refused:
+                            completed_queue.append((res_it["handle"], res_it, run_id, _autopilot_round))
+                        wave_obj["remaining"] = 0
+                        waves_to_finalize.append(wave_obj)
+                        state_cond.notify_all()
+                    return wave_obj
                 with state_cond:
                     for c_item in targets:
                         active_seat_waves[c_item["handle"]] = run_id
@@ -2914,9 +2961,11 @@ class OrchestratorTurnMixin:
                 try:
                     for c_item in targets:
                         fut = self._pool.submit(_run_seat_rolling, c_item)
-                        wave_obj["futures"].append(fut)
                         submitted_count += 1
+                        fut.add_done_callback(lambda _done: self._release_wave_futures(room_id))
+                        wave_obj["futures"].append(fut)
                 except Exception as submit_exc:
+                    self._release_wave_futures(room_id, len(targets) - submitted_count)
                     err_msg = redact_text(str(submit_exc))
                     for c_item in targets[submitted_count:]:
                         uh = c_item["handle"]
@@ -4112,14 +4161,25 @@ class OrchestratorTurnMixin:
                             ap_list.remove(ap_session)
                         if ap_list is not None and not ap_list:
                             self._autopilot_sessions.pop(room_id, None)
+                        self._notify_room_state_locked()
                 done_ev.set()
 
+        def _execute_tracked() -> None:
+            # The executor (and for autopilot the coordinator loop between rounds) can write into the room
+            # until it returns, also after its run record was finalized; room deletion waits for it.
+            try:
+                _execute()
+            finally:
+                self._release_room_executor(room_id)
+
+        self._track_room_executor(room_id)
         if _inline_execute:
-            _execute()
+            _execute_tracked()
         else:
             try:
-                self._coord_pool.submit(_execute)
+                self._coord_pool.submit(_execute_tracked)
             except Exception:
+                self._release_room_executor(room_id)
                 with self._run_lock:
                     if ap_session is not None and _autopilot_round == 1:
                         ap_list = self._autopilot_sessions.get(room_id)
@@ -4134,6 +4194,7 @@ class OrchestratorTurnMixin:
                         self._room_cancel_events.pop(room_id, None)
                     self._inflight_runs.pop(run_id, None)
                     self._run_events.pop(run_id, None)
+                    self._notify_room_state_locked()
                 done_ev.set()
                 raise
 

@@ -32,6 +32,14 @@ from concile.redaction import (
 )
 from concile.workspace_evidence import capture_rewind_base
 
+class RoomNotFoundError(ValueError):
+    """An existing room was addressed by id, but no room with that id exists (never created or deleted).
+
+    Access paths raise it instead of creating the room, so a request that arrives after `delete_room`
+    cannot resurrect the deleted room under its old id.
+    """
+
+
 class EventLogRoomsMixin:
     """Room, event, metadata, and seat-session persistence methods for EventLog."""
 
@@ -75,7 +83,8 @@ class EventLogRoomsMixin:
             "active_seats": active_seats,
             "seat_configs": seat_configs,
             "layout": row["layout"] if row["layout"] in VALID_LAYOUTS else "stream",
-            "default_access_mode": row["default_access_mode"] if row["default_access_mode"] in VALID_ACCESS_MODES else "full-access",
+            # Fail closed like `sanitize_seat_configs`: an unknown stored mode never widens access.
+            "default_access_mode": row["default_access_mode"] if row["default_access_mode"] in VALID_ACCESS_MODES else "read-only",
             "pinned": bool(row["pinned"]) if "pinned" in keys else False,
             "unread": bool(row["unread"]) if "unread" in keys else False,
             "archived": bool(row["archived"]) if "archived" in keys else False,
@@ -424,7 +433,15 @@ class EventLogRoomsMixin:
         auto_mode: Optional[str] = None,
         auto_max_rounds: Optional[int] = None,
         auto_compact: Optional[bool] = None,
+        must_exist: bool = False,
     ) -> Dict[str, Any]:
+        """Update the room `room_id` (or the most recent room when no id is given), creating it when absent.
+
+        `must_exist=True` turns this into a pure update of an existing room: an unknown `room_id` raises
+        `RoomNotFoundError` inside the same write transaction instead of inserting a new row. Every path
+        that addresses an existing room must pass it; only explicit creation (`create_room`, first-run
+        bootstrap without a room id) may insert.
+        """
         rid = validate_id(room_id, "room_id")
         ws = normalize_workspace_path(workspace_path) if workspace_path is not None else None
         clean_title = redact_text(str(title or "").strip())[:160]
@@ -585,6 +602,8 @@ class EventLogRoomsMixin:
                 has_run = self._has_running(conn, room["room_id"])
                 return self._row_to_room(row, has_running=has_run)
 
+            if must_exist and rid:
+                raise RoomNotFoundError(t("room.not_found", self._get_meta_conn(conn, "ui_locale") or None, room=rid))
             new_rid = rid or f"room_{uuid.uuid4().hex[:8]}"
             final_ws = ws or ""
             final_title = clean_title or (Path(final_ws).name if final_ws else t("room.default_title", self._get_meta_conn(conn, "ui_locale") or None))

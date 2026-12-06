@@ -383,7 +383,8 @@ CREATE TABLE IF NOT EXISTS schedules (
 _ROOM_COLUMN_MIGRATIONS = (
     ("seat_configs_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("layout", "TEXT NOT NULL DEFAULT 'stream'"),
-    ("default_access_mode", "TEXT NOT NULL DEFAULT 'full-access'"),
+    # Fail-closed: legacy rooms that predate the column get `read-only`; existing values are kept.
+    ("default_access_mode", "TEXT NOT NULL DEFAULT 'read-only'"),
     ("pinned", "INTEGER NOT NULL DEFAULT 0"),
     ("unread", "INTEGER NOT NULL DEFAULT 0"),
     ("archived", "INTEGER NOT NULL DEFAULT 0"),

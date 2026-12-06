@@ -341,6 +341,101 @@ def test_located_rules_match_plain_sub_exactly():
             assert got == expected, (rule.name, text)
 
 
+# --------------------------------------------------------------------------- structured (nested) keys
+
+# Key names whose values must be redacted whatever their shape, including short and numeric values that
+# no text rule would ever match.
+SECRET_KEYS = [
+    "password", "Password", "PASS" + "WORD", "passwd", "db_password", "passphrase", "smtp_pass",
+    "token", "access_token", "refresh_token", "GITHUB_TOKEN", "authToken",
+    "secret", "client_secret", "clientSecret", "aws_secret_access_key", "secret.value",
+    "api_key", "apiKey", "x-api-key", "access_key", "private_key", "signing_key",
+    "authorization", "Authorization", "Proxy-Authorization", "cookie", "Set-Cookie",
+    "session_proof", "capability",
+]
+# Counters, flags and identifiers that merely contain a keyword must stay untouched.
+NON_SECRET_KEYS = [
+    "max_tokens", "token_count", "input_tokens", "output_tokens", "total_tokens", "tokens",
+    "password_required", "password_set", "token_type", "tokenizer", "cookie_consent", "authorization_url",
+    "keyboard", "monkey", "cache_key", "lease_key", "key", "credentials", "auth", "pwd", "bypass",
+]
+
+
+@pytest.mark.parametrize("key", SECRET_KEYS)
+def test_nested_secret_keys_redact_any_scalar(key):
+    short = fake("nested:" + key, 4)
+    payload = {
+        "outer": {key: short},
+        "items": [{key: 4711}, {key: 3.5}, {"meta": {key: "x"}}],
+        "tuple": ({key: short + short},),
+    }
+    out = redaction.redact_nested(payload)
+    assert out == {
+        "outer": {key: "<REDACTED>"},
+        "items": [{key: "<REDACTED>"}, {key: "<REDACTED>"}, {"meta": {key: "<REDACTED>"}}],
+        "tuple": [{key: "<REDACTED>"}],
+    }
+
+
+def test_nested_secret_key_redacts_whole_subtree():
+    inner = fake("subtree", 12)
+    out = redaction.redact_nested(
+        {"credentials": {"api_key": {"value": inner, "rotations": [inner, 7]}, "user": "alice"}})
+    assert out == {"credentials": {"api_key": {"value": "<REDACTED>", "rotations": ["<REDACTED>", "<REDACTED>"]},
+                                   "user": "alice"}}
+
+
+@pytest.mark.parametrize("key", NON_SECRET_KEYS)
+def test_nested_non_secret_keys_are_unchanged(key):
+    payload = {key: "plain-value", "list": [{key: 128000}], "nested": {key: 0.25}}
+    assert redaction.redact_nested(payload) == payload
+
+
+def test_nested_secret_keys_keep_flags_empty_values_and_env_references():
+    """Booleans/None stay typed presence flags; empty strings and `$VAR` references carry no secret."""
+    payload = {
+        "api_key": True, "token": None, "password": False, "secret": "",
+        "OPENAI_API_KEY": "$" + "OPENAI_API_KEY", "db_password": "${" + "DB_PASSWORD}",
+        "auth_token": "%" + "AUTH_TOKEN%",
+    }
+    assert redaction.redact_nested(payload) == payload
+
+
+def test_nested_text_rules_still_apply_below_plain_keys():
+    payload = fake("nested-text", 32)
+    out = redaction.redact_nested({"log": [f"Authorization: Bearer {payload}"], "count": 3})
+    assert not leaks(payload, repr(out))
+    assert out["count"] == 3
+
+
+def test_secret_key_names_reuse_the_keyword_rule_table():
+    """Single source of truth: every `keyword_assignment` key also redacts as a structured key name."""
+    rule = next(r for r in SECRET_RULES if r.name == "keyword_assignment")
+    for key in ("api_key", "token", "password", "passwd", "passphrase", "db_pass", "session_proof",
+                "capability", "secret_value"):
+        value = fake("table:" + key, 12)
+        assert rule.pattern.search(f"{key}={value}"), key
+        assert redaction.is_secret_key(key), key
+
+
+def test_nested_redaction_of_benign_snapshot_stays_cheap():
+    """Key classification is memoized: a large snapshot-shaped tree pays one dict lookup per key."""
+    snapshot = {
+        "rooms": [{"room_id": f"room_{i:04d}", "title": f"Room {i}", "pinned": False, "seat_configs": [
+            {"handle": "codex", "provider": "codex", "model": "gpt", "access_mode": "read-only", "enabled": True}]}
+            for i in range(80)],
+        "runs": [{"run_id": f"run_{i}", "status": "completed", "seat_states": {
+            "codex": {"status": "completed", "usage": {"input_tokens": i, "output_tokens": i, "max_tokens": 9}}}}
+            for i in range(200)],
+    }
+    redaction.redact_nested(snapshot)  # warm the key memo
+    t0 = time.perf_counter()
+    for _ in range(20):
+        assert redaction.redact_nested(snapshot) == snapshot
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 400.0, f"redact_nested too slow: {elapsed_ms:.1f}ms for 20 snapshots"
+
+
 # --------------------------------------------------------------------------- performance
 
 @pytest.mark.parametrize(
