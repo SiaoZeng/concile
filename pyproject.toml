@@ -73,9 +73,6 @@ ignore = [
 "scripts/**" = ["B"]
 # Live evaluation harnesses record every provider failure class in their report by design.
 "scripts/live_*.py" = ["BLE001"]
-# Runs inside the Hermes host process, outside Concile's logging setup; its fallbacks
-# (locale, health probe, tool registration) are not yet swept. Follow-up, not part of task SW.
-"plugins/hermes/__init__.py" = ["BLE001", "S110"]
 
 # --------------------------------------------------------------------------- mypy
 [tool.mypy]

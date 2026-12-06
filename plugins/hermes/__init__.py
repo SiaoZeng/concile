@@ -10,6 +10,7 @@ Supports multilingual responses (`en`, `zh-TW`, `de`) synchronized via `concile.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import socket
@@ -22,6 +23,9 @@ import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any, Optional, Tuple
+
+# Runs inside the Hermes host process: log through the host's standard logging configuration.
+logger = logging.getLogger("concile.hermes_plugin")
 
 _DEFAULT_REPO_HINT = "__CONCILE_REPO_DIR__"
 CONCILE_REPO = Path(
@@ -71,13 +75,14 @@ def _read_db_locale() -> str:
         row = conn.execute("SELECT value FROM meta WHERE key = 'ui_locale'").fetchone()
         return str(row[0]) if row and row[0] else ""
     except Exception:
+        logger.debug("Concile UI locale could not be read from the database", exc_info=True)
         return ""
     finally:
         if conn is not None:
             try:
                 conn.close()
             except Exception:
-                pass
+                logger.debug("closing the read-only Concile database failed", exc_info=True)
 
 
 def _set_worker_locale(locale: str) -> str:
@@ -114,6 +119,7 @@ def _active_locale(explicit: Optional[str] = None) -> str:
         i18n = _load_i18n()
         return i18n.resolve_locale(explicit=explicit, stored=_read_db_locale())
     except Exception:
+        logger.debug("Concile locale resolution failed; using en", exc_info=True)
         return "en"
 
 
@@ -122,6 +128,7 @@ def _t(key: str, locale: Optional[str] = None, **kwargs: Any) -> str:
         i18n = _load_i18n()
         return i18n.t(key, locale or _active_locale(), **kwargs)
     except Exception:
+        logger.debug("Concile i18n lookup failed for %s; using the key", key, exc_info=True)
         return key
 
 
@@ -131,6 +138,7 @@ def _health() -> Optional[dict]:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
             return data if isinstance(data, dict) else None
     except Exception:
+        logger.debug("Concile HTTP health check failed", exc_info=True)
         return None
 
 
@@ -214,7 +222,7 @@ def _ensure_http_server(locale: Optional[str] = None) -> Tuple[bool, str]:
             if active_url:
                 return True, active_url
         except Exception:
-            pass
+            logger.debug("Concile worker could not ensure the HTTP bridge; probing the port instead", exc_info=True)
         if _is_running():
             return True, CONCILE_URL
         if _port_in_use():
@@ -354,4 +362,4 @@ def register(ctx):
                 handler=_tool_open,
             )
         except Exception:
-            pass
+            logger.warning("registering the concile_open tool with Hermes failed", exc_info=True)
