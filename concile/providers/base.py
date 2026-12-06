@@ -27,6 +27,7 @@ from concile.providers.usage import Usage
 
 __all__ = [
     "FAILURE_CLASSES",
+    "GOAL_MODES",
     "MAX_FAILURE_MESSAGE",
     "NEGOTIABLE_VALUES",
     "ROOM_FORK_VALUES",
@@ -71,6 +72,12 @@ NEGOTIABLE_VALUES: FrozenSet[str] = frozenset({"always", "never", "if_advertised
 #   none          history only; the forked seat starts a new provider session
 ROOM_FORK_VALUES: FrozenSet[str] = frozenset({"immediate", "on_next_turn", "none"})
 
+# How the provider itself keeps a durable `/goal` (Concile's goal ledger is used in every mode):
+#   thread_api    native thread-bound goals with set/get/clear calls (Codex `thread/goal/*`)
+#   slash_prompt  the CLI's own `/goal <objective>` prompt command (Claude Code)
+#   none          the provider keeps no native goal state
+GOAL_MODES: FrozenSet[str] = frozenset({"thread_api", "slash_prompt", "none"})
+
 
 def resolve_negotiable(value: str, advertised: Any, key: str) -> bool:
     """Resolve a negotiable capability against the runtime capability mapping `advertised`.
@@ -92,10 +99,11 @@ def resolve_negotiable(value: str, advertised: Any, key: str) -> bool:
 
 @dataclass(frozen=True)
 class AccessModeOption:
-    """One entry of the access-mode picker (id + display label), in catalog order."""
+    """One entry of the access-mode picker (id + display label + i18n key of the label), in catalog order."""
 
     id: str
     label: str
+    label_key: str = ""  # `concile.i18n` key of the localized label
 
 
 @dataclass(frozen=True)
@@ -128,13 +136,23 @@ class Capabilities:
     fork_session: bool  # ephemeral fork of the live session for `/btw`
     room_fork: str  # one of ROOM_FORK_VALUES
     session_commands: bool  # the agent advertises its own slash commands per session (ACP available_commands)
+    room_steer: bool  # room-level live steering that resolves the active seat itself (Codex `steer_room`)
     # Features ----------------------------------------------------------------------------------
     durable_goal: bool  # `/goal` runs with the durable goal ledger
+    native_goal: str  # one of GOAL_MODES
     native_compact: bool  # verified native context compaction (Auto-Compact)
+    active_context_compaction: bool  # auto-compacts on the absolute active-context size (1M+ windows, cumulative usage)
     mcp_profile: bool  # honours the room's lean/full MCP profile
     attachments: bool  # accepts file attachments as native inputs
     usd_budget: bool  # enforces a USD budget per turn
     native_schedules: bool  # exposes provider-native schedules to the scheduler inventory
+    structured_output: bool  # constrains the final answer with a JSON schema (workflow steps)
+    slash_payload: bool  # takes slash commands as a structured payload (native `/review`, skills, `/compact`)
+    native_slash_expansion: bool  # the CLI expands its own slash commands found in the prompt text
+    seat_profiles: bool  # a seat selects a native profile of the CLI (`seat.profile`, catalog `profiles`)
+    skill_discovery: bool  # lists native skills of a workspace (`list_skills`)
+    agent_discovery: bool  # lists native subagents (`list_agents`)
+    live_catalog: bool  # the model catalog follows a cheap file/runtime signature instead of a CLI listing
 
     def __post_init__(self) -> None:
         for name in ("mid_turn_steering", "structured_interview"):
@@ -142,6 +160,10 @@ class Capabilities:
                 raise ValueError(f"Capabilities.{name} must be one of {sorted(NEGOTIABLE_VALUES)}")
         if self.room_fork not in ROOM_FORK_VALUES:
             raise ValueError(f"Capabilities.room_fork must be one of {sorted(ROOM_FORK_VALUES)}")
+        if self.native_goal not in GOAL_MODES:
+            raise ValueError(f"Capabilities.native_goal must be one of {sorted(GOAL_MODES)}")
+        if self.native_goal != "none" and not self.durable_goal:
+            raise ValueError("Capabilities.native_goal needs durable_goal")
         if not self.approval_bridge_modes <= self.access_modes:
             raise ValueError("Capabilities.approval_bridge_modes must be a subset of access_modes")
 
@@ -265,11 +287,14 @@ class TurnInput:
     interactive_requests: bool = False  # bridge approvals / user input (fail closed: off unless asked for)
     interaction_ttl_s: float = 120.0
     extras: Mapping[str, Any] = field(default_factory=dict)  # driver-specific, validated by the session
+    # Stop requested by the caller (checked by adapters before mutating sends), in addition to `interrupt()`.
+    cancellation_requested: Optional[Callable[[], bool]] = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
 class TurnStarted:
     provider_turn_id: str
+    native_session_id: str = ""  # thread / session the turn runs in, when the provider reports it with the turn id
 
 
 @dataclass(frozen=True)
@@ -364,7 +389,8 @@ class SeatSession(Protocol):
 
     def interrupt(self, provider_turn_id: str, timeout: float = 15.0) -> bool: ...
 
-    def respond(self, request_id: str, decision: str, answers: Optional[Mapping[str, Any]] = None) -> bool: ...
+    def respond(self, request_id: str, decision: str, answers: Optional[Mapping[str, Any]] = None, *,
+                response: Optional[Mapping[str, Any]] = None) -> bool: ...
 
     def close(self) -> None: ...
 

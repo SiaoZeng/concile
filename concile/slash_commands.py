@@ -22,7 +22,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from concile.i18n import DEFAULT_LOCALE, normalize_locale
 from concile.log import get_logger
+from concile.providers import slash_modes
 from concile.providers.compat import bundled_min_versions
+from concile.providers.drivers import default_capabilities
+from concile.providers.base import Capabilities
 
 logger = get_logger(__name__)
 
@@ -113,14 +116,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": False,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {
-            "codex": "native",
-            "antigravity": "native",
-            "claude": "native",
-            "opencode": "prompt_template",
-            "pi": "prompt_template",
-            "hermes": "prompt_template",
-        },
         "insert": "/goal ",
         "i18n": {
             "en": {
@@ -148,7 +143,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "native", "antigravity": "concile", "claude": "concile"},
         "insert": "/goal status",
         "i18n": {
             "en": {"usage": "/goal status", "description": "Inspect durable goal state and remaining budget without starting an LLM turn.", "badges": ["Concile", "Codex native"]},
@@ -164,7 +158,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "native", "claude": "concile"},
         "insert": "/goal clear",
         "i18n": {
             "en": {"usage": "/goal clear", "description": "End/clear an active goal while retaining full audit history.", "badges": ["Codex native", "Concile"]},
@@ -181,7 +174,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "native", "claude": "native", "opencode": "concile", "pi": "concile", "antigravity": "concile", "hermes": "concile"},
         "insert": "/fork ",
         "i18n": {
             "en": {"usage": "/fork [title]", "description": "Fork room and supported provider threads with lineage metadata.", "badges": ["Concile", "Codex native", "Claude native"]},
@@ -197,7 +189,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/rewind ",
         "i18n": {
             "en": {"usage": "/rewind [seq] [chat|files]", "description": "Preview and confirm scope-transparent rewind (History only vs. History + Files).", "badges": ["Concile"]},
@@ -213,7 +204,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/clear",
         "i18n": {
             "en": {"usage": "/clear [@seat]", "description": "Reset external provider session binding cleanly for fresh context.", "badges": ["Concile"]},
@@ -229,7 +219,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": False,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"antigravity": "native", "codex": "native", "claude": "prompt_template", "opencode": "prompt_template", "pi": "prompt_template", "hermes": "prompt_template"},
         "insert": "/compact",
         "i18n": {
             "en": {"usage": "/compact [focus]", "description": "Summarize context and free memory (AGY native + Codex thread/compact/start).", "badges": ["AGY native", "Codex native"]},
@@ -245,7 +234,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": False,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/btw ",
         "i18n": {
             "en": {"usage": "/btw <quick question>", "description": "Quick side question without interrupting active Autopilot or goals.", "badges": ["Concile"]},
@@ -262,7 +250,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": True,
         "required_access": "any",
-        "provider_modes": {"codex": "native", "antigravity": "native", "pi": "native", "opencode": "native", "acp": "native", "hermes_acp": "native"},
         "insert": "/steer ",
         "i18n": {
             "en": {"usage": "/steer <guidance>", "description": "Mid-turn live steering for running Codex, Antigravity, Pi, or OpenCode turns.", "badges": ["Codex native", "AGY native", "Pi native"]},
@@ -278,7 +265,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/schedule ",
         "i18n": {
             "en": {"usage": "/schedule list | once <delay|local time> <prompt> | cron \"<expr in local time>\" <prompt> | pause|resume|delete <id>", "description": "Manage persistent SQLite timers/crons in your local time zone (DST-aware), with sleep coalescing and runtime policy checks.", "badges": ["Concile"]},
@@ -294,7 +280,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": False,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"antigravity": "native", "codex": "prompt_template", "claude": "prompt_template", "opencode": "prompt_template", "pi": "prompt_template", "hermes": "prompt_template"},
         "insert": "/browser ",
         "i18n": {
             "en": {"usage": "/browser <task or url>", "description": "Web inspection / browser workflow task.", "badges": ["AGY native", "All"]},
@@ -310,7 +295,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": False,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "native", "antigravity": "prompt_template", "claude": "prompt_template", "opencode": "prompt_template", "pi": "prompt_template", "hermes": "prompt_template"},
         "insert": "/review ",
         "i18n": {
             "en": {"usage": "/review [uncommitted|branch <ref>|commit <sha>|ultrareview|focus]", "description": "Independent code and diff review (Codex native review/start + structured review workflow).", "badges": ["Codex native", "All"]},
@@ -326,7 +310,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/discuss ",
         "i18n": {
             "en": {"usage": "/discuss [prompt]", "description": "Discussion round: all active participants respond directly to each other's replies.", "badges": ["Concile"]},
@@ -342,7 +325,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/stop",
         "i18n": {
             "en": {"usage": "/stop [@seat]", "description": "Immediately stop a targeted seat or all running and queued agents in this room.", "badges": ["Concile"]},
@@ -359,7 +341,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": False,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"antigravity": "native", "claude": "native", "codex": "prompt_template", "opencode": "prompt_template", "pi": "prompt_template", "hermes": "prompt_template"},
         "insert": "/plan ",
         "i18n": {
             "en": {"usage": "/plan [on|off|<task>]", "description": "Switch supported seats to plan mode or draft a verifiable implementation plan.", "badges": ["AGY native", "Claude native", "All"]},
@@ -375,7 +356,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": False,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"antigravity": "native", "codex": "native", "claude": "prompt_template", "opencode": "prompt_template", "pi": "prompt_template", "hermes": "prompt_template"},
         "insert": "/grill-me ",
         "i18n": {
             "en": {"usage": "/grill-me [topic]", "description": "Resolve design decisions via structured interview (`requestUserInput` where supported).", "badges": ["AGY native", "All"]},
@@ -391,7 +371,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": False,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"antigravity": "native", "codex": "prompt_template", "claude": "prompt_template", "opencode": "prompt_template", "pi": "prompt_template", "hermes": "prompt_template"},
         "insert": "/boost ",
         "i18n": {
             "en": {"usage": "/boost <task>", "description": "Deep multi-perspective reasoning, strategy, and rigorous verification.", "badges": ["AGY native", "All"]},
@@ -408,7 +387,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/diff",
         "i18n": {
             "en": {"usage": "/diff", "description": "Inspect current Git/workspace diff summary without starting a model turn.", "badges": ["Concile"]},
@@ -424,7 +402,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/context",
         "i18n": {
             "en": {"usage": "/context", "description": "Inspect room context projection cursors, active sessions, and attachments.", "badges": ["Concile"]},
@@ -440,7 +417,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/usage",
         "i18n": {
             "en": {"usage": "/usage", "description": "Show token usage, cost, and rate-limit telemetry per seat and goal.", "badges": ["Concile"]},
@@ -456,7 +432,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/tasks",
         "i18n": {
             "en": {"usage": "/tasks", "description": "List running runs, open goals, pending interactions, workflows, and schedules.", "badges": ["Concile"]},
@@ -472,7 +447,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/add-dir ",
         "i18n": {
             "en": {"usage": "/add-dir <path>", "description": "Register an additional workspace directory for supported seats and attachments.", "badges": ["Concile"]},
@@ -488,7 +462,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/worktree ",
         "i18n": {
             "en": {"usage": "/worktree enable | disable | status | create [@seat] | diff [@seat] | apply @seat | prune", "description": "Manage isolated Git worktrees per writer seat with verified patch application.", "badges": ["Concile"]},
@@ -504,7 +477,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/model ",
         "i18n": {
             "en": {"usage": "/model [model_id]", "description": "Show or switch a seat's active model.", "badges": ["Concile"]},
@@ -520,7 +492,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/effort ",
         "i18n": {
             "en": {"usage": "/effort <off|low|medium|high|xhigh|max|ultra>", "description": "Adjust a seat's reasoning effort level.", "badges": ["Concile"]},
@@ -536,7 +507,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/mode ",
         "i18n": {
             "en": {"usage": "/mode <read-only|workspace-edit|full-access|turbo>", "description": "Update seat access mode and inspect effective enforceable policy.", "badges": ["Concile"]},
@@ -553,7 +523,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": False,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"antigravity": "native", "codex": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/teamwork ",
         "i18n": {
             "en": {"usage": "/teamwork <task>", "description": "Resumable multi-agent workflow with structured evidence and independent verifier.", "badges": ["Concile", "AGY native"]},
@@ -569,7 +538,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": False,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"antigravity": "native", "codex": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/swarm ",
         "i18n": {
             "en": {"usage": "/swarm <task>", "description": "Parallel agent swarm with named workstreams and independent verifier.", "badges": ["Concile", "AGY native"]},
@@ -585,7 +553,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": False,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/research ",
         "i18n": {
             "en": {"usage": "/research <topic>", "description": "Evidence-backed structured research workflow with counter-findings.", "badges": ["Concile"]},
@@ -601,7 +568,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": False,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/brainstorm ",
         "i18n": {
             "en": {"usage": "/brainstorm <topic>", "description": "Structured multi-perspective ideation workflow with trade-off synthesis.", "badges": ["Concile"]},
@@ -617,7 +583,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": False,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"antigravity": "native", "codex": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/learn ",
         "i18n": {
             "en": {"usage": "/learn [insight]", "description": "Persist corrections or proven patterns permanently as a skill or rule.", "badges": ["AGY native", "Concile"]},
@@ -633,7 +598,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": False,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/alien-science ",
         "i18n": {
             "en": {"usage": "/alien-science <problem>", "description": "Qualitative Alien-Science recombination with falsifiable hypotheses and verifier.", "badges": ["Concile"]},
@@ -650,7 +614,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/skills",
         "i18n": {
             "en": {"usage": "/skills", "description": "List discovered workspace, Codex, and Hermes skills.", "badges": ["Concile"]},
@@ -666,7 +629,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "native", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/agents",
         "i18n": {
             "en": {"usage": "/agents", "description": "List configured seats, subagents, and `agy agents` discovery.", "badges": ["Concile", "AGY native"]},
@@ -682,7 +644,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/mcp",
         "i18n": {
             "en": {"usage": "/mcp", "description": "Inspect MCP server exposure and read-only MCP enforcement per seat.", "badges": ["Concile"]},
@@ -698,7 +659,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "concile", "antigravity": "concile", "claude": "concile", "opencode": "concile", "pi": "concile", "hermes": "concile"},
         "insert": "/hooks",
         "i18n": {
             "en": {"usage": "/hooks", "description": "Inspect active hooks and safety guards for the current workspace.", "badges": ["Concile"]},
@@ -715,7 +675,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "native_ui_only", "antigravity": "native_ui_only", "claude": "native_ui_only", "opencode": "native_ui_only", "pi": "native_ui_only", "hermes": "native_ui_only"},
         "insert": "/login",
         "native_ui_hint": "Run provider login interactively in your native terminal/host (`codex login`, `claude auth login`, `agy acp --login`, `opencode acp --login`, `pi auth login`).",
         "i18n": {
@@ -732,7 +691,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "native_ui_only", "antigravity": "native_ui_only", "claude": "native_ui_only", "opencode": "native_ui_only", "pi": "native_ui_only", "hermes": "native_ui_only"},
         "insert": "/logout",
         "native_ui_hint": "Sign out via your native host CLI/Desktop UI (`codex logout`, `claude auth logout`, `pi auth logout`).",
         "i18n": {
@@ -749,7 +707,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "native_ui_only", "antigravity": "native_ui_only", "claude": "native_ui_only", "opencode": "native_ui_only", "pi": "native_ui_only", "hermes": "native_ui_only"},
         "insert": "/keybindings",
         "native_ui_hint": "Configure keybindings directly inside Antigravity Desktop, Codex Desktop, Claude Desktop, or terminal TUI.",
         "i18n": {
@@ -766,7 +723,6 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
         "is_control": True,
         "requires_single_seat": False,
         "required_access": "any",
-        "provider_modes": {"codex": "native_ui_only", "antigravity": "native_ui_only", "claude": "native_ui_only", "opencode": "native_ui_only", "pi": "native_ui_only", "hermes": "native_ui_only"},
         "insert": "/config",
         "native_ui_hint": "Open provider config directly in native CLI/Desktop (`pi config`, `~/.codex/config.toml`, `~/.claude/settings.json`).",
         "i18n": {
@@ -779,25 +735,31 @@ _COMMAND_SPECS: List[Dict[str, Any]] = [
 
 # Action entries are distinct from model turns and can be used even when
 # the seat currently has a blocked execution mode (e.g. leaving plan mode).
-for _command, _usage, _modes, _texts in (
-    ("plan on", "/plan on", {p: "concile" for p in ("codex", "claude", "opencode", "pi", "antigravity", "hermes")},
+for _command, _usage, _texts in (
+    ("plan on", "/plan on",
      ("Restrict this seat to read-only.", "將此成員限制為唯讀。", "Diesen Seat auf Lesezugriff beschränken.")),
-    ("plan off", "/plan off", {p: "concile" for p in ("codex", "claude", "opencode", "pi", "antigravity", "hermes")},
+    ("plan off", "/plan off",
      ("Restore configured access.", "恢復已設定的存取權限。", "Konfigurierte Rechte wieder anwenden.")),
-    ("goal pause", "/goal pause", {"codex": "native", "claude": "concile"},
+    ("goal pause", "/goal pause",
      ("Pause the goal.", "暫停目標。", "Ziel pausieren.")),
-    ("goal resume", "/goal resume", {"codex": "native", "claude": "native"},
+    ("goal resume", "/goal resume",
      ("Resume the goal.", "繼續目標。", "Ziel fortsetzen.")),
-    ("goal budget", "/goal budget", {"codex": "native", "claude": "concile", "antigravity": "concile"},
+    ("goal budget", "/goal budget",
      ("Set the goal budget.", "設定目標預算。", "Zielbudget setzen.")),
 ):
     _COMMAND_SPECS.append({
         "name": _command, "family": _command.split()[0], "origin": "builtin",
-        "execution_kind": "concile", "provider_modes": _modes, "is_control": True,
+        "execution_kind": "concile", "is_control": True,
         "requires_single_seat": False, "insert": _usage + (" " if _command.endswith("budget") else ""),
         "i18n": {lang: {"usage": _usage, "description": text, "badges": ["Concile"]}
                  for lang, text in zip(("en", "zh-TW", "de"), _texts)},
     })
+
+# Per-provider execution modes come from the provider layer (`concile/providers/slash_modes.py`).
+for _spec in _COMMAND_SPECS:
+    _spec["provider_modes"] = slash_modes.provider_modes(_spec["name"])
+_SHARED_ACP_MODES: Dict[str, Dict[str, str]] = {
+    spec["name"]: slash_modes.share_acp_modes(spec["provider_modes"]) for spec in _COMMAND_SPECS}
 
 COMMAND_SPECS_BY_NAME: Dict[str, Dict[str, Any]] = {spec["name"]: spec for spec in _COMMAND_SPECS}
 
@@ -832,12 +794,11 @@ def _parse_skill_frontmatter(skill_md: Path) -> Tuple[str, str]:
 
 def read_workspace_skill(entry: Dict[str, Any], workspace_path: str) -> str:
     """Open only the catalogued SKILL.md under its declared skill root."""
-    roots = {"workspace_agents_skill": (".agents", "skills"), "workspace_codex_skill": (".codex", "skills"),
-             "workspace_claude_skill": (".claude", "skills"), "hermes_skill": ("skills",)}
+    roots = {**dict(slash_modes.WORKSPACE_SKILL_ROOTS), slash_modes.HOME_SKILL_ORIGIN: slash_modes.HOME_SKILL_ROOT}
     origin = entry.get("origin")
     if origin not in roots:
         raise ValueError("Unknown workspace skill source.")
-    base = (Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes") if origin == "hermes_skill"
+    base = (_home_skill_base() if origin == slash_modes.HOME_SKILL_ORIGIN
             else Path(workspace_path)).expanduser().resolve()
     path = Path(entry["path"])
     parts = path.relative_to(base).parts
@@ -862,6 +823,10 @@ def read_workspace_skill(entry: Dict[str, Any], workspace_path: str) -> str:
         os.close(fd)
 
 
+def _home_skill_base() -> Path:
+    return Path(os.environ.get(slash_modes.HOME_SKILL_ENV) or Path.home() / slash_modes.HOME_SKILL_DIR)
+
+
 def discover_workspace_skills(
     workspace_path: str = "",
     *,
@@ -873,15 +838,10 @@ def discover_workspace_skills(
     if workspace_path:
         ws = Path(workspace_path).expanduser()
         if ws.is_dir():
-            for rel, origin in (
-                (".agents/skills", "workspace_agents_skill"),
-                (".claude/skills", "workspace_claude_skill"),
-                (".codex/skills", "workspace_codex_skill"),
-            ):
-                roots.append((origin, ws / rel))
+            for origin, rel_parts in slash_modes.WORKSPACE_SKILL_ROOTS:
+                roots.append((origin, ws.joinpath(*rel_parts)))
     if include_home_hermes:
-        hermes_home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")).expanduser()
-        roots.append(("hermes_skill", hermes_home / "skills"))
+        roots.append((slash_modes.HOME_SKILL_ORIGIN, _home_skill_base().expanduser().joinpath(*slash_modes.HOME_SKILL_ROOT)))
     if extra_roots:
         roots.extend(extra_roots)
 
@@ -932,10 +892,8 @@ def _spec_to_localized_entry(spec: Dict[str, Any], locale: str, *, worktrees_ena
     if spec["name"] == "worktree" and not worktrees_enabled:
         available = False
         unavailable_reason = "Worktree isolation is currently disabled."
-    modes = dict(spec.get("provider_modes") or {})
     # Shared Concile commands/templates have the same path on all ACP transports.
-    if modes.get("opencode") in ("concile", "prompt_template", "native_ui_only"):
-        modes.update({k: modes["opencode"] for k in ("acp", "hermes_acp")})
+    modes = dict(_SHARED_ACP_MODES.get(spec["name"]) or slash_modes.share_acp_modes(spec.get("provider_modes") or {}))
     return {
         "name": spec["name"],
         "family": spec["family"],
@@ -989,10 +947,10 @@ def build_capability_catalog(
                 {
                     "name": str(sk["name"]).strip().lower().lstrip("/"),
                     "description": str(sk.get("description") or "Codex skill"),
-                    "origin": "codex_skill",
+                    "origin": slash_modes.NATIVE_SKILL_SOURCE[0],
                     "execution_kind": "native" if sk.get("path") else "prompt_template",
                     "path": str(sk.get("path") or ""),
-                    "provider": "codex",
+                    "provider": slash_modes.NATIVE_SKILL_SOURCE[1],
                 }
             )
     for ag in (agy_agents or []):
@@ -1001,9 +959,9 @@ def build_capability_catalog(
                 {
                     "name": f"agent:{str(ag['name']).strip().lower()}",
                     "description": str(ag.get("description") or "Antigravity agent"),
-                    "origin": "agy_agent",
+                    "origin": slash_modes.NATIVE_AGENT_SOURCE[0],
                     "execution_kind": "native",
-                    "provider": "antigravity",
+                    "provider": slash_modes.NATIVE_AGENT_SOURCE[1],
                     "agent": str(ag["name"]),
                 }
             )
@@ -1013,9 +971,9 @@ def build_capability_catalog(
                 {
                     "name": str(dc["name"]).strip().lower().lstrip("/"),
                     "description": str(dc.get("description") or "ACP dynamic command"),
-                    "origin": str(dc.get("origin") or "acp_dynamic"),
+                    "origin": str(dc.get("origin") or slash_modes.SESSION_COMMAND_SOURCE[0]),
                     "execution_kind": str(dc.get("execution_kind") or "native"),
-                    "provider": str(dc.get("provider") or "acp"),
+                    "provider": str(dc.get("provider") or slash_modes.SESSION_COMMAND_SOURCE[1]),
                     "seat_sessions": dict(dc.get("seat_sessions") or {}),
                     "wire_name": str(dc["name"]).strip().lstrip("/"),
                 }
@@ -1044,20 +1002,7 @@ def build_capability_catalog(
                 final_name = f"{prefix}:{raw_name}-{idx}"
                 idx += 1
         prov_hint = str(dyn.get("provider") or "")
-        p_modes = (
-            {prov_hint: exec_kind}
-            if prov_hint
-            else {
-                "antigravity": exec_kind,
-                "codex": exec_kind,
-                "claude": exec_kind,
-                "opencode": exec_kind,
-                "pi": exec_kind,
-                "hermes": exec_kind,
-                "acp": exec_kind,
-                "hermes_acp": exec_kind,
-            }
-        )
+        p_modes = {prov_hint: exec_kind} if prov_hint else slash_modes.all_provider_modes(exec_kind)
         entry: Dict[str, Any] = {
             "name": final_name,
             "wire_name": dyn.get("wire_name") or raw_name,
@@ -1561,24 +1506,22 @@ def validate_slash_dispatch(
 def format_prompt_for_provider(
     projected_text: str,
     *,
-    provider: str,
-    slash: Optional[ParsedSlashCommand],
+    provider: str = "",
+    slash: Optional[ParsedSlashCommand], caps: Optional[Capabilities] = None,
 ) -> str:
-    """Adapt a projected Concile prompt so each provider activates its native slash mode."""
+    """Adapt a projected prompt to the seat instance's `caps` (default: those of the default instance `provider`)."""
     if slash is None:
         return projected_text
+    caps = caps if caps is not None else default_capabilities(provider)
 
     if slash.name == "goal" and slash.action != "start":
-        if provider == "antigravity" and slash.subcommand == "clear":
-            return (
-                "[Concile Slash Notice: `/goal clear` — previous autonomous goal cleared by user.]\n\n"
-                + projected_text
-            )
+        if caps is not None and caps.native_slash_expansion and slash.subcommand == "clear":
+            return "[Concile Slash Notice: `/goal clear` — previous autonomous goal cleared by user.]\n\n" + projected_text
         return projected_text
 
     # Antigravity (`agy --print`) scans the entire `--print` payload when slash expansion is active (I8 / D4).
     # Pass ONLY the validated native command (NEVER concatenated raw peer history!) and reject embedded slash quotes.
-    if provider == "antigravity" and slash.name in AGY_NATIVE_SLASH:
+    if caps is not None and caps.native_slash_expansion and slash.name in AGY_NATIVE_SLASH:
         if slash.name == "goal" and slash.escaped:
             raise ValueError(
                 "Escaped `/goal -- <objective>` is unavailable on Antigravity native `--print` transport "
@@ -1593,10 +1536,10 @@ def format_prompt_for_provider(
         return f"/{slash.name} {slash.arg}".strip()
 
     # Claude native `/goal` (P1-C4 / D4): pass `/goal <objective>` cleanly with user-level context separated.
-    if provider == "claude" and slash.name == "goal" and slash.action == "start":
+    if caps is not None and caps.native_goal == "slash_prompt" and slash.name == "goal" and slash.action == "start":
         return f"/goal {slash.arg}"
 
-    if provider == "codex" and slash.name == "grill-me":
+    if caps is not None and caps.structured_interview != "never" and slash.name == "grill-me":
         return ("Conduct a design interview. Use the request_user_input tool to ask focused questions "
                 "and wait for the user's choices before summarizing the decisions.\n\n" + projected_text)
 

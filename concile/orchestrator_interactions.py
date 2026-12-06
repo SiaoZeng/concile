@@ -151,7 +151,7 @@ class OrchestratorInteractionMixin:
         """Enable or fail-closed roll back interactive approval/input bridges across adapters (C.1)."""
         flag = bool(enabled)
         self._interactive_approvals_enabled = flag
-        for adapter in (self.codex, self.claude, self.agy, self.opencode, self.acp, self.hermes_acp):
+        for adapter in self._all_adapters():
             setter = getattr(adapter, "set_approval_bridge_enabled", None)
             if callable(setter):
                 try:
@@ -182,7 +182,7 @@ class OrchestratorInteractionMixin:
         except (ValueError, WorktreeError, OSError):
             logger.debug("could not resolve the seat execution scope for the policy hash", exc_info=True)
             return ""
-        pol = self.resolve_seat_access_policy(str(cfg.get("provider") or ""), effective_mode)
+        pol = self._seat_access_policy(cfg, effective_mode)
         material = {
             "provider": str(cfg.get("provider") or ""),
             "profile": str(cfg.get("profile") or ""),
@@ -629,11 +629,11 @@ class OrchestratorInteractionMixin:
 
         tid = str(goal.get("external_thread_id") or (att or {}).get("external_thread_id") or "")
         provider_stopped = not tid and not (att or {}).get("external_effects", {}).get("mutating_sent")
-        if tid and goal["provider"] == "codex":
-            provider_stopped = self._prior_turn_stopped(self._probe_codex_readonly(tid, att), att)
+        if tid and (goal_api := self._thread_goal_api(goal["provider"])) is not None:
+            provider_stopped = self._prior_turn_stopped(self._probe_codex_readonly(tid, att, goal_api=goal_api), att)
         if clean_decision == "resume_from_checkpoint" and not provider_stopped:
             raise LeaseConflictError(t("goal.prior_turn_unconfirmed", run_locale))
-        effective_resume_now = bool(resume_now and goal.get("provider") in ("codex", "claude"))
+        effective_resume_now = bool(resume_now and self._goal_resumes_natively(str(goal.get("provider") or "")))
         resume_request_id = "recovery/" + interaction_id if effective_resume_now else ""
         if effective_resume_now:
             current_seat = next((seat for seat in room["seat_configs"] if seat["handle"] == goal["seat_handle"]), None)
@@ -706,9 +706,9 @@ class OrchestratorInteractionMixin:
 
         clear_confirmed = True
         clear_err = ""
-        if goal.get("provider") == "codex" and tid:
+        if (clear_api := self._thread_goal_api(str(goal.get("provider") or ""))) is not None and tid:
             # Record clear intent atomically before calling provider RPC.
-            clear_goal_fn = getattr(self.codex, "clear_goal", None)
+            clear_goal_fn = getattr(clear_api, "clear_goal", None)
             if not callable(clear_goal_fn):
                 clear_confirmed = False
                 clear_err = "Provider lacks `clear_goal` capability."
@@ -873,7 +873,7 @@ class OrchestratorInteractionMixin:
             except Exception as exc:
                 logger.debug("could not resolve the seat execution scope; blocking the target", exc_info=True)
                 return {"blocked": True, "reason": redact_text(str(exc))}
-            policy = self.resolve_seat_access_policy(cfg["provider"], mode)
+            policy = self._seat_access_policy(cfg, mode)
             policy["policy_hash"] = self._compute_seat_policy_hash(room_id, target_seat)
             return policy
 

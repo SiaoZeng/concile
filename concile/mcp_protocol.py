@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Sequence
 
 from concile import __version__
+from concile.providers.drivers import DRIVER_SPECS
 from concile.server_dispatch import DISPATCH_ACTIONS, _MAX_WORKFLOW_WAIT_SECONDS
 
 SERVER_NAME = "concile"
@@ -178,6 +179,23 @@ TOOLS: List[Dict[str, Any]] = [
                 "attachment_ids": {"type": "array", "items": {"type": "string"}},
                 "subaction": {"type": "string"},
                 "payload": {"type": "object"},
+                # `instance_action` (subaction list | save | delete | enable): provider instances.
+                "instance_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,47}$"},
+                "driver": {"type": "string", "enum": sorted(DRIVER_SPECS)},
+                "label": {"type": "string", "maxLength": 60},
+                "config": {"type": "object"},
+                "env": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "description": "Env overlay; secret-like names must use `ref` (env:NAME or keychain:SERVICE:ACCOUNT).",
+                    "items": {
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}, "value": {"type": "string"}, "ref": {"type": "string"}},
+                        "required": ["name"],
+                        "additionalProperties": False,
+                    },
+                },
+                "enabled": {"type": "boolean"},
                 "wait_seconds": {
                     "type": "integer",
                     "description": f"Wait up to {_MAX_WORKFLOW_WAIT_SECONDS} seconds for a started, resumed or verifying workflow.",

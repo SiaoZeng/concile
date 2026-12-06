@@ -114,12 +114,15 @@ def validate_instance(
     clean_label = redact_text(str(label or "").strip())[:MAX_LABEL_CHARS] or (default.label if default else spec.label)
     if not isinstance(enabled, (bool, int)):
         raise ValueError(f"instance `{instance_id}`: enabled must be a boolean")
+    entries = validate_env_entries(env)
+    if entries and not spec.env_overlay:
+        raise ValueError(f"driver `{spec.kind}` applies no per-instance env overlay; remove the `env` entries")
     return InstanceSpec(
         instance_id=instance_id,
         driver=spec.kind,
         label=clean_label,
         config=clean_config,
-        env=validate_env_entries(env),
+        env=entries,
         enabled=bool(enabled),
         created_at=float(created_at),
         updated_at=float(updated_at),

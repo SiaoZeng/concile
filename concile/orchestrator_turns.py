@@ -10,11 +10,11 @@ import re
 import threading
 import time
 import uuid
+from operator import attrgetter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set
 
 from concile.autopilot import (
-    AUTO_COMPACT_NATIVE_PROVIDERS,
     DEFAULT_ROLLING_GRACE_S,
     build_autopilot_instruction,
     clamp_auto_max_rounds,
@@ -43,13 +43,17 @@ from concile.execution_ledger import (
 from concile.i18n import t, use_locale
 from concile.orchestrator_cancel import RoomDeletionRejected, _strip_leading_target_mentions, room_admitted
 from concile.orchestrator_common import (
-    _ACP_PROVIDERS,
-    _DURABLE_GOAL_PROVIDERS,
     _MENTION_RE,
     detect_dissent,
     parse_mentions,
 )
 from concile.orchestrator_lifecycle import OrchestratorClosedError
+from concile.providers import registry
+from concile.providers.base import SeatRef, TurnInput
+from concile.providers.drivers import EXEC_RESUME_SEND_METHOD, ROOM_FORK_PENDING_TRANSPORT
+from concile.providers.legacy_wrappers import TurnCallbacks, run_turn
+from concile.providers.registry import Instance
+from concile.providers.slash_modes import NATIVE_SKILL_SOURCE, SESSION_COMMAND_SOURCE
 from concile.redaction import (
     SessionResumeError,
     TurnCancelledError,
@@ -81,6 +85,10 @@ from concile.log import get_logger
 
 logger = get_logger(__name__)
 
+# Capability predicates for `_seat_has`.
+_USD_BUDGET = attrgetter("usd_budget")
+_EXPANDS_SLASH = attrgetter("native_slash_expansion")
+
 
 class OrchestratorTurnMixin:
     """Multi-seat turn dispatch, streaming execution, dissent checks, and workflow step handoffs."""
@@ -107,20 +115,17 @@ class OrchestratorTurnMixin:
             return
         if cancellation_requested():
             return
-        provider = str(cfg.get("provider") or "").strip().lower()
-        if provider not in AUTO_COMPACT_NATIVE_PROVIDERS:
+        inst = self._seat_instance(cfg)
+        if not isinstance(inst, Instance) or not inst.capabilities.native_compact:
             return
         handle = str(cfg.get("handle") or "")
         room_id = str(room.get("room_id") or "")
         prev_usage = sess.get("last_usage") if isinstance(sess.get("last_usage"), dict) else {}
         last_seq = int(sess.get("last_projected_seq") or 0)
-        needs_compact, reason = should_auto_compact(provider, prev_usage, last_projected_seq=last_seq)
+        needs_compact, reason = should_auto_compact(inst.capabilities, prev_usage, last_projected_seq=last_seq)
         if not needs_compact:
             return
 
-        model = str(cfg.get("model") or "")
-        effort = str(cfg.get("effort") or "medium")
-        room_mcp_profile = str(room.get("mcp_profile") or "lean")
         compact_timeout = max(30, min(int(timeout_s or 180), 180))
         self.log.update_run_seat(run_id, handle, {"activity": t("status.auto_compacting", run_locale, reason=reason)})
         compact_slash = parse_slash_command("/compact")
@@ -132,75 +137,14 @@ class OrchestratorTurnMixin:
             guard()
 
         try:
-            if provider == "codex":
-                codex_extra: Dict[str, Any] = {}
-                if getattr(self.codex, "supports_mcp_profile", False):
-                    codex_extra["mcp_profile"] = room_mcp_profile
-                comp_out = self.codex.run_turn(
-                    "/compact",
-                    room_id=room_id,
-                    seat_handle=handle,
-                    run_id=run_id,
-                    run_key=run_key,
-                    workspace_path=seat_ws,
-                    thread_id=ext_tid,
-                    model=model,
-                    effort=effort,
-                    access_mode=access_mode,
-                    timeout=compact_timeout,
-                    idle_timeout=compact_timeout,
-                    slash_command=compact_slash_dict,
-                    cancellation_requested=cancellation_requested,
-                    on_mutating_send=_on_compact_send,
-                    on_status=on_status,
-                    **codex_extra,
-                )
-            elif provider == "antigravity":
-                _on_compact_send("agy/compact")
-                agy_extra: Dict[str, Any] = {}
-                if getattr(self.agy, "supports_mcp_profile", False):
-                    agy_extra["mcp_profile"] = room_mcp_profile
-                if getattr(self.agy, "supports_acp_transport", False) and callable(getattr(self.agy, "run_acp_turn", None)):
-                    comp_out = self.agy.run_acp_turn(
-                        "/compact",
-                        run_key=run_key,
-                        workspace_path=seat_ws,
-                        conversation_id=ext_tid,
-                        strict_resume=True,
-                        model=model,
-                        effort=effort,
-                        access_mode=access_mode,
-                        timeout=compact_timeout,
-                        idle_timeout=compact_timeout,
-                        on_status=on_status,
-                        allow_slash_commands=True,
-                        **agy_extra,
-                    )
-                    comp_tid = str((comp_out or {}).get("thread_id") or "").strip() if isinstance(comp_out, dict) else ""
-                    if comp_tid and comp_tid != ext_tid:
-                        raise SessionResumeError(f"AGY auto-compact returned unexpected session {comp_tid!r} != {ext_tid!r}")
-                else:
-                    reset_warm = getattr(self.agy, "reset_warm_session", None)
-                    if callable(reset_warm):
-                        reset_warm(run_key)
-                    comp_out = self.agy.run_turn(
-                        "/compact",
-                        run_key=run_key,
-                        workspace_path=seat_ws,
-                        conversation_id=ext_tid,
-                        model=model,
-                        effort=effort,
-                        access_mode=access_mode,
-                        timeout=compact_timeout,
-                        idle_timeout=compact_timeout,
-                        on_status=on_status,
-                        allow_slash_commands=True,
-                        **agy_extra,
-                    )
-                    if callable(reset_warm):
-                        reset_warm(run_key)
-            else:
-                return
+            turn = TurnInput(room_id=room_id, seat=handle, run_id=run_id, run_key=run_key, prompt="/compact",
+                             workspace_path=seat_ws, access_mode=access_mode, model=str(cfg.get("model") or ""),
+                             effort=str(cfg.get("effort") or "medium"), native_session_id=ext_tid,
+                             timeout_s=compact_timeout, idle_timeout_s=compact_timeout,
+                             mcp_profile=str(room.get("mcp_profile") or "lean"),
+                             cancellation_requested=cancellation_requested)
+            comp_out = inst.open_session(SeatRef(room_id, handle)).compact(
+                turn, TurnCallbacks(on_status=on_status), before_send=_on_compact_send, slash_payload=compact_slash_dict)
             new_usage = comp_out.get("usage") if isinstance(comp_out, dict) and isinstance(comp_out.get("usage"), dict) else None
             compacted_usage = with_compact_baseline(prev_usage, new_usage, seq=last_seq)
             self.log.update_seat_session_meta(room_id, handle, last_usage=compacted_usage, guard=guard)
@@ -242,6 +186,69 @@ class OrchestratorTurnMixin:
                 self.log.update_run_seat(run_id, handle, {"activity": ""})
             except Exception:
                 logger.debug("auto-compact: could not clear the seat activity", exc_info=True)
+
+    @staticmethod
+    def _seat_turn_facts(
+        caps: Any,
+        cfg: Dict[str, Any],
+        room: Dict[str, Any],
+        seat_goal: Optional[Dict[str, Any]],
+        *,
+        slash_payload: Any,
+        command_entry: Optional[Dict[str, Any]],
+        parsed_slash: Any,
+        scheduled_limits: Optional[Dict[str, Any]],
+        workflow_usd: Optional[float],
+        workflow_schema: Any,
+        workflow_prompt: Optional[str],
+        access_mode: str,
+        fork_pending: bool,
+        btw_sidecar: bool,
+        btw_fork: bool,
+        native_slash: bool,
+        on_mutating_send: Any,
+        on_goal_event: Any,
+    ) -> Dict[str, Any]:
+        """Provider-neutral facts of one seat turn; the seat's driver derives its turn extras from them."""
+        seat_goal_id = seat_goal["goal_id"] if seat_goal else ""
+        eff_slash = None
+        if caps.slash_payload:
+            eff_slash = dict(slash_payload) if isinstance(slash_payload, dict) else None
+            if command_entry and command_entry["origin"] == NATIVE_SKILL_SOURCE[0] and command_entry.get("path"):
+                eff_slash.update(skill_name=command_entry["wire_name"], skill_path=command_entry["path"])
+            if seat_goal_id and parsed_slash and parsed_slash.action == "resume" and seat_goal is not None:
+                eff_slash = {"name": "goal", "action": "resume", "subcommand": "resume", "arg": seat_goal["objective"]}
+        budget_tokens: Optional[int] = None
+        if seat_goal is not None and seat_goal.get("budget_tokens") is not None:
+            budget_tokens = max(1, int(seat_goal["budget_tokens"]) - int(seat_goal.get("used_tokens") or 0))
+        rem_budget_usd: Optional[float] = None
+        if seat_goal is not None and seat_goal.get("budget_usd") is not None:
+            rem_budget_usd = max(0.01, float(seat_goal["budget_usd"]) - float(seat_goal.get("used_usd") or 0.0))
+        if scheduled_limits and "usd" in scheduled_limits:
+            # The CLI accepts four decimals. Round down to honor the requested cap.
+            sched_usd = int(scheduled_limits["usd"] * 10000) / 10000
+            rem_budget_usd = min(rem_budget_usd or sched_usd, sched_usd)
+        is_session_command = bool(command_entry and command_entry["origin"] == SESSION_COMMAND_SOURCE[0])
+        return {
+            "slash": eff_slash,
+            "output_schema": workflow_schema,
+            "goal_mode": bool(seat_goal_id),
+            "budget_tokens": budget_tokens,
+            "on_goal_event": on_goal_event,
+            "on_mutating_send": on_mutating_send,
+            "max_budget_usd": min(rem_budget_usd or workflow_usd, workflow_usd) if workflow_usd else rem_budget_usd,
+            "fork_pending": fork_pending,
+            "add_dirs": None if room.get("worktree_enabled") else list(room.get("extra_dirs") or []) or None,
+            "seat": cfg,
+            "session_command": command_entry["wire_name"] if is_session_command and command_entry else "",
+            "sidecar": btw_sidecar,
+            "btw_fork": btw_fork,
+            "native_slash": native_slash,
+            "agent": command_entry.get("agent") if command_entry and command_entry.get("agent") else "",
+            # Warm follow-up processes only for plain chat turns with unrestricted access.
+            "warm": bool(not parsed_slash and not seat_goal_id and workflow_prompt is None
+                         and access_mode in ("turbo", "full-access", "danger-full-access")),
+        }
 
     def _resolve_rolling_grace_s(self) -> float:
         """Return coalesce grace window (seconds) before rolling idle Autopilot peers past a slow seat."""
@@ -333,7 +340,7 @@ class OrchestratorTurnMixin:
             if parsed_slash or len(explicit_targets or []) != 1:
                 raise ValueError(t("scheduler.commands", self._effective_locale()))
             cfg = next((c for c in seat_configs if c["handle"] == explicit_targets[0]), {})
-            if not cfg.get("enabled") or ("usd" in scheduled_limits and cfg.get("provider") != "claude"):
+            if not cfg.get("enabled") or ("usd" in scheduled_limits and not self._seat_has(cfg, lambda c: c.usd_budget)):
                 raise ValueError(t("scheduler.policy", self._effective_locale()))
 
         if attachment_ids and (parsed_slash is not None or mode != "chat"):
@@ -463,29 +470,12 @@ class OrchestratorTurnMixin:
             if len(targets) == 1 and _autopilot_round == 1:
                 tgt_cfg = targets[0]
                 tgt_h = tgt_cfg["handle"]
-                tgt_prov = str(tgt_cfg.get("provider") or "")
                 active_key = f"{room_id}:{tgt_h}"
                 with self._run_lock:
                     active_info = dict(self._active_seats.get(active_key) or {})
                 if active_info.get("run_id"):
-                    adapter = self._adapter_for(tgt_prov)
-                    oc_caps = (
-                        adapter.capabilities()
-                        if tgt_prov == "opencode" and adapter is not None and callable(getattr(adapter, "capabilities", None))
-                        else None
-                    )
-                    can_live_steer = tgt_prov in ("codex", "pi") or (
-                        tgt_prov == "opencode"
-                        and (not isinstance(oc_caps, dict) or "supports_mid_turn_steering" not in oc_caps or bool(oc_caps.get("supports_mid_turn_steering")))
-                    ) or (
-                        tgt_prov in ("antigravity", "acp", "hermes_acp")
-                        and adapter is not None
-                        and bool(
-                            getattr(adapter, "supports_mid_turn_steering", False)
-                            or (callable(getattr(adapter, "capabilities", None))
-                                and (adapter.capabilities() or {}).get("supports_mid_turn_steering"))
-                        )
-                    )
+                    tgt_inst = self._seat_instance(tgt_cfg)
+                    can_live_steer = isinstance(tgt_inst, Instance) and registry.native_steering(tgt_inst)
                     if can_live_steer:
                         steer_text = _strip_leading_target_mentions(clean_prompt, [tgt_h]) or clean_prompt
                         try:
@@ -526,7 +516,7 @@ class OrchestratorTurnMixin:
 
         attachment_inputs = []
         if attachment_ids:
-            if any(cfg["provider"] != "codex" or not cfg.get("enabled") for cfg in targets):
+            if any(not self._seat_has(cfg, lambda c: c.attachments) or not cfg.get("enabled") for cfg in targets):
                 _reject_pre_dispatch(ValueError(t("attachment.target", run_locale)))
             try:
                 with use_locale(run_locale):
@@ -633,7 +623,7 @@ class OrchestratorTurnMixin:
                                 og = all_g[0] if all_g else None
                             if og is None:
                                 continue
-                            if str(cfg.get("provider") or "") == "codex":
+                            if self._seat_thread_goal_api(cfg) is not None:
                                 og = self._observe_codex_goal_status(og)
                             observed = og.get("native_observation") or og
                             goals_by_seat[h] = og
@@ -813,7 +803,7 @@ class OrchestratorTurnMixin:
                 for cfg in targets:
                     t_handle = cfg["handle"]
                     t_provider = str(cfg.get("provider") or "")
-                    if self._adapter_for(t_provider) is None:
+                    if not isinstance(self._seat_instance(cfg), Instance):
                         _reject_pre_dispatch(ValueError(
                             t(
                                 "goal.unsupported_provider",
@@ -823,7 +813,7 @@ class OrchestratorTurnMixin:
                                 subcommand="start",
                             )
                         ))
-                    if t_provider == "antigravity" and parsed_slash.escaped:
+                    if self._seat_has(cfg, lambda c: c.native_slash_expansion) and parsed_slash.escaped:
                         _reject_pre_dispatch(ValueError(
                             t(
                                 "goal.unsupported_provider",
@@ -833,7 +823,7 @@ class OrchestratorTurnMixin:
                                 subcommand="--",
                             )
                         ))
-                    if t_provider in _DURABLE_GOAL_PROVIDERS and getattr(self, "_goal_lifecycle_enabled", False):
+                    if self._seat_has(cfg, lambda c: c.durable_goal) and getattr(self, "_goal_lifecycle_enabled", False):
                         existing_open = self.ledger.get_active_seat_goal(room_id, t_handle)
                         if existing_open is not None:
                             _reject_pre_dispatch(ValueError(
@@ -850,7 +840,7 @@ class OrchestratorTurnMixin:
 
         # I8 / D4: Reject embedded AGY slash command tokens inside native AGY slash arguments pre-event!
         if parsed_slash and parsed_slash.name in AGY_NATIVE_SLASH and parsed_slash.action in ("run", "start"):
-            agy_targets = [c for c in targets if c.get("provider") == "antigravity"]
+            agy_targets = [c for c in targets if self._seat_has(c, lambda caps: caps.native_slash_expansion)]
             if agy_targets:
                 embedded_tok = find_embedded_agy_slash(parsed_slash.arg)
                 if embedded_tok:
@@ -865,8 +855,8 @@ class OrchestratorTurnMixin:
         target_policies: Dict[str, Dict[str, Any]] = {}
         for cfg in targets:
             cfg_mode = seat_scopes[cfg["handle"]][1]
-            target_policies[cfg["handle"]] = self.resolve_seat_access_policy(
-                cfg.get("provider", ""),
+            target_policies[cfg["handle"]] = self._seat_access_policy(
+                cfg,
                 cfg_mode,
                 locale=run_locale,
             )
@@ -882,18 +872,21 @@ class OrchestratorTurnMixin:
                 c["handle"]
                 for c in targets
                 if seat_scopes[c["handle"]][1] == "read-only"
-                and not self.resolve_seat_access_policy(c.get("provider", ""), "read-only", locale=run_locale).get("blocked")
+                and not self._seat_access_policy(c, "read-only", locale=run_locale).get("blocked")
                 and _leaves_unblocked_worker(c["handle"])
             ]
             # Prefer schema-enforced `@claude` when multiple seats are explicitly read-only.
+            def _schema_read_only(seat: Dict[str, Any]) -> bool:
+                return self._seat_has(seat, lambda caps: caps.structured_output and caps.read_only_enforced)
+
             explicit_ro.sort(
-                key=lambda h: 1 if next((c.get("provider") for c in targets if c["handle"] == h), "") == "claude" else 0
+                key=lambda h: 1 if any(c["handle"] == h and _schema_read_only(c) for c in targets) else 0
             )
             schema_ro = [
                 c["handle"]
                 for c in targets
-                if str(c.get("provider") or "").strip().lower() == "claude"
-                and not self.resolve_seat_access_policy("claude", "read-only", locale=run_locale).get("blocked")
+                if _schema_read_only(c)
+                and not self._seat_access_policy(c, "read-only", locale=run_locale).get("blocked")
                 and _leaves_unblocked_worker(c["handle"])
             ]
             ro_candidates = explicit_ro or schema_ro
@@ -950,11 +943,11 @@ class OrchestratorTurnMixin:
         if is_durable_goal_run and not seat_goals and parsed_slash is not None:
             # D4: Objective is strictly the user's explicit `/goal` argument (never peer history).
             for cfg in targets:
-                if str(cfg.get("provider") or "") in _DURABLE_GOAL_PROVIDERS and getattr(self, "_goal_lifecycle_enabled", False):
+                if self._seat_has(cfg, lambda c: c.durable_goal) and getattr(self, "_goal_lifecycle_enabled", False):
                     seat_goals[cfg["handle"]] = self.ledger.create_goal(
                         room_id=room_id,
                         seat_handle=cfg["handle"],
-                        provider=str(cfg.get("provider") or "codex"),
+                        provider=str(cfg.get("provider") or ""),
                         objective=parsed_slash.arg,
                         status="created",
                         require_free_owner=True,
@@ -976,7 +969,7 @@ class OrchestratorTurnMixin:
             native_review = parsed_slash.name == "review"
             native_agy_wf = (
                 len(targets) == 1
-                and targets[0].get("provider") == "antigravity"
+                and self._seat_has(targets[0], lambda c: c.native_slash_expansion)
                 and parsed_slash.name in ("teamwork", "swarm", "learn")
             )
             default_obj = "uncommitted" if native_review else ("Capture key lessons from this conversation" if parsed_slash.name == "learn" else "")
@@ -1131,8 +1124,8 @@ class OrchestratorTurnMixin:
             seat_mode_init = str(
                 cfg.get("access_mode") or room.get("default_access_mode") or "read-only"
             )
-            seat_pol_init = target_policies.get(h) or self.resolve_seat_access_policy(
-                cfg.get("provider", ""),
+            seat_pol_init = target_policies.get(h) or self._seat_access_policy(
+                cfg,
                 seat_mode_init,
                 locale=run_locale,
             )
@@ -1184,7 +1177,7 @@ class OrchestratorTurnMixin:
             else {
                 c["handle"]
                 for c in targets
-                if c.get("provider") == "antigravity"
+                if self._seat_has(c, lambda caps: caps.native_slash_expansion)
                 and parsed_slash is not None
                 and parsed_slash.name in AGY_NATIVE_SLASH
                 and parsed_slash.action in ("run", "start")
@@ -1202,7 +1195,7 @@ class OrchestratorTurnMixin:
             "serial_cancelled_seats": serial_cancelled_seats,
             "pending_guidance": pending_guidance,
             "serial_current_seat": targets[0]["handle"] if (serial_chat and targets) else "",
-            "agy_native_slash_handles": agy_native_slash_handles,
+            "native_slash_handles": agy_native_slash_handles,
             "locale": run_locale,
         }
         superseded_wakers: List[Any] = []
@@ -1364,13 +1357,13 @@ class OrchestratorTurnMixin:
                 model = cfg.get("model") or None
                 effort = cfg.get("effort") or None
                 seat_ws, access_mode = seat_scopes[handle]
-                seat_policy = target_policies.get(handle) or self.resolve_seat_access_policy(
-                    provider, access_mode, locale=run_locale
+                seat_policy = target_policies.get(handle) or self._seat_access_policy(
+                    cfg, access_mode, locale=run_locale
                 )
                 effective_access_mode = str(seat_policy.get("effective_access_mode") or access_mode)
                 if verifier:
                     access_mode = "read-only"
-                    seat_policy = self.resolve_seat_access_policy(provider, access_mode, locale=run_locale)
+                    seat_policy = self._seat_access_policy(cfg, access_mode, locale=run_locale)
                     effective_access_mode = seat_policy["effective_access_mode"]
                 elif is_btw_slash:
                     # Cap `/btw` thinking effort to `medium` (fast side answers without mutating room config)
@@ -1378,7 +1371,7 @@ class OrchestratorTurnMixin:
                     if str(effort or "").strip().lower() in ("high", "xhigh", "max"):
                         effort = "medium"
                     if access_mode != "read-only":
-                        ro_pol = self.resolve_seat_access_policy(provider, "read-only", locale=run_locale)
+                        ro_pol = self._seat_access_policy(cfg, "read-only", locale=run_locale)
                         if not ro_pol.get("blocked"):
                             access_mode = "read-only"
                             seat_policy = ro_pol
@@ -1519,6 +1512,7 @@ class OrchestratorTurnMixin:
                 with self._run_lock:
                     self._active_seats[run_key] = {
                         "provider": provider,
+                        "instance": self._seat_instance_id(cfg),
                         "run_id": run_id,
                         "room_id": room_id,
                         "seat_handle": handle,
@@ -1696,8 +1690,9 @@ class OrchestratorTurnMixin:
                         parallel_writers=effective_parallel,
                         room=room,
                     )
+                    seat_caps = self._seat_caps(cfg)
                     agy_native_slash_active = bool(
-                        provider == "antigravity"
+                        seat_caps is not None and seat_caps.native_slash_expansion
                         and parsed_slash is not None
                         and parsed_slash.name in AGY_NATIVE_SLASH
                         and parsed_slash.action in ("run", "start")
@@ -1705,8 +1700,9 @@ class OrchestratorTurnMixin:
                     )
                     # I7 & I8: Track ONLY the exact event seqs actually sent in this turn's prompt!
                     isolated_command = (agy_native_slash_active or
-                                        (provider == "claude" and parsed_slash and parsed_slash.name == "goal") or
-                                        (command_entry and command_entry["origin"] == "acp_dynamic"))
+                                        (seat_caps is not None and seat_caps.native_goal == "slash_prompt"
+                                         and parsed_slash and parsed_slash.name == "goal") or
+                                        (command_entry and command_entry["origin"] == SESSION_COMMAND_SOURCE[0]))
                     if isolated_command:
                         turn_projected_seqs: List[int] = [int(question_ev["seq"])] if question_ev else []
                     else:
@@ -1757,10 +1753,8 @@ class OrchestratorTurnMixin:
                     btw_fork = bool(
                         is_btw_slash
                         and not btw_sidecar
-                        and provider == "antigravity"
                         and ext_tid
-                        and getattr(self.agy, "supports_acp_transport", False)
-                        and callable(getattr(self.agy, "run_acp_turn", None))
+                        and seat_caps is not None and seat_caps.fork_session
                     )
                     if btw_sidecar:
                         # Build a compact Room Context Digest + live snapshot of the busy target seat
@@ -1895,7 +1889,7 @@ class OrchestratorTurnMixin:
                             # Stateless `/btw` sidecar or ephemeral ACP fork MUST NOT overwrite canonical seat session!
                             self.log.update_run_seat(run_id, handle, {"transport": bound_transport})
                             return
-                        if sess.get("transport") == "claude_fork_pending" and clean_tid == sess.get("parent_thread_id"):
+                        if sess.get("transport") == ROOM_FORK_PENDING_TRANSPORT and clean_tid == sess.get("parent_thread_id"):
                             raise ValueError("Claude fork returned the original session identity.")
                         _bind_run_session(clean_tid)
                         # P0-B1: Persist external_thread_id immediately WITHOUT advancing last_projected_seq!
@@ -1940,7 +1934,7 @@ class OrchestratorTurnMixin:
                         # Any lost lease or SQLite error aborts BEFORE the external provider RPC is sent.
                         _assert_active_fences()
                         saved_mutating_method = str(_method or "")
-                        if _method == "codex/exec":
+                        if _method == EXEC_RESUME_SEND_METHOD:
                             if session_lease is None:
                                 raise LeaseError("Codex CLI resume requires an established session lease")
                             self.log.record_provider_send(
@@ -2003,6 +1997,8 @@ class OrchestratorTurnMixin:
                                     expected_revision=goal["revision"], fence=seat_fence,
                                 )
 
+                    seat_turn_box: List[Any] = [None]
+
                     def _invoke_provider(prompt_text: str, tid: Optional[str]) -> Dict[str, Any]:
                         if scheduled_limits is not None:
                             expected_policy = dispatch_policy_hashes[handle]
@@ -2011,6 +2007,12 @@ class OrchestratorTurnMixin:
                         current_hash = self._compute_seat_policy_hash(room_id, handle)
                         if not current_hash or current_hash != dispatch_policy_hashes[handle]:
                             raise ValueError(t("policy.dispatch_changed", run_locale, seat=handle))
+                        seat_turn_inst = self._seat_instance(cfg)
+                        seat_turn_box[0] = seat_turn_inst
+                        if not isinstance(seat_turn_inst, Instance):
+                            raise ValueError(t("instance.unavailable", run_locale, instance=seat_turn_inst.instance_id,
+                                               reason=redact_text(seat_turn_inst.reason)[:300]))
+                        turn_caps = seat_turn_inst.capabilities
                         adapted_prompt = (
                             prompt_text
                             if btw_sidecar
@@ -2018,9 +2020,10 @@ class OrchestratorTurnMixin:
                                 workflow_prompt if workflow_prompt is not None else prompt_text,
                                 provider=provider,
                                 slash=parsed_slash,
+                                caps=turn_caps,
                             )
                         )
-                        if command_entry and command_entry["origin"] == "acp_dynamic":
+                        if command_entry and command_entry["origin"] == SESSION_COMMAND_SOURCE[0]:
                             if (command_entry["seat_sessions"].get(handle) != tid):
                                 raise ValueError("ACP session changed after command selection.")
                             adapted_prompt = f"/{command_entry['wire_name']} {parsed_slash.arg}".rstrip()
@@ -2029,238 +2032,40 @@ class OrchestratorTurnMixin:
                             if skill_text:
                                 adapted_prompt += f".\n\n{skill_text}\n\n"
                             adapted_prompt += f"\n{prompt_text}"
-                        if provider == "claude" and parsed_slash and parsed_slash.name == "goal" and parsed_slash.action == "resume" and seat_goal is not None:
+                        if (turn_caps.native_goal == "slash_prompt" and parsed_slash and parsed_slash.name == "goal"
+                                and parsed_slash.action == "resume" and seat_goal is not None):
                             adapted_prompt = "/goal " + seat_goal["objective"]
                         if isolated_guidance_block:
                             adapted_prompt = adapted_prompt + isolated_guidance_block
-                        room_mcp_profile = str(room.get("mcp_profile") or "lean")
-                        if provider == "antigravity":
-                            agy_extra: Dict[str, Any] = {}
-                            if getattr(self.agy, "supports_mcp_profile", False):
-                                agy_extra["mcp_profile"] = room_mcp_profile
-                            if use_progress_timeout and getattr(self.agy, "supports_progress_timeout", False):
-                                agy_extra["max_timeout"] = seat_max_timeout
-                            custom_agent = command_entry.get("agent") if command_entry and command_entry.get("agent") else ""
-                            if (
-                                btw_sidecar
-                                and getattr(self.agy, "supports_acp_transport", False)
-                                and callable(getattr(self.agy, "run_acp_stateless_sidecar", None))
-                            ):
-                                return self.agy.run_acp_stateless_sidecar(
-                                    adapted_prompt,
-                                    run_key=run_key,
-                                    workspace_path=seat_ws,
-                                    model=model,
-                                    effort=effort or "medium",
-                                    timeout=seat_timeout_clamped,
-                                    idle_timeout=seat_idle_clamped,
-                                    **({"max_timeout": seat_max_timeout} if use_progress_timeout and getattr(self.agy, "supports_progress_timeout", False) else {}),
-                                    on_delta=_on_delta,
-                                    on_thinking=_on_thinking,
-                                    on_status=_on_status,
-                                )
-                            if (
-                                not custom_agent
-                                and getattr(self.agy, "supports_acp_transport", False)
-                                and callable(getattr(self.agy, "run_acp_turn", None))
-                            ):
-                                return self.agy.run_acp_turn(
-                                    adapted_prompt,
-                                    run_key=run_key,
-                                    workspace_path=seat_ws,
-                                    conversation_id=tid,
-                                    fork_session=btw_fork,
-                                    model=model,
-                                    effort=effort,
-                                    access_mode=access_mode,
-                                    timeout=seat_timeout_clamped,
-                                    idle_timeout=seat_idle_clamped,
-                                    on_delta=_on_delta,
-                                    on_thinking=_on_thinking,
-                                    on_status=_on_status,
-                                    on_session_bound=_on_session_bound,
-                                    on_context_delivered=_on_context_delivered,
-                                    on_permission_request=_on_provider_interaction if self._interactive_approvals_enabled else None,
-                                    allow_slash_commands=agy_native_slash_active,
-                                    **agy_extra,
-                                )
-                            if (not parsed_slash and not seat_goal_id and workflow_prompt is None and
-                                    access_mode in ("turbo", "full-access", "danger-full-access") and
-                                    getattr(self.agy, "supports_warm_followup", False)):
-                                return self.agy.run_warm_turn(
-                                    adapted_prompt, session_key=run_key, run_key=run_key, conversation_id=tid,
-                                    fresh_session=(not tid),
-                                    workspace_path=seat_ws, model=model, effort=effort, access_mode=access_mode,
-                                    timeout=seat_timeout_clamped, idle_timeout=seat_idle_clamped, on_delta=_on_delta,
-                                    on_thinking=_on_thinking, on_status=_on_status,
-                                    on_session_bound=_on_session_bound, on_context_delivered=_on_context_delivered,
-                                    **agy_extra,
-                                )
-                            return self.agy.run_turn(
-                                adapted_prompt,
-                                run_key=run_key,
-                                workspace_path=seat_ws,
-                                conversation_id=tid,
-                                model=model,
-                                effort=effort,
-                                access_mode=access_mode,
-                                timeout=seat_timeout_clamped,
-                                idle_timeout=seat_idle_clamped,
-                                on_delta=_on_delta,
-                                on_thinking=_on_thinking,
-                                on_status=_on_status,
-                                on_session_bound=_on_session_bound,
-                                on_context_delivered=_on_context_delivered,
-                                allow_slash_commands=agy_native_slash_active,
-                                **({"agent": custom_agent} if custom_agent else {}),
-                                **agy_extra,
-                            )
-                        if provider == "codex":
-                            codex_extra: Dict[str, Any] = {}
-                            if getattr(self.codex, "supports_mcp_profile", False):
-                                codex_extra["mcp_profile"] = room_mcp_profile
-                            eff_slash = dict(slash_payload) if isinstance(slash_payload, dict) else None
-                            if command_entry and command_entry["origin"] == "codex_skill" and command_entry.get("path"):
-                                eff_slash.update(skill_name=command_entry["wire_name"], skill_path=command_entry["path"])
-                            if seat_goal_id and parsed_slash and parsed_slash.action == "resume" and seat_goal is not None:
-                                eff_slash = {
-                                    "name": "goal",
-                                    "action": "resume",
-                                    "subcommand": "resume",
-                                    "arg": seat_goal["objective"],
-                                }
-                            rem_budget_tokens: Optional[int] = None
-                            if seat_goal is not None and seat_goal.get("budget_tokens") is not None:
-                                rem_budget_tokens = max(
-                                    1,
-                                    int(seat_goal["budget_tokens"]) - int(seat_goal.get("used_tokens") or 0),
-                                )
-                            return self.codex.run_turn(
-                                adapted_prompt,
-                                **({"attachment_inputs": attachment_inputs} if attachment_inputs else {}),
-                                **codex_extra,
-                                room_id=room_id,
-                                seat_handle=handle,
-                                run_id=run_id,
-                                run_key=run_key,
-                                workspace_path=seat_ws,
-                                thread_id=tid,
-                                model=model,
-                                effort=effort,
-                                access_mode=access_mode,
-                                timeout=seat_timeout_clamped,
-                                idle_timeout=seat_idle_clamped,
-                                **({"max_timeout": seat_max_timeout} if use_progress_timeout and getattr(self.codex, "supports_progress_timeout", False) else {}),
-                                slash_command=eff_slash,
-                                **({"output_schema": workflow_schema} if workflow_schema else {}),
-                                goal_mode=bool(seat_goal_id),
-                                budget_tokens=rem_budget_tokens,
-                                on_delta=_on_delta,
-                                on_thinking=_on_thinking,
-                                on_status=_on_status,
-                                on_turn_started=_on_turn_started,
-                                cancellation_requested=_is_seat_cancelled,
-                                on_session_bound=_on_session_bound,
-                                on_mutating_send=_on_mutating_send,
-                                on_context_delivered=_on_context_delivered,
-                                on_server_request=_on_provider_interaction if self._interactive_approvals_enabled else None,
-                                **({"on_goal_event": _on_codex_event} if seat_goal_id or
-                                   (room.get("worktree_enabled") and not room.get("primary_writer")) else {}),
-                            )
-                        if provider == "claude":
-                            rem_budget_usd: Optional[float] = None
-                            if seat_goal is not None and seat_goal.get("budget_usd") is not None:
-                                rem_budget_usd = max(
-                                    0.01,
-                                    float(seat_goal["budget_usd"]) - float(seat_goal.get("used_usd") or 0.0),
-                                )
-                            if scheduled_limits and "usd" in scheduled_limits:
-                                # The CLI accepts four decimals. Round down to honor the requested cap.
-                                sched_usd = int(scheduled_limits["usd"] * 10000) / 10000
-                                rem_budget_usd = min(rem_budget_usd or sched_usd, sched_usd)
-                            return self.claude.run_turn(
-                                adapted_prompt,
-                                run_key=run_key,
-                                workspace_path=seat_ws,
-                                session_id=tid or (sess.get("parent_thread_id") if sess.get("transport") == "claude_fork_pending" else None),
-                                **({"fork_session": True} if not tid and sess.get("transport") == "claude_fork_pending" else {}),
-                                model=model,
-                                effort=effort,
-                                access_mode=access_mode,
-                                timeout=seat_timeout_clamped,
-                                idle_timeout=seat_idle_clamped,
-                                **({"max_timeout": seat_max_timeout} if use_progress_timeout and getattr(self.claude, "supports_progress_timeout", False) else {}),
-                                on_delta=_on_delta,
-                                on_thinking=_on_thinking,
-                                on_status=_on_status,
-                                on_session_bound=_on_session_bound,
-                                on_context_delivered=_on_context_delivered,
-                                on_permission_request=_on_provider_interaction if self._interactive_approvals_enabled else None,
-                                max_budget_usd=min(rem_budget_usd or workflow_usd, workflow_usd) if workflow_usd else rem_budget_usd,
-                                **({"json_schema": workflow_schema} if workflow_schema else {}),
-                                add_dirs=None if room.get("worktree_enabled") else list(room.get("extra_dirs") or []) or None,
-                            )
-                        if provider == "hermes":
-                            hermes_prov = str(cfg.get("hermes_provider") or "").strip()
-                            return self.hermes.run_turn(
-                                adapted_prompt,
-                                run_key=run_key,
-                                workspace_path=seat_ws,
-                                profile=profile,
-                                **({"hermes_provider": hermes_prov} if hermes_prov else {}),
-                                model=model,
-                                effort=effort,
-                                access_mode=access_mode,
-                                session_id=tid,
-                                timeout=seat_timeout_clamped,
-                                idle_timeout=seat_idle_clamped,
-                                **({"max_timeout": seat_max_timeout} if use_progress_timeout and getattr(self.hermes, "supports_progress_timeout", False) else {}),
-                                on_delta=_on_delta,
-                                on_thinking=_on_thinking,
-                                on_status=_on_status,
-                                on_session_bound=_on_session_bound,
-                                on_context_delivered=_on_context_delivered,
-                            )
-                        if provider in _ACP_PROVIDERS:
-                            acp_adapter = self._adapter_for(provider)
-                            return acp_adapter.run_turn(
-                                adapted_prompt,
-                                run_key=run_key,
-                                workspace_path=seat_ws,
-                                session_id=tid,
-                                model=model,
-                                access_mode=access_mode,
-                                timeout=seat_timeout_clamped,
-                                idle_timeout=seat_idle_clamped,
-                                **({"max_timeout": seat_max_timeout} if use_progress_timeout and getattr(acp_adapter, "supports_progress_timeout", False) else {}),
-                                on_delta=_on_delta,
-                                on_thinking=_on_thinking,
-                                on_status=_on_status,
-                                on_session_bound=_on_session_bound,
-                                on_context_delivered=_on_context_delivered,
-                                on_permission_request=_on_provider_interaction if self._interactive_approvals_enabled else None,
-                                **({"required_command": command_entry["wire_name"], "strict_resume": True}
-                                   if command_entry and command_entry["origin"] == "acp_dynamic" else {}),
-                            )
-                        if provider == "pi":
-                            return self.pi.run_turn(
-                                adapted_prompt,
-                                run_key=run_key,
-                                workspace_path=seat_ws,
-                                session_id=tid,
-                                model=model,
-                                effort=effort,
-                                access_mode=access_mode,
-                                timeout=seat_timeout_clamped,
-                                idle_timeout=seat_idle_clamped,
-                                **({"max_timeout": seat_max_timeout} if use_progress_timeout and getattr(self.pi, "supports_progress_timeout", False) else {}),
-                                on_delta=_on_delta,
-                                on_thinking=_on_thinking,
-                                on_status=_on_status,
-                                on_session_bound=_on_session_bound,
-                                on_context_delivered=_on_context_delivered,
-                            )
-                        raise RuntimeError(f"Unsupported provider: {provider}")
+                        fork_pending = sess.get("transport") == ROOM_FORK_PENDING_TRANSPORT
+                        facts = self._seat_turn_facts(
+                            turn_caps, cfg, room, seat_goal, slash_payload=slash_payload, command_entry=command_entry,
+                            parsed_slash=parsed_slash, scheduled_limits=scheduled_limits, workflow_usd=workflow_usd,
+                            workflow_schema=workflow_schema, workflow_prompt=workflow_prompt, access_mode=access_mode,
+                            fork_pending=fork_pending and not tid, btw_sidecar=btw_sidecar, btw_fork=btw_fork,
+                            native_slash=agy_native_slash_active, on_mutating_send=_on_mutating_send,
+                            on_goal_event=_on_codex_event if seat_goal_id or (
+                                room.get("worktree_enabled") and not room.get("primary_writer")) else None,
+                        )
+                        session = seat_turn_inst.open_session(SeatRef(room_id, handle))
+                        turn = TurnInput(
+                            room_id=room_id, seat=handle, run_id=run_id, run_key=run_key, prompt=adapted_prompt,
+                            workspace_path=seat_ws, access_mode=access_mode, model=model, effort=effort,
+                            native_session_id=tid or (sess.get("parent_thread_id") if fork_pending else None),
+                            attachments=tuple(attachment_inputs), timeout_s=seat_timeout_clamped,
+                            idle_timeout_s=seat_idle_clamped,
+                            max_timeout_s=seat_max_timeout if use_progress_timeout else None,
+                            mcp_profile=str(room.get("mcp_profile") or "lean"),
+                            interactive_requests=self._interactive_approvals_enabled,
+                            interaction_ttl_s=self._interaction_ttl_seconds,
+                            extras=registry.turn_extras(seat_turn_inst, session.caps, facts),
+                            cancellation_requested=_is_seat_cancelled,
+                        )
+                        return run_turn(session, turn, TurnCallbacks(
+                            on_delta=_on_delta, on_thinking=_on_thinking, on_status=_on_status,
+                            on_session_bound=_on_session_bound, on_context_delivered=_on_context_delivered,
+                            on_turn_started=_on_turn_started, on_request=_on_provider_interaction,
+                        ))
 
                     if ext_tid and not btw_sidecar:
                         _bind_run_session(ext_tid)
@@ -2295,7 +2100,7 @@ class OrchestratorTurnMixin:
                         try:
                             out = _invoke_provider(proj["text"], ext_tid or None)
                         except SessionResumeError:
-                            if mutating_sent_flag[0] or seat_goal_id or isolated_command or sess.get("transport") == "claude_fork_pending":
+                            if mutating_sent_flag[0] or seat_goal_id or isolated_command or sess.get("transport") == ROOM_FORK_PENDING_TRANSPORT:
                                 raise
                             if session_lease is not None:
                                 old_sess_fence = session_fence_box[0]
@@ -2400,7 +2205,8 @@ class OrchestratorTurnMixin:
                             **({"autopilot": {**seat_signal, "round": _autopilot_round, "max_rounds": ap_max_rounds}}
                                if seat_signal is not None else {}),
                             **({"answered_question_batches": out["answered_question_batches"]}
-                               if provider == "codex" and "answered_question_batches" in out else {}),
+                               if seat_caps is not None and seat_caps.structured_interview != "never"
+                               and "answered_question_batches" in out else {}),
                             **({"usage": telemetry_usage} if (tot_toks or cost_raw is not None or usage_raw) else {}),
                             "cost_reported": cost_raw is not None,
                             **({"cost_usd": round(turn_cost_usd, 6)} if cost_raw is not None else {}),
@@ -2427,13 +2233,11 @@ class OrchestratorTurnMixin:
                                 telemetry_usage if has_usage else None,
                                 seq=int(ev["seq"]),
                             )
-                            if provider == "antigravity" and not getattr(self.agy, "supports_acp_transport", False):
-                                reset_warm = getattr(self.agy, "reset_warm_session", None)
-                                if callable(reset_warm):
-                                    reset_warm(run_key)
+                            if isinstance(seat_turn_box[0], Instance):  # a warm process must not outlive the compaction
+                                seat_turn_box[0].open_session(SeatRef(room_id, handle)).reset_warm_session(run_key)
                         elif has_usage:
                             if (
-                                provider == "antigravity"
+                                seat_caps is not None and seat_caps.active_context_compaction
                                 and not telemetry_usage.get("modelContextWindow")
                                 and in_toks > 0
                             ):
@@ -2728,7 +2532,7 @@ class OrchestratorTurnMixin:
                 budget = wf["verifier_budget"] if verifier else wf["artifacts"]["budget"]
                 # Native token caps for non-goal turns are unavailable. Do not dispatch
                 # an unbounded turn when the caller explicitly requires one.
-                if budget.get("max_tokens") is not None or (budget.get("max_usd") is not None and cfg["provider"] != "claude"):
+                if budget.get("max_tokens") is not None or (budget.get("max_usd") is not None and not self._seat_has(cfg, _USD_BUDGET)):
                     raise WorkflowError("This transport cannot enforce the requested workflow budget.")
                 usd = None if budget.get("max_usd") is None else budget["max_usd"] - budget["used_usd"]
                 seconds = timeout_clamped if budget.get("max_seconds") is None else min(timeout_clamped, int(budget["max_seconds"] - budget["used_seconds"]))
@@ -2737,7 +2541,7 @@ class OrchestratorTurnMixin:
                 if seconds < 1 or (usd is not None and usd < 0.0001):
                     raise WorkflowError("Workflow budget exhausted.")
                 if not verifier and seat == wf["builder_seat"] and wf["artifacts"].get("confirmed_handover_id"):
-                    policy = self.resolve_seat_access_policy(cfg["provider"], self._seat_execution_scope(live_room, cfg)[1])
+                    policy = self._seat_access_policy(cfg, self._seat_execution_scope(live_room, cfg)[1])
                     policy["policy_hash"] = self._compute_seat_policy_hash(room_id, seat)
                     bundle = self.workflows.get_authorized_handover_bundle(
                         wf["artifacts"]["confirmed_handover_id"], live_target_policy=policy)
@@ -2746,11 +2550,11 @@ class OrchestratorTurnMixin:
                                "Perform the current step for the user's objective. Cite workspace evidence as file:relative/path.")
                 prompt = instruction + "\nReturn JSON matching " + json.dumps(schema) + "\n" + json.dumps(packet, ensure_ascii=False)
                 native = None
-                if wf["kind"] == "review" and step.get("name") == "review" and cfg["provider"] == "codex":
+                if wf["kind"] == "review" and step.get("name") == "review" and self._seat_has(cfg, lambda c: c.slash_payload):
                     proposed = parse_slash_command(step["title"])
                     if proposed and proposed.name == "review" and proposed.action != "invalid":
                         native = proposed
-                elif (not verifier and cfg["provider"] == "antigravity"
+                elif (not verifier and self._seat_has(cfg, _EXPANDS_SLASH)
                       and wf["kind"] in ("teamwork", "swarm", "learn") and step.get("name") == wf["kind"]):
                     proposed = parse_slash_command(step["title"])
                     if proposed and proposed.name == wf["kind"] and proposed.action != "invalid":
@@ -2760,7 +2564,7 @@ class OrchestratorTurnMixin:
                 deadline.daemon = True
                 deadline.start()
                 try:
-                    _run_seat(cfg, workflow_prompt=None if (native and cfg["provider"] == "antigravity") else prompt,
+                    _run_seat(cfg, workflow_prompt=None if (native and self._seat_has(cfg, _EXPANDS_SLASH)) else prompt,
                               workflow_schema=None if native else schema,
                               parsed_slash=native, slash_payload=native.to_dict() if native else None,
                               verifier=verifier, timeout_clamped=seconds, workflow_usd=usd)
@@ -2786,7 +2590,7 @@ class OrchestratorTurnMixin:
                     non_schema_single = (
                         not verifier
                         and not wf.get("verifier_seat")
-                        and cfg["provider"] not in ("codex", "claude")
+                        and not self._seat_has(cfg, lambda c: c.structured_output)
                         and bool(raw_reply)
                     )
                     if not native and not non_schema_single:

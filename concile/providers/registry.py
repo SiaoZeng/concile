@@ -5,22 +5,35 @@
 * `build_instance()` never raises (rule A.3/1): a disabled instance, an invalid stored row, an unresolvable
   secret reference, an unsupported CLI version or an internal error yields `Unavailable(reason)` and a log line
   (reasons never contain secret values).
-* Read-only accessors for the orchestrator switch (3B): `capabilities_for`, `label_for`, `adapter_id_for`,
-  `instance_ids_where`, `access_mode_options_for`. They answer for the default instances (= the legacy provider
-  ids of `seat.provider`) without touching the database, and for stored specs.
+* Read-only accessors: `capabilities_for`, `label_for`, `adapter_id_for`, `instance_ids_where`,
+  `access_mode_options_for`. They answer for the default instances (= the legacy provider ids of
+  `seat.provider`) without touching the database, and for stored specs.
+* Binding (3B): `bind_instance()` builds a stored row with its legacy adapter (the orchestrator's injected
+  adapter for a default instance, a new one per other instance) and never raises either. `access_policy`,
+  `steer`, `fork_session`, `native_steering`, ... answer for a built instance through its bound adapter.
 """
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Union
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from concile.log import get_logger
 from concile.providers.base import Capabilities, InstanceSpec, ProbeResult, SeatRef
 from concile.providers.compat import CompatTable
-from concile.providers.drivers import DEFAULT_INSTANCES, DRIVER_SPECS, resolve_instance_id
-from concile.providers.env import KeychainRunner, SecretRefError, instance_env
+from concile.providers.drivers import (
+    AGY_TRANSPORT_ENV,
+    DEFAULT_INSTANCE_BY_ID,
+    DEFAULT_INSTANCES,
+    DRIVER_SPECS,
+    PICKER_UNENFORCED,
+    resolve_instance_id,
+)
+from concile.providers.env import KeychainRunner, SecretRefError, instance_env, resolve_overlay
 from concile.providers.instances import default_instance_spec, spec_from_row, validate_instance
+from concile.providers import legacy_wrappers
 from concile.providers.legacy_wrappers import LegacyDriver, LegacySeatSession, adapter_capabilities
 
 logger = get_logger(__name__)
@@ -127,8 +140,19 @@ def build_instances(rows: Sequence[Mapping[str, Any]], **kwargs: Any) -> Dict[st
 # --------------------------------------------------------------------------- read-only accessors (3B)
 
 
+# Default specs are pure data; their capabilities only depend on the antigravity transport env as well.
+_DEFAULT_SPECS: Dict[str, InstanceSpec] = {}
+_DEFAULT_CAPS: Dict[Tuple[str, str], Capabilities] = {}
+
+
 def _spec(instance: Union[str, InstanceSpec]) -> InstanceSpec:
-    return instance if isinstance(instance, InstanceSpec) else default_instance_spec(instance)
+    if isinstance(instance, InstanceSpec):
+        return instance
+    iid = resolve_instance_id(instance)
+    spec = _DEFAULT_SPECS.get(iid)
+    if spec is None:
+        spec = _DEFAULT_SPECS[iid] = default_instance_spec(iid)  # KeyError for other ids
+    return spec
 
 
 def capabilities_for(instance: Union[str, InstanceSpec]) -> Capabilities:
@@ -136,8 +160,14 @@ def capabilities_for(instance: Union[str, InstanceSpec]) -> Capabilities:
 
     Raises KeyError for an id that is not a default instance (stored instances: pass their spec).
     """
+    if isinstance(instance, InstanceSpec):
+        return DRIVERS[instance.driver].capabilities(instance)
     spec = _spec(instance)
-    return DRIVERS[spec.driver].capabilities(spec)
+    key = (spec.instance_id, os.environ.get(AGY_TRANSPORT_ENV, ""))
+    caps = _DEFAULT_CAPS.get(key)
+    if caps is None:
+        caps = _DEFAULT_CAPS[key] = DRIVERS[spec.driver].capabilities(spec)
+    return caps
 
 
 def label_for(instance: Union[str, InstanceSpec]) -> str:
@@ -171,3 +201,121 @@ def instance_ids_where(predicate: Callable[[Capabilities], bool]) -> frozenset:
 
 def is_default_instance(name: str) -> bool:
     return resolve_instance_id(name) in DEFAULT_INSTANCE_IDS
+
+
+def access_mode_label_keys_for(instance: Union[str, InstanceSpec, None]) -> List[Dict[str, str]]:
+    """Picker entries `{"id", "label_key"}` (i18n keys); an unknown id gets the unenforced fallback picker."""
+    try:
+        options = capabilities_for(instance).access_mode_options if instance is not None else PICKER_UNENFORCED
+    except KeyError:
+        options = PICKER_UNENFORCED
+    return [{"id": opt.id, "label_key": opt.label_key} for opt in options]
+
+
+def full_access_mode_for(instance: Union[str, InstanceSpec]) -> str:
+    """The unrestricted mode of the instance's picker (`turbo` where the picker names it, else `full-access`)."""
+    try:
+        ids = {opt.id for opt in capabilities_for(instance).access_mode_options}
+    except KeyError:
+        ids = set()
+    return "turbo" if "turbo" in ids else "full-access"
+
+
+# --------------------------------------------------------------------------- bound instances (3B)
+
+
+def _is_builtin_default(spec: InstanceSpec) -> bool:
+    default = DEFAULT_INSTANCE_BY_ID.get(spec.instance_id)
+    return (default is not None and not spec.env
+            and dict(spec.config) == DRIVER_SPECS[default.driver].validate_config(default.config))
+
+
+def bind_instance(
+    row: Union[InstanceSpec, Mapping[str, Any]],
+    *,
+    default_adapters: Mapping[str, Any],
+    data_dir: Path,
+    approval_bridge_enabled: bool,
+    on_change: Callable[[], None],
+    create_adapter: Optional[Callable[..., Any]] = None,
+    environ: Optional[Mapping[str, str]] = None,
+    keychain_runner: Optional[KeychainRunner] = None,
+) -> Tuple[BuildResult, Any]:
+    """Build a stored instance with its legacy adapter. Never raises.
+
+    Returns `(result, created_adapter)`: a default instance binds the orchestrator's adapter from
+    `default_adapters` (keyed by instance id; it must keep its built-in config and take no env overlay, so a
+    hand-edited row cannot be silently ignored), every other instance gets a new adapter with its resolved
+    overlay, which the caller owns (`created_adapter`, None for default instances or on failure).
+    `create_adapter` defaults to `legacy_wrappers.create_adapter`.
+    """
+    instance_id: Any = getattr(row, "instance_id", None) or (row.get("instance_id") if isinstance(row, Mapping) else "")
+    driver_kind: Any = getattr(row, "driver", None) or (row.get("driver") if isinstance(row, Mapping) else "")
+    try:
+        spec = row if isinstance(row, InstanceSpec) else spec_from_row(row)
+        if not spec.enabled:
+            return _unavailable(spec.instance_id, "instance is disabled", spec.driver, warn=False), None
+        if spec.instance_id in DEFAULT_INSTANCE_BY_ID:
+            if not _is_builtin_default(spec):
+                return _unavailable(spec.instance_id, "a default instance keeps its built-in config and env; "
+                                    "create another instance for overlays", spec.driver), None
+            return build_instance(spec, adapter=default_adapters[spec.instance_id], environ=environ,
+                                  keychain_runner=keychain_runner), None
+        overlay = resolve_overlay(spec.env, environ=environ, keychain_runner=keychain_runner)
+        driver = DRIVERS[spec.driver]
+        adapter = (create_adapter or legacy_wrappers.create_adapter)(
+            driver.spec, spec, data_dir=data_dir, approval_bridge_enabled=approval_bridge_enabled,
+            on_change=on_change, overlay=overlay)
+    except SecretRefError as exc:
+        return _unavailable(instance_id, f"secret reference not resolvable: {exc}", driver_kind), None
+    except (ValueError, KeyError, TypeError) as exc:
+        return _unavailable(instance_id, f"invalid instance: {exc}", driver_kind), None
+    except Exception as exc:
+        logger.warning("Binding provider instance %r failed", str(instance_id)[:64], exc_info=True)
+        return Unavailable(str(instance_id or "")[:64], f"internal error ({type(exc).__name__})",
+                           str(driver_kind or "")[:64]), None
+    result = build_instance(spec, adapter=adapter, environ=environ, keychain_runner=keychain_runner)
+    return result, adapter
+
+
+def access_policy(inst: Instance, access_mode: str, *, approval_bridge_enabled: bool) -> Dict[str, Any]:
+    """Raw access policy (`resolve_*_access_policy` shape) of `access_mode` on a bound instance."""
+    return legacy_wrappers.legacy_access_policy(inst.driver.spec, inst.spec, inst.adapter, access_mode,
+                                                approval_bridge_enabled=approval_bridge_enabled)
+
+
+def native_steering(inst: Instance) -> bool:
+    """The negotiated `mid_turn_steering` of a bound instance, right now."""
+    return legacy_wrappers.native_steering(inst.capabilities, inst.adapter)
+
+
+def structured_interview_available(inst: Instance) -> bool:
+    return legacy_wrappers.structured_interview_available(inst.capabilities, inst.adapter)
+
+
+def steer(inst: Instance, text: str, *, room_id: str, seat: str, run_id: str, run_key: str, session_id: str,
+          expected_turn_id: str = "") -> Dict[str, Any]:
+    """Steer the instance's running turn natively (room-steer instances resolve the seat themselves)."""
+    return legacy_wrappers.legacy_steer(inst.driver.spec, inst.adapter, text, room_id=room_id, seat=seat,
+                                        run_id=run_id, run_key=run_key, session_id=session_id,
+                                        expected_turn_id=expected_turn_id)
+
+
+def can_fork_session(inst: Instance) -> bool:
+    """`room_fork == "immediate"` and the bound adapter can fork right now."""
+    return inst.capabilities.room_fork == "immediate" and legacy_wrappers.can_fork_session(inst.driver.spec, inst.adapter)
+
+
+def fork_session(inst: Instance, native_session_id: str) -> str:
+    """Fork a native session immediately; returns the new session id (raises on failure)."""
+    return legacy_wrappers.legacy_fork_session(inst.driver.spec, inst.adapter, native_session_id)
+
+
+def schedule_instance_for(inst: Instance) -> str:
+    """Instance id whose adapter lists `inst`'s native schedules (its own id unless the flavor delegates)."""
+    return legacy_wrappers.schedule_adapter_id(inst.driver.spec, inst.spec) or inst.spec.instance_id
+
+
+def turn_extras(inst: Instance, caps: Capabilities, facts: Mapping[str, Any]) -> Dict[str, Any]:
+    """Driver-specific `TurnInput.extras` of a seat turn from the turn engine's provider-neutral facts."""
+    return legacy_wrappers.legacy_turn_extras(inst.spec.driver, caps, facts)

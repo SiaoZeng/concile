@@ -1,4 +1,4 @@
-"""Multi-provider Concile group-chat orchestrator facade (Antigravity, Codex, Claude, Hermes, OpenCode, Pi, ACP)."""
+"""Multi-provider Concile group-chat orchestrator facade over the provider registry (`concile.providers`)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from typing import Any, Dict, List, Optional, Sequence, Set
 
 from concile.acp_adapter import AcpAdapter
 from concile.agy_adapter import AgyAdapter
+from concile.providers import registry
+from concile.providers.registry import Instance
 from concile.attachments import AttachmentStore
 from concile.catalog_service import CatalogDiscoveryCache
 from concile.claude_adapter import ClaudeCodeAdapter
@@ -31,11 +33,7 @@ from concile.orchestrator_cancel import OrchestratorCancelMixin
 from concile.orchestrator_catalog import OrchestratorCatalogMixin
 from concile.orchestrator_common import (  # noqa: F401 (re-exported)
     CATALOG_TTL_SECONDS,
-    _ACCESS_MODES,
-    _ACP_PROVIDERS,
     _CATALOG_PROVIDER_TIMEOUT,
-    _DURABLE_GOAL_PROVIDERS,
-    _PROVIDER_LABELS,
     detect_dissent,
     parse_mentions,
 )
@@ -97,22 +95,10 @@ class ConcileOrchestrator(
         self._interactive_approvals_enabled = bool(interactive_approvals_enabled)
         self._interaction_ttl_seconds = max(0.05, float(interaction_ttl_seconds))
         data_dir = self.log.db_path.parent
-        self.agy = agy or AgyAdapter(data_dir=data_dir)
-        self.codex = codex or CodexAdapter(approval_bridge_enabled=self._interactive_approvals_enabled)
-        self.claude = claude or ClaudeCodeAdapter(approval_bridge_enabled=self._interactive_approvals_enabled)
-        self.hermes = hermes or HermesAdapter()
-        acp_opts = dict(on_commands_updated=lambda _commands: self.log._notify_change(),
-                        on_models_updated=lambda _models: self.log._notify_change(),
-                        approval_bridge_enabled=self._interactive_approvals_enabled)
-        self.opencode = opencode or AcpAdapter("opencode", **acp_opts)
-        self.pi = pi or PiAdapter(session_dir=str(data_dir / "pi_sessions"))
-        self.acp = acp or AcpAdapter("agy_acp", **acp_opts)
-        self.hermes_acp = hermes_acp or AcpAdapter("hermes_acp", **acp_opts)
-        # Post-settle ACP replies -> seat (P1-8); AgyAdapter forwards to its internal `agy_acp` client.
-        for acp_seat in (self.opencode, self.acp, self.hermes_acp, self.agy):
-            register = getattr(acp_seat, "set_continuation_handler", None)  # duck-typed stand-ins may lack it
-            if register is not None:
-                register(self.handle_provider_continuation)
+        # Adapters of the default instances (injected or built per instance), then every stored instance
+        # bound to its adapter (`providers.registry.bind_instance`).
+        self._init_provider_instances(dict(agy=agy, codex=codex, claude=claude, hermes=hermes, opencode=opencode,
+                                           pi=pi, acp=acp, hermes_acp=hermes_acp), data_dir)
         self.worktrees = WorktreeManager(data_dir)
         self.log.register_git_filter_trust()  # user-owned filter drivers only where no seat sandbox-writes .git
         self.workflows = WorkflowEngine(self.log, self.ledger, resolve_workspace=self._seat_execution_scope)
@@ -172,7 +158,7 @@ class ConcileOrchestrator(
         if parse_slash_command(str(sched.get("prompt") or "")):
             return False, t("scheduler.commands")
         cfg_mode = str(cfg.get("access_mode") or room.get("default_access_mode") or "read-only")
-        pol = self.resolve_seat_access_policy(str(cfg.get("provider") or ""), cfg_mode)
+        pol = self._seat_access_policy(cfg, cfg_mode)
         if pol.get("blocked"):
             return False, str(pol.get("reason") or t("scheduler.policy"))
         return True, ""
@@ -180,7 +166,7 @@ class ConcileOrchestrator(
     def _provider_schedules(self, room_id: str, handle: str) -> Sequence[Dict[str, Any]]:
         room = self.log.get_room(room_id) or {}
         cfg = next((c for c in room.get("seat_configs", []) if c["handle"] == handle), {})
-        adapter = self.hermes if cfg.get("provider") == "hermes_acp" else self._adapter_for(cfg.get("provider", ""))
+        adapter = self._adapter_for(registry.schedule_instance_for(inst)) if isinstance(inst := self._seat_instance(cfg), Instance) else None
         discover = getattr(adapter, "list_native_schedules", None)
         if discover is not None:
             return discover(room_id=room_id, seat_handle=handle, profile=cfg.get("profile") or "")
@@ -202,8 +188,8 @@ class ConcileOrchestrator(
             return False, t("scheduler.tokens")
         if budget.get("budget_usd") is not None:
             room = self.log.get_room(rid) or {}
-            provider = next((c["provider"] for c in room.get("seat_configs", []) if c["handle"] == handle), "")
-            if provider != "claude":
+            cfg = next((c for c in room.get("seat_configs", []) if c["handle"] == handle), {})
+            if not self._seat_has(cfg, lambda caps: caps.usd_budget):
                 return False, t("scheduler.usd")
             if float(budget["budget_usd"]) - float(budget.get("used_usd", 0)) < 0.0001:
                 return False, t("scheduler.usd_precision")

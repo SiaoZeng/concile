@@ -1,4 +1,7 @@
-"""Shared mention routing, dissent detection, and provider metadata constants."""
+"""Shared mention routing, dissent detection, and catalog timing constants.
+
+Provider metadata (labels, access-mode pickers, capability sets) lives in `concile.providers` (registry).
+"""
 
 from __future__ import annotations
 
@@ -6,6 +9,7 @@ import re
 from typing import Any, Dict, List, Optional, Sequence
 
 from concile.i18n import t
+from concile.providers.drivers import MENTION_ALIASES
 
 _MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,63})")
 
@@ -20,7 +24,6 @@ _NEG_RE = re.compile(
 
 
 _ALL_SEATS = frozenset(("all", "alle", "everyone", "全部", "所有"))
-_PROVIDER_ALIASES = {"agy": "antigravity", "gemini": "antigravity", "gpt": "codex", "chatgpt": "codex", "openai": "codex"}
 
 
 def parse_mentions(
@@ -40,7 +43,7 @@ def parse_mentions(
         if tok in by_handle:
             matches = [by_handle[tok]]
         else:
-            provider = _PROVIDER_ALIASES.get(tok, tok)
+            provider = MENTION_ALIASES.get(tok, tok)
             matches = [cfg for cfg in seat_configs if cfg.get("provider") == provider]
             if not matches:
                 for cfg in seat_configs:
@@ -85,55 +88,3 @@ def detect_dissent(entries: Sequence[Dict[str, Any]], *, locale: Optional[str] =
 
 CATALOG_TTL_SECONDS = 300.0
 _CATALOG_PROVIDER_TIMEOUT = 30.0
-
-_ACCESS_MODES: Dict[str, List[Dict[str, str]]] = {
-    "antigravity": [
-        {"id": "read-only", "label": "Read-Only"},
-        {"id": "workspace-edit", "label": "Accept Edits"},
-        {"id": "turbo", "label": "Turbo Mode"},
-    ],
-    "codex": [
-        {"id": "read-only", "label": "Read-Only"},
-        {"id": "workspace-edit", "label": "Workspace Write"},
-        {"id": "full-access", "label": "Full Access"},
-    ],
-    "claude": [
-        {"id": "read-only", "label": "Plan (Read-Only)"},
-        {"id": "workspace-edit", "label": "Accept Edits"},
-        {"id": "full-access", "label": "Full Access"},
-    ],
-    "hermes": [
-        {"id": "read-only", "label": "Read-Only (Unavailable)"},
-        {"id": "workspace-edit", "label": "Workspace Edit (Unavailable)"},
-        {"id": "full-access", "label": "Full Access (Yolo)"},
-    ],
-    "opencode": [
-        {"id": "read-only", "label": "Read-Only"},
-        {"id": "workspace-edit", "label": "Accept Edits"},
-        {"id": "full-access", "label": "Full Access"},
-    ],
-    "pi": [
-        {"id": "read-only", "label": "Read-Only"},
-        {"id": "workspace-edit", "label": "Workspace Write"},
-        {"id": "full-access", "label": "Full Access"},
-    ],
-    "acp": [
-        {"id": "read-only", "label": "Read-Only"},
-        {"id": "workspace-edit", "label": "Accept Edits"},
-        {"id": "full-access", "label": "Full Access"},
-    ],
-}
-_PROVIDER_LABELS = {
-    "antigravity": "Antigravity (Gemini / Claude)",
-    "codex": "ChatGPT / Codex",
-    "claude": "Claude Code",
-    "hermes": "Hermes Agent",
-    "opencode": "OpenCode (ACP)",
-    "pi": "Pi Coding Agent (RPC)",
-    "acp": "ACP Agent",
-}
-_ACP_PROVIDERS = ("opencode", "acp", "hermes_acp")
-_ACCESS_MODES["hermes_acp"] = _ACCESS_MODES["acp"]
-_PROVIDER_LABELS["hermes_acp"] = "Hermes (ACP)"
-_DURABLE_GOAL_PROVIDERS = frozenset({"codex", "antigravity", "claude"})
-
