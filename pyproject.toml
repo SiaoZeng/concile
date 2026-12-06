@@ -32,7 +32,7 @@ Repository = "https://github.com/SiaoZeng/concile"
 concile-server = "concile_server:main"
 
 [dependency-groups]
-# Ruff is pinned to the version the CI gates and scripts/lint_gate.py (RUFF_VERSION) use.
+# Ruff is pinned to the version the CI gate (RUFF_VERSION in .github/workflows/ci.yml) uses.
 dev = ["pytest>=8", "pytest-timeout>=2.3", "ruff==0.17.6", "mypy>=1.15"]
 
 [tool.setuptools]
@@ -60,13 +60,10 @@ extend-exclude = ["ui/node_modules", "docs/evidence"]
 
 [tool.ruff.lint]
 # Correctness-focused zero-error gate. Style rules (E501, UP) are intentionally not enforced yet.
-# Swallowed exceptions (BLE001, S110, S112) are not selected here yet: scripts/lint_gate.py
-# ratchets them against .ruff-baseline.json (counts may only decrease) until the swallow
-# sweep brings them to zero; then they join `select` and the ratchet is removed.
-select = ["F", "E9", "B", "PLE", "PLW0120", "RUF100", "T10", "EXE"]
-# Enforced by scripts/lint_gate.py, so `# noqa: BLE001` on intentional capture-and-surface sites is
-# not reported as unused (RUF100) by this zero-error gate.
-external = ["BLE001", "S110", "S112"]
+# BLE001/S110/S112: no blind or silent `except`. A broad handler must re-raise or log with
+# `exc_info=True` on a logger-named object (`logger`); an intentional capture-and-surface site
+# that cannot log (e.g. inside the log formatter) carries `# noqa: BLE001 - <reason>`.
+select = ["F", "E9", "B", "PLE", "PLW0120", "RUF100", "T10", "EXE", "BLE001", "S110", "S112"]
 ignore = [
   "B008",   # function calls in defaults are used for dataclass-like factories
 ]
@@ -74,6 +71,11 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["B011", "B017", "B023", "F841"]
 "scripts/**" = ["B"]
+# Live evaluation harnesses record every provider failure class in their report by design.
+"scripts/live_*.py" = ["BLE001"]
+# Runs inside the Hermes host process, outside Concile's logging setup; its fallbacks
+# (locale, health probe, tool registration) are not yet swept. Follow-up, not part of task SW.
+"plugins/hermes/__init__.py" = ["BLE001", "S110"]
 
 # --------------------------------------------------------------------------- mypy
 [tool.mypy]

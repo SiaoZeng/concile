@@ -1003,7 +1003,7 @@ def verify_atom_a006(work_dir: Path) -> Dict[str, Any]:
                         on_delta=lambda full, _: started_ev.set() if "running|" in full else None,
                     )
                 )
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - surfaced to the test thread
                 err_box.append(exc)
 
         th = threading.Thread(target=_run_pi)

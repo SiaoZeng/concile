@@ -24,14 +24,14 @@ description: Develop, refactor, test and release the Concile repository (stdlib-
 2. Module graphs stay **acyclic** (`tests/test_concile_perf.py::test_stage3_acyclic_module_dag_and_facade_budgets`).
 3. User-facing text goes through i18n with **all three locales** (`en`, `de`, `zh-TW`): `concile/i18n.py` for the backend, `ui/src/i18n.ts` for the UI. Keep placeholders identical.
 4. **Fail closed:** on unknown or blocked policy, choose the least permissive mode; never silently escalate access; ask before raising permissions in the UI.
-5. Errors are never swallowed silently. Use `from concile.log import get_logger, RateLimiter`, log to **stderr only** (stdout carries MCP), and rate-limit logs in hot loops.
+5. Errors are never swallowed silently. Use `from concile.log import get_logger, RateLimiter` with a module-level `logger = get_logger(__name__)` (Ruff's BLE001 only recognizes logger-named objects), log to **stderr only** (stdout carries MCP), and rate-limit logs in hot loops. Every handled failure logs at least `logger.debug("<what failed>", exc_info=True)` without changing control flow; background/critical paths log `warning` (counted ones via `warn_critical`). Exact handlers for expected states (`FileNotFoundError`, `ProcessLookupError`, `queue.Empty`, `socket.timeout`, `KeyboardInterrupt`) need no log. Ruff enforces this (`BLE001`, `S110`, `S112`); a capture-and-surface site that cannot log carries `# noqa: BLE001 - <reason>`.
 6. The version is single-sourced in `concile/__init__.py`. Bump it with `python3 scripts/bump_version.py X.Y.Z`, then rebuild the UI.
 7. Never commit personal paths, `*.db`, sockets or secrets.
 
 ## 3. Quality gates (run before you report done)
 
 ```bash
-uvx ruff check concile concile_server.py tests scripts plugins
+uvx ruff check concile concile_server.py tests scripts plugins                  # zero errors, incl. BLE001/S110/S112
 /usr/bin/python3 -m compileall -q concile concile_server.py plugins scripts   # real 3.9 syntax gate
 npm --prefix ui run check                                                     # tsc --noEmit + build (budget enforced)
 uv run --python 3.9 --no-project --with pytest pytest tests -q                # ~2-3 min; live CLI tests are opt-in

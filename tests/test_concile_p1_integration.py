@@ -389,7 +389,7 @@ print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response
                     access_mode="turbo",
                     timeout=10,
                 )
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - surfaced to the test thread
                 errors.append(exc)
 
         t1 = threading.Thread(target=_call, args=(1, "first warm turn"))

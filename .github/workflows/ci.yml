@@ -1,5 +1,5 @@
 # Concile CI: the "done" gates from AGENTS.md (Ruff, Python 3.9 compileall, `npm --prefix ui run check`,
-# full pytest suite) plus the swallowed-exception ratchet (scripts/lint_gate.py).
+# full pytest suite). Ruff's zero-error rule set includes BLE001/S110/S112 (no blind or silent `except`).
 #
 # Python is provisioned by uv (managed interpreters only, so runner-image updates cannot change it)
 # and every Python step names its interpreter explicitly: `uv run --python X --no-project`.
@@ -22,13 +22,13 @@ concurrency:
 env:
   UV_VERSION: "0.11.23"
   UV_PYTHON_PREFERENCE: only-managed
-  # Keep in sync with RUFF_VERSION in scripts/lint_gate.py and the ruff pin in pyproject.toml.
+  # Keep in sync with the ruff pin in pyproject.toml.
   RUFF_VERSION: "0.17.6"
   NODE_VERSION: "22"
 
 jobs:
   lint:
-    name: lint (ruff, swallow ratchet, py3.9 bytecode)
+    name: lint (ruff, py3.9 bytecode)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -41,8 +41,6 @@ jobs:
           enable-cache: false
       - name: Ruff (zero-error correctness gate)
         run: uvx "ruff@${RUFF_VERSION}" check concile concile_server.py tests scripts plugins
-      - name: Ruff ratchet for BLE001/S110/S112 (counts may only decrease)
-        run: uv run --python 3.9 --no-project python scripts/lint_gate.py
       - name: Python 3.9 syntax & bytecode
         run: uv run --python 3.9 --no-project python -m compileall -q concile concile_server.py plugins scripts
 

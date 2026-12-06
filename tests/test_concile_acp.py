@@ -701,7 +701,7 @@ def test_acp_error_cancel_timeout_preserve_partial_text(tmp_path):
                     timeout=10,
                     on_delta=lambda full, _: partial_seen.set() if "PARTIAL_WAITING_CANCEL" in full else None,
                 )
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - surfaced to the test thread
                 err_box.append(exc)
 
         t = threading.Thread(target=_worker)
@@ -765,7 +765,7 @@ def test_acp_rejects_incompatible_version_and_isolates_concurrent_seat_processes
         try:
             adapter.run_turn("WAIT_FOR_CANCEL", workspace_path=str(tmp_path), access_mode="full-access",
                              run_key="room:a", timeout=8, on_delta=lambda *_: waiting.set())
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - surfaced to the test thread
             failures.append(exc)
 
     thread = threading.Thread(target=wait_turn)

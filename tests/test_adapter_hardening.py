@@ -347,7 +347,7 @@ def test_pi_rejects_concurrent_turn_on_same_warm_session(tmp_path):
             try:
                 box["res"] = adapter.run_turn("HOLD", run_key="room:pi", session_id=sid,
                                               workspace_path=str(tmp_path), timeout=10)
-            except Exception as exc:  # pragma: no cover - surfaced by the assertion below
+            except Exception as exc:  # pragma: no cover - surfaced by the assertion below  # noqa: BLE001 - surfaced to the test thread
                 box["err"] = exc
 
         holder = threading.Thread(target=_hold, daemon=True)
@@ -434,7 +434,7 @@ def test_acp_timeout_teardown_takes_connect_lock(tmp_path):
         try:
             adapter.run_turn("hang", access_mode="full-access", workspace_path=str(tmp_path),
                              timeout=1, idle_timeout=1, on_delta=lambda *_: streaming.set())
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - surfaced to the test thread
             box["err"] = exc
 
     worker = threading.Thread(target=_turn, daemon=True)
