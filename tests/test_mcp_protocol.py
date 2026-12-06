@@ -106,7 +106,7 @@ def test_tool_failure_is_reported_in_band(server):
 
 
 class _BrokenStdout(io.StringIO):
-    def write(self, _s):  # noqa: D401 - mimic a host that closed the pipe
+    def write(self, _s):  # mimic a host that closed the pipe
         raise BrokenPipeError(32, "Broken pipe")
 
 
