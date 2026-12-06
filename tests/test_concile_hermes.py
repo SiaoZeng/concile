@@ -103,7 +103,7 @@ exec sleep 30
         try:
             adapter.run_turn("hi", run_key="r2:h", access_mode="full-access", timeout=10,
                              on_delta=lambda *_: observed.set())
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - surfaced to the test thread
             errors.append(exc)
 
     thread = threading.Thread(target=run)

@@ -107,7 +107,7 @@ def _capture(fn):
     try:
         fn()
         return None
-    except BaseException as exc:
+    except BaseException as exc:  # noqa: BLE001 - surfaced to the test thread
         return exc
 
 

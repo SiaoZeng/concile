@@ -113,7 +113,7 @@ elif mode == "not_found":
     def _run():
         try:
             adapter.run_turn("hello", access_mode="turbo", run_key="r2:agy", conversation_id="conv_alive", timeout=10, idle_timeout=10)
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - surfaced to the test thread
             err_box.append(exc)
 
     t = threading.Thread(target=_run)

@@ -761,6 +761,7 @@ def _orphaned_group_id(proc: "subprocess.Popen[Any]") -> Optional[int]:
     try:
         pgid = int(proc.pid)
     except (TypeError, ValueError):
+        logger.debug("process has no integer pid", exc_info=True)
         return None
     if pgid <= 1 or pgid == os.getpgrp():
         return None

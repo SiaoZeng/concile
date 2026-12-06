@@ -5,12 +5,18 @@ Pure Python 3.9+ standard library — zero external runtime dependencies.
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
+
+# A plain stdlib child of the `concile` logger: `concile.log` imports this module (redacting
+# formatter), so importing `concile.log.get_logger` here would create an import cycle. Handlers
+# live on the `concile` root, which `get_logger` configures on first use anywhere.
+logger = logging.getLogger("concile.redaction")
 
 MAX_RESULT_CHARS = 32_000
 _SAFE_CLI_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
@@ -655,6 +661,7 @@ def normalize_workspace_path(raw: Optional[str]) -> str:
     try:
         resolved = p.resolve()
     except OSError:
+        logger.debug("could not resolve a workspace path", exc_info=True)
         return ""
     if resolved.is_dir():
         return str(resolved)
@@ -749,6 +756,7 @@ def extract_file_refs(text: str, workspace_path: str = "", limit: int = 12) -> L
         try:
             rp = p.resolve()
         except OSError:
+            logger.debug("could not resolve a file reference candidate; skipping it", exc_info=True)
             continue
         if rp.is_file():
             s = str(rp)

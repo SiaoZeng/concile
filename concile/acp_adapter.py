@@ -39,7 +39,7 @@ from concile.agy_profile import (
     split_agy_model_effort,
 )
 from concile.i18n import current_locale, t
-from concile.log import get_logger
+from concile.log import RateLimiter, get_logger
 from concile.proc_utils import child_seat_env, popen_group_kwargs, run_probe, terminate_tree
 from concile.redaction import (
     ProgressDeadline,
@@ -56,7 +56,8 @@ from concile.redaction import (
 DeltaCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
 PermissionCallback = Callable[[Dict[str, Any]], Dict[str, Any]]
-_log = get_logger(__name__)
+logger = get_logger(__name__)
+_LOG_LIMITER = RateLimiter(30.0)
 CommandsCallback = Callable[[List[Dict[str, Any]]], None]
 ContinuationCallback = Callable[[Dict[str, Any]], None]
 
@@ -268,6 +269,7 @@ def is_path_within_workspace(candidate_path: str, workspace_path: str) -> bool:
         resolved = cand_path.resolve()
         return os.path.commonpath([str(ws_root), str(resolved)]) == str(ws_root)
     except (OSError, ValueError):
+        logger.debug("workspace containment check failed; treating the path as outside", exc_info=True)
         return False
 
 
@@ -578,7 +580,8 @@ class _AcpTurnTracker:
                 try:
                     self.on_delta(full, delta)
                 except Exception:
-                    pass
+                    if _LOG_LIMITER.allow("ACP on_delta callback failed"):
+                        logger.debug("ACP on_delta callback failed", exc_info=True)
 
     def append_thinking(self, delta: str) -> None:
         if not delta:
@@ -593,7 +596,8 @@ class _AcpTurnTracker:
                 try:
                     self.on_thinking(full, delta)
                 except Exception:
-                    pass
+                    if _LOG_LIMITER.allow("ACP on_thinking callback failed"):
+                        logger.debug("ACP on_thinking callback failed", exc_info=True)
 
     def flush_callbacks(self) -> None:
         full_text = "".join(self.deltas)
@@ -602,14 +606,16 @@ class _AcpTurnTracker:
             try:
                 self.on_delta(full_text, "")
             except Exception:
-                pass
+                if _LOG_LIMITER.allow("ACP final on_delta flush failed"):
+                    logger.debug("ACP final on_delta flush failed", exc_info=True)
         full_think = "".join(self.thinking_deltas)
         if self.on_thinking is not None and full_think and full_think != self._last_emitted_thinking:
             self._last_emitted_thinking = full_think
             try:
                 self.on_thinking(full_think, "")
             except Exception:
-                pass
+                if _LOG_LIMITER.allow("ACP final on_thinking flush failed"):
+                    logger.debug("ACP final on_thinking flush failed", exc_info=True)
 
     def final_text(self) -> str:
         return "".join(self.deltas).strip()
@@ -771,7 +777,7 @@ class AcpClient:
                 if proc.stdin:
                     proc.stdin.close()
             except OSError:
-                pass
+                logger.debug("could not close ACP agent stdin", exc_info=True)
             terminate_tree(proc, grace=1.5, wait=True)
 
     def close(self) -> None:
@@ -974,7 +980,7 @@ class AcpClient:
                     break
                 self._stderr_tail.append(raw.decode("utf-8", errors="replace"))
         except Exception:
-            pass
+            logger.debug("ACP stderr reader stopped on error", exc_info=True)
 
     def _reader_loop(self, proc: "subprocess.Popen[bytes]") -> None:
         try:
@@ -989,6 +995,8 @@ class AcpClient:
                 try:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
+                    if _LOG_LIMITER.allow("ACP agent emitted a non-JSON line; skipping it"):
+                        logger.debug("ACP agent emitted a non-JSON line; skipping it", exc_info=True)
                     continue
                 if isinstance(msg, dict):
                     with self._state_lock:
@@ -997,9 +1005,9 @@ class AcpClient:
                     try:
                         self._handle_incoming(msg, source_proc=proc)
                     except Exception:
-                        _log.warning("ACP (%s) failed to handle an incoming frame", self._provider_id, exc_info=True)
+                        logger.warning("ACP (%s) failed to handle an incoming frame", self._provider_id, exc_info=True)
         except Exception:
-            pass
+            logger.warning("ACP stdout reader loop failed", exc_info=True)
         finally:
             if proc.poll() is None:
                 terminate_tree(proc, grace=0.5, wait=False)
@@ -1089,7 +1097,7 @@ class AcpClient:
                     expected_proc=source_proc,
                 )
             except RuntimeError:
-                _log.debug("ACP (%s) -32601 reply to %s could not be written", self._provider_id, req_method,
+                logger.debug("ACP (%s) -32601 reply to %s could not be written", self._provider_id, req_method,
                            exc_info=True)
             return
 
@@ -1139,12 +1147,14 @@ class AcpClient:
                     try:
                         tracker.on_commands_updated([dict(c) for c in commands])
                     except Exception:
-                        pass
+                        if _LOG_LIMITER.allow("ACP turn commands-updated callback failed"):
+                            logger.debug("ACP turn commands-updated callback failed", exc_info=True)
             if self._on_commands_updated is not None:
                 try:
                     self._on_commands_updated([dict(c) for c in commands])
                 except Exception:
-                    pass
+                    if _LOG_LIMITER.allow("ACP adapter commands-updated callback failed"):
+                        logger.debug("ACP adapter commands-updated callback failed", exc_info=True)
             return
 
         tracker = self._find_tracker(sid)
@@ -1185,7 +1195,7 @@ class AcpClient:
                     on_commands_updated=None,
                 )
                 self._continuations[sid] = cont
-                _log.debug("ACP (%s) continuation turn opened on session %s by %s", self._provider_id, sid, utype)
+                logger.debug("ACP (%s) continuation turn opened on session %s by %s", self._provider_id, sid, utype)
             if cont is not None:
                 # Continuation trackers have no callbacks, so applying under the lock is safe and
                 # keeps a concurrent supersede from delivering a half-applied update.
@@ -1194,7 +1204,7 @@ class AcpClient:
                 if utype_norm in _REPLY_END_UPDATES and self._continuations.get(sid) is cont:
                     finished = self._continuations.pop(sid)
         if cont is None:
-            _log.debug(
+            logger.debug(
                 "ACP (%s) dropped session/update %r for session %s without an active turn",
                 self._provider_id, utype or "?", sid or "?",
             )
@@ -1230,7 +1240,7 @@ class AcpClient:
         }
         handler = self._on_continuation
         if handler is None:
-            _log.warning(
+            logger.warning(
                 "ACP (%s) continuation on session %s ended (%s) but no continuation handler is registered; "
                 "%d chars of agent output were not delivered",
                 self._provider_id, cont.session_id, reason, len(raw_text),
@@ -1239,7 +1249,7 @@ class AcpClient:
         try:
             handler(event)
         except Exception:
-            _log.warning("ACP (%s) continuation handler failed for session %s", self._provider_id,
+            logger.warning("ACP (%s) continuation handler failed for session %s", self._provider_id,
                          cont.session_id, exc_info=True)
 
     def _apply_turn_update(self, tracker: _AcpTurnTracker, utype_norm: str, update: Dict[str, Any]) -> None:
@@ -1264,7 +1274,8 @@ class AcpClient:
                 try:
                     tracker.on_status(f"{self._provider_id}: {label}")
                 except Exception:
-                    pass
+                    if _LOG_LIMITER.allow("ACP tool status callback failed"):
+                        logger.debug("ACP tool status callback failed", exc_info=True)
         elif utype_norm in ("tool_call_update", "toolcallupdate"):
             tc_id = str(update.get("toolCallId") or update.get("tool_call_id") or "")
             status = str(update.get("status") or "")
@@ -1294,7 +1305,8 @@ class AcpClient:
                 try:
                     tracker.on_status(f"{self._provider_id}: {label}")
                 except Exception:
-                    pass
+                    if _LOG_LIMITER.allow("ACP tool update status callback failed"):
+                        logger.debug("ACP tool update status callback failed", exc_info=True)
         elif utype_norm == "plan":
             entries = update.get("entries") if "entries" in update else update.get("plan")
             tracker.latest_plan = entries
@@ -1303,7 +1315,8 @@ class AcpClient:
                 try:
                     tracker.on_status(f"{self._provider_id}: plan updated ({count} steps)")
                 except Exception:
-                    pass
+                    if _LOG_LIMITER.allow("ACP plan status callback failed"):
+                        logger.debug("ACP plan status callback failed", exc_info=True)
         elif utype_norm in ("usage_update", "usageupdate"):
             usage_obj = update.get("usage") if isinstance(update.get("usage"), dict) else update
             if isinstance(usage_obj, dict):
@@ -1321,7 +1334,7 @@ class AcpClient:
         try:
             self._write_json(jsonrpc.ok(req_id, {"outcome": outcome}), expected_proc=source_proc)
         except RuntimeError:
-            _log.debug("ACP (%s) permission outcome could not be written", self._provider_id, exc_info=True)
+            logger.debug("ACP (%s) permission outcome could not be written", self._provider_id, exc_info=True)
 
     def _touch_bridge_tracker(self, tracker: Optional[_AcpTurnTracker]) -> None:
         """A server request proves the prompt reached the agent: refresh idleness and mark it delivered."""
@@ -1333,7 +1346,7 @@ class AcpClient:
         except Exception:
             # `on_context_delivered` is the caller's callback; its failure must not leave the
             # agent's request unanswered.
-            _log.warning("ACP (%s) context-delivered callback failed", self._provider_id, exc_info=True)
+            logger.warning("ACP (%s) context-delivered callback failed", self._provider_id, exc_info=True)
 
     def _handle_permission_request_async(self, req_id: Any, params: Dict[str, Any], source_proc=None) -> None:
         """Handle `session/request_permission` fail-closed on a worker thread without blocking reader."""
@@ -1496,6 +1509,7 @@ class AcpClient:
                 resp = cb(req_info)
                 result_box["resp"] = resp if isinstance(resp, dict) else {}
             except Exception as exc:
+                logger.debug("ACP request callback failed; returning the error to the agent", exc_info=True)
                 result_box["error"] = redact_text(str(exc))
             finally:
                 done_ev.set()
@@ -1552,7 +1566,7 @@ class AcpClient:
             try:
                 self._write_json(jsonrpc.ok(req_id, result), expected_proc=source_proc)
             except RuntimeError:
-                _log.debug("ACP (%s) elicitation result could not be written", self._provider_id, exc_info=True)
+                logger.debug("ACP (%s) elicitation result could not be written", self._provider_id, exc_info=True)
 
         self._touch_bridge_tracker(tracker)
         if mode != "form" or not isinstance(schema, dict) or not isinstance(schema.get("properties", {}), dict):
@@ -1560,7 +1574,7 @@ class AcpClient:
             return
         cb = tracker.on_permission_request if tracker is not None else None
         if not bridge_enabled or cb is None:
-            _log.debug("ACP (%s) elicitation %s declined: no interactive bridge for session %s",
+            logger.debug("ACP (%s) elicitation %s declined: no interactive bridge for session %s",
                          self._provider_id, req_id, sid or "?")
             finish({"action": "decline"}, "approval_bridge_disabled")
             return
@@ -1784,7 +1798,8 @@ class AcpClient:
             try:
                 cb([dict(m, efforts=list(m["efforts"])) for m in discovered])
             except Exception:
-                pass
+                if _LOG_LIMITER.allow("ACP discovered-models callback failed"):
+                    logger.debug("ACP discovered-models callback failed", exc_info=True)
 
     @staticmethod
     def _model_option(settings: Dict[str, Any]) -> Tuple[str, str]:
@@ -1880,7 +1895,7 @@ class AcpClient:
                         merged.update(updated_tl)
                         self._session_settings[sid] = merged
             except Exception:
-                pass
+                logger.debug("ACP session/set_model failed; keeping the current model", exc_info=True)
         return selected_model or desired
 
     def cancel_session(self, session_id: str, *, terminate_grace: float = 1.5) -> bool:
@@ -1898,6 +1913,7 @@ class AcpClient:
         try:
             self._send_notification("session/cancel", {"sessionId": clean_sid})
         except Exception:
+            logger.debug("ACP session/cancel notification failed", exc_info=True)
             if proc is not None and proc.poll() is None:
                 terminate_tree(proc, grace=max(0.2, float(terminate_grace)))
             return True
@@ -2163,7 +2179,8 @@ class AcpClient:
                     try:
                         on_status(ProgressDeadline.format_extension(f"ACP ({self._provider_id})", ext_info))
                     except Exception:
-                        pass
+                        if _LOG_LIMITER.allow("ACP deadline status callback failed"):
+                            logger.debug("ACP deadline status callback failed", exc_info=True)
                 if t_kind:
                     with self._state_lock:
                         self._pending.pop(cur_req_id, None)
@@ -2171,7 +2188,7 @@ class AcpClient:
                     try:
                         self._send_notification("session/cancel", {"sessionId": sid})
                     except Exception:
-                        _log.debug("acp: session/cancel on timeout failed", exc_info=True)
+                        logger.debug("ACP session/cancel on timeout failed", exc_info=True)
                     # F23: serialize with `connect()` and only tear down the process this turn
                     # actually ran on (a concurrent reconnect may already have replaced it).
                     with self._connect_lock:
@@ -2341,7 +2358,7 @@ class AcpAdapter:
             with self._active_lock:
                 handler = self._on_continuation
             if handler is None:
-                _log.warning(
+                logger.warning(
                     "ACP (%s) continuation for %s on session %s was not delivered: no handler registered",
                     self._provider_id, run_key or "<shared>", event.get("session_id") or "?",
                 )
@@ -2466,7 +2483,7 @@ class AcpAdapter:
                             }
                         )
             except Exception:
-                _log.debug("opencode `models` output could not be parsed", exc_info=True)
+                logger.debug("opencode `models` output could not be parsed", exc_info=True)
             with self._cli_models_lock:
                 self._cli_models_cache = [dict(m, efforts=list(m["efforts"])) for m in models]
                 self._cli_models_ts = time.monotonic()

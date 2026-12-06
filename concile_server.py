@@ -75,7 +75,7 @@ from concile.server_dispatch import (  # noqa: F401 (re-exported)
     _workflow_wait_seconds,
 )
 
-_log = get_logger("concile.server")
+logger = get_logger("concile.server")
 
 # Re-exported protocol surface (tests and external callers import these from `concile_server`).
 _SUPPORTED_PROTOCOLS = tuple(SUPPORTED_PROTOCOL_VERSIONS)
@@ -118,7 +118,7 @@ class ConcileServer(ServerDispatchMixin):
             try:
                 warm()
             except Exception:
-                pass
+                logger.debug("background catalog warm-up failed", exc_info=True)
 
     def _log_change_token(self) -> str:
         token_fn = getattr(self.orch.log, "change_token", None)
@@ -130,6 +130,7 @@ class ConcileServer(ServerDispatchMixin):
             try:
                 return str(rev_fn() or "")
             except Exception:
+                logger.debug("catalog revision lookup failed", exc_info=True)
                 return ""
         return ""
 
@@ -446,7 +447,7 @@ class ConcileServer(ServerDispatchMixin):
         except Exception as exc:
             # Tool execution failures are reported in-band (`isError`) so the caller can show them.
             err_msg = redact_text(str(exc))
-            _log.debug("tool %s failed: %s", name, err_msg)
+            logger.debug("tool %s failed", name, exc_info=True)
             return jsonrpc.ok(msg_id, {
                 "content": [{"type": "text", "text": json.dumps({"error": err_msg})}],
                 "structuredContent": {"error": err_msg},
@@ -476,7 +477,7 @@ def _install_sigterm_handler() -> None:
     try:
         signal.signal(signal.SIGTERM, _on_term)
     except (ValueError, OSError):
-        pass
+        logger.debug("could not install the SIGTERM handler", exc_info=True)
 
 
 _STDIO_MAX_CONCURRENT_CALLS = 32
@@ -513,7 +514,7 @@ def _run_stdio_loop(dispatch_fn: Callable[[Dict[str, Any]], Optional[Dict[str, A
         try:
             reply = dispatch_fn(msg)
         except Exception as exc:
-            _log.warning("unhandled error while dispatching %s", msg.get("method"), exc_info=True)
+            logger.warning("unhandled error while dispatching %s", msg.get("method"), exc_info=True)
             reply = (
                 jsonrpc.err(msg.get("id"), jsonrpc.INTERNAL_ERROR, redact_text(str(exc))) if "id" in msg else None
             )
@@ -539,6 +540,7 @@ def _run_stdio_loop(dispatch_fn: Callable[[Dict[str, Any]], Optional[Dict[str, A
                 try:
                     pool.submit(_dispatch, msg)
                 except RuntimeError:  # pool already shut down
+                    logger.debug("stdio dispatch pool already shut down; stopping the read loop", exc_info=True)
                     break
             else:
                 _dispatch(msg)
@@ -591,7 +593,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
         except Exception:
-            pass
+            logger.debug("could not reconfigure a standard stream to UTF-8", exc_info=True)
 
     raw_data_dir = parsed.data_dir or os.environ.get("CONCILE_DATA_DIR") or str(Path.home() / ".concile")
     data_dir = canonical_data_dir(raw_data_dir)
@@ -666,9 +668,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             try:
                 log_file = setup_logging(data_dir)
             except OSError as exc:
-                _log.warning("owner log file disabled, stderr only: %s", exc)
+                logger.warning("owner log file disabled, stderr only: %s", exc)
             else:
-                _log.info("Concile %s owner started (pid=%d, log=%s)",
+                logger.info("Concile %s owner started (pid=%d, log=%s)",
                           "standalone" if parsed.standalone else "worker", os.getpid(), log_file)
             orch, srv = _build_local_server(data_dir)
             try:
@@ -724,7 +726,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 timeout += _workflow_wait_seconds(args)
             except ValueError:
                 # Forward invalid input so the worker can journal its rejection.
-                pass
+                logger.debug("invalid workflow wait time; using the default proxy timeout", exc_info=True)
             request_id = args.get("client_request_id")
             if request_id is None or (isinstance(request_id, str) and not request_id.strip()):
                 args["client_request_id"] = uuid.uuid4().hex

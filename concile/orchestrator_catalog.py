@@ -28,6 +28,9 @@ from concile.pi_adapter import resolve_pi_access_policy
 from concile.redaction import normalize_workspace_path
 from concile.slash_commands import build_capability_catalog
 from concile.workspace_evidence import detect_git_root
+from concile.log import get_logger
+
+logger = get_logger(__name__)
 
 class OrchestratorCatalogMixin:
     """Provider catalog discovery, seat access policy resolution, and snapshot assembly."""
@@ -51,6 +54,7 @@ class OrchestratorCatalogMixin:
         try:
             return fn(*args, **kwargs)
         except Exception:
+            logger.debug("catalog provider call failed; using the default", exc_info=True)
             return default
 
     @staticmethod
@@ -64,8 +68,10 @@ class OrchestratorCatalogMixin:
             try:
                 res = fn()
             except Exception:
+                logger.debug("provider model listing failed; reporting no models", exc_info=True)
                 return []
         except Exception:
+            logger.debug("provider model refresh failed; reporting no models", exc_info=True)
             return []
         return res if isinstance(res, list) else []
 
@@ -135,6 +141,7 @@ class OrchestratorCatalogMixin:
                 try:
                     out[p] = futs[p].result(timeout=max(0.1, deadline - time.monotonic()))
                 except Exception:
+                    logger.debug("provider catalog load failed or timed out; keeping the previous entry", exc_info=True)
                     previous = (self._catalog_providers or {}).get(p)
                     out[p] = previous or {
                         "label": _PROVIDER_LABELS[p],
@@ -194,7 +201,7 @@ class OrchestratorCatalogMixin:
                 if callable(notify):
                     notify()
         except Exception:
-            pass
+            logger.warning("background catalog refresh failed", exc_info=True)
         finally:
             with self._catalog_lock:
                 self._catalog_refreshing = False
@@ -213,7 +220,7 @@ class OrchestratorCatalogMixin:
                     try:
                         refreshed_entries[p] = self._load_provider_entry(p, force_refresh=False)
                     except Exception:
-                        pass
+                        logger.debug("provider catalog entry reload failed", exc_info=True)
                 if refreshed_entries:
                     with self._catalog_lock:
                         base = dict(self._catalog_providers or cached)
@@ -253,6 +260,7 @@ class OrchestratorCatalogMixin:
                 rooms = self.log.list_rooms(limit=20)
                 extra_ws = tuple(sorted({str(r.get("workspace_path") or "") for r in rooms if r.get("workspace_path")}))
             except Exception:
+                logger.debug("could not list recent room workspaces for catalog warm-up", exc_info=True)
                 extra_ws = ()
             futs = []
             for fn in (
@@ -281,12 +289,13 @@ class OrchestratorCatalogMixin:
                 try:
                     futs.append(self._coord_pool.submit(fn))
                 except RuntimeError:
+                    logger.debug("catalog warm-up pool already shut down", exc_info=True)
                     return
             for f in futs:
                 try:
                     f.result(timeout=20.0)
                 except Exception:
-                    pass
+                    logger.debug("catalog warm-up task failed", exc_info=True)
 
         t = threading.Thread(target=_warm, daemon=True, name="concile-catalog-warmup")
         t.start()

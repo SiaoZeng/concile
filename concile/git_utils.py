@@ -322,7 +322,7 @@ def _spawn(
     except Exception as exc:
         # Contract: never raise. Fail-closed callers treat any negative return code as
         # "Git did not complete", so every spawn failure must map onto that code path.
-        logger.warning("git %s could not be started in %s: %s", label, cwd, exc)
+        logger.warning("git %s could not be started in %s", label, cwd, exc_info=True)
         return -1, b"", str(exc).encode("utf-8", errors="replace")
     return proc.returncode, proc.stdout, proc.stderr
 
@@ -448,6 +448,8 @@ def _find_admin_dir(main_real: str, wt_real: str) -> str:
         try:
             recorded = _read_small(os.path.join(admin, "gitdir")).strip()
         except (OSError, GitTrustError):
+            if _LIMITER.allow("could not read a git worktree gitdir record; skipping it"):
+                logger.debug("could not read a git worktree gitdir record; skipping it", exc_info=True)
             continue
         if recorded and _keep_last_component(os.path.join(admin, os.fsdecode(recorded))) == expected:
             return os.path.realpath(admin)

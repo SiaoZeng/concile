@@ -50,6 +50,9 @@ from concile.redaction import (
     truncate_text,
     validate_id,
 )
+from concile.log import get_logger
+
+logger = get_logger(__name__)
 
 WORKFLOW_KINDS: Tuple[str, ...] = (
     "teamwork",
@@ -272,7 +275,7 @@ def _check_evidence_item(item: Any, workspace: Optional[Path]) -> Tuple[bool, st
             if candidate.is_file():
                 continue
         except (ValueError, OSError, RuntimeError):
-            pass
+            logger.debug("evidence path not resolvable inside the workspace", exc_info=True)
         return False, f"Unresolvable workspace file: {path}"
     return bool(paths), ""
 

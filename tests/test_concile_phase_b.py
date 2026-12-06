@@ -59,7 +59,7 @@ def test_meta_cache_cross_process_and_concurrent_coherence(tmp_path: Path) -> No
             try:
                 for loc in ("en", "de", "zh-TW", "en", "de"):
                     log1.set_locale(loc)
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - surfaced to the test thread
                 errors.append(exc)
 
         def _reader() -> None:
@@ -67,7 +67,7 @@ def test_meta_cache_cross_process_and_concurrent_coherence(tmp_path: Path) -> No
                 for _ in range(30):
                     val = log1.get_locale()
                     assert val in ("en", "de", "zh-TW")
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - surfaced to the test thread
                 errors.append(exc)
 
         t_w = threading.Thread(target=_writer)

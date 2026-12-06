@@ -3,10 +3,10 @@
 Usage inside any module::
 
     from concile.log import get_logger
-    _log = get_logger(__name__)
+    logger = get_logger(__name__)
     ...
     except OSError:
-        _log.debug("teardown failed", exc_info=True)
+        logger.debug("teardown failed", exc_info=True)
 
 Sinks:
 
@@ -107,7 +107,7 @@ class RedactingFormatter(logging.Formatter):
             from concile.redaction import redact_text
 
             return redact_text(rendered)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - surfaced in the placeholder record; logging here would recurse
             # Fail closed: never emit the unredacted text, but say why the record is missing.
             return (
                 f"{self.formatTime(record)} {record.levelname} {record.name}: "
@@ -277,7 +277,7 @@ class RateLimiter:
     without flooding stderr::
 
         if _limiter.allow("hb"):
-            _log.warning("lease heartbeat failed", exc_info=True)
+            logger.warning("lease heartbeat failed", exc_info=True)
     """
 
     def __init__(self, interval: float = 30.0) -> None:

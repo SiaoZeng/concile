@@ -25,7 +25,7 @@ from concile.workspace_evidence import (
 )
 from concile.worktree_manager import WorktreeError
 
-_log = get_logger(__name__)
+logger = get_logger(__name__)
 
 # Provider methods that carry an MCP/ACP-style elicitation form (`requestedSchema` with primitive
 # properties), mapped to the form modes each protocol accepts. Both persist as `user_input`
@@ -157,7 +157,7 @@ class OrchestratorInteractionMixin:
                 try:
                     setter(flag)
                 except Exception:
-                    pass
+                    logger.debug("adapter approval-mode setter failed", exc_info=True)
         cancelled_ids: List[str] = []
         if not flag:
             cancelled_ids = self.ledger.cancel_interactive_interactions()
@@ -180,6 +180,7 @@ class OrchestratorInteractionMixin:
         try:
             cwd, effective_mode = self._seat_execution_scope(room, cfg)
         except (ValueError, WorktreeError, OSError):
+            logger.debug("could not resolve the seat execution scope for the policy hash", exc_info=True)
             return ""
         pol = self.resolve_seat_access_policy(str(cfg.get("provider") or ""), effective_mode)
         material = {
@@ -274,7 +275,7 @@ class OrchestratorInteractionMixin:
                         status=("waiting_input" if kind == "user_input" else "waiting_approval"),
                     )
             except Exception:
-                pass
+                logger.debug("could not mark the goal waiting for the provider interaction", exc_info=True)
         self.log.update_run_seat(
             run_id,
             seat_handle,
@@ -310,7 +311,7 @@ class OrchestratorInteractionMixin:
                     if cur_g and cur_g["status"] in ("waiting_approval", "waiting_input"):
                         self.ledger.transition_goal(goal_id, status="active")
                 except Exception:
-                    pass
+                    logger.debug("could not reactivate the goal after the provider interaction", exc_info=True)
 
     def _running_autopilot_session(self, room_id: str) -> Optional[Dict[str, Any]]:
         """The room's live Autopilot session (neither stopped nor superseded), if any (caller holds `_run_lock`)."""
@@ -355,17 +356,17 @@ class OrchestratorInteractionMixin:
         transport = str(event.get("transport") or "")
         text = str(event.get("response") or "").strip()
         if not room_id or not handle or not sid:
-            _log.warning("Provider continuation without seat binding dropped (run_key=%r)", run_key)
+            logger.warning("Provider continuation without seat binding dropped (run_key=%r)", run_key)
             return None
         if not strip_control_footer(text).strip():
-            _log.debug("Provider continuation on %s/%s carried no reply text (end=%s)", room_id, handle,
+            logger.debug("Provider continuation on %s/%s carried no reply text (end=%s)", room_id, handle,
                        event.get("end_reason"))
             return None
         room = self.log.get_room(room_id)
         seats = (room or {}).get("seat_configs") or []
         cfg = next((c for c in seats if c.get("handle") == handle and c.get("enabled")), None)
         if cfg is None:
-            _log.info("Provider continuation for unknown/disabled seat %s/%s dropped", room_id, handle)
+            logger.info("Provider continuation for unknown/disabled seat %s/%s dropped", room_id, handle)
             return None
 
         def _still_bound(conn) -> None:
@@ -400,14 +401,14 @@ class OrchestratorInteractionMixin:
                 },
             )
         except StaleInteractionError:
-            _log.info("Provider continuation for %s/%s dropped: seat session changed", room_id, handle)
+            logger.info("Provider continuation for %s/%s dropped: seat session changed", room_id, handle)
             return None
         try:
             # The provider session already holds this reply; a rebound seat (new session) does not,
             # so the acknowledgement is only recorded while the binding is unchanged.
             self.log.acknowledge_delivered_events(room_id, handle, [int(ev["seq"])], guard=_still_bound)
         except StaleInteractionError:
-            _log.info("Provider continuation %s left unacknowledged: seat %s was rebound", ev["event_id"], handle)
+            logger.info("Provider continuation %s left unacknowledged: seat %s was rebound", ev["event_id"], handle)
         if ap_session is not None:
             with self._run_lock:
                 pending = ap_session.setdefault("late_continuations", {})
@@ -416,7 +417,7 @@ class OrchestratorInteractionMixin:
                         sources = pending.setdefault(peer, [])
                         if handle not in sources:
                             sources.append(handle)
-            _log.info("Provider continuation of @%s in %s fed into Autopilot run %s as a late result",
+            logger.info("Provider continuation of @%s in %s fed into Autopilot run %s as a late result",
                       handle, room_id, ap_run_id or "?")
         return ev
 
@@ -717,6 +718,7 @@ class OrchestratorInteractionMixin:
                     with self._goal_control_fences(goal, seat, tid):
                         clear_goal_fn(tid)
                 except Exception as exc:
+                    logger.debug("interaction resolution failed; surfacing the error", exc_info=True)
                     clear_confirmed = False
                     clear_err = redact_text(str(exc))[:400]
 
@@ -869,6 +871,7 @@ class OrchestratorInteractionMixin:
             try:
                 mode = self._seat_execution_scope(room, cfg)[1]
             except Exception as exc:
+                logger.debug("could not resolve the seat execution scope; blocking the target", exc_info=True)
                 return {"blocked": True, "reason": redact_text(str(exc))}
             policy = self.resolve_seat_access_policy(cfg["provider"], mode)
             policy["policy_hash"] = self._compute_seat_policy_hash(room_id, target_seat)

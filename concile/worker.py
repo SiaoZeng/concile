@@ -30,10 +30,11 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
 from concile.http_transport import SERVER_VERSION, make_http_server
-from concile.log import LOG_MAX_BYTES, critical_error_counts, get_logger, owner_log_file
+from concile.log import LOG_MAX_BYTES, RateLimiter, critical_error_counts, get_logger, owner_log_file
 from concile.redaction import redact_text
 
-_log = get_logger(__name__)
+logger = get_logger(__name__)
+_LOG_LIMITER = RateLimiter(30.0)
 
 WORKER_PROTOCOL_VERSION = 2
 DEFAULT_CAPABILITY_TTL_S = 90.0
@@ -58,6 +59,7 @@ def compute_code_fingerprint(root: Optional[Path] = None) -> str:
         try:
             st = path.stat()
         except OSError:
+            logger.debug("code fingerprint: cannot stat a source file; skipping it", exc_info=True)
             continue
         digest.update(f"{path.name}:{st.st_size}:{st.st_mtime_ns};".encode("utf-8"))
     return digest.hexdigest()[:24]
@@ -118,7 +120,7 @@ def _rotate_worker_log(log_path: Path, max_bytes: int = LOG_MAX_BYTES) -> None:
     try:
         os.replace(log_path, backup)
     except OSError:
-        _log.warning("rotating %s failed; appending to the oversized file", log_path, exc_info=True)
+        logger.warning("rotating %s failed; appending to the oversized file", log_path, exc_info=True)
 
 
 def ensure_private_dir(path: Path) -> Path:
@@ -176,6 +178,7 @@ def read_worker_meta(data_dir: Union[str, Path]) -> Optional[Dict[str, Any]]:
         data = json.loads(raw)
         return data if isinstance(data, dict) else None
     except Exception:
+        logger.debug("worker metadata unreadable or invalid; treating it as absent", exc_info=True)
         return None
 
 
@@ -536,12 +539,14 @@ class WorkerServer:
             except socket.timeout:
                 continue
             except OSError:
+                logger.debug("worker socket closed; accept loop stops", exc_info=True)
                 break
             if not self._conn_sem.acquire(timeout=5.0):
                 try:
                     conn.close()
                 except OSError:
-                    pass
+                    if _LOG_LIMITER.allow("could not close a rejected worker connection"):
+                        logger.debug("could not close a rejected worker connection", exc_info=True)
                 continue
             try:
                 t = threading.Thread(target=self._handle_conn, args=(conn,), daemon=True)
@@ -551,7 +556,8 @@ class WorkerServer:
                 try:
                     conn.close()
                 except OSError:
-                    pass
+                    if _LOG_LIMITER.allow("could not close a worker connection after a failed handler start"):
+                        logger.debug("could not close a worker connection after a failed handler start", exc_info=True)
                 raise
 
     def _handle_worker_rpc(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -628,7 +634,7 @@ class WorkerServer:
                 try:
                     sched.stop(timeout=2.0)
                 except Exception:
-                    pass
+                    logger.warning("scheduler stop during drain failed", exc_info=True)
             if method == "worker/shutdown":
                 status: Dict[str, Any] = {}
 
@@ -653,7 +659,7 @@ class WorkerServer:
                 try:
                     sched.start()
                 except Exception:
-                    _log.warning("scheduler restart after undrain failed", exc_info=True)
+                    logger.warning("scheduler restart after undrain failed", exc_info=True)
             return {"jsonrpc": "2.0", "id": msg_id, "result": self._status_payload()}
 
         if method == "worker/ensure_http":
@@ -664,6 +670,7 @@ class WorkerServer:
                 res = self.ensure_http(host=host, port=port)
                 return {"jsonrpc": "2.0", "id": msg_id, "result": res}
             except Exception as exc:
+                logger.debug("worker/ensure_http failed; returning the error to the caller", exc_info=True)
                 return {
                     "jsonrpc": "2.0",
                     "id": msg_id,
@@ -701,19 +708,19 @@ class WorkerServer:
                 encoded = (json.dumps(reply, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
                 conn.sendall(encoded)
         except Exception as exc:
-            _log.warning("worker request failed", exc_info=True)
+            logger.warning("worker request failed", exc_info=True)
             try:
                 # Always answer with the caller's request id: `id: null` is reserved for parse errors
                 # and would leave the host's original request pending forever.
                 err = {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32603, "message": redact_text(str(exc))}}
                 conn.sendall((json.dumps(err, separators=(",", ":")) + "\n").encode("utf-8"))
             except OSError:
-                pass
+                logger.debug("could not send the internal-error reply to a worker client", exc_info=True)
         finally:
             try:
                 conn.close()
             except OSError:
-                pass
+                logger.debug("could not close a worker connection", exc_info=True)
             self._conn_sem.release()
 
     def stop(self) -> None:
@@ -723,14 +730,14 @@ class WorkerServer:
             try:
                 sched.stop(timeout=2.0)
             except Exception:
-                pass
+                logger.warning("scheduler stop during worker shutdown failed", exc_info=True)
         sock = self._sock
         self._sock = None
         if sock is not None:
             try:
                 sock.close()
             except OSError:
-                pass
+                logger.debug("could not close the worker listening socket", exc_info=True)
         if self._accept_thread is not None and self._accept_thread is not threading.current_thread():
             self._accept_thread.join(timeout=2.0)
             self._accept_thread = None
@@ -741,11 +748,11 @@ class WorkerServer:
                 try:
                     httpd.shutdown()
                 except Exception:
-                    pass
+                    logger.debug("HTTP server shutdown failed", exc_info=True)
                 try:
                     httpd.server_close()
                 except Exception:
-                    pass
+                    logger.debug("HTTP server close failed", exc_info=True)
             if self._http_thread is not None and self._http_thread is not threading.current_thread():
                 self._http_thread.join(timeout=2.0)
                 self._http_thread = None
@@ -756,13 +763,13 @@ class WorkerServer:
             try:
                 worker_meta_path(self.data_dir).unlink(missing_ok=True)
             except OSError:
-                pass
+                logger.debug("could not remove the worker metadata file", exc_info=True)
         if self._socket_path is not None:
             try:
                 if not meta or meta.get("worker_id") == self.worker_id:
                     self._socket_path.unlink(missing_ok=True)
             except OSError:
-                pass
+                logger.debug("could not remove the worker socket file", exc_info=True)
             self._socket_path = None
 
         if self._lock_fd is not None:
@@ -771,11 +778,11 @@ class WorkerServer:
             try:
                 fcntl.flock(fd, fcntl.LOCK_UN)
             except OSError:
-                pass
+                logger.debug("could not unlock the worker owner lock", exc_info=True)
             try:
                 os.close(fd)
             except OSError:
-                pass
+                logger.debug("could not close the worker owner lock descriptor", exc_info=True)
         self._started = False
 
 
@@ -851,7 +858,7 @@ class WorkerClient:
             try:
                 sock.close()
             except OSError:
-                pass
+                logger.debug("could not close the worker forward socket", exc_info=True)
 
     def call(
         self,
@@ -924,7 +931,7 @@ def assert_no_live_worker(data_dir: Union[str, Path]) -> None:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_UN)
                 except OSError:
-                    pass
+                    logger.debug("could not unlock the probe owner lock", exc_info=True)
         finally:
             os.close(fd)
 
@@ -940,7 +947,7 @@ def assert_no_live_worker(data_dir: Union[str, Path]) -> None:
         except WorkerAlreadyRunningError:
             raise
         except Exception:
-            pass
+            logger.debug("live-worker status probe failed; treating the worker as not live", exc_info=True)
 
 
 def _tail_file(path: Path, limit: int = 600) -> str:
@@ -951,6 +958,7 @@ def _tail_file(path: Path, limit: int = 600) -> str:
             fh.seek(max(0, size - limit))
             return redact_text(fh.read().decode("utf-8", errors="replace").strip())
     except OSError:
+        logger.debug("could not read the worker log tail", exc_info=True)
         return ""
 
 
@@ -972,29 +980,29 @@ def _replace_stale_worker(
     if not stale:
         return False
     if status.get("active_run_count") or status.get("active_goal_count"):
-        _log.warning("Concile worker runs older code (%s) but is busy; keeping it for now", running or "?")
+        logger.warning("Concile worker runs older code (%s) but is busy; keeping it for now", running or "?")
         return False
     client = WorkerClient(canon)
     try:
         res = client.call("worker/shutdown", {}, timeout=5.0)
     except WorkerError:
-        _log.warning("stale worker shutdown request failed", exc_info=True)
+        logger.warning("stale worker shutdown request failed", exc_info=True)
         return False
     if not (isinstance(res, dict) and res.get("stopping")):
         try:
             client.call("worker/undrain", {}, timeout=5.0)
         except WorkerError:
-            _log.warning("stale worker undrain failed", exc_info=True)
+            logger.warning("stale worker undrain failed", exc_info=True)
         return False
     deadline = time.monotonic() + wait_seconds
     while time.monotonic() < deadline:
         try:
             WorkerClient(canon).call("worker/status", {}, timeout=0.5)
         except WorkerError:
-            _log.info("replaced stale Concile worker (fingerprint %s)", running or "?")
+            logger.info("replaced stale Concile worker (fingerprint %s)", running or "?")
             return True
         time.sleep(0.05)
-    _log.warning("stale Concile worker did not exit within %.1fs", wait_seconds)
+    logger.warning("stale Concile worker did not exit within %.1fs", wait_seconds)
     return False
 
 
@@ -1025,6 +1033,7 @@ def ensure_worker_running(
         except WorkerIncompatibleError:
             raise
         except Exception:
+            logger.debug("worker handshake failed", exc_info=True)
             return None
 
     # Fast path without acquiring startup lock.
@@ -1108,5 +1117,5 @@ def ensure_worker_running(
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         except OSError:
-            pass
+            logger.debug("could not unlock the worker spawn lock", exc_info=True)
         os.close(lock_fd)

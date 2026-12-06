@@ -14,6 +14,9 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from concile.i18n import t
 from concile.orchestrator_common import _MENTION_RE
+from concile.log import get_logger
+
+logger = get_logger(__name__)
 
 VALID_AUTO_MODES = frozenset({"off", "consensus", "complete"})
 DEFAULT_AUTO_MAX_ROUNDS = 12
@@ -955,6 +958,7 @@ def _safe_num(val: Any) -> float:
         num = float(val or 0)
         return num if num > 0 else 0.0
     except (TypeError, ValueError):
+        logger.debug("non-numeric autopilot metric; using 0", exc_info=True)
         return 0.0
 
 

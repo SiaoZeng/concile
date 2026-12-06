@@ -16,6 +16,9 @@ from concile.slash_commands import discover_workspace_skills
 from concile.workflows import WorkflowError
 from concile.workspace_evidence import rewind_patch
 from concile.worktree_manager import WorktreeError
+from concile.log import get_logger
+
+logger = get_logger(__name__)
 
 class OrchestratorSlashMixin:
     """Concile-managed slash command dispatch, worktree isolation activation, and workflow resume."""
@@ -146,6 +149,7 @@ class OrchestratorSlashMixin:
                         forked_threads[handle] = new_tid
                         fork_status[handle] = "forked"
                     except Exception as exc:
+                        logger.debug("Codex thread fork failed", exc_info=True)
                         fork_status[handle] = "failed"
                         self.log.append_event(forked["room_id"], author_seat="user", kind="system_note",
                                               content=t("slash.fork_failed", run_locale, seat=handle,

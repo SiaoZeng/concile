@@ -198,7 +198,7 @@ def test_dual_owner_concurrent_tick_executes_exactly_once_per_slot(tmp_path):
                 try:
                     barrier.wait(timeout=5.0)
                     inst.tick(now=slot_ts)
-                except BaseException as exc:  # pragma: no cover
+                except BaseException as exc:  # pragma: no cover  # noqa: BLE001 - surfaced to the test thread
                     errors.append(exc)
 
             ta = threading.Thread(target=_run, args=(sched_a,))

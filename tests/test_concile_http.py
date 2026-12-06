@@ -53,7 +53,7 @@ def test_http_bridge_serves_html_health_tools_and_blocks_cross_origin(tmp_path, 
                 health = json.loads(r.read().decode("utf-8"))
                 assert health["ok"] is True
                 break
-        except Exception:
+        except Exception:  # noqa: BLE001 - readiness poll; retried until the deadline
             time.sleep(0.05)
     else:
         raise AssertionError("HTTP server did not start")

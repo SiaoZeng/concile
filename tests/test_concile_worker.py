@@ -111,7 +111,7 @@ def test_worker_single_owner_concurrent_startup_handshake_and_standalone_guard(t
         # Cleanly stop the test worker
         try:
             WorkerClient(data_dir).call("worker/shutdown", {})
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 - optional probe/cleanup in a test helper; absence is the result
             pass
 
 

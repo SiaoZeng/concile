@@ -23,6 +23,10 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from concile.git_utils import diff_patch, end_of_options, run_git, run_git_stdout, sha256_bytes
 from concile.redaction import normalize_workspace_path, redact_text
+from concile.log import RateLimiter, get_logger
+
+logger = get_logger(__name__)
+_LOG_LIMITER = RateLimiter(30.0)
 
 DEFAULT_MAX_FILES = 500
 DEFAULT_MAX_FILE_BYTES = 2_000_000
@@ -210,6 +214,7 @@ def rewind_patch(workspace: str, base_head: str) -> Optional[Tuple[Path, List[st
             path = fields[8].decode("utf-8")
             relative = (root / path).relative_to(ws)
         except (UnicodeError, ValueError):
+            logger.debug("patch entry path is not a UTF-8 path inside the workspace", exc_info=True)
             return None
         if redact_text(path) != path or ".." in relative.parts:
             return None
@@ -238,6 +243,7 @@ def _has_top_level_ignored(git_root: Path) -> int:
     try:
         names = [e.name for e in os.scandir(git_root) if e.name != ".git"]
     except OSError:
+        logger.debug("could not list the git root for ignored entries", exc_info=True)
         return 0
     if not names:
         return 0
@@ -365,6 +371,8 @@ def _capture_git_anchor(
                             try:
                                 f_rel = str(f_full.relative_to(git_root))
                             except ValueError:
+                                if _LOG_LIMITER.allow("git anchor path outside the git root; skipping it"):
+                                    logger.debug("git anchor path outside the git root; skipping it", exc_info=True)
                                 continue
                             deferred_walk_files.append((f_rel, f_full))
                             if len(deferred_walk_files) >= walk_limit:
@@ -484,6 +492,8 @@ def _capture_non_git_anchor(
             try:
                 rel = str(full.relative_to(ws))
             except ValueError:
+                if _LOG_LIMITER.allow("workspace anchor path outside the workspace; skipping it"):
+                    logger.debug("workspace anchor path outside the workspace; skipping it", exc_info=True)
                 continue
             safe_rel = redact_text(rel)
             if len(file_hashes) >= max_files:
@@ -689,6 +699,8 @@ def _is_within_allowed_roots(resolved: Path, roots: Sequence[Path]) -> bool:
         try:
             rel = resolved.relative_to(root)
         except ValueError:
+            if _LOG_LIMITER.allow("path is outside an allowed artifact root"):
+                logger.debug("path is outside an allowed artifact root", exc_info=True)
             continue
         if any(part in (".git", ".concile") for part in rel.parts):
             return False
@@ -718,6 +730,8 @@ def capture_artifact_fingerprint(
         try:
             res_r = Path(norm_r).resolve()
         except OSError:
+            if _LOG_LIMITER.allow("could not resolve an artifact root; skipping it"):
+                logger.debug("could not resolve an artifact root; skipping it", exc_info=True)
             continue
         r_key = str(res_r)
         if idx == 0:
@@ -748,6 +762,8 @@ def capture_artifact_fingerprint(
         try:
             resolved = p.resolve(strict=True)
         except OSError:
+            if _LOG_LIMITER.allow("could not resolve an artifact candidate; skipping it"):
+                logger.debug("could not resolve an artifact candidate; skipping it", exc_info=True)
             continue
         norm_key = str(resolved)
         if norm_key in seen:
@@ -758,6 +774,8 @@ def capture_artifact_fingerprint(
         try:
             st = os.lstat(resolved)
         except OSError:
+            if _LOG_LIMITER.allow("could not stat an artifact candidate; skipping it"):
+                logger.debug("could not stat an artifact candidate; skipping it", exc_info=True)
             continue
         if not stat.S_ISREG(st.st_mode):
             continue
@@ -802,6 +820,8 @@ def detect_external_artifact_dirs(
         try:
             res_r = Path(norm_r).resolve()
         except OSError:
+            if _LOG_LIMITER.allow("could not resolve an artifact root; skipping it"):
+                logger.debug("could not resolve an artifact root; skipping it", exc_info=True)
             continue
         if idx == 0:
             ws_base = res_r
@@ -823,12 +843,16 @@ def detect_external_artifact_dirs(
         try:
             resolved = p.resolve(strict=True)
         except OSError:
+            if _LOG_LIMITER.allow("could not resolve an external artifact candidate; skipping it"):
+                logger.debug("could not resolve an external artifact candidate; skipping it", exc_info=True)
             continue
         if _is_within_allowed_roots(resolved, roots):
             continue
         try:
             st = os.lstat(resolved)
         except OSError:
+            if _LOG_LIMITER.allow("could not stat an external artifact candidate; skipping it"):
+                logger.debug("could not stat an external artifact candidate; skipping it", exc_info=True)
             continue
         if not stat.S_ISREG(st.st_mode):
             continue

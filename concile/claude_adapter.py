@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional
 
 from concile.i18n import current_locale, t
-from concile.log import get_logger
+from concile.log import RateLimiter, get_logger
 from concile.proc_utils import (
     child_seat_env,
     popen_group_kwargs,
@@ -48,6 +48,7 @@ from concile.redaction import (
 )
 
 logger = get_logger(__name__)
+_LOG_LIMITER = RateLimiter(30.0)
 
 _DRIVER = "claude"  # credential-table driver for child_seat_env()/run_probe()
 
@@ -240,6 +241,7 @@ class ClaudeCodeAdapter:
         try:
             data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
         except (OSError, ValueError):
+            logger.debug("could not read the configured Claude model", exc_info=True)
             return ""
         if isinstance(data, dict) and isinstance(data.get("model"), str):
             return data["model"].strip()
@@ -417,7 +419,7 @@ class ClaudeCodeAdapter:
                     last_activity[0] = time.monotonic()
                     stderr_chunks.append(ln)
             except Exception:
-                pass
+                logger.debug("Claude stderr drain stopped on error", exc_info=True)
 
         def _watchdog() -> None:
             while not stop_watchdog.wait(0.5):
@@ -429,7 +431,8 @@ class ClaudeCodeAdapter:
                     try:
                         on_status(ProgressDeadline.format_extension("Claude", ext_info))
                     except Exception:
-                        pass
+                        if _LOG_LIMITER.allow("Claude deadline status callback failed"):
+                            logger.debug("Claude deadline status callback failed", exc_info=True)
                 if t_kind == "total":
                     timeout_reason[0] = t("claude.timeout_total", turn_locale, timeout=t_lim)
                     terminate_tree(proc)
@@ -499,6 +502,7 @@ class ClaudeCodeAdapter:
                 resp = on_permission_request(req_info) or {}
                 last_activity[0] = time.monotonic()
             except Exception as exc:
+                logger.debug("Claude permission handler failed; denying the request", exc_info=True)
                 resp = {"decision": "deny", "error": redact_text(str(exc))}
             with self._procs_lock:
                 cancelled_now = bool(run_key and run_key in self._cancelled_keys)
@@ -533,7 +537,7 @@ class ClaudeCodeAdapter:
                         proc.stdin.write(json.dumps(ctrl_resp, ensure_ascii=False) + "\n")
                         proc.stdin.flush()
                 except (BrokenPipeError, OSError):
-                    pass
+                    logger.debug("could not write the permission response to Claude", exc_info=True)
 
         try:
             assert proc.stdin is not None
@@ -551,7 +555,7 @@ class ClaudeCodeAdapter:
                     proc.stdin.close()
             except (BrokenPipeError, OSError):
                 # CLI exited early (bad flag, auth error): fall through and surface its stderr.
-                pass
+                logger.debug("could not write the prompt to Claude stdin", exc_info=True)
 
             assert proc.stdout is not None
             for raw_line in proc.stdout:
@@ -564,6 +568,8 @@ class ClaudeCodeAdapter:
                 try:
                     obj = json.loads(line)
                 except json.JSONDecodeError:
+                    if _LOG_LIMITER.allow("Claude emitted a non-JSON line; skipping it"):
+                        logger.debug("Claude emitted a non-JSON line; skipping it", exc_info=True)
                     continue
                 if not isinstance(obj, dict):
                     continue
@@ -605,7 +611,8 @@ class ClaudeCodeAdapter:
                                 try:
                                     on_delta("".join(stream_text_parts), chunk)
                                 except Exception:
-                                    pass
+                                    if _LOG_LIMITER.allow("Claude on_delta callback failed"):
+                                        logger.debug("Claude on_delta callback failed", exc_info=True)
                         elif dtype == "thinking_delta" and isinstance(delta.get("thinking"), str) and delta["thinking"]:
                             th = delta["thinking"]
                             thought_parts.append(th)
@@ -615,7 +622,8 @@ class ClaudeCodeAdapter:
                                 try:
                                     on_thinking("".join(thought_parts), th)
                                 except Exception:
-                                    pass
+                                    if _LOG_LIMITER.allow("Claude on_thinking callback failed"):
+                                        logger.debug("Claude on_thinking callback failed", exc_info=True)
                     elif etype == "content_block_start":
                         _mark_delivered()
                         cb = ev.get("content_block") if isinstance(ev.get("content_block"), dict) else {}
@@ -624,7 +632,8 @@ class ClaudeCodeAdapter:
                             try:
                                 on_status(f"Claude: {tname}")
                             except Exception:
-                                pass
+                                if _LOG_LIMITER.allow("Claude tool status callback failed"):
+                                    logger.debug("Claude tool status callback failed", exc_info=True)
                     elif etype == "message_stop" and stream_text_parts:
                         if not "".join(stream_text_parts[-2:]).endswith("\n\n"):
                             stream_text_parts.append("\n\n")
@@ -642,7 +651,8 @@ class ClaudeCodeAdapter:
                             try:
                                 on_delta("\n\n".join(assistant_messages), txt)
                             except Exception:
-                                pass
+                                if _LOG_LIMITER.allow("Claude assistant-message on_delta callback failed"):
+                                    logger.debug("Claude assistant-message on_delta callback failed", exc_info=True)
                     if th.strip() and not thought_parts:
                         thought_parts.append(th.strip())
                 elif mtype == "result":
@@ -664,7 +674,7 @@ class ClaudeCodeAdapter:
                                 if proc.stdin:
                                     proc.stdin.close()
                             except OSError:
-                                pass
+                                logger.debug("could not close Claude stdin", exc_info=True)
 
             reap_after_stream(proc, timeout=10)
         finally:
@@ -694,12 +704,14 @@ class ClaudeCodeAdapter:
             try:
                 on_delta(combined_text, "")
             except Exception:
-                pass
+                if _LOG_LIMITER.allow("Claude final on_delta flush failed"):
+                    logger.debug("Claude final on_delta flush failed", exc_info=True)
         if on_thinking is not None and combined_thinking:
             try:
                 on_thinking(combined_thinking, "")
             except Exception:
-                pass
+                if _LOG_LIMITER.allow("Claude final on_thinking flush failed"):
+                    logger.debug("Claude final on_thinking flush failed", exc_info=True)
 
         if was_cancelled:
             raise TurnCancelledError(

@@ -81,7 +81,7 @@ def _find_playwright_module_path() -> Optional[str]:
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip()
-    except Exception:
+    except Exception:  # noqa: BLE001, S110 - optional probe/cleanup in a test helper; absence is the result
         pass
     return None
 
@@ -249,7 +249,7 @@ def _start_isolated_server(
             with urllib.request.urlopen(f"{base}/health", timeout=1) as resp:
                 if json.loads(resp.read().decode("utf-8")).get("ok"):
                     break
-        except Exception:
+        except Exception:  # noqa: BLE001 - readiness poll; retried until the deadline
             time.sleep(0.05)
     else:
         httpd.shutdown()

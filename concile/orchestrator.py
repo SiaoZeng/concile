@@ -45,7 +45,7 @@ from concile.orchestrator_lifecycle import OrchestratorClosedError, Orchestrator
 from concile.orchestrator_slash import OrchestratorSlashMixin
 from concile.orchestrator_turns import OrchestratorTurnMixin
 
-_log = get_logger(__name__)
+logger = get_logger(__name__)
 _hb_limiter = RateLimiter(interval=60.0)
 
 __all__ = [
@@ -266,9 +266,9 @@ class ConcileOrchestrator(
                     except StaleLeaseOwnerError:
                         with self._hb_lock:
                             self._hb_slots.pop(slot_id, None)
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - counted and logged with traceback by warn_critical
                         # A failing heartbeat lets 45 s leases expire mid-turn: make it visible.
-                        warn_critical(_log, CRITICAL_LEASE_HEARTBEAT, "lease heartbeat failed for slot %s", slot_id,
+                        warn_critical(logger, CRITICAL_LEASE_HEARTBEAT, "lease heartbeat failed for slot %s", slot_id,
                                       limiter=_hb_limiter, key=slot_id)
                         continue
         finally:

@@ -368,7 +368,7 @@ def test_pi_rpc_steer_and_abort(tmp_path):
                     on_delta=lambda full, _: started_ev.set() if "initial|" in full else None,
                 )
                 res_box.append(res)
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - surfaced to the test thread
                 err_box.append(exc)
 
         t1 = threading.Thread(target=_run_steer)
@@ -394,7 +394,7 @@ def test_pi_rpc_steer_and_abort(tmp_path):
                     timeout=10,
                     on_delta=lambda full, _: abort_started.set() if "PI_PARTIAL_ABORT" in full else None,
                 )
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - surfaced to the test thread
                 abort_err.append(exc)
 
         t2 = threading.Thread(target=_run_abort)

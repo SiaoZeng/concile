@@ -74,7 +74,7 @@ _META_PREFIX = ".meta_"
 _META_SUFFIX = ".json"
 _META_TMP_PREFIX = ".tmpmeta_"
 
-_log = get_logger(__name__)
+logger = get_logger(__name__)
 _LIMITER = RateLimiter(30.0)
 
 
@@ -106,7 +106,7 @@ def _chmod_quiet(path: Path, mode: int) -> None:
     try:
         os.chmod(path, mode)
     except OSError:
-        pass
+        logger.debug("could not chmod a worktree path", exc_info=True)
 
 
 def _run_git(
@@ -201,8 +201,8 @@ class WorktreeManager:
         try:
             meta = self._read_meta(worktree.parent.name, worktree.name)
         except (WorktreeError, WorktreeSecurityError) as exc:
-            if _LIMITER.allow("trusted_main_meta"):
-                _log.warning("worktrees: no trusted metadata for %s: %s", worktree, exc)
+            if _LIMITER.allow("worktrees: no trusted metadata for %s: %s"):
+                logger.warning("worktrees: no trusted metadata for %s: %s", worktree, exc)
             return None
         if not meta or not meta.get("git_root"):
             return None
@@ -367,7 +367,7 @@ class WorktreeManager:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
-                pass
+                logger.debug("could not remove a temporary worktree metadata file", exc_info=True)
             raise
 
     # ------------------------------------------------------------------ git inspection
@@ -838,6 +838,8 @@ class WorktreeManager:
                             try:
                                 walk_candidates.append(str((Path(root_d) / fn).relative_to(wt_path)))
                             except ValueError:
+                                if _LIMITER.allow("worktree walk path outside the worktree; skipping it"):
+                                    logger.debug("worktree walk path outside the worktree; skipping it", exc_info=True)
                                 continue
             else:
                 expanded_untracked.add(rel)
@@ -952,6 +954,7 @@ class WorktreeManager:
                 command = argv[2]
                 argv = shlex.split(command)
         except ValueError:
+            logger.debug("test command is not shell-splittable; not observing it", exc_info=True)
             return
         if not argv or re.search(r"[;&|<>$`\n]", command):
             return
@@ -1028,6 +1031,8 @@ class WorktreeManager:
                 try:
                     rid = self._validate_room_only(child.name)
                 except WorktreeSecurityError:
+                    if _LIMITER.allow("worktree directory name is not a room id; skipping it"):
+                        logger.debug("worktree directory name is not a room id; skipping it", exc_info=True)
                     continue
                 room_dirs.append((rid, child))
 
@@ -1044,8 +1049,8 @@ class WorktreeManager:
                 try:
                     meta = self._read_meta(rid, seat)
                 except Exception:
-                    if _LIMITER.allow("list_read_meta"):
-                        _log.warning("worktrees: unreadable metadata %s", item, exc_info=True)
+                    if _LIMITER.allow("worktrees: unreadable metadata %s"):
+                        logger.warning("worktrees: unreadable metadata %s", item, exc_info=True)
                     continue
                 if meta is None:
                     continue
@@ -1061,8 +1066,8 @@ class WorktreeManager:
                         try:
                             info = self.inspect_worktree(rid, seat, include_diff=False)
                         except Exception:
-                            if _LIMITER.allow("list_inspect"):
-                                _log.warning("worktrees: inspect failed for %s/%s", rid, seat, exc_info=True)
+                            if _LIMITER.allow("worktrees: inspect failed for %s/%s"):
+                                logger.warning("worktrees: inspect failed for %s/%s", rid, seat, exc_info=True)
                             continue
                         with self._lock:
                             if len(self._inspect_cache) > 128:
@@ -1073,8 +1078,8 @@ class WorktreeManager:
                         try:
                             results.append(self.inspect_worktree(rid, seat))
                         except Exception:
-                            if _LIMITER.allow("list_inspect"):
-                                _log.warning("worktrees: inspect failed for %s/%s", rid, seat, exc_info=True)
+                            if _LIMITER.allow("worktrees: inspect failed for %s/%s"):
+                                logger.warning("worktrees: inspect failed for %s/%s", rid, seat, exc_info=True)
                             continue
         return results
 
@@ -1350,6 +1355,8 @@ class WorktreeManager:
                             _, seat = self._validate_room_and_seat(rid, seat_candidate)
                             meta = self._read_meta(rid, seat)
                         except Exception:
+                            if _LIMITER.allow("unmanaged or invalid worktree entry; leaving it alone"):
+                                logger.debug("unmanaged or invalid worktree entry; leaving it alone", exc_info=True)
                             ignored_unmanaged.append(str(entry))
                             continue
                         if meta is None:
@@ -1434,7 +1441,7 @@ class WorktreeManager:
                     if rdir.is_dir() and not any(rdir.iterdir()):
                         rdir.rmdir()
                 except OSError:
-                    pass
+                    logger.debug("could not check an empty room worktree directory", exc_info=True)
 
             return {
                 "pruned": pruned,

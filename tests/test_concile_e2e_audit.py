@@ -890,7 +890,7 @@ time.sleep(30)
                     on_mutating_send=lambda _m: None,
                     cancellation_requested=lambda: cancel_exec[0],
                 )
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - surfaced to the test thread
                 err_box.append(exc)
 
         th = threading.Thread(target=_run_exec_turn, daemon=True)
@@ -934,7 +934,7 @@ for raw in sys.stdin:
                     timeout=30,
                     idle_timeout=30,
                 )
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - surfaced to the test thread
                 agy_err.append(exc)
 
         th_agy = threading.Thread(target=_run_agy, daemon=True)
@@ -974,7 +974,7 @@ time.sleep(30)
                     access_mode="full-access",
                     timeout=30,
                 )
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - surfaced to the test thread
                 acp_err.append(exc)
 
         th_acp = threading.Thread(target=_run_acp, daemon=True)
@@ -1028,7 +1028,7 @@ for raw in sys.stdin:
                     timeout=30,
                     idle_timeout=30,
                 )
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - surfaced to the test thread
                 pi_err.append(exc)
 
         th_pi = threading.Thread(target=_run_pi, daemon=True)

@@ -20,6 +20,10 @@ from concile.cron_expr import (
 from concile.event_log import EventLog
 from concile.i18n import t
 from concile.redaction import normalize_seat_handle, validate_id
+from concile.log import RateLimiter, get_logger
+
+logger = get_logger(__name__)
+_LOG_LIMITER = RateLimiter(30.0)
 
 def _evaluate_gate_result(raw: Any, *, default_reason: str) -> Tuple[bool, str]:
     """Interpret policy/budget callback outputs (`bool`, `(bool, reason)`, or `dict`)."""
@@ -134,6 +138,8 @@ def _check_provider_conflict_conn(
                 if normalize_seat_handle(raw_seat) != seat_handle:
                     continue
             except ValueError:
+                if _LOG_LIMITER.allow("schedule row has an invalid seat handle; skipping it"):
+                    logger.debug("schedule row has an invalid seat handle; skipping it", exc_info=True)
                 continue
         raw_expr = item.get("expr") or item.get("cron") or item.get("schedule") or ""
         if not raw_expr:
@@ -141,6 +147,8 @@ def _check_provider_conflict_conn(
         try:
             p_expr = normalize_schedule_expr(raw_expr)
         except ScheduleExpressionError:
+            if _LOG_LIMITER.allow("schedule row has an invalid expression; skipping it"):
+                logger.debug("schedule row has an invalid expression; skipping it", exc_info=True)
             continue
         due = item.get("next_run_at")
         if due is not None and not isinstance(due, (int, float)):

@@ -82,6 +82,7 @@ class ServerDispatchMixin:
             try:
                 interaction = self.orch.ledger.get_interaction(args.get("interaction_id"))
             except ValueError:
+                logger.debug("drain check: interaction lookup rejected the id", exc_info=True)
                 return False
             if interaction and interaction["kind"] in {"rewind_confirm", "handover_confirm"}:
                 return str(args.get("decision") or "").strip().lower() in {"deny", "reject", "cancel"}

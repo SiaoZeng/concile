@@ -21,6 +21,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from concile.i18n import DEFAULT_LOCALE, normalize_locale
+from concile.log import get_logger
+
+logger = get_logger(__name__)
 
 # Leading optional `@mentions` followed by `/command [rest]`
 _SLASH_RE = re.compile(
@@ -921,6 +924,7 @@ def discover_workspace_skills(
                 if len(found) >= 80:
                     return found
         except OSError:
+            logger.debug("could not scan a workspace skills directory; skipping it", exc_info=True)
             continue
     return found
 
@@ -1258,6 +1262,7 @@ def _parse_goal_budget(raw: str) -> Optional[Dict[str, Any]]:
                     return None
                 ival = int(round(prod))
             except (ValueError, OverflowError):
+                logger.debug("goal budget value is not a number", exc_info=True)
                 return None
             if ival <= 0 or ival > _MAX_BUDGET_TOKENS:
                 return None
@@ -1268,6 +1273,7 @@ def _parse_goal_budget(raw: str) -> Optional[Dict[str, Any]]:
             try:
                 fval = float(val)
             except (ValueError, OverflowError):
+                logger.debug("goal budget value is not a number", exc_info=True)
                 return None
             if not math.isfinite(fval) or fval <= 0 or fval > _MAX_BUDGET_USD:
                 return None
@@ -1297,6 +1303,7 @@ def _parse_goal_budget(raw: str) -> Optional[Dict[str, Any]]:
                     return None
                 sval = int(round(prod))
             except (ValueError, OverflowError):
+                logger.debug("goal budget value is not a number", exc_info=True)
                 return None
             if sval <= 0 or sval > _MAX_BUDGET_SECONDS:
                 return None

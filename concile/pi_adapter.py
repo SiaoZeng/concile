@@ -48,7 +48,7 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from concile.i18n import current_locale, t
-from concile.log import get_logger
+from concile.log import RateLimiter, get_logger
 from concile.proc_utils import child_seat_env, popen_group_kwargs, terminate_tree, validate_resume_id
 from concile.redaction import (
     ProgressDeadline,
@@ -65,7 +65,8 @@ from concile.redaction import (
 
 DeltaCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
-_log = get_logger(__name__)
+logger = get_logger(__name__)
+_LOG_LIMITER = RateLimiter(30.0)
 _DRIVER = "pi"  # credential-table driver for child_seat_env()
 
 PI_READ_ONLY_TOOLS = "read,grep,find,ls"
@@ -407,7 +408,8 @@ class _PiTurnTracker:
                 try:
                     self.on_delta(full, delta)
                 except Exception:
-                    pass
+                    if _LOG_LIMITER.allow("Pi on_delta callback failed"):
+                        logger.debug("Pi on_delta callback failed", exc_info=True)
 
     def set_text_block(self, content_index: int, content: str) -> None:
         if content:
@@ -426,7 +428,8 @@ class _PiTurnTracker:
                 try:
                     self.on_thinking(full, delta)
                 except Exception:
-                    pass
+                    if _LOG_LIMITER.allow("Pi on_thinking callback failed"):
+                        logger.debug("Pi on_thinking callback failed", exc_info=True)
 
     def set_thinking_block(self, content_index: int, content: str) -> None:
         if content:
@@ -451,14 +454,16 @@ class _PiTurnTracker:
             try:
                 self.on_delta(full_text, "")
             except Exception:
-                pass
+                if _LOG_LIMITER.allow("Pi final on_delta flush failed"):
+                    logger.debug("Pi final on_delta flush failed", exc_info=True)
         full_think = self.current_thinking()
         if self.on_thinking is not None and full_think and full_think != self._last_emitted_thinking:
             self._last_emitted_thinking = full_think
             try:
                 self.on_thinking(full_think, "")
             except Exception:
-                pass
+                if _LOG_LIMITER.allow("Pi final on_thinking flush failed"):
+                    logger.debug("Pi final on_thinking flush failed", exc_info=True)
 
     def final_text(self) -> str:
         return (self.final_message_text or self.current_text()).strip()
@@ -610,7 +615,7 @@ class PiRpcClient:
                 if proc.stdin:
                     proc.stdin.close()
             except OSError:
-                pass
+                logger.debug("could not close Pi stdin", exc_info=True)
             terminate_tree(proc, grace=1.5, wait=True)
 
     def _write_json(self, obj: Dict[str, Any]) -> None:
@@ -665,7 +670,7 @@ class PiRpcClient:
                     break
                 self._stderr_tail.append(raw.decode("utf-8", errors="replace"))
         except Exception:
-            pass
+            logger.debug("Pi stderr reader stopped on error", exc_info=True)
 
     def _reader_loop(self, proc: "subprocess.Popen[bytes]") -> None:
         try:
@@ -681,14 +686,17 @@ class PiRpcClient:
                 try:
                     record = json.loads(line)
                 except json.JSONDecodeError:
+                    if _LOG_LIMITER.allow("Pi emitted a non-JSON line; skipping it"):
+                        logger.debug("Pi emitted a non-JSON line; skipping it", exc_info=True)
                     continue
                 if isinstance(record, dict):
                     try:
                         self._handle_record(record)
                     except Exception:
-                        pass
+                        if _LOG_LIMITER.allow("Pi failed to handle an RPC record"):
+                            logger.warning("Pi failed to handle an RPC record", exc_info=True)
         except Exception:
-            pass
+            logger.warning("Pi stdout reader loop failed", exc_info=True)
         finally:
             if proc.poll() is None:
                 terminate_tree(proc, grace=0.5, wait=False)
@@ -737,7 +745,7 @@ class PiRpcClient:
                 try:
                     self._write_json({"type": "extension_ui_response", "id": req_id, "cancelled": True})
                 except Exception:
-                    pass
+                    logger.debug("could not send the extension-UI cancel reply to Pi", exc_info=True)
             return
 
         with self._state_lock:
@@ -772,7 +780,8 @@ class PiRpcClient:
                         try:
                             tracker.on_status(f"Pi: calling {tname}")
                         except Exception:
-                            pass
+                            if _LOG_LIMITER.allow("Pi tool status callback failed"):
+                                logger.debug("Pi tool status callback failed", exc_info=True)
                 elif ev_type == "error":
                     reason = str(ev.get("reason") or "").strip().lower()
                     err_obj = ev.get("error")
@@ -796,7 +805,8 @@ class PiRpcClient:
                 try:
                     tracker.on_status(f"Pi: {tc['tool_name']}")
                 except Exception:
-                    pass
+                    if _LOG_LIMITER.allow("Pi tool status callback failed"):
+                        logger.debug("Pi tool status callback failed", exc_info=True)
         elif rtype == "tool_execution_end":
             tc_id = str(rec.get("toolCallId") or "")
             is_err = bool(rec.get("isError", False))
@@ -837,7 +847,8 @@ class PiRpcClient:
                 try:
                     tracker.on_status(f"Pi: retrying (attempt {rec.get('attempt', '?')})")
                 except Exception:
-                    pass
+                    if _LOG_LIMITER.allow("Pi retry status callback failed"):
+                        logger.debug("Pi retry status callback failed", exc_info=True)
         elif rtype == "auto_retry_end":
             if rec.get("success") is False:
                 tracker.error = redact_text(str(rec.get("finalError") or "Pi auto-retry failed"))
@@ -886,7 +897,8 @@ class PiRpcClient:
                 try:
                     tracker.on_status(f"Pi extension error: {err_msg[:120]}")
                 except Exception:
-                    pass
+                    if _LOG_LIMITER.allow("Pi extension-error status callback failed"):
+                        logger.debug("Pi extension-error status callback failed", exc_info=True)
 
     def get_state(self, *, timeout: float = 15.0) -> Dict[str, Any]:
         self.start()
@@ -989,7 +1001,7 @@ class PiRpcClient:
         while not tracker.settled.is_set():
             attempt = tracker.begin_probe(generation)
             if attempt == 0:
-                _log.debug("Pi settle probe for generation %d skipped: newer activity", generation)
+                logger.debug("Pi settle probe for generation %d skipped: newer activity", generation)
                 return
             if attempt > _SETTLE_PROBE_MAX_ATTEMPTS:
                 self._replace_unsettled_process(tracker)
@@ -999,7 +1011,7 @@ class PiRpcClient:
             except (TimeoutError, PiRpcError, RuntimeError) as exc:
                 if tracker.settled.is_set():
                     return
-                _log.info("Pi settle probe %d/%d failed: %s", attempt, _SETTLE_PROBE_MAX_ATTEMPTS, exc)
+                logger.info("Pi settle probe %d/%d failed: %s", attempt, _SETTLE_PROBE_MAX_ATTEMPTS, exc)
                 # Interruptible back-off; new activity makes the generation stale and stops the retries.
                 tracker.settled.wait(_SETTLE_PROBE_RETRY_DELAY_S)
                 continue
@@ -1011,11 +1023,11 @@ class PiRpcClient:
             # `busy`: Pi keeps working; its next settlement signal (or compaction/retry end) re-arms a probe.
             # `stale`: newer activity superseded this probe.
             # A re-armed probe for the same generation counts against the same budget.
-            _log.debug("Pi settle probe %d for generation %d: %s", attempt, generation, verdict)
+            logger.debug("Pi settle probe %d for generation %d: %s", attempt, generation, verdict)
             return
 
     def _replace_unsettled_process(self, tracker: _PiTurnTracker) -> None:
-        _log.warning(
+        logger.warning(
             "Pi settlement for session %s not confirmed after %d get_state probes; replacing the Pi RPC process",
             self.session_id or "-",
             _SETTLE_PROBE_MAX_ATTEMPTS,
@@ -1040,6 +1052,7 @@ class PiRpcClient:
             self._command("abort", timeout=timeout)
             return True
         except Exception:
+            logger.debug("Pi abort command failed; closing the client instead", exc_info=True)
             self.close()
             return True
 
@@ -1096,7 +1109,7 @@ class PiRpcClient:
             try:
                 self.set_thinking_level(want_thinking, timeout=15.0)
             except PiRpcError:
-                pass
+                logger.debug("Pi rejected the thinking level; keeping its default", exc_info=True)
 
         tracker = _PiTurnTracker(on_delta=on_delta, on_thinking=on_thinking, on_status=on_status)
         with self._state_lock:
@@ -1142,7 +1155,8 @@ class PiRpcClient:
                         try:
                             on_status(ProgressDeadline.format_extension("Pi", ext_info))
                         except Exception:
-                            pass
+                            if _LOG_LIMITER.allow("Pi deadline status callback failed"):
+                                logger.debug("Pi deadline status callback failed", exc_info=True)
                     if t_kind:
                         self.abort(timeout=2.0)
                         tracker.flush_callbacks()
@@ -1350,6 +1364,7 @@ class PiAdapter:
                 try:
                     models = probe.get_available_models(timeout=15.0)
                 except Exception:
+                    logger.debug("Pi model listing failed; reporting no models", exc_info=True)
                     models = []
                 finally:
                     probe.close()
@@ -1391,7 +1406,7 @@ class PiAdapter:
             try:
                 cand.close()
             except Exception:
-                pass
+                logger.debug("could not close an evicted Pi warm client", exc_info=True)
 
     def run_turn(
         self,
@@ -1536,7 +1551,7 @@ class PiAdapter:
                 try:
                     client.close()
                 except Exception:
-                    _log.warning("pi: closing an unbound RPC client failed", exc_info=True)
+                    logger.warning("pi: closing an unbound RPC client failed", exc_info=True)
 
     def steer(self, message: str, *, run_key: str = "", session_id: str = "") -> Dict[str, Any]:
         """Send a live mid-turn steering message via Pi RPC `prompt` + `streamingBehavior: "steer"`."""
