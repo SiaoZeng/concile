@@ -14,7 +14,7 @@ import json
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Mapping, Optional
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from concile.catalog_service import discover_workspaces
 from concile.event_log_rooms import RoomNotFoundError
@@ -306,8 +306,13 @@ class OrchestratorCatalogMixin:
         """Stored instances in every state, as of the last (re)bind: status, reason code + English detail,
         config and env (references, and literals that are never secret-looking), and the model listing of
         non-default instances. Served by the catalog (`providerInstances`) and `instance_action`; no I/O."""
+        return self._instances_snapshot()[0]
+
+    def _instances_snapshot(self) -> Tuple[List[Dict[str, Any]], str]:
+        """`list_provider_instances()` with its revision, read together (the revision is refreshed under the
+        same lock whenever the views or model listings change, so the pair is always consistent)."""
         with self._instances_lock:
-            views, models = self._instance_views, dict(self._instance_models)
+            views, models, rev = self._instance_views, dict(self._instance_models), self._instances_rev
         out: List[Dict[str, Any]] = []
         for view in views:
             item = dict(view)
@@ -317,19 +322,24 @@ class OrchestratorCatalogMixin:
             elif listing is not None:
                 item["models"] = listing["models"]
             out.append(item)
-        return out
+        return out, rev
 
     def instance_catalog(self) -> Dict[str, Any]:
         """Catalog part of the provider instances: every instance (`providerInstances`) and the drivers' config
         schemas (`providerDrivers`, the UI renders the instance editor from them). `catalog_revision` changes with
         the instances, so snapshots stay unchanged otherwise. Starts (never waits for) the model listing of newly
         bound non-default instances; their results arrive with a later revision."""
+        return self._instance_catalog_snapshot()[0]
+
+    def _instance_catalog_snapshot(self) -> Tuple[Dict[str, Any], str]:
+        """`instance_catalog()` with the instances' revision it was read at."""
         self._load_instance_models(False, missing_only=True)
-        return {"providerInstances": self.list_provider_instances(), "providerDrivers": driver_catalog()}
+        instances, rev = self._instances_snapshot()
+        return {"providerInstances": instances, "providerDrivers": driver_catalog()}, rev
 
     def _refresh_instances_revision(self) -> None:
         """Revision of `list_provider_instances()`; it changes `catalog_revision` (call under `_instances_lock`)."""
-        self._instances_rev = _revision(self.list_provider_instances())
+        self._instances_rev = _revision(self._instances_snapshot()[0])
 
     # ------------------------------------------------------------------ model listings of non-default instances
 
@@ -846,9 +856,12 @@ class OrchestratorCatalogMixin:
             lambda: discover_workspaces(extra_ws),
             force_refresh=bool(force_refresh),
         )
-        instances = self.instance_catalog()
-        revision = _revision_token(self._providers_fingerprint(providers), fast_sigs,
-                                   _revision(instances["providerInstances"]))
+        with self._catalog_lock:  # the stored fingerprint, unless a refresh replaced the providers meanwhile
+            providers_version = self._catalog_version if self._catalog_providers is providers else None
+        if providers_version is None:
+            providers_version = self._providers_fingerprint(providers)
+        instances, instances_rev = self._instance_catalog_snapshot()
+        revision = _revision_token(providers_version, fast_sigs, instances_rev)
         return {
             "locale": eff_loc,
             "providers": localized_providers,

@@ -660,20 +660,20 @@ def test_catalog_revision_never_covers_a_change_its_payload_missed(orch_rig, mon
     orch.save_provider_instance(instance_id="local-llm", driver=DRIVER,
                                 config={"base_url": fake.base_url, "api_key_ref": f"env:{_SECRET_ENV}"})
     release = threading.Event()
-    real_store, real_instance_catalog = orch._store_instance_models, orch.instance_catalog
+    real_store, real_snapshot = orch._store_instance_models, orch._instance_catalog_snapshot
 
     def store_when_released(inst: Any, fut: Any) -> None:
         assert release.wait(10.0)
         real_store(inst, fut)
 
-    def instance_catalog_then_listing_lands() -> Dict[str, Any]:
-        payload = real_instance_catalog()  # read before the listing lands ...
+    def instance_catalog_then_listing_lands() -> Any:
+        snapshot = real_snapshot()  # read before the listing lands ...
         release.set()
         _instance_item(orch, "local-llm", lambda i: "models" in i)  # ... which lands mid-assembly
-        return payload
+        return snapshot
 
     monkeypatch.setattr(orch, "_store_instance_models", store_when_released)
-    monkeypatch.setattr(orch, "instance_catalog", instance_catalog_then_listing_lands)
+    monkeypatch.setattr(orch, "_instance_catalog_snapshot", instance_catalog_then_listing_lands)
     cat = orch.get_catalog()
     listed = next(i for i in cat["providerInstances"] if i["instance_id"] == "local-llm")
     assert "models" not in listed, "precondition: the payload was read before the listing landed"
