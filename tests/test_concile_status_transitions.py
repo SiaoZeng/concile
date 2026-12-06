@@ -380,3 +380,19 @@ def test_status_module_has_no_db_schema_import():
         tree = ast.parse((REPO / "concile" / f"{name}.py").read_text(encoding="utf-8"))
         modules = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
         assert "concile.db_schema" not in modules, name
+
+
+def test_schedule_runs_writes_accept_only_known_statuses():
+    import sqlite3
+
+    from concile.scheduler import _record_run
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE schedule_runs (schedule_run_id TEXT PRIMARY KEY, schedule_id TEXT, room_id TEXT, "
+                 "slot REAL, missed INTEGER, owner_id TEXT, run_id TEXT, status TEXT, started_at REAL, "
+                 "finished_at REAL, error TEXT)")
+    common = dict(schedule_run_id="sr_1", schedule_id="sch_1", room_id="room_1", slot=1.0, missed=0, now=2.0)
+    _record_run(conn, status="claimed", **common)
+    with pytest.raises(ValueError, match="Unknown schedule_runs status"):
+        _record_run(conn, status="bogus", **common)
+    assert conn.execute("SELECT status FROM schedule_runs").fetchall() == [("claimed",)]

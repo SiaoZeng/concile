@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from concile.event_log import EventLog
 from concile.i18n import resolve_locale, t, use_locale
+from concile.ledger_common import ScheduleRunStatus
 from concile.ledger_leases import (
     OWNER_LEASE_LIVE_SQL,
     OWNER_LEASE_TTL_SECONDS,
@@ -119,7 +120,15 @@ def _record_run(
     finished: bool = False,
     error: str = "",
 ) -> None:
-    """Insert or advance one `schedule_runs` history row (never deleted)."""
+    """Insert or advance one `schedule_runs` history row (never deleted).
+
+    `status` must be a `ScheduleRunStatus` value; the table has no DB CHECK (it is created by
+    migration 003, after 002), so this is the single write-path guard.
+    """
+    if str(status) not in ScheduleRunStatus._value2member_map_:
+        logger.warning("Rejected unknown schedule_runs status %r for schedule %s", status, schedule_id)
+        raise ValueError(f"Unknown schedule_runs status {status!r}")
+    status = str(status)
     conn.execute(
         """
         INSERT INTO schedule_runs (schedule_run_id, schedule_id, room_id, slot, missed, owner_id, run_id,
