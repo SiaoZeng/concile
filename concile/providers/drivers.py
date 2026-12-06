@@ -1,0 +1,546 @@
+"""Declarative driver specs: capabilities, config validation, credential sets, ACP flavors, default instances.
+
+Plan v1.1 Anhang A.1/A.3, delta sota-1.2 §1.3/§4.1 (3A) and decision E-5. This module is pure data plus
+validation: it imports no adapter, so `concile.proc_utils` (which every adapter imports) can derive its
+credential table from here. `providers.legacy_wrappers` binds these specs to the existing adapters and
+`providers.registry` exposes the complete drivers as `DRIVERS`.
+
+Drivers: `codex`, `claude`, `pi`, `antigravity` (one driver, config `transport` = auto | acp | stream-json),
+`hermes` and `acp` (generic ACP, config `flavor` = opencode | agy | hermes | generic). The legacy provider ids
+of `db_schema.VALID_PROVIDERS` are the ids of the default instances (`DEFAULT_INSTANCES`); `opencode`,
+`acp` (flavor agy, E-5) and `hermes_acp` are ACP instances. The OpenAI-compatible HTTP driver arrives with
+task 3H.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+from typing import Any, Dict, FrozenSet, Mapping, Optional, Tuple
+
+from concile.providers.base import AccessModeOption, Capabilities
+from concile.providers.timeouts import TimeoutPolicy
+
+# --------------------------------------------------------------------------- credential sets
+#
+# Environment variable NAMES (never values) through which each driver's CLI authenticates against
+# its model provider. Sources (2026-12-06): `strings` of the installed codex 0.171.0, claude-code,
+# agy and opencode 2.3.2 binaries; pi-coding-agent 1.6.0 `pi-ai/dist/env-api-keys.js`; hermes-agent
+# Python sources. Only model-provider credentials are listed. Generic tool/cloud credentials
+# (GH_TOKEN, GITHUB_TOKEN, HF_TOKEN, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY,
+# GOOGLE_APPLICATION_CREDENTIALS, search/scraping keys, ...) are intentionally NOT listed: agents
+# call tools (gh, aws, gcloud, MCP servers) that need them, and they are not specific to a driver.
+#
+# Multi-provider drivers (pi, hermes, opencode) can reach almost any model provider, so they are
+# treated conservatively: they declare every model-provider key they read. A driver never loses
+# a variable it declares itself (see `proc_utils.denied_credential_env`), so these seats keep all keys
+# they can use, while single-provider seats (codex, claude, antigravity) only keep their own family.
+
+_OPENAI_ENV = frozenset({"OPENAI_API_KEY"})
+_CODEX_ENV = frozenset({"CODEX_API_KEY", "CODEX_ACCESS_TOKEN"})
+_ANTHROPIC_ENV = frozenset({"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"})
+_CLAUDE_CODE_ENV = frozenset({
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+})
+_GOOGLE_ENV = frozenset({
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENERATIVE_AI_API_KEY",
+    "GOOGLE_CLOUD_API_KEY",
+    "GOOGLE_VERTEX_API_KEY",
+})
+# Third-party model gateways/providers reachable through the multi-provider drivers.
+_GATEWAY_ENV = frozenset({
+    "AI_GATEWAY_API_KEY",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AZURE_OPENAI_API_KEY",
+    "BASETEN_API_KEY",
+    "CEREBRAS_API_KEY",
+    "COHERE_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "DEEPINFRA_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "FIREWORKS_API_KEY",
+    "GLM_API_KEY",
+    "GROQ_API_KEY",
+    "KIMI_API_KEY",
+    "MINIMAX_API_KEY",
+    "MISTRAL_API_KEY",
+    "MOONSHOT_API_KEY",
+    "MOONSHOTAI_API_KEY",
+    "NVIDIA_API_KEY",
+    "OPENCODE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "TOGETHER_AI_API_KEY",
+    "TOGETHER_API_KEY",
+    "XAI_API_KEY",
+    "XIAOMI_API_KEY",
+    "ZAI_API_KEY",
+})
+_MULTI_PROVIDER_ENV = _OPENAI_ENV | _ANTHROPIC_ENV | _GOOGLE_ENV | _GATEWAY_ENV
+
+CODEX_CREDENTIAL_ENV = _OPENAI_ENV | _CODEX_ENV
+CLAUDE_CREDENTIAL_ENV = _ANTHROPIC_ENV | _CLAUDE_CODE_ENV
+ANTIGRAVITY_CREDENTIAL_ENV = _GOOGLE_ENV
+PI_CREDENTIAL_ENV = _MULTI_PROVIDER_ENV | {"ANTHROPIC_OAUTH_TOKEN", "COPILOT_GITHUB_TOKEN"}
+# hermes-agent also reuses Claude Code / Codex logins and its own Nous Portal key.
+HERMES_CREDENTIAL_ENV = _MULTI_PROVIDER_ENV | {"ANTHROPIC_TOKEN", "NOUS_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
+                                               "CODEX_ACCESS_TOKEN"}
+# opencode bundles the Claude Agent SDK, which hands CLAUDE_CODE_OAUTH_TOKEN to `claude`.
+OPENCODE_CREDENTIAL_ENV = _MULTI_PROVIDER_ENV | {"CLAUDE_CODE_OAUTH_TOKEN"}
+
+# --------------------------------------------------------------------------- access-mode pickers
+
+_PICKER_ACCEPT_EDITS = (
+    AccessModeOption("read-only", "Read-Only"),
+    AccessModeOption("workspace-edit", "Accept Edits"),
+    AccessModeOption("full-access", "Full Access"),
+)
+_PICKER_WORKSPACE_WRITE = (
+    AccessModeOption("read-only", "Read-Only"),
+    AccessModeOption("workspace-edit", "Workspace Write"),
+    AccessModeOption("full-access", "Full Access"),
+)
+_FULL_ACCESS_MODES = frozenset({"full-access", "turbo"})  # `turbo` runs as full access where there is no turbo
+
+# --------------------------------------------------------------------------- driver specs
+
+AGY_TRANSPORTS = ("auto", "acp", "stream-json")
+_AGY_STREAM_JSON_ALIASES = frozenset({"stream-json", "stream_json", "legacy", "print"})
+AGY_TRANSPORT_ENV = "CONCILE_AGY_TRANSPORT"
+
+
+def resolve_agy_transport(config: Mapping[str, Any], environ: Optional[Mapping[str, str]] = None) -> str:
+    """`acp` or `stream-json` for an antigravity config; `auto` follows `AgyAdapter` for a real install.
+
+    `auto` honours `CONCILE_AGY_TRANSPORT` (stream-json / stream_json / legacy / print, or acp) and
+    otherwise prefers native `agy acp` — the same rule `AgyAdapter.__init__` applies without a fake binary.
+    """
+    transport = str(config.get("transport") or "auto")
+    if transport != "auto":
+        return transport
+    raw = str((os.environ if environ is None else environ).get(AGY_TRANSPORT_ENV) or "").strip().lower()
+    return "stream-json" if raw in _AGY_STREAM_JSON_ALIASES else "acp"
+
+
+def _reject_unknown_keys(kind: str, config: Mapping[str, Any], allowed: Tuple[str, ...]) -> None:
+    if not isinstance(config, Mapping):
+        raise ValueError(f"{kind}: config must be a JSON object")
+    unknown = sorted(str(k) for k in config if k not in allowed)
+    if unknown:
+        raise ValueError(f"{kind}: unknown config keys {unknown}")
+
+
+class DriverSpec:
+    """Declarative part of a driver. Subclasses set the class attributes and may override the hooks."""
+
+    kind: str = ""
+    label: str = ""
+    multi_instance: bool = False
+    credential_env: FrozenSet[str] = frozenset()
+    config_keys: Tuple[str, ...] = ()
+
+    def default_config(self) -> Dict[str, Any]:
+        return {}
+
+    def validate_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
+        _reject_unknown_keys(self.kind, config, self.config_keys)
+        return {**self.default_config(), **dict(config)}
+
+    def capabilities(self, config: Mapping[str, Any]) -> Capabilities:
+        raise NotImplementedError
+
+    def credential_family(self, config: Mapping[str, Any]) -> str:
+        """Key of `proc_utils.CREDENTIAL_ENV` whose names a child of this instance keeps ('' = none)."""
+        return self.kind
+
+    def compat_key(self, config: Mapping[str, Any]) -> str:
+        """Key of `compat.json` that rates the CLI version ('' = not rated)."""
+        return self.kind
+
+    def adapter_id(self, config: Mapping[str, Any], instance_id: str) -> str:
+        """The provider id the legacy adapter / policy resolver of this instance uses."""
+        return self.kind
+
+
+class CodexDriver(DriverSpec):
+    kind = "codex"
+    label = "ChatGPT / Codex"
+    credential_env = CODEX_CREDENTIAL_ENV
+
+    def capabilities(self, config: Mapping[str, Any]) -> Capabilities:
+        return Capabilities(
+            transport="app-server",
+            access_mode_options=_PICKER_WORKSPACE_WRITE,
+            access_modes=_FULL_ACCESS_MODES,
+            approval_bridge_modes=frozenset(),
+            read_only_enforced=False,
+            interrupt=True,
+            emits_turn_started=True,
+            mid_turn_steering="always",
+            steer_via_prompt=False,
+            warm_followup=True,
+            runtime_requests=True,
+            structured_interview="if_advertised",
+            timeout_policy=TimeoutPolicy(idle_timeout=True, progress_deadline=True),
+            background_activity=False,
+            post_settle_continuation=False,
+            fork_session=False,
+            room_fork="immediate",
+            session_commands=False,
+            durable_goal=True,
+            native_compact=True,
+            mcp_profile=True,
+            attachments=True,
+            usd_budget=False,
+            native_schedules=False,
+        )
+
+
+class ClaudeDriver(DriverSpec):
+    kind = "claude"
+    label = "Claude Code"
+    credential_env = CLAUDE_CREDENTIAL_ENV
+
+    def capabilities(self, config: Mapping[str, Any]) -> Capabilities:
+        return Capabilities(
+            transport="stream-json",
+            access_mode_options=(
+                AccessModeOption("read-only", "Plan (Read-Only)"),
+                AccessModeOption("workspace-edit", "Accept Edits"),
+                AccessModeOption("full-access", "Full Access"),
+            ),
+            access_modes=frozenset({"read-only", "workspace-edit"}) | _FULL_ACCESS_MODES,
+            approval_bridge_modes=frozenset({"workspace-edit"}),
+            read_only_enforced=True,
+            interrupt=True,
+            emits_turn_started=False,
+            mid_turn_steering="never",
+            steer_via_prompt=False,
+            warm_followup=False,
+            runtime_requests=True,
+            structured_interview="never",
+            timeout_policy=TimeoutPolicy(idle_timeout=True, progress_deadline=True),
+            background_activity=False,
+            post_settle_continuation=False,
+            fork_session=False,
+            room_fork="on_next_turn",
+            session_commands=False,
+            durable_goal=True,
+            native_compact=False,
+            mcp_profile=False,
+            attachments=False,
+            usd_budget=True,
+            native_schedules=False,
+        )
+
+
+class AntigravityDriver(DriverSpec):
+    kind = "antigravity"
+    label = "Antigravity (Gemini / Claude)"
+    credential_env = ANTIGRAVITY_CREDENTIAL_ENV
+    config_keys = ("transport",)
+
+    def default_config(self) -> Dict[str, Any]:
+        return {"transport": "auto"}
+
+    def validate_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
+        out = super().validate_config(config)
+        if out["transport"] not in AGY_TRANSPORTS:
+            raise ValueError(f"antigravity: transport must be one of {list(AGY_TRANSPORTS)}")
+        return out
+
+    def capabilities(self, config: Mapping[str, Any]) -> Capabilities:
+        acp = resolve_agy_transport(config) == "acp"
+        return Capabilities(
+            transport="acp" if acp else "stream-json",
+            access_mode_options=(
+                AccessModeOption("read-only", "Read-Only"),
+                AccessModeOption("workspace-edit", "Accept Edits"),
+                AccessModeOption("turbo", "Turbo Mode"),
+            ),
+            access_modes=frozenset({"read-only"}) | _FULL_ACCESS_MODES,
+            approval_bridge_modes=frozenset(),
+            read_only_enforced=True,
+            interrupt=True,
+            emits_turn_started=False,
+            mid_turn_steering="always" if acp else "never",
+            steer_via_prompt=acp,
+            warm_followup=True,
+            runtime_requests=acp,
+            structured_interview="never",
+            timeout_policy=TimeoutPolicy(idle_timeout=True, progress_deadline=True),
+            background_activity=not acp,
+            post_settle_continuation=acp,
+            fork_session=acp,
+            room_fork="none",
+            session_commands=False,
+            durable_goal=True,
+            native_compact=True,
+            mcp_profile=True,
+            attachments=False,
+            usd_budget=False,
+            native_schedules=False,
+        )
+
+
+class HermesDriver(DriverSpec):
+    kind = "hermes"
+    label = "Hermes Agent"
+    credential_env = HERMES_CREDENTIAL_ENV
+
+    def capabilities(self, config: Mapping[str, Any]) -> Capabilities:
+        return Capabilities(
+            transport="oneshot",
+            access_mode_options=(
+                AccessModeOption("read-only", "Read-Only (Unavailable)"),
+                AccessModeOption("workspace-edit", "Workspace Edit (Unavailable)"),
+                AccessModeOption("full-access", "Full Access (Yolo)"),
+            ),
+            access_modes=_FULL_ACCESS_MODES,
+            approval_bridge_modes=frozenset(),
+            read_only_enforced=False,
+            interrupt=True,
+            emits_turn_started=False,
+            mid_turn_steering="never",
+            steer_via_prompt=False,
+            warm_followup=False,
+            runtime_requests=False,
+            structured_interview="never",
+            timeout_policy=TimeoutPolicy(idle_timeout=True, progress_deadline=True),
+            background_activity=False,
+            post_settle_continuation=False,
+            fork_session=False,
+            room_fork="none",
+            session_commands=False,
+            durable_goal=False,
+            native_compact=False,
+            mcp_profile=False,
+            attachments=False,
+            usd_budget=False,
+            native_schedules=True,
+        )
+
+
+class PiDriver(DriverSpec):
+    kind = "pi"
+    label = "Pi Coding Agent (RPC)"
+    credential_env = PI_CREDENTIAL_ENV
+
+    def capabilities(self, config: Mapping[str, Any]) -> Capabilities:
+        return Capabilities(
+            transport="rpc",
+            access_mode_options=_PICKER_WORKSPACE_WRITE,
+            access_modes=frozenset({"read-only"}) | _FULL_ACCESS_MODES,
+            approval_bridge_modes=frozenset(),
+            read_only_enforced=True,
+            interrupt=True,
+            emits_turn_started=False,
+            mid_turn_steering="always",
+            steer_via_prompt=False,
+            warm_followup=True,
+            runtime_requests=False,
+            structured_interview="never",
+            timeout_policy=TimeoutPolicy(idle_timeout=True, progress_deadline=True),
+            background_activity=False,
+            post_settle_continuation=False,
+            fork_session=False,
+            room_fork="none",
+            session_commands=False,
+            durable_goal=False,
+            native_compact=False,
+            mcp_profile=False,
+            attachments=False,
+            usd_budget=False,
+            native_schedules=False,
+        )
+
+
+@dataclass(frozen=True)
+class AcpFlavor:
+    """The ~per-agent differences of the generic ACP driver (task 3F moves the adapter hooks here)."""
+
+    name: str
+    label: str
+    adapter_id: str  # `acp_adapter.ACP_PROVIDER_PRESETS` key; '' = custom command (generic)
+    credential_family: str  # credential-table key of the agent's CLI; '' = keeps no declared credential
+    credential_env: FrozenSet[str]  # names this flavor declares itself (only flavors with their own CLI family)
+    compat_key: str  # '' = not rated
+    mid_turn_steering: str
+    steer_via_prompt: bool
+    post_settle_continuation: bool
+    native_schedules: bool
+
+
+ACP_FLAVORS: Mapping[str, AcpFlavor] = {
+    "opencode": AcpFlavor("opencode", "OpenCode (ACP)", "opencode", "opencode", OPENCODE_CREDENTIAL_ENV, "opencode",
+                          mid_turn_steering="unless_declined", steer_via_prompt=False,
+                          post_settle_continuation=False, native_schedules=False),
+    # E-5: the legacy provider id `acp` runs `agy acp --stdio` (adapter preset `agy_acp`).
+    "agy": AcpFlavor("agy", "ACP Agent", "agy_acp", "antigravity", frozenset(), "antigravity",
+                     mid_turn_steering="if_advertised", steer_via_prompt=True,
+                     post_settle_continuation=True, native_schedules=False),
+    "hermes": AcpFlavor("hermes", "Hermes (ACP)", "hermes_acp", "hermes", frozenset(), "hermes",
+                        mid_turn_steering="if_advertised", steer_via_prompt=False,
+                        post_settle_continuation=True, native_schedules=True),
+    "generic": AcpFlavor("generic", "ACP Agent", "", "", frozenset(), "",
+                         mid_turn_steering="if_advertised", steer_via_prompt=False,
+                         post_settle_continuation=False, native_schedules=False),
+}
+
+_MAX_ARGS = 64
+_MAX_ARG_CHARS = 4096
+
+
+def _clean_arg(kind: str, field_name: str, value: Any) -> str:
+    if not isinstance(value, str) or not value or len(value) > _MAX_ARG_CHARS or "\x00" in value or "\n" in value:
+        raise ValueError(f"{kind}: {field_name} entries must be non-empty single-line strings")
+    return value
+
+
+class AcpDriver(DriverSpec):
+    kind = "acp"
+    label = "ACP Agent"
+    multi_instance = True
+    config_keys = ("flavor", "command", "args")
+
+    def default_config(self) -> Dict[str, Any]:
+        return {"flavor": "generic", "command": "", "args": []}
+
+    def validate_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
+        out = super().validate_config(config)
+        if out["flavor"] not in ACP_FLAVORS:
+            raise ValueError(f"acp: flavor must be one of {sorted(ACP_FLAVORS)}")
+        command = out["command"]
+        if command != "":
+            command = _clean_arg(self.kind, "command", command)
+        args = out["args"]
+        if not isinstance(args, (list, tuple)) or len(args) > _MAX_ARGS:
+            raise ValueError(f"acp: args must be a list of at most {_MAX_ARGS} strings")
+        args = [_clean_arg(self.kind, "args", a) for a in args]
+        if args and not command:
+            raise ValueError("acp: args need a command")
+        if out["flavor"] == "generic" and not command:
+            raise ValueError("acp: the generic flavor needs a command")
+        return {"flavor": out["flavor"], "command": command, "args": args}
+
+    @staticmethod
+    def flavor(config: Mapping[str, Any]) -> AcpFlavor:
+        return ACP_FLAVORS[str(config.get("flavor") or "generic")]
+
+    def capabilities(self, config: Mapping[str, Any]) -> Capabilities:
+        flavor = self.flavor(config)
+        return Capabilities(
+            transport="acp",
+            access_mode_options=_PICKER_ACCEPT_EDITS,
+            access_modes=_FULL_ACCESS_MODES,
+            approval_bridge_modes=frozenset(),
+            read_only_enforced=False,
+            interrupt=True,
+            emits_turn_started=False,
+            mid_turn_steering=flavor.mid_turn_steering,
+            steer_via_prompt=flavor.steer_via_prompt,
+            warm_followup=True,
+            runtime_requests=True,
+            structured_interview="never",
+            timeout_policy=TimeoutPolicy(idle_timeout=True, progress_deadline=True),
+            background_activity=False,
+            post_settle_continuation=flavor.post_settle_continuation,
+            fork_session=False,
+            room_fork="none",
+            session_commands=True,
+            durable_goal=False,
+            native_compact=False,
+            mcp_profile=False,
+            attachments=False,
+            usd_budget=False,
+            native_schedules=flavor.native_schedules,
+        )
+
+    def credential_family(self, config: Mapping[str, Any]) -> str:
+        return self.flavor(config).credential_family
+
+    def compat_key(self, config: Mapping[str, Any]) -> str:
+        return self.flavor(config).compat_key
+
+    def adapter_id(self, config: Mapping[str, Any], instance_id: str) -> str:
+        return self.flavor(config).adapter_id or instance_id
+
+
+DRIVER_SPECS: Mapping[str, DriverSpec] = {
+    spec.kind: spec
+    for spec in (CodexDriver(), ClaudeDriver(), AntigravityDriver(), PiDriver(), HermesDriver(), AcpDriver())
+}
+
+# --------------------------------------------------------------------------- default instances
+
+
+@dataclass(frozen=True)
+class DefaultInstance:
+    instance_id: str  # == the legacy provider id of `seat.provider`
+    driver: str
+    label: str
+    config: Mapping[str, Any]
+
+
+DEFAULT_INSTANCES: Tuple[DefaultInstance, ...] = (
+    DefaultInstance("antigravity", "antigravity", "Antigravity (Gemini / Claude)", {"transport": "auto"}),
+    DefaultInstance("codex", "codex", "ChatGPT / Codex", {}),
+    DefaultInstance("claude", "claude", "Claude Code", {}),
+    DefaultInstance("hermes", "hermes", "Hermes Agent", {}),
+    DefaultInstance("opencode", "acp", "OpenCode (ACP)", {"flavor": "opencode", "command": "", "args": []}),
+    DefaultInstance("pi", "pi", "Pi Coding Agent (RPC)", {}),
+    DefaultInstance("acp", "acp", "ACP Agent", {"flavor": "agy", "command": "", "args": []}),
+    DefaultInstance("hermes_acp", "acp", "Hermes (ACP)", {"flavor": "hermes", "command": "", "args": []}),
+)
+DEFAULT_INSTANCE_BY_ID: Mapping[str, DefaultInstance] = {d.instance_id: d for d in DEFAULT_INSTANCES}
+
+# Ids that name an existing instance under another name: `agy` (mention/driver alias of antigravity) and
+# `agy_acp` (the ACP adapter preset behind the `acp` instance, also used by AgyAdapter's embedded client).
+INSTANCE_ALIASES: Mapping[str, str] = {"agy": "antigravity", "agy_acp": "acp"}
+
+_INSTANCE_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
+
+
+def is_valid_instance_id(value: Any) -> bool:
+    """`[a-z0-9][a-z0-9_-]{0,47}` (plan A.2)."""
+    return isinstance(value, str) and _INSTANCE_ID_RE.fullmatch(value) is not None
+
+
+def resolve_instance_id(name: str) -> str:
+    """Map a legacy provider id or alias to its instance id (unknown names are returned unchanged)."""
+    key = str(name or "").strip().lower()
+    return INSTANCE_ALIASES.get(key, key)
+
+
+# --------------------------------------------------------------------------- credential table (proc_utils)
+
+
+def credential_table() -> Dict[str, FrozenSet[str]]:
+    """Credential family -> declared names, from the drivers and the ACP flavors with their own CLI family."""
+    table: Dict[str, FrozenSet[str]] = {}
+    for spec in DRIVER_SPECS.values():
+        if spec.credential_env:
+            table[spec.kind] = spec.credential_env
+    for flavor in ACP_FLAVORS.values():
+        if flavor.credential_env:
+            table[flavor.credential_family] = flavor.credential_env
+    return table
+
+
+def credential_aliases() -> Dict[str, str]:
+    """Provider/adapter ids whose child processes run another family's CLI (`hermes_acp` -> `hermes`, ...)."""
+    family_by_instance = {
+        d.instance_id: DRIVER_SPECS[d.driver].credential_family(d.config) for d in DEFAULT_INSTANCES
+    }
+    aliases = {iid: fam for iid, fam in family_by_instance.items() if fam and fam != iid}
+    for alias, iid in INSTANCE_ALIASES.items():
+        family = family_by_instance[iid]
+        if family and family != alias:
+            aliases[alias] = family
+    return aliases

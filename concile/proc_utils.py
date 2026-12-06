@@ -37,6 +37,7 @@ except ImportError:  # pragma: no cover - depends on the interpreter
 
 from concile.i18n import t
 from concile.log import get_logger
+from concile.providers.drivers import credential_aliases, credential_table
 from concile.redaction import SessionResumeError
 
 logger = get_logger(__name__)
@@ -79,86 +80,17 @@ _INTERNAL_PREFIX = "CONCILE_"
 
 # --------------------------------------------------------------------------- credential table
 #
-# Environment variable NAMES (never values) through which each driver's CLI authenticates against
-# its model provider. Sources (2026-12-06): `strings` of the installed codex 0.171.0, claude-code,
-# agy and opencode 2.3.2 binaries; pi-coding-agent 1.6.0 `pi-ai/dist/env-api-keys.js`; hermes-agent
-# Python sources. Only model-provider credentials are listed. Generic tool/cloud credentials
-# (GH_TOKEN, GITHUB_TOKEN, HF_TOKEN, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY,
-# GOOGLE_APPLICATION_CREDENTIALS, search/scraping keys, ...) are intentionally NOT listed: agents
-# call tools (gh, aws, gcloud, MCP servers) that need them, and they are not specific to a driver.
-#
-# Multi-provider drivers (pi, hermes, opencode) can reach almost any model provider, so they are
-# treated conservatively: they declare every model-provider key they read. A driver never loses
-# a variable it declares itself (see `denied_credential_env`), so these seats keep all keys they
-# can use, while single-provider seats (codex, claude, antigravity) only keep their own family.
-# The table moves into the provider drivers (`ProviderDriver.credential_env`) in task 3A.
+# Environment variable NAMES (never values) through which each driver's CLI authenticates against its
+# model provider. The declarations live with the provider drivers (`ProviderDriver.credential_env` and
+# the ACP flavors in `concile.providers.drivers`, plan task 3A); this module keeps its public API
+# (`CREDENTIAL_ENV`, `canonical_driver`, `own_credential_env`, `denied_credential_env`,
+# `child_seat_env`) and derives the table from them. Keys are credential families: `codex`, `claude`,
+# `antigravity`, `pi`, `hermes`, `opencode`.
 
-_OPENAI_ENV = frozenset({"OPENAI_API_KEY"})
-_CODEX_ENV = frozenset({"CODEX_API_KEY", "CODEX_ACCESS_TOKEN"})
-_ANTHROPIC_ENV = frozenset({"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"})
-_CLAUDE_CODE_ENV = frozenset({
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
-    "ANTHROPIC_FOUNDRY_API_KEY",
-    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
-    "AWS_BEARER_TOKEN_BEDROCK",
-})
-_GOOGLE_ENV = frozenset({
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "GOOGLE_GENERATIVE_AI_API_KEY",
-    "GOOGLE_CLOUD_API_KEY",
-    "GOOGLE_VERTEX_API_KEY",
-})
-# Third-party model gateways/providers reachable through the multi-provider drivers.
-_GATEWAY_ENV = frozenset({
-    "AI_GATEWAY_API_KEY",
-    "AWS_BEARER_TOKEN_BEDROCK",
-    "AZURE_OPENAI_API_KEY",
-    "BASETEN_API_KEY",
-    "CEREBRAS_API_KEY",
-    "COHERE_API_KEY",
-    "DASHSCOPE_API_KEY",
-    "DEEPINFRA_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "FIREWORKS_API_KEY",
-    "GLM_API_KEY",
-    "GROQ_API_KEY",
-    "KIMI_API_KEY",
-    "MINIMAX_API_KEY",
-    "MISTRAL_API_KEY",
-    "MOONSHOT_API_KEY",
-    "MOONSHOTAI_API_KEY",
-    "NVIDIA_API_KEY",
-    "OPENCODE_API_KEY",
-    "OPENROUTER_API_KEY",
-    "TOGETHER_AI_API_KEY",
-    "TOGETHER_API_KEY",
-    "XAI_API_KEY",
-    "XIAOMI_API_KEY",
-    "ZAI_API_KEY",
-})
-_MULTI_PROVIDER_ENV = _OPENAI_ENV | _ANTHROPIC_ENV | _GOOGLE_ENV | _GATEWAY_ENV
+CREDENTIAL_ENV: Mapping[str, FrozenSet[str]] = credential_table()
 
-CREDENTIAL_ENV: Mapping[str, FrozenSet[str]] = {
-    "codex": _OPENAI_ENV | _CODEX_ENV,
-    "claude": _ANTHROPIC_ENV | _CLAUDE_CODE_ENV,
-    "antigravity": _GOOGLE_ENV,
-    "pi": _MULTI_PROVIDER_ENV | {"ANTHROPIC_OAUTH_TOKEN", "COPILOT_GITHUB_TOKEN"},
-    # hermes-agent also reuses Claude Code / Codex logins and its own Nous Portal key.
-    "hermes": _MULTI_PROVIDER_ENV | {"ANTHROPIC_TOKEN", "NOUS_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
-                                     "CODEX_ACCESS_TOKEN"},
-    # opencode bundles the Claude Agent SDK, which hands CLAUDE_CODE_OAUTH_TOKEN to `claude`.
-    "opencode": _MULTI_PROVIDER_ENV | {"CLAUDE_CODE_OAUTH_TOKEN"},
-}
-
-# Provider/adapter ids that run one of the CLIs above.
-_DRIVER_ALIASES: Mapping[str, str] = {
-    "agy": "antigravity",
-    "acp": "antigravity",  # the built-in `acp` seat runs `agy acp --stdio`
-    "agy_acp": "antigravity",
-    "hermes_acp": "hermes",
-}
+# Provider/adapter ids that run one of the CLIs above (`acp`/`agy_acp` -> antigravity, `hermes_acp` -> hermes).
+_DRIVER_ALIASES: Mapping[str, str] = credential_aliases()
 
 
 def canonical_driver(driver: str) -> str:
