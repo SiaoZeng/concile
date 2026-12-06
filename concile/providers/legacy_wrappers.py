@@ -6,14 +6,14 @@ version probe, model listing and seat sessions. `LegacySeatSession` drives one *
 keyword arguments and the adapter callbacks become typed events.
 
 Since 3B the turn engine runs every seat turn as `instance.open_session(seat)` + `run_turn()` (a blocking
-`start_turn` that maps the events back to its callbacks) and reaches the other adapter operations through
-the module functions below (`create_adapter`, `legacy_access_policy`, `legacy_steer`, `legacy_fork_session`,
-`legacy_turn_extras`, `LegacySeatSession.compact`); the adapters move behind native sessions in 3D-3G.
+`start_turn` that maps the events back to its callbacks) and reaches the other adapter operations through the
+driver (`bound_capabilities`, `access_policy`, `steer`, `can_fork_session`, `fork_session`, `turn_extras`) and
+`LegacySeatSession.compact`; the adapters move behind native sessions in 3D-3G (Codex: `providers.codex`).
 
 Event semantics of `LegacySeatSession.start_turn`:
 
-* `TurnStarted` precedes all output. Codex reports its turn id (`on_turn_started`); the other adapters have
-  no turn id before output, so `TurnStarted(run_key)` is emitted right before the adapter is called.
+* `TurnStarted` precedes all output. The legacy adapters have no turn id before output, so
+  `TurnStarted(run_key)` is emitted right before the adapter is called.
 * Text and reasoning arrive as `TextSnapshot`s carrying the full text so far; `on_status` becomes
   `ToolActivity`, `on_session_bound` `SessionBound`, `on_context_delivered` `ContextDelivered`.
 * Approvals / user input (`on_server_request` / `on_permission_request`) become `RuntimeRequest`; the adapter
@@ -36,17 +36,14 @@ from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tupl
 from concile.acp_adapter import AcpAdapter, find_acp_command, resolve_acp_access_policy
 from concile.agy_adapter import AgyAdapter, find_agy_bin, resolve_agy_access_policy
 from concile.claude_adapter import ClaudeCodeAdapter, find_claude_bin, resolve_claude_access_policy
-from concile.codex_adapter import CodexAdapter, find_codex_bin, resolve_codex_access_policy
+from concile.codex_adapter import CodexAdapter
 from concile.hermes_adapter import HermesAdapter, find_hermes_bin, resolve_hermes_access_policy
 from concile.log import get_logger
 from concile.pi_adapter import PiAdapter, find_pi_bin, resolve_pi_access_policy
-from concile.proc_utils import run_probe
 from concile.providers.base import (
     Capabilities,
     ContextDelivered,
     InstanceSpec,
-    ModelInfo,
-    ProbeResult,
     ProviderEvent,
     RuntimeRequest,
     RuntimeRequestResolved,
@@ -62,23 +59,20 @@ from concile.providers.base import (
     UsageReport,
     resolve_negotiable,
 )
-from concile.providers.compat import CompatTable, rate
+from concile.providers.driver_base import DriverBase
 from concile.providers.drivers import AcpDriver, DriverSpec
 from concile.providers.failure import classify_failure, failure_message
 from concile.providers.usage import normalize_usage
 from concile.providers.timeouts import TurnTimeoutError
-from concile.redaction import SessionResumeError, TurnCancelledError, TurnExecutionError, redact_text
+from concile.redaction import SessionResumeError, TurnCancelledError, TurnExecutionError
 
 logger = get_logger(__name__)
 
-PROBE_TIMEOUT_S = 4.0
 _STEER_KEY = "supports_mid_turn_steering"
 _INTERVIEW_KEY = "supports_structured_interview"
 
 # Driver-specific `TurnInput.extras` each adapter accepts (anything else is rejected before the turn starts).
 _EXTRAS: Mapping[str, FrozenSet[str]] = {
-    "codex": frozenset({"slash_command", "output_schema", "goal_mode", "budget_tokens", "on_goal_event",
-                        "on_mutating_send"}),
     "claude": frozenset({"json_schema", "fork_session", "max_budget_usd", "add_dirs"}),
     "hermes": frozenset({"profile", "hermes_provider"}),
     "pi": frozenset(),
@@ -88,7 +82,6 @@ _EXTRAS: Mapping[str, FrozenSet[str]] = {
 }
 
 _BINARY_FINDERS: Mapping[str, Callable[[], Optional[str]]] = {
-    "codex": find_codex_bin,
     "claude": find_claude_bin,
     "antigravity": find_agy_bin,
     "pi": find_pi_bin,
@@ -202,8 +195,6 @@ def legacy_access_policy(spec: DriverSpec, inst: InstanceSpec, adapter: Any, acc
         return dict(resolver(access_mode))
     if spec.kind == "antigravity":
         return resolve_agy_access_policy(access_mode)
-    if spec.kind == "codex":
-        return resolve_codex_access_policy(access_mode)
     if spec.kind == "claude":
         return resolve_claude_access_policy(access_mode, approval_bridge_enabled=approval_bridge_enabled)
     if spec.kind == "hermes":
@@ -212,34 +203,6 @@ def legacy_access_policy(spec: DriverSpec, inst: InstanceSpec, adapter: Any, acc
         return resolve_pi_access_policy(access_mode)
     return resolve_acp_access_policy(spec.adapter_id(inst.config, inst.instance_id), access_mode,
                                      approval_bridge_enabled=approval_bridge_enabled)
-
-
-def legacy_steer(spec: DriverSpec, adapter: Any, text: str, *, room_id: str, seat: str, run_id: str, run_key: str,
-                 session_id: str, expected_turn_id: str = "") -> Dict[str, Any]:
-    """Native live steering through the adapter: room-steer drivers resolve the seat themselves."""
-    if spec.kind == "codex":
-        steer_fn = getattr(adapter, "steer_turn", None)
-        if callable(steer_fn):
-            return steer_fn(room_id=room_id, text=text, seat_handle=seat, run_id=run_id,
-                            expected_turn_id=expected_turn_id)
-        return adapter.steer_room(room_id, text)
-    return adapter.steer_turn(text, run_key=run_key, session_id=session_id)
-
-
-def legacy_fork_session(spec: DriverSpec, adapter: Any, thread_id: str) -> str:
-    """Fork a native session right away (`room_fork == "immediate"`); returns the new session id."""
-    if spec.kind != "codex":
-        raise ValueError(f"driver `{spec.kind}` cannot fork a session immediately")
-    result = adapter.fork_thread(thread_id)
-    thread = result.get("thread") or result
-    new_tid = str(thread.get("id") or result.get("thread_id") or "").strip()
-    if not new_tid or new_tid == thread_id:
-        raise ValueError("Provider did not return a new thread ID.")
-    return new_tid
-
-
-def can_fork_session(spec: DriverSpec, adapter: Any) -> bool:
-    return spec.kind == "codex" and callable(getattr(adapter, "fork_thread", None))
 
 
 def schedule_adapter_id(spec: DriverSpec, inst: InstanceSpec) -> str:
@@ -254,21 +217,12 @@ def legacy_turn_extras(kind: str, caps: Capabilities, facts: Mapping[str, Any]) 
     """Driver-specific `TurnInput.extras` from the turn engine's provider-neutral facts.
 
     Facts (all optional): `slash` (structured slash payload), `output_schema`, `goal_mode`, `budget_tokens`,
-    `on_goal_event`, `on_mutating_send`, `max_budget_usd`, `fork_pending` (first turn after a room fork),
+    `on_goal_event`, `on_mutating_send` (Codex: `providers.codex.session.turn_extras`), `max_budget_usd`, `fork_pending` (first turn after a room fork),
     `add_dirs`, `seat` (the seat config), `session_command` (ACP command wire name), `sidecar`, `btw_fork`,
     `native_slash`, `agent`, `warm`.
     """
-    if kind == "codex":
-        out: Dict[str, Any] = {"slash_command": facts.get("slash"), "goal_mode": bool(facts.get("goal_mode")),
-                               "budget_tokens": facts.get("budget_tokens"),
-                               "on_mutating_send": facts.get("on_mutating_send")}
-        if facts.get("output_schema"):
-            out["output_schema"] = facts["output_schema"]
-        if facts.get("on_goal_event") is not None:
-            out["on_goal_event"] = facts["on_goal_event"]
-        return out
     if kind == "claude":
-        out = {"max_budget_usd": facts.get("max_budget_usd"), "add_dirs": facts.get("add_dirs")}
+        out: Dict[str, Any] = {"max_budget_usd": facts.get("max_budget_usd"), "add_dirs": facts.get("add_dirs")}
         if facts.get("fork_pending"):
             out["fork_session"] = True
         if facts.get("output_schema"):
@@ -358,26 +312,21 @@ def run_turn(session: "LegacySeatSession", inp: TurnInput, callbacks: TurnCallba
     return dict(end.details)
 
 
-class LegacyDriver:
-    """`ProviderDriver` over a `DriverSpec` and the existing adapter module of that driver."""
+class LegacyDriver(DriverBase):
+    """`DriverBase` over a `DriverSpec` and the existing adapter module of that driver (`LegacySeatSession`)."""
 
-    def __init__(self, spec: DriverSpec) -> None:
-        self.spec = spec
-        self.kind = spec.kind
-        self.label = spec.label
-        self.multi_instance = spec.multi_instance
-        self.credential_env = spec.credential_env
+    def bound_capabilities(self, inst: InstanceSpec, adapter: Any) -> Capabilities:
+        """Capabilities of `inst` as its bound adapter runs them (`adapter_capabilities`)."""
+        return adapter_capabilities(self.spec, inst, adapter)
 
-    def default_config(self) -> Dict[str, Any]:
-        return self.spec.default_config()
+    def turn_extras(self, caps: Capabilities, facts: Mapping[str, Any]) -> Dict[str, Any]:
+        return legacy_turn_extras(self.kind, caps, facts)
 
-    def validate_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
-        return self.spec.validate_config(config)
+    def access_policy(self, inst: InstanceSpec, adapter: Any, access_mode: str, *,
+                      approval_bridge_enabled: bool) -> Dict[str, Any]:
+        return legacy_access_policy(self.spec, inst, adapter, access_mode, approval_bridge_enabled=approval_bridge_enabled)
 
-    def capabilities(self, inst: InstanceSpec) -> Capabilities:
-        return self.spec.capabilities(inst.config)
-
-    def _binary(self, inst: InstanceSpec) -> Optional[str]:
+    def binary(self, inst: InstanceSpec) -> Optional[str]:
         if isinstance(self.spec, AcpDriver):
             flavor = self.spec.flavor(inst.config)
             custom = [inst.config["command"], *inst.config.get("args", [])] if inst.config.get("command") else None
@@ -385,41 +334,9 @@ class LegacyDriver:
             return argv[0] if argv else None
         return _BINARY_FINDERS[self.kind]()
 
-    def probe(self, inst: InstanceSpec, *, compat_table: Optional[CompatTable] = None) -> ProbeResult:
-        """Passive probe: locate the binary and rate `--version` (at most `PROBE_TIMEOUT_S`, never a session)."""
-        binary = self._binary(inst)
-        if not binary:
-            return ProbeResult("unavailable", None, f"`{self.kind}` CLI not found")
-        key = self.spec.compat_key(inst.config)
-        if not key:
-            return ProbeResult("ready", None)  # custom ACP agents are not rated and may not know `--version`
-        proc = run_probe([binary, "--version"], driver=self.spec.credential_family(inst.config),
-                         timeout=PROBE_TIMEOUT_S)
-        if proc is None:
-            return ProbeResult("unavailable", None, f"`{self.kind}` CLI did not answer `--version`")
-        output = proc.stdout if (proc.stdout or "").strip() else proc.stderr
-        rating = rate(key, output, compat_table)
-        if not rating.startable:
-            return ProbeResult("unsupported_version", rating.version, redact_text(rating.reason))
-        return ProbeResult("ready", rating.version, redact_text(rating.reason))
-
     def open_session(self, inst: Any, seat: SeatRef) -> "LegacySeatSession":
         """A seat session over the adapter bound to the built instance (`registry.build_instance(adapter=...)`)."""
-        adapter = getattr(inst, "adapter", None)
-        if adapter is None:
-            raise RuntimeError(f"instance `{inst.spec.instance_id}` has no bound adapter")
-        return LegacySeatSession(self.spec, inst.spec, seat, adapter)
-
-    def list_models(self, inst: Any, *, refresh: bool = False) -> List[ModelInfo]:
-        adapter = getattr(inst, "adapter", None)
-        if adapter is None:
-            raise RuntimeError(f"instance `{inst.spec.instance_id}` has no bound adapter")
-        out: List[ModelInfo] = []
-        for entry in adapter.list_models(force_refresh=refresh) or []:
-            if isinstance(entry, Mapping) and str(entry.get("id") or "").strip():
-                mid = str(entry["id"]).strip()
-                out.append(ModelInfo(mid, str(entry.get("label") or entry.get("name") or mid), dict(entry)))
-        return out
+        return LegacySeatSession(self.spec, inst.spec, seat, self.bound_adapter(inst))
 
 
 class _PendingRequest:
@@ -599,18 +516,6 @@ class LegacySeatSession:
         kwargs = self._common_kwargs(inp)
         bridge = self._request_bridge(inp)
         sid = inp.native_session_id
-        if kind == "codex":
-            def on_turn_started(thread_id: str, turn_id: str) -> None:
-                self._session_id = str(thread_id or self._session_id)
-                self._mark_started(str(turn_id or ""), str(thread_id or ""))
-
-            if inp.attachments:
-                kwargs["attachment_inputs"] = [dict(a) for a in inp.attachments]
-            return adapter.run_turn(
-                inp.prompt, room_id=inp.room_id, seat_handle=inp.seat, run_id=inp.run_id, thread_id=sid,
-                effort=inp.effort, on_turn_started=on_turn_started, cancellation_requested=self._is_cancel_requested,
-                on_server_request=bridge, **kwargs, **extras,
-            )
         if kind == "claude":
             return adapter.run_turn(inp.prompt, session_id=sid, effort=inp.effort, on_permission_request=bridge,
                                     **kwargs, **extras)
@@ -654,9 +559,6 @@ class LegacySeatSession:
         if not self.caps.native_compact:
             raise ValueError(f"`{self._inst.instance_id}` has no native context compaction")
         turn = dataclasses.replace(inp, prompt="/compact", attachments=())
-        if self._spec.kind == "codex":
-            extras = {"slash_command": dict(slash_payload or {}), "on_mutating_send": before_send}
-            return run_turn(self, dataclasses.replace(turn, extras=extras), callbacks)
         before_send("agy/compact")
         if self.caps.transport == "acp":
             out = run_turn(self, dataclasses.replace(turn, extras={"strict_resume": True, "allow_slash_commands": True}),
@@ -698,11 +600,7 @@ class LegacySeatSession:
             raise RuntimeError("no started turn to steer")
         if provider_turn_id and provider_turn_id != turn_id:
             raise RuntimeError("the turn to steer is no longer active")
-        if self._spec.kind == "codex":
-            res = self._adapter.steer_turn(room_id=inp.room_id, text=message, seat_handle=inp.seat,
-                                           run_id=inp.run_id, expected_turn_id=turn_id)
-        else:
-            res = self._adapter.steer_turn(message, run_key=inp.run_key, session_id=self._session_id)
+        res = self._adapter.steer_turn(message, run_key=inp.run_key, session_id=self._session_id)
         if emit is not None:
             emit(SteerUpdated(f"steer_{uuid.uuid4().hex[:16]}", "completed"))
         return dict(res) if isinstance(res, Mapping) else {}

@@ -669,8 +669,8 @@ def test_e2e_redaction_session_detection_and_adapter_guards(tmp_path, monkeypatc
         if method == "thread/resume":
             return {"thread": {"id": "th_fast", "turns": []}}
         assert method == "thread/compact/start"
-        client._handle_incoming({"method": "turn/started", "params": {"threadId": "th_fast", "turn": {"id": "t_new"}}})
-        client._handle_incoming({"method": "turn/completed", "params": {"threadId": "th_fast", "turn": {"id": "t_new", "status": "completed", "items": []}}})
+        client._handle_notification("turn/started", {"threadId": "th_fast", "turn": {"id": "t_new"}})
+        client._handle_notification("turn/completed", {"threadId": "th_fast", "turn": {"id": "t_new", "status": "completed", "items": []}})
         return {}
 
     monkeypatch.setattr(client, "_request", _compact_req)
@@ -843,7 +843,7 @@ def test_e2e_stop_codex_app_server_and_exec_fallback(tmp_path, monkeypatch):
         if method == "thread/resume":
             return {"thread": {"id": "th_comp", "turns": []}}
         if method == "thread/compact/start":
-            client3._handle_incoming({"method": "turn/started", "params": {"threadId": "th_comp", "turn": {"id": "tc_1"}}})
+            client3._handle_notification("turn/started", {"threadId": "th_comp", "turn": {"id": "tc_1"}})
             return {}
         return {}
 

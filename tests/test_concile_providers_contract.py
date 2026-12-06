@@ -60,6 +60,7 @@ from concile.providers.drivers import (
 from concile.providers.env import SecretRefError, parse_ref, resolve_ref
 from concile.providers.failure import MAX_FAILURE_MESSAGE, ProviderFailure, classify_failure
 from concile.providers.instances import InstanceStore, default_instance_spec, validate_instance
+from concile.providers.legacy_wrappers import LegacyDriver
 from concile.providers.registry import Instance, Unavailable, build_instance
 from concile.providers.usage import Usage, normalize_usage, turn_token_counts
 from concile.redaction import SessionResumeError, TurnCancelledError, TurnExecutionError
@@ -304,12 +305,14 @@ def test_capabilities_match_what_the_orchestrator_derives_today(orch_factory, ag
                     (prov, mode, bridge)
         ro = orch.resolve_seat_access_policy(prov, "read-only")
         assert caps.read_only_enforced is (not ro["blocked"] and bool(ro["blocks_file_writes"])), prov
-        # Adapter flags the turn engine reads with getattr (orchestrator_turns.py).
-        assert caps.timeout_policy.progress_deadline is bool(getattr(adapter, "supports_progress_timeout", False)), prov
+        # Adapter flags the legacy turn engine read with getattr (orchestrator_turns.py); a native driver
+        # (3D-3G) declares them itself and its adapter carries no such flags.
+        if type(registry.DRIVERS[registry.driver_for(prov)]) is LegacyDriver:
+            assert caps.timeout_policy.progress_deadline is bool(getattr(adapter, "supports_progress_timeout", False)), prov
+            assert caps.mcp_profile is bool(getattr(adapter, "supports_mcp_profile", False)), prov
+            assert caps.warm_followup is bool(getattr(adapter, "supports_warm_followup", False)
+                                              or _caps_map(adapter).get("supports_warm_followup")), prov
         assert caps.timeout_policy.idle_timeout is ("idle_timeout" in params), prov
-        assert caps.mcp_profile is bool(getattr(adapter, "supports_mcp_profile", False)), prov
-        assert caps.warm_followup is bool(getattr(adapter, "supports_warm_followup", False)
-                                          or _caps_map(adapter).get("supports_warm_followup")), prov
         assert (caps.transport == "acp") is ((prov == "antigravity" and agy_acp) or prov in _LEGACY_ACP_PROVIDERS), prov
         assert caps.emits_turn_started is ("on_turn_started" in params), prov
         assert caps.runtime_requests is bool({"on_permission_request", "on_server_request"} & params), prov
@@ -617,7 +620,7 @@ def test_compat_gating_makes_old_or_broken_versions_unavailable(tmp_path, monkey
     monkeypatch.setenv("CONCILE_CODEX_BIN", str(tmp_path / "missing"))
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setattr("concile.providers.legacy_wrappers._BINARY_FINDERS", {"codex": lambda: None})
+    monkeypatch.setattr("concile.providers.codex.driver.find_codex_bin", lambda: None)
     res = build_instance(spec, probe=True)
     assert isinstance(res, Unavailable) and "not found" in res.reason
 
@@ -739,8 +742,7 @@ def test_codex_turn_events_and_kwargs():
         kw["on_status"]("Step #1")
         return {"response": "Hello", "thread_id": "thr1", "usage": {"inputTokens": 3, "outputTokens": 4}}
 
-    # Like CodexAdapter, the stand-in declares the flags the legacy turn engine reads from the adapter object.
-    adapter = _FakeAdapter(script, supports_mcp_profile=True, supports_progress_timeout=True)
+    adapter = _FakeAdapter(script)  # the native Codex session reads no adapter flags (declared capabilities)
     events = _run(_session("codex", adapter), _turn(max_timeout_s=0, extras={"goal_mode": True}))
     assert [type(e) for e in events] == [TurnStarted, SessionBound, ContextDelivered, TextSnapshot, TextSnapshot,
                                          TextSnapshot, ToolActivity, UsageReport, TurnTerminal]
@@ -749,7 +751,7 @@ def test_codex_turn_events_and_kwargs():
     assert events[7].usage == Usage(3, 4, 7)
     assert events[-1].status == "completed" and events[-1].details["thread_id"] == "thr1"
     (_, prompt, kw), = adapter.calls
-    assert prompt == "hi" and kw["thread_id"] is None and kw["max_timeout"] == 0 and kw["mcp_profile"] == "lean"
+    assert prompt == "hi" and kw["thread_id"] is None and kw["max_timeout"] == 0 and "mcp_profile" not in kw  # lean
     assert kw["goal_mode"] is True and kw["on_server_request"] is None and kw["room_id"] == "room1"
 
 
