@@ -672,3 +672,21 @@ def test_admitted_mutation_can_finish_room_creation_after_concurrent_drain(tmp_p
         release.set()
         orch.close()
         log.close()
+
+
+def test_code_fingerprint_covers_subpackages_and_data_files(tmp_path):
+    from concile.worker import compute_code_fingerprint
+
+    (tmp_path / "concile" / "providers").mkdir(parents=True)
+    (tmp_path / "concile_server.py").write_text("x = 1\n")
+    (tmp_path / "concile" / "__init__.py").write_text("")
+    sub = tmp_path / "concile" / "providers" / "registry.py"
+    sub.write_text("A = 1\n")
+    data = tmp_path / "concile" / "providers" / "compat.json"
+    data.write_text("{}")
+    first = compute_code_fingerprint(tmp_path)
+    sub.write_text("A = 22\n")
+    second = compute_code_fingerprint(tmp_path)
+    data.write_text('{"codex": {}}')
+    third = compute_code_fingerprint(tmp_path)
+    assert len({first, second, third}) == 3

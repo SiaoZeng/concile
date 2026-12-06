@@ -54,14 +54,22 @@ def compute_code_fingerprint(root: Optional[Path] = None) -> str:
     """
     base = root or _REPO_ROOT
     digest = hashlib.sha256(SERVER_VERSION.encode("utf-8"))
-    candidates = [base / "concile_server.py", *sorted((base / "concile").glob("*.py"))]
+    package = base / "concile"
+    # Every runtime file of the package, subpackages (e.g. `concile/providers/`) and their data files
+    # (e.g. `compat.json`) included; relative paths keep equally named files in subpackages apart.
+    runtime = sorted(
+        path for path in package.rglob("*")
+        if path.suffix in (".py", ".json") and "__pycache__" not in path.parts and path.is_file()
+    )
+    candidates = [base / "concile_server.py", *runtime]
     for path in candidates:
         try:
             st = path.stat()
         except OSError:
             logger.debug("code fingerprint: cannot stat a source file; skipping it", exc_info=True)
             continue
-        digest.update(f"{path.name}:{st.st_size}:{st.st_mtime_ns};".encode("utf-8"))
+        rel = path.relative_to(base).as_posix()
+        digest.update(f"{rel}:{st.st_size}:{st.st_mtime_ns};".encode("utf-8"))
     return digest.hexdigest()[:24]
 
 
