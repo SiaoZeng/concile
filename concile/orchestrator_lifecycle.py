@@ -10,10 +10,13 @@ Order (extended for Autopilot rolling waves, delta sota-1.2 §3 1D / T-1):
    turn is interrupted once.
 4. Bounded wait (`timeout`) until coordinator loops (`_coord_pool`) and seat turns / rolling waves
    (`_pool`) have finished.
-5. Both pools `shutdown(cancel_futures=True)`: work still queued never starts. A dropped job leaves
-   its run `running` in the database; startup reaping (`EventLog.reap_orphaned_runs`) turns its
-   seats into `interrupted` once this process is gone. A second bounded wait (`pool_timeout`)
-   covers jobs that were already running.
+5. Both pools `shutdown(cancel_futures=True)`: work still queued never starts. A dropped rolling-wave
+   seat completes through its future's done callback as `interrupted` (`error.interrupted_shutdown`),
+   so its Autopilot coordinator sees the wave finish and stops with reason `shutdown` instead of
+   waiting forever (which would block interpreter exit). A dropped coordinator job leaves its run
+   `running` in the database; startup reaping (`EventLog.reap_orphaned_runs`) turns its seats into
+   `interrupted` once this process is gone. A second bounded wait (`pool_timeout`) covers jobs that
+   were already running.
 6. Live run states flushed.
 7. Adapters closed (provider process trees terminated synchronously, `terminate_tree(wait=True)`).
 8. Lease heartbeat stopped and this owner's leases released.
@@ -45,6 +48,11 @@ class OrchestratorLifecycleMixin:
     def _raise_if_closed(self) -> None:
         if self._closed:
             raise OrchestratorClosedError(t("dispatch.app.draining", self._effective_locale()))
+
+    def _shutting_down(self) -> bool:
+        """True once `close()` started or the worker drains; Autopilot then stops with reason `shutdown`."""
+        admission = getattr(getattr(self, "scheduler", None), "admission", None)
+        return bool(self._closed or (admission is not None and admission.is_draining()))
 
     def send_message(self, **kwargs: Any) -> Dict[str, Any]:
         self._raise_if_closed()  # step 1: also stops Autopilot coordinators from launching new waves

@@ -19,6 +19,7 @@ from concile.autopilot import (
     build_autopilot_instruction,
     clamp_auto_max_rounds,
     evaluate_autopilot_round,
+    explicit_stop_decision,
     is_usage_limit_error,
     normalize_auto_mode,
     parse_seat_signal,
@@ -48,6 +49,7 @@ from concile.orchestrator_common import (
     detect_dissent,
     parse_mentions,
 )
+from concile.orchestrator_lifecycle import OrchestratorClosedError
 from concile.redaction import (
     SessionResumeError,
     TurnCancelledError,
@@ -2876,6 +2878,62 @@ class OrchestratorTurnMixin:
                 active_seat_waves = detach_ctx["active_seat_waves"]
                 completed_queue = detach_ctx["completed_queue"]
                 waves_to_finalize = detach_ctx["waves_to_finalize"]
+                booked_seats: Set[str] = set()
+
+                def _book_seat_completion(seat_h: str, seat_res: Dict[str, Any]) -> None:
+                    """Hand a finished seat to the coordinator: exactly once per seat of this wave."""
+                    with state_cond:
+                        if seat_h in booked_seats:
+                            _log.warning("rolling wave %s: seat @%s completed twice; second result ignored",
+                                         run_id, seat_h)
+                            return
+                        booked_seats.add(seat_h)
+                        completed_queue.append((seat_h, seat_res, run_id, _autopilot_round))
+                        if active_seat_waves.get(seat_h) == run_id:
+                            active_seat_waves.pop(seat_h, None)
+                        wave_obj["remaining"] = max(0, int(wave_obj["remaining"]) - 1)
+                        if wave_obj["remaining"] == 0 and not wave_obj["finalized"]:
+                            waves_to_finalize.append(wave_obj)
+                        state_cond.notify_all()
+
+                def _book_dropped_seat(cfg_item: Dict[str, Any]) -> None:
+                    """Complete a seat whose future was cancelled before it started.
+
+                    Only `close()` cancels queued pool work (`shutdown(cancel_futures=True)`), so the seat
+                    never reached its provider: it ends `interrupted`, like a seat reaped after a restart.
+                    Without this the seat would stay in `active_seat_waves` and its coordinator would
+                    wait for it forever, blocking interpreter exit.
+                    """
+                    seat_h = cfg_item["handle"]
+                    err_text = t("error.interrupted_shutdown", run_locale)
+                    seat_res = {"handle": seat_h, "ok": False, "status": "interrupted", "error": err_text, "text": ""}
+                    try:
+                        with serial_lock:
+                            unstarted_seats.discard(seat_h)
+                            pending_guidance.pop(seat_h, None)
+                        dropped_attempt = seat_attempts.get(seat_h)
+                        if dropped_attempt:
+                            self.ledger.finish_unstarted_attempt(
+                                dropped_attempt["attempt_id"], run_id=run_id, cancelled=False,
+                                resume=bool(parsed_slash and parsed_slash.action == "resume"),
+                            )
+                        self.log.update_run_seat(run_id, seat_h, {
+                            "status": "interrupted", "error": err_text, "activity": "", "queued_note_mode": "",
+                            "duration_ms": 0})
+                    except Exception:  # noqa: BLE001 - the seat must still be booked for the coordinator
+                        _log.warning("could not persist dropped rolling-wave seat @%s of run %s", seat_h, run_id,
+                                     exc_info=True)
+                    finally:
+                        with res_lock:
+                            results.append(seat_res)
+                        _book_seat_completion(seat_h, seat_res)
+
+                def _on_wave_future_done(fut: Any, cfg_item: Dict[str, Any]) -> None:
+                    try:
+                        if fut.cancelled():
+                            _book_dropped_seat(cfg_item)
+                    finally:
+                        self._release_wave_futures(room_id)
 
                 def _run_seat_rolling(cfg_item: Dict[str, Any]) -> None:
                     seat_h = cfg_item["handle"]
@@ -2919,14 +2977,7 @@ class OrchestratorTurnMixin:
                         }
                         with res_lock:
                             results.append(seat_res)
-                    with state_cond:
-                        completed_queue.append((seat_h, seat_res, run_id, _autopilot_round))
-                        if active_seat_waves.get(seat_h) == run_id:
-                            active_seat_waves.pop(seat_h, None)
-                        wave_obj["remaining"] = max(0, int(wave_obj["remaining"]) - 1)
-                        if wave_obj["remaining"] == 0 and not wave_obj["finalized"]:
-                            waves_to_finalize.append(wave_obj)
-                        state_cond.notify_all()
+                    _book_seat_completion(seat_h, seat_res)
 
                 # Register wave & seat ownership BEFORE submitting futures so ultra-fast turns
                 # and partial submit failures can never race `on_seat_done` or leak `run_id`.
@@ -2962,7 +3013,8 @@ class OrchestratorTurnMixin:
                     for c_item in targets:
                         fut = self._pool.submit(_run_seat_rolling, c_item)
                         submitted_count += 1
-                        fut.add_done_callback(lambda _done: self._release_wave_futures(room_id))
+                        # Runs whether the seat ran, raised or was dropped from the queue by `close()`.
+                        fut.add_done_callback(lambda done, item=c_item: _on_wave_future_done(done, item))
                         wave_obj["futures"].append(fut)
                 except Exception as submit_exc:
                     self._release_wave_futures(room_id, len(targets) - submitted_count)
@@ -3244,12 +3296,9 @@ class OrchestratorTurnMixin:
                                         ap_summary["stop_reason"] = "superseded"
                                         break
                                     if user_stopped:
-                                        ap_summary["stop_reason"] = "user_stop"
-                                        term_to_emit = {
-                                            "action": "stop_andon",
-                                            "reason_code": "user_stop",
-                                            "reason_text": t("autopilot.stop.user", run_locale),
-                                        }
+                                        term_to_emit = explicit_stop_decision(
+                                            shutting_down=self._shutting_down(), locale=run_locale)
+                                        ap_summary["stop_reason"] = term_to_emit["reason_code"]
                                         ws_cap_emit = False
                                     else:
                                         assert pending_terminal is not None
@@ -3311,18 +3360,22 @@ class OrchestratorTurnMixin:
                                 and normalize_auto_mode(live_room.get("auto_mode")) == "off"
                             )
                             if live_room is None or auto_off_early:
+                                early_stop_code = (
+                                    "auto_off" if auto_off_early
+                                    else explicit_stop_decision(shutting_down=self._shutting_down())["reason_code"]
+                                )
                                 with state_cond:
                                     still_running = bool(active_seat_waves or waves_to_finalize)
                                 if still_running:
                                     pending_terminal = {
                                         "action": "stop_done" if auto_off_early else "stop_andon",
-                                        "reason_code": "auto_off" if auto_off_early else "user_stop",
+                                        "reason_code": early_stop_code,
                                         "reason_text": "",
                                     }
                                     pending_terminal_ws_cap = False
                                     continue
                                 ap_summary["rounds"] = cur_round
-                                ap_summary["stop_reason"] = "auto_off" if auto_off_early else "user_stop"
+                                ap_summary["stop_reason"] = early_stop_code
                                 ap_summary["final_run_id"] = final_run_id
                                 break
 
@@ -3416,6 +3469,7 @@ class OrchestratorTurnMixin:
                                 prev_stance_key=stance_key,
                                 phase=cur_phase,
                                 user_cancelled=user_stopped,
+                                shutting_down=self._shutting_down(),
                                 locale=run_locale,
                                 workspace_scan_capped=ws_scan_capped,
                                 artifact_changed=artifact_changed,
@@ -3498,17 +3552,21 @@ class OrchestratorTurnMixin:
                                 and normalize_auto_mode(live_room.get("auto_mode")) == "off"
                             )
                             if explicit_stop_now or auto_off_now:
+                                now_stop_code = (
+                                    "auto_off" if auto_off_now
+                                    else explicit_stop_decision(shutting_down=self._shutting_down())["reason_code"]
+                                )
                                 with state_cond:
                                     still_running = bool(active_seat_waves or waves_to_finalize)
                                 if still_running:
                                     pending_terminal = {
                                         "action": "stop_done" if auto_off_now else "stop_andon",
-                                        "reason_code": "auto_off" if auto_off_now else "user_stop",
+                                        "reason_code": now_stop_code,
                                         "reason_text": "",
                                     }
                                     continue
                                 ap_summary["rounds"] = cur_round
-                                ap_summary["stop_reason"] = "auto_off" if auto_off_now else "user_stop"
+                                ap_summary["stop_reason"] = now_stop_code
                                 ap_summary["final_run_id"] = final_run_id
                                 break
                             if ap_superseded_ev is not None and ap_superseded_ev.is_set():
@@ -3685,11 +3743,16 @@ class OrchestratorTurnMixin:
                                 )
                             except Exception as ap_exc:
                                 err_label = ", ".join(f"@{h}" for h in next_targets) + f" ({redact_text(str(ap_exc))[:140]})"
-                                err_dec = {
-                                    "action": "stop_andon",
-                                    "reason_code": "seat_error",
-                                    "reason_text": t("autopilot.stop.error", run_locale, seats=err_label),
-                                }
+                                err_dec = (
+                                    # `close()` began between the stop check above and this launch.
+                                    explicit_stop_decision(shutting_down=True, locale=run_locale)
+                                    if isinstance(ap_exc, OrchestratorClosedError)
+                                    else {
+                                        "action": "stop_andon",
+                                        "reason_code": "seat_error",
+                                        "reason_text": t("autopilot.stop.error", run_locale, seats=err_label),
+                                    }
+                                )
                                 with state_cond:
                                     still_running = bool(active_seat_waves or waves_to_finalize)
                                 if still_running:
@@ -3697,7 +3760,7 @@ class OrchestratorTurnMixin:
                                     pending_terminal_ws_cap = False
                                     continue
                                 ap_summary["rounds"] = cur_round
-                                ap_summary["stop_reason"] = "seat_error"
+                                ap_summary["stop_reason"] = err_dec["reason_code"]
                                 ap_summary["final_run_id"] = final_run_id
                                 _emit_terminal_note(err_dec, cur_round, False)
                                 break
@@ -3984,6 +4047,7 @@ class OrchestratorTurnMixin:
                                 prev_stance_key=stance_key,
                                 phase=cur_phase,
                                 user_cancelled=user_stopped,
+                                shutting_down=self._shutting_down(),
                                 locale=run_locale,
                                 workspace_scan_capped=ws_scan_capped,
                                 artifact_changed=artifact_changed,
@@ -4051,7 +4115,10 @@ class OrchestratorTurnMixin:
                             )
                             if explicit_stop_sync or auto_off_sync:
                                 ap_summary["rounds"] = cur_round
-                                ap_summary["stop_reason"] = "auto_off" if auto_off_sync else "user_stop"
+                                ap_summary["stop_reason"] = (
+                                    "auto_off" if auto_off_sync
+                                    else explicit_stop_decision(shutting_down=self._shutting_down())["reason_code"]
+                                )
                                 ap_summary["final_run_id"] = final_run_id
                                 break
 
@@ -4125,20 +4192,27 @@ class OrchestratorTurnMixin:
                                     _results_sink=next_results,
                                 )
                             except Exception as ap_exc:
-                                ap_summary["rounds"] = cur_round
-                                ap_summary["stop_reason"] = "seat_error"
-                                ap_summary["final_run_id"] = final_run_id
                                 err_label = ", ".join(f"@{h}" for h in next_targets) + f" ({redact_text(str(ap_exc))[:140]})"
+                                sync_err_dec = (
+                                    # `close()` began between the stop check above and this launch.
+                                    explicit_stop_decision(shutting_down=True, locale=run_locale)
+                                    if isinstance(ap_exc, OrchestratorClosedError)
+                                    else {"action": "stop_andon", "reason_code": "seat_error",
+                                          "reason_text": t("autopilot.stop.error", run_locale, seats=err_label)}
+                                )
+                                ap_summary["rounds"] = cur_round
+                                ap_summary["stop_reason"] = sync_err_dec["reason_code"]
+                                ap_summary["final_run_id"] = final_run_id
                                 try:
                                     self.log.append_event(
                                         room_id,
                                         author_seat="user",
                                         kind="system_note",
-                                        content=t("autopilot.stop.error", run_locale, seats=err_label),
+                                        content=sync_err_dec["reason_text"],
                                         metadata={
                                             "autopilot": True,
                                             "autopilot_event": "stop_andon",
-                                            "reason_code": "seat_error",
+                                            "reason_code": sync_err_dec["reason_code"],
                                             "auto_mode": effective_auto_mode,
                                             "round": cur_round,
                                             "resumable": True,

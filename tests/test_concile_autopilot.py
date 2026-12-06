@@ -11,6 +11,7 @@ import pytest
 
 from concile.autopilot import (
     evaluate_autopilot_round,
+    explicit_stop_decision,
     parse_seat_signal,
     preserve_compact_baseline,
     should_auto_compact,
@@ -1753,3 +1754,24 @@ def test_autopilot_distinguishes_seat_timeout_from_user_stop_and_survives_partia
     finally:
         orch.close()
         log.close()
+
+
+@pytest.mark.parametrize("locale", ["en", "de", "zh-TW"])
+def test_explicit_stop_reports_shutdown_distinct_from_user_stop(locale: str) -> None:
+    """A stop caused by orchestrator close/drain is `shutdown`, never a false `user_stop`."""
+    from concile.i18n import t
+
+    common: Dict[str, Any] = dict(
+        auto_mode="complete", round_num=2, max_rounds=5,
+        results=[{"handle": "codex", "ok": False, "status": "interrupted", "error": "x", "text": ""}],
+        enabled_handles=["codex"], done_seats=set(), dissent=None, workspace_changed=False,
+        no_progress_streak=0, user_cancelled=True, locale=locale,
+    )
+    shut = evaluate_autopilot_round(**common, shutting_down=True)
+    assert (shut["action"], shut["reason_code"]) == ("stop_andon", "shutdown")
+    assert shut["reason_text"] == t("autopilot.stop.shutdown", locale) != t("autopilot.stop.user", locale)
+    user = evaluate_autopilot_round(**common)
+    assert (user["action"], user["reason_code"]) == ("stop_andon", "user_stop")
+    assert user["reason_text"] == t("autopilot.stop.user", locale)
+    assert explicit_stop_decision(shutting_down=True, locale=locale) == {
+        "action": "stop_andon", "reason_code": "shutdown", "reason_text": shut["reason_text"]}

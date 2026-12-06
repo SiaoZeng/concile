@@ -7,7 +7,9 @@
   thread and after the leader exited (F01); pending background escalations are finished at
   interpreter exit; ESRCH/EPERM handling incl. zombie-only groups.
 - `ConcileOrchestrator.close()`: admission closed, queued seats never reach a provider, shutdown
-  order, and close during an Autopilot session with a rolling wave (dropped work is reaped on restart).
+  order, and close during an Autopilot session with a rolling wave (dropped work is reaped on restart);
+  a rolling-wave seat dropped from the queue completes as `interrupted`, the coordinator stops with
+  reason `shutdown`, and the process exits.
 """
 
 from __future__ import annotations
@@ -795,3 +797,156 @@ def test_close_during_autopilot_rolling_wave_starts_no_wave_after_adapter_close(
         assert reaped["seat_states"]["claude"]["status"] == "interrupted"
     finally:
         restarted.close()
+
+
+# --------------------------------------------------------------------------- close() with a queued rolling wave
+
+
+class _SubmitTrackingPool(concurrent.futures.ThreadPoolExecutor):
+    """Seat pool that records every submitted future, so a test can wait for a rolling wave to queue."""
+
+    def __init__(self, max_workers: int) -> None:
+        super().__init__(max_workers=max_workers, thread_name_prefix="concile-chat-test")
+        self.futures: List["concurrent.futures.Future[Any]"] = []
+        self._submitted = threading.Condition()
+
+    def submit(self, fn: Any, *args: Any, **kwargs: Any) -> "concurrent.futures.Future[Any]":
+        fut = super().submit(fn, *args, **kwargs)
+        with self._submitted:
+            self.futures.append(fut)
+            self._submitted.notify_all()
+        return fut
+
+    def wait_submitted(self, count: int, timeout: float = 20.0) -> None:
+        with self._submitted:
+            if not self._submitted.wait_for(lambda: len(self.futures) >= count, timeout):
+                raise AssertionError(f"only {len(self.futures)} of {count} seat futures were submitted")
+
+
+class _QueuedWaveScenario:
+    """Autopilot rolling session whose wave-2 seat future is still queued when `close()` drops it.
+
+    One seat worker: wave 1 runs @codex, then the unresponsive @pi (it ignores interrupts) occupies
+    the worker; @codex's rolling wave 2 therefore waits in the executor queue. The caller sets
+    `CONCILE_DATA_DIR` before constructing it (monkeypatch in-process, `env` in a subprocess).
+    """
+
+    def __init__(self, tmp_path: Path) -> None:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        self.gates = ReplayGates()
+        self.order: List[str] = []
+        self.release_pi = threading.Event()
+
+        def _codex(_provider: ScriptedProvider, turn_no: int, _tid: str) -> str:
+            (ws / f"codex_step{turn_no}.txt").write_text(f"{turn_no}\n", encoding="utf-8")
+            return f'Step {turn_no} done.\n[CONCILE_STATUS status=continue reason="step {turn_no + 1} next"]'
+
+        def _pi(_provider: ScriptedProvider, _turn_no: int, _tid: str) -> str:
+            wait_event(self.release_pi, "release of the unresponsive @pi turn")
+            return 'Long job done.\n[CONCILE_STATUS status=done reason="finished"]'
+
+        self.providers: Dict[str, ScriptedProvider] = dict(scripted_providers(self.gates))
+        self.providers["codex"] = _FnProvider("codex", self.gates, self.order, _codex)
+        self.providers["pi"] = _FnProvider("pi", self.gates, self.order, _pi)
+        self.log = EventLog(db_path=tmp_path / "concile.db")
+        self.orch = ConcileOrchestrator(event_log=self.log, **self.providers)
+        self.orch._autopilot_rolling_grace_s = 0.05
+        self.orch._pool.shutdown(wait=True)
+        self.pool = _SubmitTrackingPool(max_workers=1)
+        self.orch._pool = self.pool
+        self.room_id = self.log.create_room(
+            title="Queued rolling wave", workspace_path=normalize_workspace_path(str(ws)),
+            seat_configs=[_seat("codex", "codex", "gpt-6.2-sol"), _seat("pi", "pi", "anthropic/claude-sonnet-4-5")],
+            default_access_mode="full-access", auto_mode="complete", auto_max_rounds=5,
+        )["room_id"]
+        self.root_run_id = ""
+        self.coordinator_done: Optional[threading.Event] = None
+
+    def close_with_queued_wave(self) -> "concurrent.futures.Future[Any]":
+        """Start the session, wait until @codex's wave 2 is queued, close; return the dropped future."""
+        out = self.orch.send_message(room_id=self.room_id, prompt="Build it in parallel", wait_seconds=0)
+        self.root_run_id = out["run_id"]
+        # Set only when the coordinator loop returns (the root run is not a detached wave).
+        self.coordinator_done = self.orch._run_events[self.root_run_id]
+        self.gates.wait_passed("pi:entered#1")  # @pi now holds the only seat worker
+        self.pool.wait_submitted(3)  # wave 1 (@codex, @pi) + rolling wave 2 (@codex)
+        wave2 = self.pool.futures[2]
+        assert not wave2.done() and not wave2.running(), "wave 2 must still be queued behind @pi"
+        self.orch.close(timeout=0.2, pool_timeout=0.2)
+        assert wave2.cancelled(), "close() must drop the queued wave-2 seat future"
+        return wave2
+
+    def teardown(self) -> None:
+        self.release_pi.set()
+        self.gates.abort()
+        self.orch.close()
+        self.log.close()
+
+
+def test_close_completes_dropped_rolling_wave_and_coordinator_stops_with_shutdown(tmp_path, monkeypatch):
+    """A rolling-wave seat future dropped by `cancel_futures` must still complete its bookkeeping.
+
+    Regression: the dropped seat stayed in `active_seat_waves`, so the Autopilot coordinator waited
+    for it forever and the interpreter could not exit. Now the seat ends `interrupted`, the
+    coordinator stops with reason `shutdown` (not `user_stop`) and its thread terminates.
+    """
+    monkeypatch.setenv("CONCILE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CONCILE_LANG", "en")
+    sc = _QueuedWaveScenario(tmp_path)
+    try:
+        sc.close_with_queued_wave()
+        sc.release_pi.set()  # the unresponsive wave-1 turn returns only after close()
+        assert sc.coordinator_done is not None
+        wait_event(sc.coordinator_done, "Autopilot coordinator exit after close()")
+        stopper = threading.Thread(target=sc.orch._coord_pool.shutdown, kwargs={"wait": True})
+        stopper.start()
+        join_thread(stopper, "coordinator pool threads")
+
+        assert len(sc.providers["codex"].calls) == 1, "the dropped wave must never reach its provider"
+        assert not sc.orch._autopilot_sessions.get(sc.room_id)
+        assert sc.log.list_active_runs(room_id=sc.room_id) == []
+        runs = {r["run_id"]: r for r in sc.log.list_runs(sc.room_id)}
+        waves = [r for rid, r in runs.items() if rid != sc.root_run_id]
+        assert len(waves) == 1, runs
+        dropped = sc.log.get_run(waves[0]["run_id"])
+        assert dropped is not None and dropped["status"] != "running"
+        seat = dropped["seat_states"]["codex"]
+        assert seat["status"] == "interrupted"
+        assert seat["error"] == "Not started: Concile shut down before this turn began."
+        assert sc.log.get_run(sc.root_run_id)["status"] != "running"
+
+        stops = [(e.get("metadata") or {}) for e in sc.log.list_events(sc.room_id)
+                 if (e.get("metadata") or {}).get("autopilot_event") in ("stop_andon", "stop_done")]
+        assert [m.get("reason_code") for m in stops] == ["shutdown"], stops
+        assert stops[0]["resumable"] is True
+    finally:
+        sc.teardown()
+
+
+_EXIT_SCRIPT = """
+import sys
+from pathlib import Path
+sys.path[:0] = [sys.argv[1], sys.argv[1] + "/tests"]
+import test_concile_proc_lifecycle as T
+sc = T._QueuedWaveScenario(Path(sys.argv[2]))
+sc.close_with_queued_wave()
+sc.release_pi.set()
+print("closed", flush=True)
+"""
+
+
+def test_process_exits_after_close_drops_a_queued_rolling_wave(tmp_path):
+    """The real interpreter exit must not hang on the Autopilot coordinator thread after `close()`."""
+    env = dict(os.environ, CONCILE_DATA_DIR=str(tmp_path / "data"), CONCILE_LANG="en")
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _EXIT_SCRIPT, str(ROOT), str(tmp_path)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, env=env, timeout=60, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        pytest.fail(f"process did not exit after close(): {err[-2000:]}")
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert proc.stdout.strip().splitlines()[-1] == "closed"
