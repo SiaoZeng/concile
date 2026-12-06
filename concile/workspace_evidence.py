@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from concile.git_utils import run_git, run_git_stdout, sha256_bytes
+from concile.git_utils import diff_patch, end_of_options, run_git, run_git_stdout, sha256_bytes
 from concile.redaction import normalize_workspace_path, redact_text
 
 DEFAULT_MAX_FILES = 500
@@ -29,8 +29,9 @@ DEFAULT_MAX_FILE_BYTES = 2_000_000
 _GIT_ROOT_TTL_S = 15.0
 _GIT_ROOT_CACHE_LOCK = threading.Lock()
 _GIT_ROOT_CACHE: Dict[str, Tuple[float, Optional[Path]]] = {}
-# Discovery-affecting variables that git still honours (``git_utils.run_git`` strips the
-# repository-redirecting ones such as GIT_DIR/GIT_WORK_TREE); bypass the root cache when set.
+# `git_utils` scrubs every other `GIT_*` variable (including `GIT_DIR`/`GIT_WORK_TREE`), so only
+# these discovery limits can still change what `rev-parse --show-toplevel` resolves; bypass the
+# root cache when one is set.
 _GIT_ENV_OVERRIDE_KEYS = (
     "GIT_CEILING_DIRECTORIES",
     "GIT_DISCOVERY_ACROSS_FILESYSTEM",
@@ -101,6 +102,13 @@ def _canonical_hash(payload: Dict[str, Any]) -> str:
 
 def _run_git(cwd: Path, args: List[str], *, timeout: float = 10.0) -> Tuple[int, bytes]:
     return run_git_stdout(cwd, args, timeout=timeout)
+
+
+def _diff_patch(
+    cwd: Path, args: List[str], *, timeout: float = 10.0, global_options: Sequence[str] = ()
+) -> Tuple[int, bytes]:
+    rc, out, _err = diff_patch(cwd, args, timeout=timeout, global_options=global_options)
+    return rc, out
 
 
 def detect_git_root(workspace_path: str) -> Optional[Path]:
@@ -207,9 +215,8 @@ def rewind_patch(workspace: str, base_head: str) -> Optional[Tuple[Path, List[st
             return None
         paths.append(str(relative))
     spec = str(ws.relative_to(root))
-    rc, patch = _run_git(root, ["--literal-pathspecs", "diff", "--binary", "--no-ext-diff",
-                               "--no-textconv", "--no-renames", "--no-color", "--src-prefix=a/",
-                               "--dst-prefix=b/", base_head, "--", spec])
+    rc, patch = _diff_patch(root, ["--no-renames", *end_of_options(), base_head, "--", spec],
+                            global_options=("--literal-pathspecs",))
     if rc or bool(patch) != bool(paths):
         return None
     return root, sorted(paths), patch
@@ -237,7 +244,7 @@ def _has_top_level_ignored(git_root: Path) -> int:
     payload = ("\0".join(names) + "\0").encode("utf-8", errors="surrogateescape")
     rc, out, _err = run_git(git_root, ["check-ignore", "--stdin", "-z"], input_bytes=payload, timeout=2.5)
     if rc < 0:
-        return 1  # fail-closed: unknown ignored coverage (spawn failure, timeout or signal)
+        return 1  # fail-closed: Git did not complete (spawn failure, timeout or signal)
     if rc == 0 and out:
         return sum(1 for tok in out.split(b"\x00") if tok)
     return 0
@@ -274,11 +281,11 @@ def _capture_git_anchor(
     head = out_head.decode("utf-8", errors="replace").strip() if rc_head == 0 else ""
 
     if head:
-        rc_diff, out_diff = _run_git(git_root, ["diff", "--binary", "HEAD"])
+        rc_diff, out_diff = _diff_patch(git_root, ["HEAD", "--"])
         tracked_diff_sha = _sha256_bytes(out_diff) if rc_diff == 0 else ""
     else:
-        rc_d1, out_d1 = _run_git(git_root, ["diff", "--binary"])
-        rc_d2, out_d2 = _run_git(git_root, ["diff", "--binary", "--cached"])
+        rc_d1, out_d1 = _diff_patch(git_root, [])
+        rc_d2, out_d2 = _diff_patch(git_root, ["--cached"])
         tracked_diff_sha = _sha256_bytes((out_d1 if rc_d1 == 0 else b"") + b"\x00" + (out_d2 if rc_d2 == 0 else b""))
 
     status_lines: List[str] = []

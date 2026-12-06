@@ -256,8 +256,9 @@ def test_run_git_hardens_subprocess_environment(tmp_path, monkeypatch):
     assert (rc, out) == (0, b"ok")
     argv = captured["argv"]
     assert argv[0] == "git"
-    assert argv[1:3] == ["-c", "core.fsmonitor=false"]
-    assert argv[3:] == ["status", "--porcelain=v1", "-z"]
+    # Hooks are off by default (decision E-1); fsmonitor is always off.
+    assert argv[1:5] == ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+    assert argv[5:] == ["status", "--porcelain=v1", "-z"]
     assert captured["stdin"] is subprocess.DEVNULL
     env = captured["env"]
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):

@@ -16,6 +16,7 @@ Concile is designed as a **local-first, user-private** multi-provider agent orch
    - Pending interactions (`approval`, `user_input`, `reconcile_confirm`, `rewind_confirm`, `handover_confirm`) are cryptographically bound to room, seat, policy hash, and workspace anchor hash and fail closed on drift or expiration.
 4. **Worktree & Workspace Integrity:**
    - Per-seat Git worktrees enforce `0700` ownership, reject symlinks (including symlinked subdirectories inside untracked folders), validate `base_commit` / HEAD / SHA-256 patch digests before `apply_patch`, and fail closed if `.gitignore` filtering errors.
+   - Concile's own Git calls scrub `GIT_*` environment variables (allowlist), disable `core.fsmonitor`, external diff/textconv drivers and color, and run **without repository hooks** by default. To let Concile's Git calls run a repository's hooks (for example `post-checkout` on worktree creation), opt in per repository with `git config --local concile.allowHooks true`; the key is read only from that repository's own `.git/config` file, so clones, tracked files, includes, global config and environment variables cannot enable it.
    - Workspace anchors mark skipped/ignored untracked subtrees as `truncated=True` so recovery reconciliation fails closed rather than assuming clean state.
 5. **Secret Redaction & Native Slash Isolation:**
    - Outbound telemetry, error logs, diffs, and persisted notes pass through `concile/redaction.py`.
