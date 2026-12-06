@@ -56,8 +56,7 @@ PROVIDER_LITERAL_ALLOWLIST: Dict[str, int] = {
 
 # "file::qualname" -> LOC of the functions already over MAX_FUNCTION_LOC. MAY ONLY SHRINK.
 OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
-    "concile/agy_adapter.py::AgyAdapter._run_warm_slot_turn": 402,
-    "concile/agy_adapter.py::AgyAdapter.run_acp_turn": 184,
+    "concile/agy_adapter.py::AgyAdapter._run_warm_slot_turn": 399,
     "concile/agy_adapter.py::_AgyBrainMonitor._poll_locked": 187,
     "concile/autopilot.py::evaluate_autopilot_round": 582,
     "concile/codex_adapter.py::CodexAdapter.run_turn": 215,

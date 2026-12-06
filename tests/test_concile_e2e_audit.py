@@ -37,7 +37,7 @@ from concile.event_log import EventLog
 from concile.execution_ledger import StaleInteractionError
 from concile.hermes_adapter import HermesAdapter
 from concile.orchestrator import ConcileOrchestrator
-from concile.pi_adapter import PiAdapter
+from concile.pi_adapter import PiAdapter, PiRpcClient
 from concile.redaction import (
     SessionResumeError,
     TurnCancelledError,
@@ -681,9 +681,10 @@ def test_e2e_redaction_session_detection_and_adapter_guards(tmp_path, monkeypatc
 
     # 5e. PiAdapter.steer refuses idle warm clients when no active turn exists.
     pi = PiAdapter(pi_bin="/bin/true")
-    pi._warm_clients["idle_key"] = object()  # type: ignore[assignment]
+    idle = pi._warm.acquire("idle_key", lambda: PiRpcClient(pi_bin="/bin/true"))  # pooled, no active turn
     with pytest.raises(RuntimeError):
         pi.steer("hello", run_key="idle_key")
+    idle.release()
 
     # 5f. HermesAdapter.list_native_schedules rejects malformed non-dict schedule cleanly (ValueError, not AttributeError).
     hhome = tmp_path / "hermes_home"

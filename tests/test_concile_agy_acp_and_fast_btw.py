@@ -571,10 +571,7 @@ def test_orchestrator_non_blocking_fast_btw_sidecar_and_idle_fork_and_auto_compa
 
     class _FakeAcpAgy:
         supports_acp_transport = True
-        supports_warm_followup = True
         supports_mid_turn_steering = True
-        supports_progress_timeout = True
-        supports_mcp_profile = True
 
         def __init__(self) -> None:
             self.acp_calls: List[Dict[str, Any]] = []
@@ -588,9 +585,7 @@ def test_orchestrator_non_blocking_fast_btw_sidecar_and_idle_fork_and_auto_compa
             return {
                 "provider": "antigravity",
                 "supports_acp_transport": True,
-                "supports_warm_followup": True,
                 "supports_mid_turn_steering": True,
-                "supports_native_goal": True,
             }
 
         def resolve_access_policy(self, mode: str) -> Dict[str, Any]:

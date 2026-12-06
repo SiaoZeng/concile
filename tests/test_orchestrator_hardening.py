@@ -14,10 +14,7 @@ class _FakeAgyNoEnforcedReadOnly:
     """AGY-like fake whose read-only mode is NOT enforceable (like ACP/Hermes seats)."""
 
     supports_acp_transport = True
-    supports_warm_followup = True
     supports_mid_turn_steering = False
-    supports_progress_timeout = True
-    supports_mcp_profile = True
 
     def __init__(self) -> None:
         self.main_started = threading.Event()
@@ -29,7 +26,7 @@ class _FakeAgyNoEnforcedReadOnly:
         return True
 
     def capabilities(self) -> Dict[str, Any]:
-        return {"provider": "antigravity", "supports_acp_transport": True, "supports_warm_followup": True}
+        return {"provider": "antigravity", "supports_acp_transport": True}
 
     def resolve_access_policy(self, mode: str) -> Dict[str, Any]:
         norm = (mode or "read-only").strip().lower()

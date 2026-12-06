@@ -27,7 +27,6 @@ _RECORDED_KWARGS = ("model", "effort", "access_mode", "thread_id", "session_id",
 
 
 class ScriptedProvider:
-    supports_warm_followup = False
     supports_mid_turn_steering = True
 
     def __init__(self, name: str, gates: ReplayGates, *, text: Optional[str] = None) -> None:

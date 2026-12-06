@@ -223,10 +223,7 @@ print(json.dumps({{"type": "result", "session_id": "cl_fork" if fork else "cl_pa
     fake_bin.write_text(script, encoding="utf-8")
     fake_bin.chmod(0o755)
 
-    class _NoFlags(ClaudeCodeAdapter):
-        supports_progress_timeout = False  # ignored: the native session uses the driver's declaration
-
-    inst = build_instance(default_instance_spec("claude"), adapter=_NoFlags(claude_bin=str(fake_bin)))
+    inst = build_instance(default_instance_spec("claude"), adapter=ClaudeCodeAdapter(claude_bin=str(fake_bin)))
     assert isinstance(inst, Instance)
     session = inst.open_session(SeatRef("room", "claude"))
     assert isinstance(session, ClaudeSeatSession) and session.caps == capabilities_for("claude")

@@ -858,7 +858,6 @@ def test_codex_timeout_env_defaults_and_monotonic_terminal_status_guard(tmp_path
         captured = []
 
         class _SpyProgressCodex:
-            supports_progress_timeout = True
             def is_available(self): return True
             def list_models(self, force_refresh=False): return []
             def cancel(self, key): return False

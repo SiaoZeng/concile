@@ -24,7 +24,7 @@ class TimeoutPolicy:
     ``idle_timeout``       the turn accepts ``idle_timeout`` (``0`` disables the idle freeze guard).
     ``progress_deadline``  the turn accepts ``max_timeout`` and runs a `ProgressDeadline` (soft deadline
                            extended while the provider makes progress, ``max_timeout == 0`` = unlimited).
-                           Today's source: the adapters' ``supports_progress_timeout`` flag.
+                           Declared per driver (``DriverSpec.capabilities``); adapters carry no flag for it.
     """
 
     idle_timeout: bool = True

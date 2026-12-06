@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set
 from concile.providers.acp.adapter import AcpAdapter
 from concile.agy_adapter import AgyAdapter
 from concile.providers import registry
+from concile.providers.pool import SessionPool
 from concile.providers.registry import Instance
 from concile.attachments import AttachmentStore
 from concile.catalog_service import CatalogDiscoveryCache
@@ -95,8 +96,10 @@ class ConcileOrchestrator(
         self._interactive_approvals_enabled = bool(interactive_approvals_enabled)
         self._interaction_ttl_seconds = max(0.05, float(interaction_ttl_seconds))
         data_dir = self.log.db_path.parent
+        # The one owner of warm provider processes and instance adapters (`providers.pool`, closed in `close()`).
+        self._session_pool = SessionPool()
         # Adapters of the default instances (injected or built per instance), then every stored instance
-        # bound to its adapter (`providers.registry.bind_instance`).
+        # bound to its adapter (`providers.registry.bind_instance`); each is adopted by the session pool.
         self._init_provider_instances(dict(agy=agy, codex=codex, claude=claude, hermes=hermes, opencode=opencode,
                                            pi=pi, acp=acp, hermes_acp=hermes_acp), data_dir)
         self.worktrees = WorktreeManager(data_dir)

@@ -72,7 +72,6 @@ class _MatrixStub:
         return {
             "provider_id": self.provider,
             "supports_mid_turn_steering": self.supports_steering,
-            "supports_warm_followup": True,
             "connected": True,
         }
 

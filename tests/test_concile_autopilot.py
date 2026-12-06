@@ -1433,24 +1433,19 @@ def test_btw_skips_workspace_write_lease_and_enforces_readonly_where_supported(
 def test_all_six_harnesses_support_unlimited_progress_timeout_and_agy_warm_extends(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """All 6 provider harnesses expose supports_progress_timeout and receive unlimited (max_timeout=0) by default."""
+    """All 6 provider harnesses declare progress timeouts and receive unlimited (max_timeout=0) by default."""
     import json
     import math
     import stat
     import sys
-    from concile.providers.acp.adapter import AcpAdapter
     from concile.agy_adapter import AgyAdapter
-    from concile.claude_adapter import ClaudeCodeAdapter
-    from concile.hermes_adapter import HermesAdapter
-    from concile.pi_adapter import PiAdapter
     from concile.redaction import ProgressDeadline
 
-    # 1. All 6 harnesses support progress timeouts: legacy adapter classes by flag, native drivers (Codex, 3D)
-    #    by their declared capabilities.
-    for cls in (AgyAdapter, ClaudeCodeAdapter, HermesAdapter, AcpAdapter, PiAdapter):
-        assert getattr(cls, "supports_progress_timeout", False) is True, f"{cls.__name__} missing supports_progress_timeout"
+    # 1. All 6 harnesses support progress timeouts: declared by their drivers (`Capabilities.timeout_policy`), never
+    #    by adapter flags.
     from concile.providers import registry
-    assert registry.capabilities_for("codex").timeout_policy.progress_deadline is True
+    for instance_id in ("antigravity", "claude", "hermes", "opencode", "pi", "codex"):
+        assert registry.capabilities_for(instance_id).timeout_policy.progress_deadline is True, instance_id
 
     # 2. ProgressDeadline unit checks: fully unlimited (idle=0, max=0) survives multi-day silence; finite idle & caps still work.
     pd_full = ProgressDeadline(3600, 0, 0, now=1000.0)

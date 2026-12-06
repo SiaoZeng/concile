@@ -135,9 +135,6 @@ def _model_entries(payload: Any) -> List[Dict[str, Any]]:
 class OpenAIHttpRuntime:
     """Runtime of one OpenAI-compatible HTTP instance (see the module docstring)."""
 
-    supports_progress_timeout = True  # honours `max_timeout` through `ProgressDeadline`
-    supports_mcp_profile = False
-
     def __init__(self, instance_id: str, label: str, config: Mapping[str, Any], *, api_key: str = "") -> None:
         self.instance_id = instance_id
         self.label = label or instance_id
