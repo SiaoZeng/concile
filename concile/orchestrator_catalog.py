@@ -14,6 +14,7 @@ from concile.agy_adapter import resolve_agy_access_policy
 from concile.catalog_service import discover_workspaces
 from concile.claude_adapter import resolve_claude_access_policy
 from concile.codex_adapter import resolve_codex_access_policy
+from concile.event_log_rooms import RoomNotFoundError
 from concile.hermes_adapter import resolve_hermes_access_policy
 from concile.i18n import resolve_locale, t
 from concile.orchestrator_common import (
@@ -598,13 +599,21 @@ class OrchestratorCatalogMixin:
         }
 
     def open_room(self, room_id: Optional[str], workspace: Optional[str] = None) -> Dict[str, Any]:
+        """Return the room `room_id` (switching its workspace when `workspace` differs).
+
+        An unknown `room_id` raises `RoomNotFoundError`: opening never creates a room under a given id,
+        so nothing that arrives after `delete_room` can resurrect the room. Only the first-run bootstrap
+        without a room id creates one; `create_room` is the explicit create path.
+        """
         room = self.log.get_room(room_id) if room_id else self.log.latest_room()
+        if room_id and room is None:
+            raise RoomNotFoundError(t("room.not_found", self._effective_locale(), room=room_id))
         if room and (workspace is None or normalize_workspace_path(workspace) == room["workspace_path"]):
             return room
         with self.scheduler.admission.admit() as allowed:
             if not allowed:
                 raise RuntimeError(t("dispatch.app.draining", self._effective_locale()))
-            return self.log.ensure_room(room_id=room_id, workspace_path=workspace)
+            return self.log.ensure_room(room_id=room_id, workspace_path=workspace, must_exist=bool(room_id))
 
     def _workspace_recovery_interactions(
         self,
@@ -665,8 +674,7 @@ class OrchestratorCatalogMixin:
         if room_id:
             room = next((r for r in rooms if r["room_id"] == room_id), None) or self.log.get_room(room_id)
             if room is None:
-                room = self.open_room(room_id)
-                rooms = self.log.list_rooms(limit=80)
+                raise RoomNotFoundError(t("room.not_found", self._effective_locale(), room=room_id))
         elif rooms:
             active_rooms = [r for r in rooms if not r.get("archived")]
             room = active_rooms[0] if active_rooms else rooms[0]

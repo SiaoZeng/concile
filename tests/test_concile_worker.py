@@ -651,8 +651,9 @@ def test_admitted_mutation_can_finish_room_creation_after_concurrent_drain(tmp_p
     monkeypatch.setattr(srv, "_execute_app_dispatch", delay)
     try:
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            # No room id on an empty database: the first-run bootstrap creates the room under admission.
             submit = pool.submit(srv._tool_app_dispatch, {
-                "action": "record_decision", "room_id": "first_room", "prompt": "Accepted before drain",
+                "action": "record_decision", "prompt": "Accepted before drain",
             })
             assert entered.wait(2)
             drain = pool.submit(srv.set_draining, True)
@@ -663,8 +664,9 @@ def test_admitted_mutation_can_finish_room_creation_after_concurrent_drain(tmp_p
             release.set()
             assert submit.result(timeout=2)["structured"]["event"]["content"] == "Accepted before drain"
             drain.result(timeout=2)
-        with pytest.raises(RuntimeError):
-            srv._tool_app_dispatch({"action": "copy_room", "room_id": "new_room"})
+        # An unknown room id is an access, never an implicit creation (P0-3: no resurrection).
+        reply = srv._tool_app_dispatch({"action": "copy_room", "room_id": "new_room"})
+        assert reply["is_error"] is True
         assert log.get_room("new_room") is None
     finally:
         release.set()
