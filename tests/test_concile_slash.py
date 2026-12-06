@@ -562,3 +562,61 @@ def test_sol_review_i1_i2_i3_goal_leading_mentions_budget_bounds_and_agy_escape(
     finally:
         orch.close()
         log.close()
+
+
+def test_compact_execution_kind_follows_the_seat_instance_capability(monkeypatch):
+    """`/compact` is native only on an instance with `native_compact` (agy: `acp` only; on stream-json `/compact`
+    reaches the model as a regular message, agy 1.5.25 real turns, 3L); elsewhere it is the prompt template.
+    The catalog shows the default instance per provider and resolves each seat against its bound instance."""
+    import dataclasses
+
+    from concile.providers import slash_modes
+    from concile.providers.base import Capabilities
+    from concile.providers.drivers import DRIVER_SPECS, default_capabilities
+    from concile.slash_commands import build_capability_catalog, get_slash_commands, seat_execution_kind
+
+    assert {f.name for f in dataclasses.fields(Capabilities)} >= {cap for cap, _ in slash_modes.NATIVE_REQUIRES.values()}
+    acp = DRIVER_SPECS["antigravity"].capabilities({"transport": "acp"})
+    sj = DRIVER_SPECS["antigravity"].capabilities({"transport": "stream-json"})
+    assert seat_execution_kind("compact", "antigravity", acp) == "native"
+    assert seat_execution_kind("compact", "antigravity", sj) == "prompt_template"
+    assert seat_execution_kind("compact", "antigravity", None) == "prompt_template"  # unknown: fail closed
+    assert seat_execution_kind("compact", "codex", default_capabilities("codex")) == "native"
+    assert seat_execution_kind("compact", "claude", default_capabilities("claude")) == "prompt_template"
+    assert seat_execution_kind("plan", "antigravity", sj) == "native"  # ungated commands are unchanged
+
+    slash = parse_slash_command("/compact keep decisions")
+    assert format_prompt_for_provider("ctx", provider="antigravity", slash=slash, caps=acp) == "/compact keep decisions"
+    templated = format_prompt_for_provider("ctx", provider="antigravity", slash=slash, caps=sj)
+    assert templated.startswith("[COMPACT MODE (`/compact`)") and templated.endswith("ctx")
+
+    seats = [{"handle": "a", "provider": "antigravity", "enabled": True},
+             {"handle": "b", "provider": "antigravity", "enabled": True},
+             {"handle": "c", "provider": "codex", "enabled": True}]
+    entries = build_capability_catalog(seat_configs=seats, workspace_path="", instance_caps={"a": acp, "b": sj})
+    compact = next(e for e in entries if e["name"] == "compact")
+    assert {h: c["execution_kind"] for h, c in compact["seat_capabilities"].items()} == {
+        "a": "native", "b": "prompt_template", "c": "native"}
+
+    monkeypatch.setenv("CONCILE_AGY_TRANSPORT", "stream-json")
+    modes = next(e for e in get_slash_commands() if e["name"] == "compact")["provider_modes"]
+    assert modes["antigravity"] == "prompt_template" and modes["codex"] == "native"
+    monkeypatch.delenv("CONCILE_AGY_TRANSPORT")
+    assert next(e for e in get_slash_commands() if e["name"] == "compact")["provider_modes"]["antigravity"] == "native"
+
+
+def test_slash_catalog_resolves_compact_per_seat_instance(tmp_path, monkeypatch):
+    monkeypatch.setenv("CONCILE_AGY_TRANSPORT", "stream-json")
+    log = EventLog(db_path=tmp_path / "cat.db")
+    orch = ConcileOrchestrator(log)
+    try:
+        room = log.ensure_room(title="Cat", workspace_path=str(tmp_path), default_access_mode="full-access",
+                               seat_configs=[{"handle": p, "provider": p, "access_mode": "full-access", "enabled": True}
+                                             for p in ("antigravity", "codex")])
+        entries = orch._slash_catalog(room, str(tmp_path), "en", discover=False)
+        caps = next(e for e in entries if e["name"] == "compact")["seat_capabilities"]
+        assert caps["antigravity"]["execution_kind"] == "prompt_template" and caps["antigravity"]["available"]
+        assert caps["codex"]["execution_kind"] == "native"
+    finally:
+        orch.close()
+        log.close()

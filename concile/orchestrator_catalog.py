@@ -756,6 +756,8 @@ class OrchestratorCatalogMixin:
             codex_skills=found.get("skills") or [],
             agy_agents=found.get("agents") or [],
             worktrees_enabled=self.worktrees.is_enabled(),
+            instance_caps={cfg["handle"]: inst.capabilities if isinstance(inst, Instance) else None
+                       for cfg, inst in seat_insts},
         )
         self._annotate_seat_capabilities(entries, seat_insts, locale, interview_inst, bool(found.get("interview")),
                                          discover or probe_interview)

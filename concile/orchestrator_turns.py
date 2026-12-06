@@ -65,10 +65,12 @@ from concile.slash_commands import (
     AGY_NATIVE_SLASH,
     COMMAND_SPECS_BY_NAME,
     LONG_HORIZON_SLASH,
+    expands_natively,
     find_embedded_agy_slash,
     format_prompt_for_provider,
     parse_slash_command,
     read_workspace_skill,
+    seat_execution_kind,
     validate_slash_dispatch,
 )
 from concile.workflows import WORKFLOW_KINDS, WorkflowError
@@ -839,7 +841,7 @@ class OrchestratorTurnMixin:
 
         # I8 / D4: Reject embedded AGY slash command tokens inside native AGY slash arguments pre-event!
         if parsed_slash and parsed_slash.name in AGY_NATIVE_SLASH and parsed_slash.action in ("run", "start"):
-            agy_targets = [c for c in targets if self._seat_has(c, lambda caps: caps.native_slash_expansion)]
+            agy_targets = [c for c in targets if expands_natively(parsed_slash.name, c["provider"], self._seat_caps(c))]
             if agy_targets:
                 embedded_tok = find_embedded_agy_slash(parsed_slash.arg)
                 if embedded_tok:
@@ -1176,9 +1178,8 @@ class OrchestratorTurnMixin:
             else {
                 c["handle"]
                 for c in targets
-                if self._seat_has(c, lambda caps: caps.native_slash_expansion)
-                and parsed_slash is not None
-                and parsed_slash.name in AGY_NATIVE_SLASH
+                if parsed_slash is not None
+                and expands_natively(parsed_slash.name, c["provider"], self._seat_caps(c))
                 and parsed_slash.action in ("run", "start")
                 and not parsed_slash.escaped
             }
@@ -1691,9 +1692,8 @@ class OrchestratorTurnMixin:
                     )
                     seat_caps = self._seat_caps(cfg)
                     agy_native_slash_active = bool(
-                        seat_caps is not None and seat_caps.native_slash_expansion
-                        and parsed_slash is not None
-                        and parsed_slash.name in AGY_NATIVE_SLASH
+                        parsed_slash is not None
+                        and expands_natively(parsed_slash.name, provider, seat_caps)
                         and parsed_slash.action in ("run", "start")
                         and not parsed_slash.escaped
                     )
@@ -2225,15 +2225,16 @@ class OrchestratorTurnMixin:
                         else:
                             ack_seqs = ([int(question_ev["seq"])] if question_ev else []) + [int(ev["seq"])]
                         has_usage = bool(tot_toks or cost_raw is not None or usage_raw)
-                        is_manual_compact = bool(parsed_slash and parsed_slash.name == "compact")
+                        is_manual_compact = bool(  # only a native compaction rebases usage; a template /compact is a model turn
+                            parsed_slash and parsed_slash.name == "compact" and isinstance(seat_turn_box[0], Instance)
+                            and seat_execution_kind("compact", provider, seat_turn_box[0].capabilities) == "native")
                         if is_manual_compact:
                             persisted_usage: Optional[Dict[str, Any]] = with_compact_baseline(
                                 sess.get("last_usage"),
                                 telemetry_usage if has_usage else None,
                                 seq=int(ev["seq"]),
-                            )
-                            if isinstance(seat_turn_box[0], Instance):  # a warm process must not outlive the compaction
-                                seat_turn_box[0].open_session(SeatRef(room_id, handle)).reset_warm_session(run_key)
+                            )  # a warm process must not outlive the compaction
+                            seat_turn_box[0].open_session(SeatRef(room_id, handle)).reset_warm_session(run_key)
                         elif has_usage:
                             if (
                                 seat_caps is not None and seat_caps.active_context_compaction

@@ -16,6 +16,7 @@ with `provider` = the driver kind (`INSTANCE_ONLY_DRIVERS`).
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 from dataclasses import dataclass
@@ -766,7 +767,14 @@ def default_capabilities(name: str) -> Optional[Capabilities]:
     Adapter-free (for the low-level modules `slash_commands` and `autopilot`); the antigravity transport
     follows `resolve_agy_transport`.
     """
-    default = DEFAULT_INSTANCE_BY_ID.get(resolve_instance_id(name))
+    return _default_capabilities(resolve_instance_id(name), os.environ.get(AGY_TRANSPORT_ENV) or "")
+
+
+@functools.lru_cache(maxsize=None)
+def _default_capabilities(instance_id: str, agy_transport_env: str) -> Optional[Capabilities]:
+    """`default_capabilities`, cached: a built-in config's capabilities depend only on it and on the
+    `AGY_TRANSPORT_ENV` value (`resolve_agy_transport`), which is part of the key; `Capabilities` is frozen."""
+    default = DEFAULT_INSTANCE_BY_ID.get(instance_id)
     if default is None:
         return None
     return DRIVER_SPECS[default.driver].capabilities(default.config)

@@ -77,7 +77,6 @@ OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
     "concile/orchestrator_turns.py::OrchestratorTurnMixin.send_message.<locals>._execute.<locals>._submit_rolling_wave": 188,
     "concile/scheduler.py::ConcileScheduler._dispatch_claim": 230,
     "concile/server_dispatch.py::ServerDispatchMixin._execute_room_action": 430,
-    "concile/slash_commands.py::build_capability_catalog": 152,
     "concile/slash_commands.py::parse_slash_command": 152,
     "concile/workflows.py::WorkflowEngine.confirm_handover": 182,
     "concile/workflows.py::WorkflowEngine.create_handover_interaction": 202,

@@ -646,6 +646,72 @@ def test_auto_compact_cooldown_and_failure_semantics(
         log.close()
 
 
+def _run_manual_compact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seat: Dict[str, Any],
+                        transport: str) -> Dict[str, Any]:
+    """One user-typed `/compact` on a single seat with high prior usage; records prompts, slash payloads and
+    warm-session resets."""
+    from concile.providers.oneshot_drivers import AntigravitySeatSession
+    from concile.providers.codex.session import CodexSeatSession
+
+    log = EventLog(tmp_path / "concile.db")
+    orch = ConcileOrchestrator(log)
+    seen: Dict[str, Any] = {"prompts": [], "slash": [], "allow_slash": [], "resets": []}
+    try:
+        rid = log.create_room(title="ManualCompact", workspace_path=str(tmp_path), seat_configs=[seat],
+                              default_access_mode="full-access", auto_compact=False)["room_id"]
+        handle = seat["handle"]
+        log.upsert_seat_session(rid, handle, external_thread_id="th-1", transport=transport)
+        log.update_seat_session_meta(rid, handle, last_usage={"total_tokens": 9_000_000, "input_tokens": 8_000_000})
+
+        def fake(prompt: str, **kw: Any) -> Dict[str, Any]:
+            seen["prompts"].append(prompt)
+            seen["slash"].append(kw.get("slash_command"))
+            seen["allow_slash"].append(kw.get("allow_slash_commands"))
+            return {"response": "", "thread_id": "th-1", "transport": transport, "model": seat["model"],
+                    "usage": {"total_tokens": 9_100_000, "input_tokens": 8_050_000}}
+
+        for name in ("run_turn", "run_warm_turn", "run_acp_turn"):
+            monkeypatch.setattr(orch.agy, name, fake)
+        monkeypatch.setattr(orch.codex, "run_turn", fake)
+        for cls in (AntigravitySeatSession, CodexSeatSession):
+            monkeypatch.setattr(cls, "reset_warm_session", lambda self, run_key: seen["resets"].append(run_key))
+        res = orch.send_message(room_id=rid, prompt="/compact focus on decisions", wait_seconds=10)
+        assert res["run"]["status"] == "completed", res["run"]
+        seen["usage"] = log.get_seat_session(rid, handle)["last_usage"]
+        return seen
+    finally:
+        orch.close()
+        log.close()
+
+
+def test_manual_compact_on_stream_json_agy_runs_the_prompt_template(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A user-typed `/compact` follows the seat instance's verified capability, not the provider id: on agy's
+    stream-json a `/compact` prompt reaches the model as a regular message and the context is not compacted
+    (agy 1.5.25, real turns, 3L), so the seat gets the prompt template like Claude, Concile records no compaction
+    baseline and keeps the warm process."""
+    monkeypatch.setenv("CONCILE_AGY_TRANSPORT", "stream-json")
+    seen = _run_manual_compact(tmp_path, monkeypatch, _two_seat_configs()[0], "agy_warm_stream_json")
+    assert len(seen["prompts"]) == 1 and not seen["prompts"][0].lstrip().startswith("/compact")
+    assert "COMPACT MODE (`/compact`)" in seen["prompts"][0] and seen["allow_slash"] == [False]
+    assert "compact_baseline" not in seen["usage"] and seen["usage"]["total_tokens"] == 9_100_000
+    assert seen["resets"] == []
+
+
+def test_manual_compact_on_acp_agy_runs_natively_and_records_the_baseline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CONCILE_AGY_TRANSPORT", raising=False)
+    seen = _run_manual_compact(tmp_path, monkeypatch, _two_seat_configs()[0], "agy_acp_stdio")
+    assert seen["prompts"] == ["/compact focus on decisions"] and seen["allow_slash"] == [True]
+    assert seen["usage"]["compact_baseline"]["total_tokens"] == 9_100_000
+    assert len(seen["resets"]) == 1
+
+
+def test_manual_compact_on_codex_is_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _run_manual_compact(tmp_path, monkeypatch, _two_seat_configs()[1], "codex_app_server_stdio")
+    assert [s and s.get("name") for s in seen["slash"]] == ["compact"]
+    assert seen["usage"]["compact_baseline"]["total_tokens"] == 9_100_000
+    assert len(seen["resets"]) == 1
+
+
 def test_auto_compact_skips_stream_json_agy_seats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Only `agy acp` compacts natively: on stream-json a `/compact` prompt reaches the model as a regular message
     (agy 1.5.25, verified with real turns, also with `allow_slash_commands` and the `--print=` framing), so the

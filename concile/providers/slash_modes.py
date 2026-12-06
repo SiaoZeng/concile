@@ -1,7 +1,8 @@
 """Per-provider execution modes of Concile's slash commands, and the provider-specific slash data.
 
-Pure data (stdlib only), imported by the low-level `concile.slash_commands`: which default instance runs
-which built-in command `native`, through `concile`, as a `prompt_template` or `native_ui_only`; how the
+Pure data (stdlib only), imported by the low-level `concile.slash_commands`: which provider runs which
+built-in command `native`, through `concile`, as a `prompt_template` or `native_ui_only`; which `native` modes
+hold only on an instance with a verified capability (`NATIVE_REQUIRES`, resolved by `resolve_mode`); how the
 ACP instances share the mode of `opencode`; the provider-native discovery sources (skills, subagents, ACP
 session commands) and the CLI skill directories. Keys are the legacy provider ids of `seat.provider`
 (= default instance ids, `drivers.DEFAULT_INSTANCES`).
@@ -9,10 +10,11 @@ session commands) and the CLI skill directories. Keys are the legacy provider id
 
 from __future__ import annotations
 
-from typing import Dict, Mapping, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 # Built-in command name -> {provider id -> execution kind}, in catalog order (the dict order is part of the
-# catalog payload).
+# catalog payload). A `native` entry of a command in `NATIVE_REQUIRES` is the provider's mode on a capable
+# instance; `resolve_mode` decides it for a concrete instance.
 PROVIDER_MODES: Mapping[str, Mapping[str, str]] = {
     'goal': {'codex': 'native', 'antigravity': 'native', 'claude': 'native', 'opencode': 'prompt_template', 'pi': 'prompt_template', 'hermes': 'prompt_template'},
     'goal status': {'codex': 'native', 'antigravity': 'concile', 'claude': 'concile'},
@@ -61,6 +63,15 @@ PROVIDER_MODES: Mapping[str, Mapping[str, str]] = {
     'goal budget': {'codex': 'native', 'claude': 'concile', 'antigravity': 'concile'},
 }
 
+# Built-in command -> (capability, fallback kind): a provider's `native` mode of the command holds only on an
+# instance whose `Capabilities.<capability>` is true; on any other instance of that provider the command runs as
+# the fallback kind. `/compact`: only `agy acp` handles it as a command; agy's stream-json passes it to the model
+# as a regular message and its context is not compacted (agy 1.5.25, real turns, plan task 3L), so a seat
+# without `native_compact` gets the prompt template like Claude/OpenCode.
+NATIVE_REQUIRES: Mapping[str, Tuple[str, str]] = {
+    'compact': ('native_compact', 'prompt_template'),
+}
+
 # ACP transports run Concile commands and templates like OpenCode does (`_spec_to_localized_entry`).
 _ACP_SHARED_SOURCE = "opencode"
 _ACP_SHARED_TARGETS: Tuple[str, ...] = ("acp", "hermes_acp")
@@ -95,6 +106,33 @@ HOOK_LOCATIONS: Tuple[str, ...] = (".claude/settings.json", ".agents/hooks", ".g
 def provider_modes(command: str) -> Dict[str, str]:
     """A copy of the provider modes of the built-in `command` (KeyError for an unknown command)."""
     return dict(PROVIDER_MODES[command])
+
+
+def native_mode_holds(command: str, caps: Any) -> bool:
+    """Whether a `native` mode of `command` holds on an instance with the capabilities `caps` (None: unknown)."""
+    required = NATIVE_REQUIRES.get(command)
+    return required is None or (caps is not None and bool(getattr(caps, required[0])))
+
+
+def resolve_mode(command: str, mode: Optional[str], caps: Any) -> Optional[str]:
+    """The execution kind of `command` on an instance with `caps`, given its provider's `mode` (None: unsupported).
+
+    The one rule for a concrete instance: a `native` mode whose capability (`NATIVE_REQUIRES`) the instance lacks,
+    or whose capabilities are unknown, falls back (fail closed: never claim a native run that is not verified).
+    """
+    if mode == 'native' and not native_mode_holds(command, caps):
+        return NATIVE_REQUIRES[command][1]
+    return mode
+
+
+def resolve_modes(command: str, modes: Mapping[str, str], caps_of: Callable[[str], Any]) -> Dict[str, str]:
+    """`modes` (provider id -> kind) resolved for each provider's default instance (`caps_of(provider id)`, only
+    asked for a gated `native` mode)."""
+    out = dict(modes)
+    if command in NATIVE_REQUIRES:
+        for prov in [prov for prov, mode in modes.items() if mode == 'native']:
+            out[prov] = str(resolve_mode(command, 'native', caps_of(prov)))
+    return out
 
 
 def share_acp_modes(modes: Mapping[str, str]) -> Dict[str, str]:
