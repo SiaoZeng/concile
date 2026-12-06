@@ -32,7 +32,14 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
-from concile.git_utils import run_git, sha256_bytes
+from concile.git_utils import (
+    DIFF_SAFETY_OPTIONS,
+    diff_patch,
+    end_of_options,
+    run_git,
+    sha256_bytes,
+    validate_commit_id,
+)
 from concile.log import RateLimiter, get_logger
 from concile.redaction import (
     MAX_RESULT_CHARS,
@@ -56,6 +63,10 @@ _EMPTY_SHA256 = sha256_bytes(b"")
 _INSPECT_CACHE_TTL_S = 2.0
 
 _GIT_TIMEOUT_S = 30.0
+# `--whitespace=nowarn` pins `git apply` against `apply.whitespace=fix|error` repository config,
+# so the bytes written are exactly the SHA-256-verified patch (and the check matches the apply).
+_APPLY_CHECK_ARGS = ("apply", "--check", "--whitespace=nowarn", "-")
+_APPLY_ARGS = ("apply", "--whitespace=nowarn", "-")
 _META_PREFIX = ".meta_"
 _META_SUFFIX = ".json"
 _META_TMP_PREFIX = ".tmpmeta_"
@@ -103,6 +114,17 @@ def _run_git(
     timeout: float = _GIT_TIMEOUT_S,
 ) -> Tuple[int, bytes, bytes]:
     return run_git(cwd, args, input_bytes=input_bytes, timeout=timeout)
+
+
+def _require_commit_id(value: str, field: str) -> str:
+    """Reject anything but a full hex object id before it reaches a Git command line."""
+    try:
+        return validate_commit_id(value)
+    except ValueError as exc:
+        raise WorktreeError(
+            f"Invalid {field} {redact_text(repr(value[:80]))}: "
+            "expected a full 40-64 character lowercase hex commit id."
+        ) from exc
 
 
 def _parse_porcelain_z(raw: bytes) -> List[Tuple[str, str]]:
@@ -540,13 +562,15 @@ class WorktreeManager:
                 raise WorktreeError("Git repository has no commits yet (unborn HEAD); cannot create worktree.")
 
             git_root = Path(repo["git_root"]).resolve()
-            target_commit = str(base_commit or repo["head"]).strip()
-            rc_ver, out_ver, err_ver = _run_git(git_root, ["rev-parse", "--verify", f"{target_commit}^{{commit}}"])
+            target_commit = _require_commit_id(str(base_commit or repo["head"]).strip(), "base_commit")
+            rc_ver, out_ver, err_ver = _run_git(
+                git_root, ["rev-parse", "--verify", *end_of_options(), f"{target_commit}^{{commit}}"]
+            )
             if rc_ver != 0:
                 raise WorktreeError(
                     f"Invalid base_commit {target_commit!r}: {redact_text(err_ver.decode('utf-8', errors='replace'))}"
                 )
-            resolved_commit = out_ver.decode("utf-8", errors="replace").strip()
+            resolved_commit = _require_commit_id(out_ver.decode("utf-8", errors="replace").strip(), "resolved commit")
 
             clean_branch: Optional[str] = None
             if new_branch is not None:
@@ -570,7 +594,7 @@ class WorktreeManager:
                 wt_clean, cur_head, _ = self._check_worktree_clean(wt_path, str(existing_meta.get("base_commit") or ""))
                 if not wt_clean:
                     if reset_dirty:
-                        rc_r, _, err_r = _run_git(wt_path, ["reset", "--hard", resolved_commit])
+                        rc_r, _, err_r = _run_git(wt_path, ["reset", "--hard", *end_of_options(), resolved_commit])
                         if rc_r != 0:
                             raise WorktreeError(
                                 f"Failed to reset worktree: {redact_text(err_r.decode('utf-8', errors='replace'))}"
@@ -581,7 +605,9 @@ class WorktreeManager:
                                 f"Failed to clean worktree: {redact_text(err_c.decode('utf-8', errors='replace'))}"
                             )
                         if clean_branch:
-                            rc_b, _, err_b = _run_git(wt_path, ["checkout", "-b", clean_branch, resolved_commit])
+                            rc_b, _, err_b = _run_git(
+                                wt_path, ["checkout", "-b", clean_branch, *end_of_options(), resolved_commit]
+                            )
                             if rc_b != 0:
                                 raise WorktreeError(
                                     f"Failed to create branch {clean_branch!r}: "
@@ -602,14 +628,18 @@ class WorktreeManager:
                 else:
                     # Clean existing worktree: reposition cleanly if requested commit/branch differs.
                     if clean_branch:
-                        rc_b, _, err_b = _run_git(wt_path, ["checkout", "-b", clean_branch, resolved_commit])
+                        rc_b, _, err_b = _run_git(
+                            wt_path, ["checkout", "-b", clean_branch, *end_of_options(), resolved_commit]
+                        )
                         if rc_b != 0:
                             raise WorktreeError(
                                 f"Failed to create branch {clean_branch!r}: "
                                 f"{redact_text(err_b.decode('utf-8', errors='replace'))}"
                             )
                     elif cur_head != resolved_commit:
-                        rc_co, _, err_co = _run_git(wt_path, ["checkout", "--detach", resolved_commit])
+                        rc_co, _, err_co = _run_git(
+                            wt_path, ["checkout", "--detach", *end_of_options(), resolved_commit]
+                        )
                         if rc_co != 0:
                             raise WorktreeError(
                                 f"Failed to checkout {resolved_commit}: "
@@ -632,9 +662,9 @@ class WorktreeManager:
 
             # Brand-new linked worktree creation
             if clean_branch:
-                git_args = ["worktree", "add", "-b", clean_branch, str(wt_path), resolved_commit]
+                git_args = ["worktree", "add", "-b", clean_branch, *end_of_options(), str(wt_path), resolved_commit]
             else:
-                git_args = ["worktree", "add", "--detach", str(wt_path), resolved_commit]
+                git_args = ["worktree", "add", "--detach", *end_of_options(), str(wt_path), resolved_commit]
             rc_add, _, err_add = _run_git(git_root, git_args)
             if rc_add != 0:
                 raise WorktreeError(
@@ -736,12 +766,16 @@ class WorktreeManager:
         porcelain_entries: List[Tuple[str, str]],
     ) -> Tuple[bytes, List[str], str]:
         """Generate unified patch bytes (tracked + untracked), changed_files list, and diff_stat."""
-        rc_diff, tracked_diff, err_diff = _run_git(wt_path, ["diff", "--binary", base_commit])
+        base_commit = _require_commit_id(base_commit, "worktree base_commit")
+        eoo = end_of_options()
+        rc_diff, tracked_diff, err_diff = diff_patch(wt_path, [*eoo, base_commit], timeout=_GIT_TIMEOUT_S)
         if rc_diff != 0:
             raise WorktreeError(
                 f"git diff failed in worktree {wt_path}: {redact_text(err_diff.decode('utf-8', errors='replace'))}"
             )
-        rc_names, out_names, _ = _run_git(wt_path, ["diff", "--name-only", "-z", base_commit])
+        rc_names, out_names, _ = _run_git(
+            wt_path, ["diff", *DIFF_SAFETY_OPTIONS, "--name-only", "-z", *eoo, base_commit]
+        )
         changed_set: Set[str] = set()
         if rc_names == 0 and out_names:
             for tok in out_names.split(b"\x00"):
@@ -801,9 +835,8 @@ class WorktreeManager:
                 continue
             changed_set.add(rel)
             # `git diff --no-index` returns exit code 1 whenever files differ (normal).
-            rc_u, out_u, err_u = _run_git(
-                wt_path,
-                ["diff", "--no-index", "--binary", "--", "/dev/null", rel],
+            rc_u, out_u, err_u = diff_patch(
+                wt_path, ["--no-index", "--", "/dev/null", rel], timeout=_GIT_TIMEOUT_S
             )
             if rc_u not in (0, 1):
                 raise WorktreeError(
@@ -824,7 +857,7 @@ class WorktreeManager:
             if rc_stat == 0:
                 diff_stat = out_stat.decode("utf-8", errors="replace").strip()
             else:
-                rc_s2, out_s2, _ = _run_git(wt_path, ["diff", "--stat", base_commit])
+                rc_s2, out_s2, _ = _run_git(wt_path, ["diff", *DIFF_SAFETY_OPTIONS, "--stat", *eoo, base_commit])
                 diff_stat = out_s2.decode("utf-8", errors="replace").strip() if rc_s2 == 0 else ""
 
         return combined, changed_files, diff_stat
@@ -1088,7 +1121,7 @@ class WorktreeManager:
         apply_check_ok = True
         apply_check_err = ""
         if patch_bytes:
-            rc_chk, _, err_chk = _run_git(git_root, ["apply", "--check", "-"], input_bytes=patch_bytes)
+            rc_chk, _, err_chk = _run_git(git_root, _APPLY_CHECK_ARGS, input_bytes=patch_bytes)
             apply_check_ok = rc_chk == 0
             if not apply_check_ok:
                 apply_check_err = err_chk.decode("utf-8", errors="replace").strip()
@@ -1195,7 +1228,7 @@ class WorktreeManager:
                 }
 
             # Dry-run check BEFORE any write!
-            rc_chk, _, err_chk = _run_git(git_root, ["apply", "--check", "-"], input_bytes=patch_bytes)
+            rc_chk, _, err_chk = _run_git(git_root, _APPLY_CHECK_ARGS, input_bytes=patch_bytes)
             if rc_chk != 0:
                 raise WorktreeDriftError(
                     "Patch conflict detected by `git apply --check` (no files mutated): "
@@ -1203,7 +1236,7 @@ class WorktreeManager:
                 )
 
             # Apply cleanly to canonical working tree (never touches unrelated uncommitted files).
-            rc_app, _, err_app = _run_git(git_root, ["apply", "-"], input_bytes=patch_bytes)
+            rc_app, _, err_app = _run_git(git_root, _APPLY_ARGS, input_bytes=patch_bytes)
             if rc_app != 0:
                 raise WorktreeError(
                     f"`git apply` failed: {redact_text(err_app.decode('utf-8', errors='replace').strip())}"
@@ -1337,7 +1370,9 @@ class WorktreeManager:
                         git_root = Path(str(meta.get("git_root") or "")).resolve()
                         if git_root.is_dir():
                             # Never pass `--force` to `git worktree remove` so Git independently enforces cleanliness!
-                            rc_rm, _, err_rm = _run_git(git_root, ["worktree", "remove", str(wt_path)])
+                            rc_rm, _, err_rm = _run_git(
+                                git_root, ["worktree", "remove", *end_of_options(), str(wt_path)]
+                            )
                             if rc_rm != 0:
                                 skipped_dirty.append(
                                     {
