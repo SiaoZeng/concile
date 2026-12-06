@@ -5,12 +5,12 @@
       "S110": 19
     },
     "concile/agy_adapter.py": {
-      "BLE001": 30,
+      "BLE001": 28,
       "S110": 28
     },
     "concile/claude_adapter.py": {
-      "BLE001": 10,
-      "S110": 9
+      "BLE001": 9,
+      "S110": 8
     },
     "concile/codex_adapter.py": {
       "BLE001": 28,
@@ -26,8 +26,8 @@
       "BLE001": 1
     },
     "concile/hermes_adapter.py": {
-      "BLE001": 9,
-      "S110": 9
+      "BLE001": 7,
+      "S110": 7
     },
     "concile/http_transport.py": {
       "BLE001": 5
@@ -39,8 +39,7 @@
       "BLE001": 1
     },
     "concile/orchestrator.py": {
-      "BLE001": 5,
-      "S110": 1
+      "BLE001": 1
     },
     "concile/orchestrator_cancel.py": {
       "BLE001": 6,
@@ -67,10 +66,6 @@
     "concile/pi_adapter.py": {
       "BLE001": 17,
       "S110": 14
-    },
-    "concile/proc_utils.py": {
-      "BLE001": 3,
-      "S110": 3
     },
     "concile/scheduler.py": {
       "BLE001": 7
@@ -165,7 +160,7 @@
   ],
   "schema": 1,
   "totals": {
-    "BLE001": 265,
-    "S110": 155
+    "BLE001": 253,
+    "S110": 148
   }
 }
