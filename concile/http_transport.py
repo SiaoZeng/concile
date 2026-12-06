@@ -123,8 +123,11 @@ def _is_loopback_host_header(host_header: str, *, bound_port: Optional[int] = No
 
 _HTTP_CSP = (
     "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-    "img-src data: blob:; font-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'"
+    "img-src data: blob:; font-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; "
+    "frame-ancestors 'none'"
 )
+# Minimal policy for every non-app response (JSON, 304 without a CSP, stdlib `send_error` pages).
+_HTTP_FALLBACK_CSP = "default-src 'none'; frame-ancestors 'none'"
 
 
 def _dumps_compact(payload: Any) -> bytes:
@@ -140,11 +143,40 @@ def make_http_server(srv: Any, *, host: str = "127.0.0.1", port: int = 8787) -> 
         # HTTP/1.1 keep-alive: the UI polls several times per second; reusing the TCP connection
         # avoids a connect + new handler thread per request. Every response sets Content-Length.
         protocol_version = "HTTP/1.1"
+        # Concile never speaks HTTP/0.9. With the stdlib default ("HTTP/0.9"), Python 3.9 answers a
+        # malformed request line with a bare body (no status line, no headers), i.e. without the
+        # frame-protection headers that end_headers() adds. HTTP/1.0 keeps them on every error page.
+        default_request_version = "HTTP/1.0"
         timeout = 45  # idle keep-alive sockets release their thread (long-polls are <= 25 s)
         server_version = f"Concile/{SERVER_VERSION}"
 
+        # Per-response bookkeeping for the anti-framing headers added in `end_headers`.
+        _concile_status = 0
+        _concile_csp_sent = False
+
         def log_message(self, format: str, *args: Any) -> None:
             return
+
+        def send_response_only(self, code: int, message: Optional[str] = None) -> None:
+            self._concile_status = int(code)
+            self._concile_csp_sent = False
+            super().send_response_only(code, message)
+
+        def send_header(self, keyword: str, value: str) -> None:
+            if keyword.lower() == "content-security-policy":
+                self._concile_csp_sent = True
+            super().send_header(keyword, value)
+
+        def end_headers(self) -> None:
+            # Single choke point for every final response (app HTML, 304, JSON, stdlib `send_error`):
+            # the HTTP-mode UI is only ever opened top-level, so no origin may frame it — this blocks
+            # clickjacking of Approve/Apply. MCP host mode delivers the HTML via `resources/read`
+            # (no HTTP headers), so host-managed embedding is unaffected.
+            if self._concile_status >= 200:
+                super().send_header("X-Frame-Options", "DENY")
+                if not self._concile_csp_sent:
+                    super().send_header("Content-Security-Policy", _HTTP_FALLBACK_CSP)
+            super().end_headers()
 
         def _bound_port(self) -> int:
             try:

@@ -1,6 +1,7 @@
 import { getLocale, t, type MessageKey } from './i18n';
 import { escapeHtml } from './markdown';
 import { D, H, S } from './state';
+import type { WorktreePatchPreview } from './types';
 import {
   deferPanelRefreshOnBlur,
   formatHandoverStep,
@@ -33,6 +34,255 @@ function mkActionBtn(
       });
   };
   return btn;
+}
+
+/** Characters rendered before "Show all"; keeps the banner DOM light for large patches. */
+export const PATCH_PREVIEW_CHARS = 8000;
+
+type PreviewWithSize = WorktreePatchPreview & { patch_bytes_len?: number };
+
+export interface PatchFileEntry {
+  path: string;
+  oldPath?: string;
+  /** git status letter: Added, Modified, Deleted, Renamed, Copied. */
+  status: 'A' | 'M' | 'D' | 'R' | 'C';
+  oldMode?: string;
+  newMode?: string;
+  binary?: boolean;
+  /** false: listed by the server (`changed_files`) but not present in the (truncated) preview text. */
+  shown: boolean;
+}
+
+export type PatchRisk = 'ci' | 'dotfile' | 'exec' | 'symlink' | 'mode' | 'binary';
+
+// Literal keys (not a template) so the i18n unused-key check and `MessageKey` typing see them; `mode` shows old→new.
+const RISK_LABEL_KEYS: Record<Exclude<PatchRisk, 'mode'>, MessageKey> = {
+  ci: 'worktree.risk.ci',
+  dotfile: 'worktree.risk.dotfile',
+  exec: 'worktree.risk.exec',
+  symlink: 'worktree.risk.symlink',
+  binary: 'worktree.risk.binary',
+};
+
+// Paths whose content runs without a further explicit human step: CI pipelines, git-hook
+// managers, package-manager/test-runner/build entry points (npm lifecycle scripts, setup.py,
+// pyproject build backends, conftest.py, Makefile, Dockerfile), shell/editor auto-exec (direnv,
+// VS Code tasks, devcontainers) and git metadata that redirects fetches or filters.
+const CI_PATH_RE =
+  /(^|\/)(\.(github|gitlab|circleci|buildkite|husky|githooks|devcontainer|vscode)\/|((\.gitlab-ci|\.travis|azure-pipelines|bitbucket-pipelines|\.drone|lefthook|\.yarnrc)\.yml|\.pre-commit-config\.yaml|Jenkinsfile|(GNU)?[Mm]akefile|package\.json|\.npmrc|setup\.py|pyproject\.toml|conftest\.py|Dockerfile|\.envrc|\.gitmodules|\.gitattributes)$)/;
+// Appended by the server's `truncate_text` when `diff_text` exceeds its result budget.
+const SERVER_TRUNC_RE = /\n\.\.\. \[truncated \d+ chars\]$/;
+const GIT_ESCAPES: Record<string, string> = { a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r' };
+
+/** Decode a git path token: C-quoted (`"a/\303\244 x"`) or plain, without `a/`/`b/` prefix or trailing tab. */
+function gitPath(raw: string): string {
+  let p = raw.replace(/\t$/, '');
+  if (/^".+"$/.test(p)) {
+    p = p.slice(1, -1).replace(/\\([0-7]{3}|.)/g, (_m, e: string) =>
+      e.length > 1 ? String.fromCharCode(parseInt(e, 8)) : GIT_ESCAPES[e] ?? e);
+    try {
+      // Octal escapes are UTF-8 bytes; already-decoded non-Latin-1 chars mean quotePath=false.
+      if (!/[^\x00-\xff]/.test(p)) {
+        p = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(p, (c) => c.charCodeAt(0)));
+      }
+    } catch {
+      // Not valid UTF-8: keep the byte-per-char form, which still shows every escaped byte.
+    }
+  }
+  return p.replace(/^[ab]\//, '');
+}
+
+/**
+ * File list from a unified git patch. Extended headers are only read between `diff --git` and the
+ * first hunk/binary marker, so patch content lines (always prefixed) can never spoof them.
+ * `listed` (server `changed_files`) adds files that a truncated preview does not contain.
+ */
+export function parsePatchFiles(text: string, listed: readonly string[] = []): PatchFileEntry[] {
+  const files: PatchFileEntry[] = [];
+  let cur: PatchFileEntry | null = null;
+  for (const line of text.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      const rest = line.slice(11);
+      // Unquoted `a/X b/X` is symmetric; renames are corrected by `rename to` / `+++` below.
+      const b = /"(?:[^"\\]|\\.)*"$/.exec(rest)?.[0] ?? rest.slice(Math.floor(rest.length / 2) + 1);
+      files.push((cur = { path: gitPath(b), status: 'M', shown: true }));
+      continue;
+    }
+    if (!cur) continue;
+    if (line.startsWith('@@') || line === 'GIT binary patch' || line.startsWith('Binary files ')) {
+      cur.binary = line[0] !== '@';
+      cur = null; // header done: ignore content lines until the next `diff --git`
+      continue;
+    }
+    const m = /^(old mode|new mode|deleted file mode|new file mode|rename from|rename to|copy from|copy to|index|\+\+\+) (.*)$/.exec(line);
+    const v = m?.[2] ?? '';
+    switch (m?.[1]) {
+      case 'old mode': cur.oldMode = v; break;
+      case 'new mode': cur.newMode = v; break;
+      case 'deleted file mode': cur.status = 'D'; cur.oldMode = v; break;
+      case 'new file mode': cur.status = 'A'; cur.newMode = v; break;
+      case 'rename from':
+      case 'copy from': cur.oldPath = gitPath(v); break;
+      case 'rename to': cur.status = 'R'; cur.path = gitPath(v); break;
+      case 'copy to': cur.status = 'C'; cur.path = gitPath(v); break;
+      case 'index': {
+        const mode = /\s(\d{6})$/.exec(v)?.[1];
+        cur.oldMode ??= mode;
+        cur.newMode ??= mode;
+        break;
+      }
+      case '+++': if (v !== '/dev/null') cur.path = gitPath(v);
+    }
+  }
+  const seen = new Set(files.flatMap((f) => [f.path, f.oldPath]));
+  for (const p of listed) if (!seen.has(p)) files.push({ path: p, status: 'M', shown: false });
+  return files;
+}
+
+export function patchFileRisks(f: PatchFileEntry): PatchRisk[] {
+  const risks: PatchRisk[] = [];
+  const paths = [f.path, f.oldPath || ''];
+  if (paths.some((p) => CI_PATH_RE.test(p))) risks.push('ci');
+  else if (paths.some((p) => /(^|\/)\./.test(p))) risks.push('dotfile');
+  const nm = f.status === 'D' ? '' : f.newMode;
+  if (nm === '120000') risks.push('symlink');
+  else if (nm === '100755' && f.oldMode !== nm) risks.push('exec');
+  else if (nm && nm !== f.oldMode && (f.oldMode || nm !== '100644')) risks.push('mode');
+  if (f.binary) risks.push('binary');
+  return risks;
+}
+
+export interface PatchReviewGate {
+  shown: number;
+  total: number;
+  /** The full patch text is available client-side (not truncated by the server, not empty). */
+  complete: boolean;
+  /** Only the first `limit` characters are rendered. */
+  clipped: boolean;
+  /** The whole patch is on screen: only then is Apply enabled without the unreviewed confirmation. */
+  reviewed: boolean;
+}
+
+export function patchReviewGate(diffText: string, showFull: boolean, limit = PATCH_PREVIEW_CHARS): PatchReviewGate {
+  const total = diffText.length;
+  const complete = total > 0 && !SERVER_TRUNC_RE.test(diffText);
+  const clipped = total > limit && !showFull;
+  return { shown: clipped ? limit : total, total, complete, clipped, reviewed: complete && !clipped };
+}
+
+// Review state of the preview object currently on screen; a new preview (new object) starts unreviewed.
+let reviewFor: WorktreePatchPreview | null = null;
+let reviewFull = false;
+let reviewArmed = false;
+
+function refreshBanners(): void {
+  S.lastBannerKey = '';
+  updateBanners();
+}
+
+/** Worktree patch preview: header pills, risk-flagged file list, truncation banner and gated Apply. */
+function renderPatchPreview(activePreview: WorktreePatchPreview, wtRoomId: string): HTMLDivElement {
+  const prevBox = mk('div', 'worktree-preview');
+  const prevHead = mk('div', 'worktree-preview-head');
+  prevHead.appendChild(mk('strong', undefined, t('worktree.previewTitle', { seat: activePreview.seat_handle })));
+  if (activePreview.base_commit) prevHead.appendChild(mk('span', 'interaction-kv-pill', `base ${activePreview.base_commit.slice(0, 10)}`));
+  if (activePreview.patch_sha256) prevHead.appendChild(mk('span', 'interaction-kv-pill', `sha256 ${activePreview.patch_sha256.slice(0, 10)}`));
+  if (typeof activePreview.can_apply === 'boolean') {
+    prevHead.appendChild(mk(
+      'span',
+      `interaction-kv-pill ${activePreview.can_apply ? 'ok' : 'warn'}`,
+      activePreview.can_apply ? t('worktree.canApplyYes') : t('worktree.canApplyNo'),
+    ));
+  }
+
+  if (reviewFor !== activePreview) {
+    reviewFor = activePreview;
+    reviewFull = false;
+    reviewArmed = false;
+  }
+  const diffText = activePreview.diff_text || '';
+  const gate = patchReviewGate(diffText, reviewFull);
+  const applicable = Boolean(activePreview.can_apply && activePreview.changed_files?.length &&
+    activePreview.base_commit && activePreview.patch_sha256);
+  const applyBtn = (label: string, cls: string, disabled = false): HTMLButtonElement => {
+    const btn = mk('button', `btn btn-xs ${cls}`, label);
+    btn.disabled = disabled;
+    btn.onclick = () => {
+      btn.disabled = true;
+      void H.dispatch({
+        action: 'worktree_action', subaction: 'apply_patch', room_id: wtRoomId,
+        seat_handle: activePreview.seat_handle,
+        payload: { expected_base_commit: activePreview.base_commit, expected_patch_sha256: activePreview.patch_sha256 },
+      }).catch(H.handleActionError).finally(() => {
+        S.worktreePatchPreview = null;
+        refreshBanners();
+      });
+    };
+    return btn;
+  };
+  const stateBtn = (label: string, cls: string, onclick: () => void): HTMLButtonElement => {
+    const btn = mk('button', `btn btn-xs ${cls}`.trim(), label);
+    btn.onclick = () => { onclick(); refreshBanners(); };
+    return btn;
+  };
+
+  // Enabled only once the whole patch is on screen; otherwise see the truncation banner below.
+  if (applicable) prevHead.appendChild(applyBtn(t('worktree.confirmApply'), 'btn-primary', !gate.reviewed));
+  const closeBtn = stateBtn(t('worktree.closePreview'), '', () => { S.worktreePatchPreview = null; });
+  closeBtn.style.marginLeft = 'auto';
+  prevHead.appendChild(closeBtn);
+  prevBox.appendChild(prevHead);
+
+  const files = parsePatchFiles(diffText, activePreview.changed_files || []);
+  if (files.length > 0) {
+    // Flagged files first, so a long list cannot bury them.
+    const rows = files.map((f) => ({ f, risks: patchFileRisks(f) }))
+      .sort((a, b) => Number(b.risks.length > 0) - Number(a.risks.length > 0));
+    const list = mk('div', 'recovery-meta', t('worktree.filesHeading', {
+      count: files.length,
+      flagged: rows.filter((r) => r.risks.length > 0).length,
+    }));
+    list.style.cssText = 'max-height:120px;overflow:auto';
+    for (const { f, risks } of rows) {
+      const row = mk('div');
+      row.append(
+        f.shown ? mk('span', 'interaction-kv-pill', f.status) : mk('span', 'interaction-kv-pill warn', t('worktree.fileNotShown')),
+        ' ',
+        mk('code', undefined, f.oldPath ? `${f.oldPath} → ${f.path}` : f.path),
+      );
+      for (const r of risks) {
+        row.append(' ', mk('span', 'interaction-kv-pill warn', r === 'mode'
+          ? `${f.oldMode || '∅'}→${f.newMode}`
+          : t(RISK_LABEL_KEYS[r])));
+      }
+      list.appendChild(row);
+    }
+    prevBox.appendChild(list);
+  }
+
+  if (!gate.reviewed && (diffText || files.length > 0)) {
+    const trunc = mk('div', 'banner');
+    trunc.style.margin = '0';
+    const bytes = (activePreview as PreviewWithSize).patch_bytes_len ?? '?';
+    trunc.appendChild(mk('div', undefined, gate.complete
+      ? t('worktree.truncClient', { shown: gate.shown, total: gate.total })
+      : t('worktree.truncServer', { shown: gate.total, bytes })));
+    if (gate.clipped) trunc.appendChild(stateBtn(t('worktree.showFull'), '', () => { reviewFull = true; }));
+    if (!gate.complete && applicable) {
+      // Server-truncated: full review is impossible here, so applying needs two explicit clicks.
+      // Cancel takes the arming button's spot, so an accidental double-click never confirms.
+      trunc.append(' ', reviewArmed
+        ? stateBtn(t('interaction.cancelBtn'), '', () => { reviewArmed = false; })
+        : stateBtn(t('worktree.applyUnreviewed'), 'btn-danger', () => { reviewArmed = true; }));
+      if (reviewArmed) trunc.append(' ', applyBtn(t('worktree.confirmUnreviewed', { bytes }), 'btn-danger'));
+    }
+    prevBox.appendChild(trunc);
+  }
+
+  prevBox.appendChild(mk('pre', 'worktree-preview-code', diffText
+    ? diffText.slice(0, gate.shown)
+    : activePreview.diff_stat || files.map((f) => f.path).join('\n') || t('worktree.noChanges')));
+  return prevBox;
 }
 
 function updateAlertBanners(): void {
@@ -237,7 +487,7 @@ export function updateBanners(): void {
         void H.dispatch({ action: 'worktree_action', room_id: wtRoomId, subaction: 'preview_patch', seat_handle: wt.seat_handle })
           .then((sc) => {
             const res = sc?.result || {};
-            S.worktreePatchPreview = {
+            const preview: PreviewWithSize = {
               room_id: wtRoomId,
               seat_handle: wt.seat_handle,
               base_commit: String(res.base_commit || wt.base_commit || ''),
@@ -246,9 +496,10 @@ export function updateBanners(): void {
               diff_stat: String(res.diff_stat || wt.diff_stat || ''),
               diff_text: String(res.diff_text || wt.diff_text || ''),
               changed_files: Array.isArray(res.changed_files) ? res.changed_files : wt.changed_files,
+              patch_bytes_len: typeof res.patch_bytes_len === 'number' ? res.patch_bytes_len : undefined,
             };
-            S.lastBannerKey = '';
-            updateBanners();
+            S.worktreePatchPreview = preview;
+            refreshBanners();
           })
           .catch(H.handleActionError)
           .finally(() => { previewBtn.disabled = false; });
@@ -290,45 +541,7 @@ export function updateBanners(): void {
     row.appendChild(pruneBtn);
     wtBar.appendChild(row);
 
-    if (activePreview) {
-      const prevBox = mk('div', 'worktree-preview');
-      const prevHead = mk('div', 'worktree-preview-head');
-      prevHead.appendChild(mk('strong', undefined, t('worktree.previewTitle', { seat: activePreview.seat_handle })));
-      if (activePreview.base_commit) prevHead.appendChild(mk('span', 'interaction-kv-pill', `base ${activePreview.base_commit.slice(0, 10)}`));
-      if (activePreview.patch_sha256) prevHead.appendChild(mk('span', 'interaction-kv-pill', `sha256 ${activePreview.patch_sha256.slice(0, 10)}`));
-      if (typeof activePreview.can_apply === 'boolean') {
-        prevHead.appendChild(mk(
-          'span',
-          `interaction-kv-pill ${activePreview.can_apply ? 'ok' : 'warn'}`,
-          activePreview.can_apply ? t('worktree.canApplyYes') : t('worktree.canApplyNo'),
-        ));
-      }
-      if (activePreview.can_apply && activePreview.changed_files?.length && activePreview.base_commit && activePreview.patch_sha256) {
-        const applyBtn = mk('button', 'btn btn-primary btn-xs', t('worktree.confirmApply'));
-        applyBtn.onclick = () => {
-          applyBtn.disabled = true;
-          void H.dispatch({
-            action: 'worktree_action', subaction: 'apply_patch', room_id: wtRoomId,
-            seat_handle: activePreview.seat_handle,
-            payload: { expected_base_commit: activePreview.base_commit, expected_patch_sha256: activePreview.patch_sha256 },
-          }).catch(H.handleActionError).finally(() => {
-            S.worktreePatchPreview = null;
-            S.lastBannerKey = '';
-            updateBanners();
-          });
-        };
-        prevHead.appendChild(applyBtn);
-      }
-      const closeBtn = mk('button', 'btn btn-xs', t('worktree.closePreview'));
-      closeBtn.style.marginLeft = 'auto';
-      closeBtn.onclick = () => { S.worktreePatchPreview = null; S.lastBannerKey = ''; updateBanners(); };
-      prevHead.appendChild(closeBtn);
-
-      const bodyText = activePreview.diff_text || activePreview.diff_stat ||
-        (activePreview.changed_files?.length ? activePreview.changed_files.join('\n') : t('worktree.noChanges'));
-      prevBox.append(prevHead, mk('pre', 'worktree-preview-code', bodyText.slice(0, 8000)));
-      wtBar.appendChild(prevBox);
-    }
+    if (activePreview) wtBar.appendChild(renderPatchPreview(activePreview, wtRoomId));
 
     bodySlot.appendChild(wtBar);
   }
