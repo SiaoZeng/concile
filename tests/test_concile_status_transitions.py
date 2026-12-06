@@ -231,30 +231,30 @@ def test_seat_guard_is_the_table(ledger):
     log, _, rid = ledger
     run = log.create_run(room_id=rid, round_id="r1", mode="chat", prompt_preview="p", seat_configs=_seats())
     rid_run = run["run_id"]
-    log.update_run_seat(rid_run, "codex", {"status": "running"})
-    log.update_run_seat(rid_run, "codex", {"status": "streaming", "partial_text": "a"})
-    log.update_run_seat(rid_run, "codex", {"status": "completed", "partial_text": "done"})
+    log.coalescer.update_seat(rid_run, "codex", {"status": "running"})
+    log.coalescer.update_seat(rid_run, "codex", {"status": "streaming", "partial_text": "a"})
+    log.coalescer.update_seat(rid_run, "codex", {"status": "completed", "partial_text": "done"})
     # Late streaming data and a regression to an active state never touch a terminal seat.
     for patch in ({"partial_text": "late"}, {"activity": "late"}, {"status": "running"},
                   {"status": "streaming", "partial_text": "late"}, {"status": "queued"}):
-        log.update_run_seat(rid_run, "codex", patch)
+        log.coalescer.update_seat(rid_run, "codex", patch)
         seat = log.get_run(rid_run)["seat_states"]["codex"]
         assert (seat["status"], seat["partial_text"], seat["activity"]) == ("completed", "done", ""), patch
     # A non-status field still lands on a terminal seat (e.g. the persisted event id).
-    log.update_run_seat(rid_run, "codex", {"event_id": "evt_1"})
+    log.coalescer.update_seat(rid_run, "codex", {"event_id": "evt_1"})
     assert log.get_run(rid_run)["seat_states"]["codex"]["event_id"] == "evt_1"
     # The `only_if_status` compare-and-set precondition must name a real seat status.
-    log.update_run_seat(rid_run, "claude", {"activity": "waiting"}, only_if_status="queued")
+    log.coalescer.update_seat(rid_run, "claude", {"activity": "waiting"}, only_if_status="queued")
     assert log.get_run(rid_run)["seat_states"]["claude"]["activity"] == "waiting"
-    log.update_run_seat(rid_run, "codex", {"event_id": "evt_2"}, only_if_status="queued")
+    log.coalescer.update_seat(rid_run, "codex", {"event_id": "evt_2"}, only_if_status="queued")
     assert log.get_run(rid_run)["seat_states"]["codex"]["event_id"] == "evt_1"
     # A settled outcome may be replaced by another terminal outcome (e.g. the next workflow step's).
-    log.update_run_seat(rid_run, "codex", {"status": "cancelled", "error": "stopped"})
+    log.coalescer.update_seat(rid_run, "codex", {"status": "cancelled", "error": "stopped"})
     assert log.get_run(rid_run)["seat_states"]["codex"]["status"] == "cancelled"
     with pytest.raises(InvalidTransition):
-        log.update_run_seat(rid_run, "claude", {"activity": "x"}, only_if_status="waiting")
+        log.coalescer.update_seat(rid_run, "claude", {"activity": "x"}, only_if_status="waiting")
     with pytest.raises(InvalidTransition):
-        log.update_run_seat(rid_run, "claude", {"status": "done"})
+        log.coalescer.update_seat(rid_run, "claude", {"status": "done"})
     assert log.get_run(rid_run)["seat_states"]["claude"]["status"] == "queued"
 
 

@@ -366,7 +366,7 @@ def test_autopilot_scenario_runs_two_quorum_waves_on_the_target():
     # Two waves of a 2-seat room: at least the writes of two plain 2-seat turns.
     assert got["autopilot_2seat_2round_write_txns"] >= 2 * 25, got
     assert got["autopilot_2seat_2round_overhead_ms"] > 0, got
-    # Like the 4-seat turn, both seats may race into one `EventLog._flush_run`, so a single
+    # Like the 4-seat turn, both seats may race into one coalescer flush, so a single
     # iteration can measure one transaction fewer; the gated median is stable.
     lo, hi = details["autopilot_2seat_2round_write_txns_min_max"][0]
     assert hi - lo <= 1 and lo <= got["autopilot_2seat_2round_write_txns"] <= hi, (lo, hi, got)

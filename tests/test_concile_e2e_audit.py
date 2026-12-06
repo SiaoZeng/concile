@@ -616,11 +616,10 @@ def test_e2e_steer_seat_reconcile_non_daemon_and_eventlog_live_reattach(tmp_path
         assert any(r["goal_id"] == g_wait["goal_id"] for r in reconciled["reconciled"])
         assert orch.ledger.get_goal(g_wait["goal_id"])["status"] == "needs_reconcile"
 
-        # 4g. EventLog.update_run_seat re-attaches if evicted from _live_runs.
-        with log._live_lock:
-            log._live_runs.pop(run["run_id"], None)
-        log.update_run_seat(run["run_id"], "pi", {"partial_text": "reattached delta"})
-        log.flush_live_states()
+        # 4g. The seat coalescer re-attaches a run whose live state was evicted.
+        log.coalescer.discard([run["run_id"]])
+        log.coalescer.update_seat(run["run_id"], "pi", {"partial_text": "reattached delta"})
+        log.coalescer.flush_all()
         loaded = log.get_run(run["run_id"])
         assert loaded["seat_states"]["pi"]["partial_text"] == "reattached delta"
 
@@ -1142,9 +1141,9 @@ def test_e2e_stop_server_paths_orphaned_reap_and_goal_rejection_status(tmp_path)
 
         # 6j. Orphaned wedged `running` DB row with no live thread is reaped directly to `cancelled` on Stop.
         orphan = log.create_run(room_id=rid, round_id="rnd_orph", mode="chat", prompt_preview="stuck", seat_configs=seats)
-        log.update_run_seat(orphan["run_id"], "codex", {"status": "streaming", "partial_text": "halfway"})
-        log.update_run_seat(orphan["run_id"], "antigravity", {"status": "running"})
-        log.flush_live_states()
+        log.coalescer.update_seat(orphan["run_id"], "codex", {"status": "streaming", "partial_text": "halfway"})
+        log.coalescer.update_seat(orphan["run_id"], "antigravity", {"status": "running"})
+        log.coalescer.flush_all()
         stop_orph = _call_tool(server, "concile_app_dispatch", {"action": "stop_run", "room_id": rid, "run_id": orphan["run_id"]})
         assert not stop_orph.get("isError")
         orph_after = log.get_run(orphan["run_id"])

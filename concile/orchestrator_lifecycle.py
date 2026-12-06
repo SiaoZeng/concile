@@ -17,7 +17,7 @@ Order (extended for Autopilot rolling waves, delta sota-1.2 §3 1D / T-1):
    `running` in the database; startup reaping (`EventLog.reap_orphaned_runs`) turns its seats into
    `interrupted` once this process is gone. A second bounded wait (`pool_timeout`) covers jobs that
    were already running.
-6. Live run states flushed.
+6. Coalescer flushed: buffered seat-run state (`SeatCoalescer.flush_all`) is written.
 7. Sessions closed through the session pool (Anhang C.5 step 6, `providers.pool.SessionPool.close_all`): every
    pooled provider process in parallel, each bounded by 5 s with process-group escalation (SIGKILL), then every
    adapter the pool owns (default instances and the other instances' adapters) in parallel with the same bound.
@@ -164,7 +164,7 @@ class OrchestratorLifecycleMixin:
             pool.shutdown(wait=False, cancel_futures=True)
         if left and self._await_local_work(pool_timeout, interrupted):
             logger.warning("Local runs still active after the close timeouts; closing adapters anyway")
-        self._shutdown_step("Live state flush", self.log.flush_live_states)  # 6.
+        self._shutdown_step("Coalescer flush", self.log.coalescer.flush_all)  # 6.
         self._shutdown_step("Session pool close", functools.partial(  # 7.
             self._session_pool.close_all, timeout=DEFAULT_CLOSE_TIMEOUT_S))
         self._stop_lease_heartbeat()  # 8.

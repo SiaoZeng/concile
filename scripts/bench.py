@@ -18,7 +18,11 @@ Metrics (each scenario is executed in `RUNS` independent runs on a fresh databas
   `EventLog._write_impl` (used by both `_write` and `_write_quiet`). Writes issued by the
   timer-driven `concile-db-flusher` thread are timing-dependent and are reported separately as
   `turn_{2,4}seat_flusher_txns` (informational, not gated).
-* `autopilot_2seat_2round_{overhead_ms,write_txns,flusher_txns}`: one user message in a 2-seat room
+* `turn_{2,4}seat_write_bytes` (bytes): logical write volume of the same foreground transactions:
+  UTF-8 bytes of the text/blob parameters (8 per number) of every non-`SELECT` statement (see
+  `TxnCounter`). Measures write amplification, e.g. re-serializing every seat's state per update.
+  The flusher's share is `turn_{2,4}seat_flusher_bytes` (informational).
+* `autopilot_2seat_2round_{overhead_ms,write_txns,flusher_txns,write_bytes,flusher_bytes}`: one user message in a 2-seat room
   with `auto_mode=complete` that the Autopilot coordinator drives through two rolling waves (fakes
   answer `status=continue`, then `status=done`; stop reason `quorum_done`). Overhead is the wall
   time minus the per-round critical-path fake time summed over both rounds; write transactions are
@@ -185,12 +189,18 @@ METRICS: Dict[str, Tuple[str, str, str, float]] = {
     "turn_2seat_overhead_ms": ("timing", "ms", "turn_2seat", 0.0),
     "turn_2seat_write_txns": ("counter", "txns", "turn_2seat", 0.0),
     "turn_2seat_flusher_txns": ("info", "txns", "turn_2seat", 0.0),
+    "turn_2seat_write_bytes": ("bytes", "B", "turn_2seat", 0.0),
+    "turn_2seat_flusher_bytes": ("info", "B", "turn_2seat", 0.0),
     "turn_4seat_overhead_ms": ("timing", "ms", "turn_4seat", 0.0),
     "turn_4seat_write_txns": ("counter", "txns", "turn_4seat", 1.0),
     "turn_4seat_flusher_txns": ("info", "txns", "turn_4seat", 0.0),
+    "turn_4seat_write_bytes": ("bytes", "B", "turn_4seat", 0.0),
+    "turn_4seat_flusher_bytes": ("info", "B", "turn_4seat", 0.0),
     "autopilot_2seat_2round_overhead_ms": ("timing", "ms", "autopilot", 0.0),
     "autopilot_2seat_2round_write_txns": ("counter", "txns", "autopilot", 0.0),
     "autopilot_2seat_2round_flusher_txns": ("info", "txns", "autopilot", 0.0),
+    "autopilot_2seat_2round_write_bytes": ("bytes", "B", "autopilot", 0.0),
+    "autopilot_2seat_2round_flusher_bytes": ("info", "B", "autopilot", 0.0),
     "poll_incremental_bytes": ("bytes", "B", "poll", 0.0),
     "poll_incremental_ms": ("timing", "ms", "poll", 0.0),
     "poll_unchanged_bytes": ("bytes", "B", "poll", 0.0),
@@ -318,8 +328,53 @@ class FakeAdapter:
 # --------------------------------------------------------------------------- instrumentation
 
 
+def _param_bytes(params: Any) -> int:
+    """Payload bytes of one statement's bound parameters (UTF-8 text/blob length, 8 per number)."""
+    values = params.values() if isinstance(params, dict) else (params or ())
+    total = 0
+    for value in values:
+        if isinstance(value, str):
+            total += len(value.encode("utf-8"))
+        elif isinstance(value, (bytes, bytearray, memoryview)):
+            total += len(value)
+        elif value is not None:
+            total += 8
+    return total
+
+
+class _ByteCountingConnection:
+    """Forwards to a `sqlite3.Connection` and reports the parameter bytes of every non-`SELECT` statement."""
+
+    def __init__(self, conn: Any, sink: Callable[[int], None]) -> None:
+        self._conn = conn
+        self._sink = sink
+
+    @staticmethod
+    def _writes(sql: str) -> bool:
+        return not str(sql).lstrip().upper().startswith("SELECT")
+
+    def execute(self, sql: str, params: Any = ()) -> Any:
+        if self._writes(sql):
+            self._sink(_param_bytes(params))
+        return self._conn.execute(sql, params)
+
+    def executemany(self, sql: str, seq_of_params: Any) -> Any:
+        rows = list(seq_of_params)
+        if self._writes(sql):
+            self._sink(sum(_param_bytes(p) for p in rows))
+        return self._conn.executemany(sql, rows)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
 class TxnCounter:
-    """Counts write transactions at `EventLog._write_impl` (the only `BEGIN IMMEDIATE` site)."""
+    """Counts write transactions and their bound payload bytes at `EventLog._write_impl`.
+
+    `_write_impl` is the only `BEGIN IMMEDIATE` site. Bytes are the UTF-8 lengths of the text/blob
+    parameters (8 per number) of every non-`SELECT` statement run on the yielded connection: the
+    logical write volume (e.g. a full `seat_states_json` rewrite vs. one per-item upsert).
+    """
 
     BACKGROUND_THREADS = ("concile-db-flusher",)
 
@@ -328,16 +383,28 @@ class TxnCounter:
         self._lock = threading.Lock()
         self.foreground = 0
         self.background = 0
+        self.foreground_bytes = 0
+        self.background_bytes = 0
         orig = log._write_impl
 
-        def _counting_write_impl(*args: Any, **kwargs: Any) -> Any:
-            name = threading.current_thread().name
+        @contextlib.contextmanager
+        def _counting_write_impl(*args: Any, **kwargs: Any) -> Iterator[Any]:
+            background = threading.current_thread().name in self.BACKGROUND_THREADS
             with self._lock:
-                if name in self.BACKGROUND_THREADS:
+                if background:
                     self.background += 1
                 else:
                     self.foreground += 1
-            return orig(*args, **kwargs)
+
+            def _sink(nbytes: int) -> None:
+                with self._lock:
+                    if background:
+                        self.background_bytes += nbytes
+                    else:
+                        self.foreground_bytes += nbytes
+
+            with orig(*args, **kwargs) as conn:
+                yield _ByteCountingConnection(conn, _sink)
 
         log._write_impl = _counting_write_impl
 
@@ -345,10 +412,16 @@ class TxnCounter:
         with self._lock:
             self.foreground = 0
             self.background = 0
+            self.foreground_bytes = 0
+            self.background_bytes = 0
 
     def snapshot(self) -> Tuple[int, int]:
         with self._lock:
             return self.foreground, self.background
+
+    def bytes_snapshot(self) -> Tuple[int, int]:
+        with self._lock:
+            return self.foreground_bytes, self.background_bytes
 
 
 class WaitTracer:
@@ -581,19 +654,27 @@ def _measure_turns(seats: Sequence[str], prefix: str, details: Optional[Dict[str
                 overheads: List[float] = []
                 fgs: List[int] = []
                 bgs: List[int] = []
+                fg_bytes: List[int] = []
+                bg_bytes: List[int] = []
                 for _ in range(TURN_ITERATIONS):
                     wall, adapter, fg, bg = turn()
+                    fgb, bgb = rig.txns.bytes_snapshot()
                     overheads.append((wall - adapter) * 1000.0)
                     fgs.append(fg)
                     bgs.append(bg)
+                    fg_bytes.append(fgb)
+                    bg_bytes.append(bgb)
             finally:
                 rig.close()
     if details is not None:
         details.setdefault(f"{prefix}_write_txns_min_max", []).append([min(fgs), max(fgs)])
+        details.setdefault(f"{prefix}_write_bytes_min_max", []).append([min(fg_bytes), max(fg_bytes)])
     return {
         f"{prefix}_overhead_ms": _median(overheads),
         f"{prefix}_write_txns": _median(fgs),
         f"{prefix}_flusher_txns": _median(bgs),
+        f"{prefix}_write_bytes": _median(fg_bytes),
+        f"{prefix}_flusher_bytes": _median(bg_bytes),
     }
 
 

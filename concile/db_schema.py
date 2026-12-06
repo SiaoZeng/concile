@@ -20,6 +20,7 @@ from concile.log import get_logger
 from concile.migrations_002_status_checks import migrate_002_status_checks
 from concile.migrations_003_schedules import migrate_003_schedules
 from concile.migrations_004_provider_instances import migrate_004_provider_instances
+from concile.migrations_005_seat_items import migrate_005_seat_items
 from concile.providers.drivers import INSTANCE_ONLY_DRIVERS
 from concile.providers.instances import seat_instance
 from concile.redaction import normalize_seat_handle, redact_text
@@ -869,6 +870,7 @@ MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (2, "status CHECK constraints", functools.partial(migrate_002_status_checks, rebuild_table=_rebuild_table)),
     (3, "schedule time zones, claims and history", migrate_003_schedules),
     (4, "provider instances", migrate_004_provider_instances),
+    (5, "seat items", migrate_005_seat_items),
 ]
 
 

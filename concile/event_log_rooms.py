@@ -165,24 +165,6 @@ class EventLogRoomsMixin:
         }
 
     @staticmethod
-    def _row_to_run(row: sqlite3.Row) -> Dict[str, Any]:
-        keys = row.keys()
-        return {
-            "run_id": row["run_id"],
-            "room_id": row["room_id"],
-            "round_id": row["round_id"],
-            "mode": row["mode"],
-            "status": row["status"],
-            "prompt_preview": row["prompt_preview"],
-            "seat_states": json.loads(row["seat_states_json"] or "{}"),
-            "dissent": json.loads(row["dissent_json"] or "{}"),
-            "goal_id": row["goal_id"] if "goal_id" in keys else "",
-            "attempt_id": row["attempt_id"] if "attempt_id" in keys else "",
-            "created_at": row["created_at"],
-            "completed_at": row["completed_at"],
-        }
-
-    @staticmethod
     def _has_running(conn: sqlite3.Connection, rid: str) -> bool:
         return (
             conn.execute(
@@ -811,10 +793,8 @@ class EventLogRoomsMixin:
             cur = conn.execute("DELETE FROM rooms WHERE room_id = ?", (rid,))
             deleted = cur.rowcount > 0
         if deleted:
-            with self._live_lock:
-                # Runs cascade-deleted with the room: drop their buffered streaming state too.
-                for run_id in [k for k, e in self._live_runs.items() if e.get("room_id") == rid]:
-                    self._live_runs.pop(run_id, None)
+            # Runs (and their `seat_items`) cascade-deleted with the room: drop their live state too.
+            self.coalescer.discard_room(rid)
         return deleted
 
     def clear_seat_session(self, room_id: str, seat_handle: str, *, guard=None) -> None:

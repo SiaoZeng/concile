@@ -128,7 +128,7 @@ class OrchestratorTurnMixin:
             return
 
         compact_timeout = max(30, min(int(timeout_s or 180), 180))
-        self.log.update_run_seat(run_id, handle, {"activity": t("status.auto_compacting", run_locale, reason=reason)})
+        self.log.coalescer.update_seat(run_id, handle, {"activity": t("status.auto_compacting", run_locale, reason=reason)})
         compact_slash = parse_slash_command("/compact")
         compact_slash_dict = compact_slash.to_dict() if compact_slash else {"name": "compact", "action": "run", "subcommand": "", "arg": ""}
 
@@ -184,7 +184,7 @@ class OrchestratorTurnMixin:
                 logger.debug("auto-compact: could not record the failure note", exc_info=True)
         finally:
             try:
-                self.log.update_run_seat(run_id, handle, {"activity": ""})
+                self.log.coalescer.update_seat(run_id, handle, {"activity": ""})
             except Exception:
                 logger.debug("auto-compact: could not clear the seat activity", exc_info=True)
 
@@ -1235,7 +1235,7 @@ class OrchestratorTurnMixin:
             for attempt in seat_attempts.values():
                 self.ledger.update_attempt(attempt["attempt_id"], status="cancelled", ended=True)
             for cfg in targets:
-                self.log.update_run_seat(
+                self.log.coalescer.update_seat(
                     run_id, cfg["handle"], {"status": "cancelled", "error": rejected_msg, "activity": ""})
             self.log.finish_run(run_id, status="cancelled")
             _reject_pre_dispatch(RoomDeletionRejected(rejected_msg))
@@ -1259,7 +1259,7 @@ class OrchestratorTurnMixin:
                         )
                         init_peer_updates.append((w_h, msg))
             for w_h, msg in init_peer_updates:
-                self.log.update_run_seat(
+                self.log.coalescer.update_seat(
                     run_id,
                     w_h,
                     {"activity": msg, "queued_note_mode": "both"},
@@ -1421,7 +1421,7 @@ class OrchestratorTurnMixin:
                         mode=seat_policy.get("configured_access_mode") or access_mode,
                         reason=seat_policy.get("reason") or effective_access_mode,
                     )
-                    self.log.update_run_seat(
+                    self.log.coalescer.update_seat(
                         run_id,
                         handle,
                         {
@@ -1471,7 +1471,7 @@ class OrchestratorTurnMixin:
                     btw_sidecar = True
                     run_key = f"{room_id}:{handle}:btw:{run_id}"
                 elif not seat_lock_acquired:
-                    self.log.update_run_seat(
+                    self.log.coalescer.update_seat(
                         run_id,
                         handle,
                         {
@@ -1489,7 +1489,7 @@ class OrchestratorTurnMixin:
                             status = "cancelled" if stopped else "interrupted"
                             _finish_unstarted(stopped)
                             err_text = t("error.cancelled_queued", run_locale)
-                            self.log.update_run_seat(
+                            self.log.coalescer.update_seat(
                                 run_id,
                                 handle,
                                 {"status": status, "error": err_text, "activity": "", "queued_note_mode": "", "duration_ms": 0},
@@ -1531,7 +1531,7 @@ class OrchestratorTurnMixin:
                         status = "cancelled" if stopped else "interrupted"
                         _finish_unstarted(stopped)
                         err_text = t("error.cancelled_stop", run_locale)
-                        self.log.update_run_seat(
+                        self.log.coalescer.update_seat(
                             run_id,
                             handle,
                             {"status": status, "error": err_text, "activity": "", "duration_ms": 0},
@@ -1819,7 +1819,7 @@ class OrchestratorTurnMixin:
                         self.ledger.transition_goal(seat_goal_id, status="active", fence=seat_fence)
                         self.ledger.update_attempt(seat_attempt_id, status="running", external_thread_id=ext_tid, fence=seat_fence)
 
-                    self.log.update_run_seat(
+                    self.log.coalescer.update_seat(
                         run_id,
                         handle,
                         {
@@ -1838,12 +1838,12 @@ class OrchestratorTurnMixin:
                     def _on_delta(full_text: str, _chunk: str) -> None:
                         if seat_finished.is_set():
                             return
-                        self.log.update_run_seat(run_id, handle, {"status": "streaming", "partial_text": full_text})
+                        self.log.coalescer.update_seat(run_id, handle, {"status": "streaming", "partial_text": full_text})
 
                     def _on_thinking(full_think: str, _chunk: str) -> None:
                         if seat_finished.is_set():
                             return
-                        self.log.update_run_seat(run_id, handle, {"status": "streaming", "partial_thinking": full_think})
+                        self.log.coalescer.update_seat(run_id, handle, {"status": "streaming", "partial_thinking": full_think})
 
                     def _on_status(activity: str) -> None:
                         if seat_finished.is_set():
@@ -1856,7 +1856,7 @@ class OrchestratorTurnMixin:
                             return
                         last_status_text[0] = activity
                         last_status_ts[0] = now_s
-                        self.log.update_run_seat(run_id, handle, {"activity": activity})
+                        self.log.coalescer.update_seat(run_id, handle, {"activity": activity})
 
                     def _bind_run_session(clean_tid: str) -> None:
                         nonlocal session_lease
@@ -1886,7 +1886,7 @@ class OrchestratorTurnMixin:
                             raise ValueError("Provider returned an empty session identity.")
                         if btw_sidecar or btw_fork:
                             # Stateless `/btw` sidecar or ephemeral ACP fork MUST NOT overwrite canonical seat session!
-                            self.log.update_run_seat(run_id, handle, {"transport": bound_transport})
+                            self.log.coalescer.update_seat(run_id, handle, {"transport": bound_transport})
                             return
                         if sess.get("transport") == ROOM_FORK_PENDING_TRANSPORT and clean_tid == sess.get("parent_thread_id"):
                             raise ValueError("Claude fork returned the original session identity.")
@@ -1898,7 +1898,7 @@ class OrchestratorTurnMixin:
                             external_thread_id=clean_tid,
                             transport=bound_transport, guard=_assert_active_fences,
                         )
-                        self.log.update_run_seat(run_id, handle, {"thread_id": clean_tid, "transport": bound_transport})
+                        self.log.coalescer.update_seat(run_id, handle, {"thread_id": clean_tid, "transport": bound_transport})
                         if seat_goal_id:
                             self.ledger.transition_goal(seat_goal_id, external_thread_id=clean_tid, fence=seat_fence)
                         if seat_attempt_id:
@@ -1959,7 +1959,7 @@ class OrchestratorTurnMixin:
 
                     def _on_turn_started(t_id: str, trn_id: str) -> None:
                         _assert_active_fences()
-                        self.log.update_run_seat(run_id, handle, {"thread_id": t_id, "turn_id": trn_id})
+                        self.log.coalescer.update_seat(run_id, handle, {"thread_id": t_id, "turn_id": trn_id})
                         if seat_attempt_id and trn_id:
                             self.ledger.update_attempt(seat_attempt_id, external_turn_id=trn_id, fence=seat_fence)
 
@@ -2111,7 +2111,7 @@ class OrchestratorTurnMixin:
                             # clear that seat's dead session and rebuild FULL chat history before retrying.
                             self.log.clear_seat_session(room_id, handle, guard=_assert_active_fences)
                             sess = {}
-                            self.log.update_run_seat(
+                            self.log.coalescer.update_seat(
                                 run_id,
                                 handle,
                                 {"activity": t("status.session_reloading", run_locale)},
@@ -2296,7 +2296,7 @@ class OrchestratorTurnMixin:
                             self.ledger.transition_goal(seat_goal_id, status="budget_limited", fence=seat_fence)
 
                     seat_finished.set()
-                    self.log.update_run_seat(
+                    self.log.coalescer.update_seat(
                         run_id,
                         handle,
                         {
@@ -2362,13 +2362,12 @@ class OrchestratorTurnMixin:
                         seat_patch["thread_id"] = exc_tid
                     if isinstance(exc_usage, dict) and exc_usage:
                         seat_patch["usage"] = redact_nested(exc_usage)
-                    self.log.update_run_seat(run_id, handle, seat_patch)
                     try:
-                        # Persist this failed/interrupted seat's checkpoint immediately at failure time
-                        # instead of waiting for slow sibling peers in `finish_run()`.
-                        self.log.persist_seat_partial_checkpoint(run_id, handle)
+                        # The failed/interrupted seat's state and its partial checkpoint commit together, now,
+                        # instead of waiting for slow sibling peers in `finish_run()` (which retries a failure).
+                        self.log.coalescer.update_seat(run_id, handle, seat_patch, checkpoint=True)
                     except Exception:
-                        logger.debug("could not persist the partial checkpoint of a failed seat", exc_info=True)
+                        logger.warning("could not persist the state and checkpoint of a failed seat", exc_info=True)
                     if seat_goal_id and seat_attempt_id and seat_lease is not None:
                         # A deterministic provider usage/rate-limit failure (`TurnExecutionError` with
                         # `outcome_unknown=False`) ended cleanly on the provider side: mark the goal
@@ -2459,9 +2458,9 @@ class OrchestratorTurnMixin:
                             hold_for_recovery = True
                             is_unknown_outcome = True
                             err_text += " (Recovery journal: " + redact_text(str(recovery_error)) + ")"
-                            self.log.update_run_seat(run_id, handle, {"error": err_text})
+                            self.log.coalescer.update_seat(run_id, handle, {"error": err_text})
                     if is_unknown_outcome:
-                        self.log.update_run_seat(run_id, handle, {"outcome_unknown": True})
+                        self.log.coalescer.update_seat(run_id, handle, {"outcome_unknown": True})
                     is_timeout_exc = isinstance(exc, TimeoutError)
                     is_user_stop_exc = bool(_stop_requested()) and not is_timeout_exc
                     with res_lock:
@@ -2729,7 +2728,7 @@ class OrchestratorTurnMixin:
                                 dropped_attempt["attempt_id"], run_id=run_id, cancelled=False,
                                 resume=bool(parsed_slash and parsed_slash.action == "resume"),
                             )
-                        self.log.update_run_seat(run_id, seat_h, {
+                        self.log.coalescer.update_seat(run_id, seat_h, {
                             "status": "interrupted", "error": err_text, "activity": "", "queued_note_mode": "",
                             "duration_ms": 0})
                     except Exception:
@@ -2761,7 +2760,7 @@ class OrchestratorTurnMixin:
                         logger.warning("rolling-wave seat crashed outside its provider handler", exc_info=True)
                         message = redact_text(str(exc))
                         try:
-                            self.log.update_run_seat(
+                            self.log.coalescer.update_seat(
                                 run_id,
                                 seat_h,
                                 {"status": "error", "error": message, "activity": "", "outcome_unknown": True},
@@ -2805,7 +2804,7 @@ class OrchestratorTurnMixin:
                     refused_msg = t("dispatch.app.room_deleting", run_locale, room=room_id)
                     refused: List[Dict[str, Any]] = []
                     for c_item in targets:
-                        self.log.update_run_seat(
+                        self.log.coalescer.update_seat(
                             run_id, c_item["handle"], {"status": "cancelled", "error": refused_msg, "activity": ""})
                         refused.append({"handle": c_item["handle"], "ok": False, "status": "cancelled",
                                         "error": refused_msg, "text": ""})
@@ -2835,7 +2834,7 @@ class OrchestratorTurnMixin:
                     for c_item in targets[submitted_count:]:
                         uh = c_item["handle"]
                         try:
-                            self.log.update_run_seat(
+                            self.log.coalescer.update_seat(
                                 run_id,
                                 uh,
                                 {"status": "error", "error": err_msg, "activity": "", "outcome_unknown": True},
@@ -3645,7 +3644,7 @@ class OrchestratorTurnMixin:
                                         inflight_entry["serial_current_seat"] = handle
                                 if pre_cancelled:
                                     err_text = t("error.cancelled_queued", run_locale)
-                                    self.log.update_run_seat(
+                                    self.log.coalescer.update_seat(
                                         run_id, handle, {"status": "cancelled", "error": err_text, "activity": "", "queued_note_mode": "", "duration_ms": 0}
                                     )
                                     results.append({"handle": handle, "ok": False, "status": "cancelled", "error": err_text, "text": ""})
@@ -3655,7 +3654,7 @@ class OrchestratorTurnMixin:
                                         unstarted_seats.discard(handle)
                                         pending_guidance.pop(handle, None)
                                     message = t("worktree.writer_unconfirmed", run_locale, seat="@" + uncertain_writer)
-                                    self.log.update_run_seat(run_id, handle, {"status": "error", "error": message, "activity": "", "queued_note_mode": ""})
+                                    self.log.coalescer.update_seat(run_id, handle, {"status": "error", "error": message, "activity": "", "queued_note_mode": ""})
                                     results.append({"handle": handle, "ok": False, "status": "error", "error": message, "text": ""})
                                     continue
                                 if idx + 1 < len(targets):
@@ -3673,7 +3672,7 @@ class OrchestratorTurnMixin:
                                                 )
                                                 peer_updates.append((w_handle, peer_msg))
                                     for w_handle, peer_msg in peer_updates:
-                                        self.log.update_run_seat(
+                                        self.log.coalescer.update_seat(
                                             run_id,
                                             w_handle,
                                             {"activity": peer_msg, "queued_note_mode": "both"},
@@ -3686,7 +3685,7 @@ class OrchestratorTurnMixin:
                                     # Close this round without starting a second writer on an uncertain outcome.
                                     logger.warning("serial seat failed outside its provider handler", exc_info=True)
                                     message = redact_text(str(exc))
-                                    self.log.update_run_seat(run_id, handle, {
+                                    self.log.coalescer.update_seat(run_id, handle, {
                                         "status": "error", "error": message, "activity": "", "outcome_unknown": True})
                                     results[:] = [result for result in results if result["handle"] != handle]
                                     results.append({"handle": handle, "ok": False, "status": "error", "error": message,
@@ -3705,7 +3704,7 @@ class OrchestratorTurnMixin:
                                     logger.warning("seat @%s failed outside provider handler", fut_handle, exc_info=True)
                                     message = redact_text(str(exc))
                                     try:
-                                        self.log.update_run_seat(run_id, fut_handle, {
+                                        self.log.coalescer.update_seat(run_id, fut_handle, {
                                             "status": "error", "error": message, "activity": "", "outcome_unknown": True})
                                     except Exception:
                                         logger.warning("could not persist failure for seat @%s", fut_handle, exc_info=True)
