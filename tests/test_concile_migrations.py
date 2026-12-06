@@ -334,6 +334,26 @@ def test_pre_release_legacy_shapes_conform_to_baseline(tmp_path):
     assert _signature(db) == _fresh_signature(tmp_path)
 
 
+def test_obsolete_pre_release_indexes_are_dropped(tmp_path):
+    """Real long-lived databases still carry indexes from pre-1.0 builds; the baseline drops them."""
+    db = _load_fixture(tmp_path / "legacy_idx" / "concile.db", "db_v1_1_0.sql")
+    with closing(sqlite3.connect(db)) as conn:
+        conn.executescript("""
+            CREATE INDEX idx_goals_room_updated ON goals(room_id, updated_at DESC);
+            CREATE INDEX idx_schedules_room_created ON schedules(room_id, created_at);
+            CREATE INDEX idx_rooms_conv ON rooms(conversation_id);
+        """)
+    indexed = ("goals", "schedules", "rooms")  # tables carrying the dropped indexes
+    before = {table: rows for table, rows in _rows(db).items() if table in indexed}
+    migrate_database(db)
+    assert _signature(db) == _fresh_signature(tmp_path)
+    after = _rows(db)
+    assert {table: after[table] for table in indexed} == before
+    with closing(sqlite3.connect(db)) as conn:
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    assert not names & {"idx_goals_room_updated", "idx_schedules_room_created", "idx_rooms_conv"}
+
+
 def test_unknown_columns_are_kept_and_foreign_databases_are_refused(tmp_path, caplog):
     # A rooms table written by another code line: extra column, missing Autopilot columns.
     db = _load_fixture(tmp_path / "extra" / "concile.db", "db_v1_0_1.sql")

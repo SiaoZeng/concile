@@ -459,8 +459,15 @@ _BASELINE_INDEXES: Tuple[Tuple[str, str], ...] = (
      "CREATE INDEX idx_workflows_room_updated ON workflows(room_id, updated_at DESC, workflow_id)"),
 )
 
-# Indexes earlier versions created and later replaced.
-_OBSOLETE_INDEXES: Tuple[str, ...] = ("idx_request_dedup_run",)
+# Indexes earlier versions created and later replaced. Dropping an index loses no data.
+_OBSOLETE_INDEXES: Tuple[str, ...] = (
+    "idx_request_dedup_run",
+    # Pre-1.0 development builds (b367f85, 1e35e0b): superseded by the `*_id` variants of the baseline.
+    "idx_goals_room_updated",
+    "idx_schedules_room_created",
+    # Pre-1.0: rooms are never looked up by conversation_id any more.
+    "idx_rooms_conv",
+)
 
 # Replies the old writer guard journaled before any turn was submitted (EN / zh-TW / DE).
 _LEGACY_WRITER_REJECTIONS: Tuple[str, ...] = (
