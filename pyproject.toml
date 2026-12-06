@@ -37,7 +37,11 @@ dev = ["pytest>=8", "pytest-timeout>=2.3", "ruff==0.17.6", "mypy>=1.15"]
 
 [tool.setuptools]
 py-modules = ["concile_server"]
-packages = ["concile", "concile.providers"]
+
+# `concile` and every subpackage (providers, providers.transport, ...) are discovered automatically,
+# so a new subpackage can never be left out of a wheel.
+[tool.setuptools.packages.find]
+include = ["concile", "concile.*"]
 
 [tool.setuptools.package-data]
 "concile.providers" = ["compat.json"]
