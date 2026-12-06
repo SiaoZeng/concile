@@ -2,7 +2,7 @@
 
 - **Stand:** 2026-12-06, Basis `main` @ `0e45d07`
 - **Grundlagen:** [REFACTORING_ASSESSMENT_2026-12.md](REFACTORING_ASSESSMENT_2026-12.md) (Befund-IDs P0-x/P1-x/P2-x), [T3CODE_PROVIDER_PATTERNS.md](T3CODE_PROVIDER_PATTERNS.md) (Muster M1–M14, Hook-Analyse §5a)
-- **Gültigkeit ab 2026-12-06:** Ziel-Linie ist dieses Repo (`refactor/v1.2`, Basis sota-1.2 + WIP-Snapshot + `origin/main` #11). Abweichungen, Port-Reihenfolge für Welle 0+1 und Nutzerentscheidungen E-1…E-5 stehen in [REFACTORING_DELTA_sota-1.2.md](REFACTORING_DELTA_sota-1.2.md) und haben Vorrang. Zielversion **1.2.0**, Zwischenrelease **1.1.1**; Task-Branches `refactor/v1.2-<task>`.
+- **Gültigkeit ab 2026-12-06:** Ziel-Linie ist dieses Repo (`refactor/v1.2`, Basis sota-1.2 + WIP-Snapshot + `origin/main` #11). Abweichungen, Port-Reihenfolge für Welle 0+1 und Nutzerentscheidungen E-1…E-5 stehen in [REFACTORING_DELTA_sota-1.2.md](REFACTORING_DELTA_sota-1.2.md) und haben Vorrang. Release-Kandidat nach Welle 0+1: **1.2.0**; Zielversion der Wellen 2–5: **1.3.0** (E-3b); Task-Branches `refactor/v1.2-<task>`.
 - **Aufbau:** §1 Entscheidungen · §2 Delegationsmodell · §3 Gates · §4 Wellen 0–5 · §5 Datei-Ownership (maschinenprüfbar) · Anhang A–C Specs
 
 ---

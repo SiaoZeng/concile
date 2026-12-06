@@ -335,5 +335,6 @@ Hinweise zum Block:
 | E-1 | Git-Hooks bei Concile-internen Git-Operationen **aus**, pro Workspace per explizitem Opt-in wieder einschaltbar. |
 | E-2 | Neue Seats behalten `turbo`/`full-access` (Produktentscheidung der sota-Linie); unbekannte oder alte gespeicherte Werte fallen auf `read-only` zurück. |
 | E-3 | Zwischenrelease **1.1.1** nach dem Port von Welle 0+1 (über `scripts/bump_version.py`); Merge nach `main`, Tag und Push nur nach Freigabe. Zielversion des Plans **1.2.0**. |
+| E-3b | *Korrektur 2026-12-06:* Seit dem Tag `v1.1.0` enthält `[Unreleased]` neue Features (Rolling Autopilot, natives AGY-ACP, Live-Steer, `/btw`-Sidecar u. a.). Release-Kandidat daher **1.2.0** (Minor nach SemVer); Zielversion der Plan-Wellen 2–5 wird **1.3.0**. |
 | E-4 | Logging: stderr bleibt Default für alle Prozesse; der Owner-Prozess installiert zusätzlich den privaten Rotating-File-Handler (Empfehlung übernommen). |
 | E-5 | Provider-ID `acp` wird in 3A in eine ACP-Instanz (`flavor=agy`) migriert (Empfehlung übernommen). |
