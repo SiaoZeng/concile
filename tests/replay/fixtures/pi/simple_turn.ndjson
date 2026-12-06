@@ -1,0 +1,16 @@
+{"type": "transcript_start", "format": 1, "provider": "pi", "protocol": "pi-rpc", "scenario": "simple_turn", "version": "hand-authored", "argv": ["<bin>/pi", "--mode", "rpc"], "note": "Hand-authored from concile/pi_adapter.py (PiRpcClient.run_turn/_handle_record) and Pi RPC event names."}
+{"type": "expect_outbound", "label": "get_state", "frame": {"id": {"$capture": "state_id"}, "type": "get_state"}}
+{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "state_id"}, "command": "get_state", "success": true, "data": {"sessionId": "ses_pi_01", "sessionFile": "<home>/.pi/agent/sessions/ses_pi_01.jsonl", "model": {"id": "claude-sonnet-4-5", "provider": "anthropic"}, "thinkingLevel": "medium", "isStreaming": false, "isCompacting": false, "pendingMessageCount": 0}}}
+{"type": "expect_outbound", "label": "prompt", "frame": {"id": {"$capture": "prompt_id"}, "type": "prompt", "message": "Say hello"}}
+{"type": "emit_inbound", "frame": {"type": "response", "id": {"$ref": "prompt_id"}, "command": "prompt", "success": true}}
+{"type": "emit_inbound", "frame": {"type": "agent_start"}}
+{"type": "emit_inbound", "frame": {"type": "turn_start"}}
+{"type": "emit_inbound", "frame": {"type": "message_start", "message": {"role": "assistant", "content": []}}}
+{"type": "emit_inbound", "frame": {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "Hello"}}}
+{"type": "emit_inbound", "frame": {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": " from Pi."}}}
+{"type": "emit_inbound", "frame": {"type": "message_update", "assistantMessageEvent": {"type": "text_end", "contentIndex": 0, "content": "Hello from Pi."}}}
+{"type": "emit_inbound", "frame": {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Hello from Pi."}], "usage": {"input": 30, "output": 12, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 42, "cost": {"input": 0.0001, "output": 0.0002, "total": 0.0003}}, "stopReason": "stop"}}}
+{"type": "emit_inbound", "frame": {"type": "turn_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Hello from Pi."}], "stopReason": "stop"}, "toolResults": []}}
+{"type": "emit_inbound", "frame": {"type": "agent_end", "messages": [{"role": "user", "content": "Say hello"}, {"role": "assistant", "content": [{"type": "text", "text": "Hello from Pi."}], "stopReason": "stop"}]}}
+{"type": "emit_inbound", "label": "settled", "frame": {"type": "agent_settled"}}
+{"type": "runtime_exit", "trigger": "stdin_eof", "code": 0, "note": "Warm RPC process lives until PiRpcClient.close() closes stdin."}

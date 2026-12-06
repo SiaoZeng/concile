@@ -1,0 +1,6 @@
+{"type": "transcript_start", "format": 1, "provider": "claude", "protocol": "stream-json", "scenario": "cancel_during_streaming", "version": "hand-authored", "stdin_framing": "eof", "argv": ["<bin>/claude", "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", "opus", "--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"], "note": "Stop while streaming: ClaudeCodeAdapter.cancel() terminates the process tree (SIGTERM) after the first delta."}
+{"type": "expect_outbound", "label": "prompt", "raw": "Write a long essay"}
+{"type": "expect_outbound", "label": "stdin_closed", "eof": true}
+{"type": "emit_inbound", "frame": {"type": "system", "subtype": "init", "session_id": "cl_ses_cancel", "model": "claude-opus-4-6", "cwd": "<workspace>"}}
+{"type": "emit_inbound", "label": "first_delta", "frame": {"type": "stream_event", "session_id": "cl_ses_cancel", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Partial essay"}}}}
+{"type": "runtime_exit", "trigger": "signal", "signal": "SIGTERM"}

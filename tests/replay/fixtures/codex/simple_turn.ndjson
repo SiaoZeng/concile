@@ -1,0 +1,17 @@
+{"type": "transcript_start", "format": 1, "provider": "codex", "protocol": "jsonrpc-stdio", "scenario": "simple_turn", "version": "hand-authored", "argv": ["<bin>/codex", "app-server", "--stdio"], "note": "Hand-authored from concile/codex_adapter.py (CodexAppServerClient.run_turn + _handle_incoming); replace with a real recording via scripts/record_replay.py."}
+{"type": "expect_outbound", "label": "initialize", "frame": {"id": {"$capture": "init_id"}, "method": "initialize", "params": {"clientInfo": {"name": "concile", "version": {"$type": "string"}}, "capabilities": {"experimentalApi": true}}}}
+{"type": "emit_inbound", "frame": {"id": {"$ref": "init_id"}, "result": {"userAgent": "codex_cli_rs/0.0.0-replay"}}}
+{"type": "expect_outbound", "label": "initialized", "frame": {"method": "initialized"}}
+{"type": "expect_outbound", "label": "thread_start", "frame": {"id": {"$capture": "thread_start_id"}, "method": "thread/start", "params": {"sandbox": "danger-full-access", "approvalPolicy": "never", "cwd": "<workspace>", "model": "gpt-6.2-sol", "ephemeral": false}}}
+{"type": "emit_inbound", "frame": {"id": {"$ref": "thread_start_id"}, "result": {"thread": {"id": "thr_replay_01", "turns": []}, "model": "gpt-6.2-sol", "reasoningEffort": "medium"}}}
+{"type": "emit_inbound", "frame": {"method": "thread/started", "params": {"thread": {"id": "thr_replay_01"}}}}
+{"type": "expect_outbound", "label": "turn_start", "frame": {"id": {"$capture": "turn_start_id"}, "method": "turn/start", "params": {"threadId": "thr_replay_01", "input": [{"type": "text", "text": "Say hello"}], "model": "gpt-6.2-sol", "effort": "medium", "cwd": "<workspace>"}}}
+{"type": "emit_inbound", "frame": {"id": {"$ref": "turn_start_id"}, "result": {"turn": {"id": "turn_replay_01", "status": "inProgress", "items": []}}}}
+{"type": "emit_inbound", "frame": {"method": "turn/started", "params": {"threadId": "thr_replay_01", "turn": {"id": "turn_replay_01", "status": "inProgress", "items": []}}}}
+{"type": "emit_inbound", "frame": {"method": "item/started", "params": {"threadId": "thr_replay_01", "turnId": "turn_replay_01", "item": {"type": "agentMessage", "id": "msg_1", "text": ""}}}}
+{"type": "emit_inbound", "frame": {"method": "item/agentMessage/delta", "params": {"threadId": "thr_replay_01", "turnId": "turn_replay_01", "itemId": "msg_1", "delta": "Hello"}}}
+{"type": "emit_inbound", "frame": {"method": "item/agentMessage/delta", "params": {"threadId": "thr_replay_01", "turnId": "turn_replay_01", "itemId": "msg_1", "delta": " from Codex."}}}
+{"type": "emit_inbound", "frame": {"method": "item/completed", "params": {"threadId": "thr_replay_01", "turnId": "turn_replay_01", "item": {"type": "agentMessage", "id": "msg_1", "text": "Hello from Codex."}}}}
+{"type": "emit_inbound", "frame": {"method": "thread/tokenUsage/updated", "params": {"threadId": "thr_replay_01", "turnId": "turn_replay_01", "tokenUsage": {"total": {"totalTokens": 42, "inputTokens": 30, "outputTokens": 12}, "last": {"totalTokens": 42, "inputTokens": 30, "outputTokens": 12}}}}}
+{"type": "emit_inbound", "label": "turn_completed", "frame": {"method": "turn/completed", "params": {"threadId": "thr_replay_01", "turn": {"id": "turn_replay_01", "status": "completed", "items": []}}}}
+{"type": "runtime_exit", "trigger": "stdin_eof", "code": 0, "note": "app-server stays warm until Concile closes stdin (CodexAppServerClient._teardown_proc)."}
