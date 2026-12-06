@@ -8,6 +8,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 from concile.event_log import VALID_ACCESS_MODES
+from concile.event_log_rooms import RoomNotFoundError
 from concile.i18n import normalize_locale, t
 from concile.log import get_logger
 from concile.orchestrator_cancel import RoomDeletionRejected
@@ -111,7 +112,7 @@ class ServerDispatchMixin:
             return self._dispatch_receipt(record)
         try:
             reply = self._execute_app_dispatch(args, (request_id, scope))
-        except RoomDeletionRejected as exc:
+        except (RoomDeletionRejected, RoomNotFoundError) as exc:
             # Refused before any state change: the outcome is known, so the journal records a failure.
             record = self.orch.ledger.update_request(
                 request_id, scope_room_id=scope, status="failed", result={"error": redact_text(str(exc))[:400]},
@@ -205,16 +206,36 @@ class ServerDispatchMixin:
         if action == "resolve_interaction" and not all(str(args.get(k) or "").strip() for k in ("interaction_id", "decision")):
             raise ValueError(t("dispatch.app.interaction_input"))
 
+    def _open_dispatch_room(self, room_id: Any) -> Dict[str, Any]:
+        """Resolve the room a dispatch addresses. Never creates a room under a caller-chosen id.
+
+        An unknown (never created or already deleted) `room_id` raises `RoomNotFoundError`, so a dispatch
+        that arrives after `delete_room` cannot resurrect the room. Without a room id the most recent room
+        is used, created only on first run when no room exists yet (`create_room` is the explicit path).
+        """
+        rid = str(room_id or "").strip()
+        return self._require_existing_room(rid) if rid else self.orch.open_room(None)
+
+    def _require_existing_room(self, room_id: str) -> Dict[str, Any]:
+        """The room `room_id`, or `RoomNotFoundError` (localized) when no such room exists."""
+        room = self.orch.log.get_room(room_id)
+        if room is None:
+            raise RoomNotFoundError(t("room.not_found", self.orch._effective_locale(), room=room_id))
+        return room
+
     def _execute_app_dispatch(self, args: Dict[str, Any], reserved_request: tuple[str, str]) -> Dict[str, Any]:
         action = str(args.get("action") or "").strip().lower()
 
         if action == "set_locale":
+            snap_rid = str(args.get("room_id") or "").strip()
+            if snap_rid:
+                self._require_existing_room(snap_rid)  # refuse before saving: never snapshot (create) a missing room
             raw_loc = str(args.get("locale") or "").strip()
             norm = normalize_locale(raw_loc)
             saved = self.orch.log.set_locale(norm)
             with self._state_cache_lock:
                 self._state_cache.clear()
-            snap = self.orch.get_snapshot(args.get("room_id") or None)
+            snap = self.orch.get_snapshot(snap_rid or None)
             return {"text": t("dispatch.app.locale_saved", saved, language=saved), "structured": {"action": action, "locale": saved, **snap}}
 
         if action == "create_room":
@@ -245,7 +266,7 @@ class ServerDispatchMixin:
                 raise ValueError(t("dispatch.app.id_invalid", field="room_id"))
             return self._delete_room(rid)
 
-        room = self.orch.open_room(args.get("room_id"))
+        room = self._open_dispatch_room(args.get("room_id"))
         if action in _ROOM_ACTIONS_ALLOWED_WHILE_DELETING:
             return self._execute_room_action(action, args, room, reserved_request)
         with self.orch.room_work_admission(room["room_id"]):
@@ -303,6 +324,7 @@ class ServerDispatchMixin:
                 auto_mode=args.get("auto_mode") if "auto_mode" in args else None,
                 auto_max_rounds=args.get("auto_max_rounds") if "auto_max_rounds" in args else None,
                 auto_compact=args.get("auto_compact") if "auto_compact" in args else None,
+                must_exist=True,
             )
             snap = self.orch.get_snapshot(rid)
             return {"text": t("dispatch.app.room_updated", room=rid), "structured": {"action": action, **snap}}
@@ -346,7 +368,7 @@ class ServerDispatchMixin:
 
         if action == "update_seats":
             cfgs = args.get("seat_configs")
-            self.orch.log.ensure_room(room_id=rid, seat_configs=cfgs)
+            self.orch.log.ensure_room(room_id=rid, seat_configs=cfgs, must_exist=True)
             snap = self.orch.get_snapshot(rid)
             return {"text": t("dispatch.app.seats_updated", room=rid), "structured": {"action": action, **snap}}
 
@@ -360,7 +382,7 @@ class ServerDispatchMixin:
                 else:
                     copy["access_mode"] = am
                 updated.append(copy)
-            self.orch.log.ensure_room(room_id=rid, seat_configs=updated, default_access_mode=am)
+            self.orch.log.ensure_room(room_id=rid, seat_configs=updated, default_access_mode=am, must_exist=True)
             snap = self.orch.get_snapshot(rid)
             return {"text": t("dispatch.app.access_changed", mode=am), "structured": {"action": action, **snap}}
 

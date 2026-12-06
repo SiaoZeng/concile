@@ -27,6 +27,7 @@ from concile.autopilot import (
     with_compact_baseline,
     with_compact_failure_cooldown,
 )
+from concile.event_log_rooms import RoomNotFoundError
 from concile.execution_ledger import (
     LeaseConflictError,
     LeaseError,
@@ -39,7 +40,7 @@ from concile.execution_ledger import (
     session_lease_key,
 )
 from concile.i18n import t, use_locale
-from concile.orchestrator_cancel import _strip_leading_target_mentions
+from concile.orchestrator_cancel import RoomDeletionRejected, _strip_leading_target_mentions
 from concile.orchestrator_common import (
     _ACP_PROVIDERS,
     _DURABLE_GOAL_PROVIDERS,
@@ -287,7 +288,7 @@ class OrchestratorTurnMixin:
     ) -> Dict[str, Any]:
         room = self.log.get_room(room_id)
         if room is None:
-            raise ValueError(f"Unknown room_id: {room_id}")
+            raise RoomNotFoundError(t("room.not_found", self._effective_locale(), room=room_id))
 
         if attachment_ids is not None and (
             not isinstance(attachment_ids, (list, tuple)) or any(not isinstance(aid, str) for aid in attachment_ids)
@@ -1196,28 +1197,45 @@ class OrchestratorTurnMixin:
         }
         superseded_wakers: List[Any] = []
         with self._run_lock:
-            self._run_events[run_id] = done_ev
-            self._room_cancel_events.setdefault(room_id, []).append(cancel_ev)
-            if ap_session is not None:
-                if _autopilot_round == 1:
-                    # Mark prior autopilot sessions as superseded (never `cancel_ev`!) so active
-                    # turns finish cleanly without spurious `turn/interrupt` or false `user_stop`.
-                    for prev_ap in self._autopilot_sessions.get(room_id, ()):
-                        sup_ev = prev_ap.get("superseded_ev")
-                        if sup_ev is not None:
-                            sup_ev.set()
-                        else:
-                            prev_ap["cancel_ev"].set()
-                        cb = prev_ap.get("wakeup_cb")
-                        if callable(cb):
-                            superseded_wakers.append(cb)
-                    ap_session["run_id"] = run_id
-                    ap_session.setdefault("run_ids", set()).add(run_id)
-                    self._autopilot_sessions.setdefault(room_id, []).append(ap_session)
-                else:
-                    ap_session["run_id"] = run_id
-                    ap_session.setdefault("run_ids", set()).add(run_id)
-            self._inflight_runs[run_id] = inflight_entry
+            # Deletion admission for every caller (UI dispatch, scheduler jobs, slash resumption, autopilot
+            # rounds and rolling waves): the check shares the critical section with the run and autopilot
+            # session registration, so once `delete_room` fenced the room no new run can register, and every
+            # run registered before the fence is seen (and stopped) by the deletion.
+            room_deleting = room_id in self._room_fence_locked().deleting
+            if not room_deleting:
+                self._run_events[run_id] = done_ev
+                self._room_cancel_events.setdefault(room_id, []).append(cancel_ev)
+                if ap_session is not None:
+                    if _autopilot_round == 1:
+                        # Mark prior autopilot sessions as superseded (never `cancel_ev`!) so active
+                        # turns finish cleanly without spurious `turn/interrupt` or false `user_stop`.
+                        for prev_ap in self._autopilot_sessions.get(room_id, ()):
+                            sup_ev = prev_ap.get("superseded_ev")
+                            if sup_ev is not None:
+                                sup_ev.set()
+                            else:
+                                prev_ap["cancel_ev"].set()
+                            cb = prev_ap.get("wakeup_cb")
+                            if callable(cb):
+                                superseded_wakers.append(cb)
+                        ap_session["run_id"] = run_id
+                        ap_session.setdefault("run_ids", set()).add(run_id)
+                        self._autopilot_sessions.setdefault(room_id, []).append(ap_session)
+                    else:
+                        ap_session["run_id"] = run_id
+                        ap_session.setdefault("run_ids", set()).add(run_id)
+                self._inflight_runs[run_id] = inflight_entry
+        if room_deleting:
+            # Nothing was started: close the persisted run and its reserved attempts so the deletion
+            # does not wait for a writer that never existed.
+            rejected_msg = t("dispatch.app.room_deleting", run_locale, room=room_id)
+            for attempt in seat_attempts.values():
+                self.ledger.update_attempt(attempt["attempt_id"], status="cancelled", ended=True)
+            for cfg in targets:
+                self.log.update_run_seat(
+                    run_id, cfg["handle"], {"status": "cancelled", "error": rejected_msg, "activity": ""})
+            self.log.finish_run(run_id, status="cancelled")
+            _reject_pre_dispatch(RoomDeletionRejected(rejected_msg))
         for cb in superseded_wakers:
             try:
                 cb()

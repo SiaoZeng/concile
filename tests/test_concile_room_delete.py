@@ -186,6 +186,36 @@ def test_room_work_rejected_while_room_is_deleting(harness):
     assert harness.log.get_room(harness.room_id) is None
 
 
+def test_internal_send_message_rejected_while_room_is_deleting(harness):
+    """Scheduler jobs and slash resumption call `send_message` directly, bypassing dispatch admission."""
+    rid = harness.room_id
+    request_id = uuid.uuid4().hex
+    rejected = t("dispatch.app.room_deleting", "en", room=rid)
+    assert harness.orch.begin_room_deletion(rid)
+    try:
+        with pytest.raises(RoomDeletionRejected) as err:
+            harness.orch.send_message(room_id=rid, prompt="@codex Scheduled check", client_request_id=request_id)
+        assert str(err.value) == rejected
+        with harness.orch._run_lock:
+            assert not any(info.get("room_id") == rid for info in harness.orch._inflight_runs.values())
+        runs = harness.log.list_runs(rid, limit=10, include_all_running=True)
+        assert len(runs) == 1 and runs[0]["status"] == "cancelled"
+        assert runs[0]["seat_states"]["codex"]["status"] == "cancelled"
+        assert harness.providers["codex"].cancel_keys == []  # no provider turn was ever started
+        assert harness.orch.wait_room_idle(rid, 0.0)  # the deletion has nothing to wait for
+        assert harness.orch.ledger.get_request(request_id, scope_room_id=rid)["status"] == "failed"
+    finally:
+        harness.orch.end_room_deletion(rid)
+
+    # Without the fence the same internal call registers and runs normally.
+    result = harness.orch.send_message(room_id=rid, prompt="@codex Scheduled check")
+    harness.gates.wait_reached(GATE)
+    with harness.orch._run_lock:
+        assert result["run_id"] in harness.orch._inflight_runs
+    harness.gates.release(GATE)
+    assert harness.orch.wait_room_idle(rid, 20.0)
+
+
 def test_room_work_admission_counts_and_fences(harness):
     rid = harness.room_id
     orch = harness.orch

@@ -661,14 +661,57 @@ def normalize_workspace_path(raw: Optional[str]) -> str:
     return ""
 
 
+# Structured key names whose value is a credential whatever its shape (`{"password": "x"}`). Single
+# source of truth: the `keyword_assignment` key set `_KEYWORD_KEYS` plus the header names of the
+# `authorization_header` / `cookie_header` rules. As there, the keyword must END the lowercased key
+# (`GITHUB_TOKEN`, `x-api-key`, `clientSecret`, `Set-Cookie`, `Proxy-Authorization`); only `secret` also
+# takes a separator-led suffix. Counters and flags such as `max_tokens`, `token_count` or
+# `password_required` therefore do not match.
+_HEADER_KEYS: Tuple[str, ...] = (r"authorization", r"cookie")
+_SECRET_KEY_RE = re.compile(r"(?:" + "|".join(_KEYWORD_KEYS + _HEADER_KEYS) + r")\Z")
+_SECRET_KEY_MEMO: Dict[str, bool] = {}
+_SECRET_KEY_MEMO_MAX = 8192
+_SECRET_KEY_MEMO_MAX_KEY_CHARS = 128
+
+
+def is_secret_key(key: str) -> bool:
+    """True when a mapping key names a credential (case-insensitive, suffix forms included)."""
+    hit = _SECRET_KEY_MEMO.get(key)
+    if hit is not None:
+        return hit
+    hit = _SECRET_KEY_RE.search(key.lower()) is not None
+    # Snapshots repeat a small set of keys; the bound keeps arbitrary (e.g. path-like) keys from piling up.
+    if len(key) <= _SECRET_KEY_MEMO_MAX_KEY_CHARS and len(_SECRET_KEY_MEMO) < _SECRET_KEY_MEMO_MAX:
+        _SECRET_KEY_MEMO[key] = hit
+    return hit
+
+
 def redact_nested(obj: Any) -> Any:
-    """Recursively redact strings inside dicts/lists/tuples for safe storage and egress."""
+    """Recursively redact strings inside dicts/lists/tuples for safe storage and egress.
+
+    Every value below a secret-named key (`is_secret_key`), at any depth, is replaced by `<REDACTED>`
+    whatever its length or shape, strings and numbers alike. Kept as is: booleans and `None` (presence
+    flags such as `{"api_key": true}` carry no secret material and stay typed), empty strings, and values
+    that only reference an environment variable (`"$OPENAI_API_KEY"`), mirroring the text rules.
+    """
+    return _redact_nested(obj, False)
+
+
+def _redact_nested(obj: Any, secret: bool) -> Any:
     if isinstance(obj, str):
+        if secret and obj and not _VAR_REFERENCE_RE.fullmatch(obj):
+            return _REDACTED
         return redact_text(obj)
     if isinstance(obj, dict):
-        return {str(k): redact_nested(v) for k, v in obj.items()}
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            key = k if type(k) is str else str(k)
+            out[key] = _redact_nested(v, secret or is_secret_key(key))
+        return out
     if isinstance(obj, (list, tuple)):
-        return [redact_nested(v) for v in obj]
+        return [_redact_nested(v, secret) for v in obj]
+    if secret and isinstance(obj, (int, float)) and not isinstance(obj, bool):
+        return _REDACTED
     return obj
 
 

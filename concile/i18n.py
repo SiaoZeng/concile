@@ -224,6 +224,8 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "dispatch.mcp": "MCP permissions",
         "dispatch.hooks": "Approval bridge: {bridge} · Worktrees: {worktrees} · Detected paths: {paths}",
         "room.default_title": "New Multi-Chat",
+        "room.not_found": "Room {room} does not exist (it may have been deleted).",
+        "worktree.invalid_base_commit": "Invalid base_commit: expected a full 40–64 character lowercase hex commit id.",
         "dissent.partial_failure": "Partial failure: {handles} failed.",
         "dissent.divergent": "Divergent assessment: {pos} vs. {neg}",
         "error.no_active_seats": "No active providers/models selected.",
@@ -543,6 +545,8 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "dispatch.mcp": "MCP 權限",
         "dispatch.hooks": "核准介面：{bridge} · 工作樹：{worktrees} · 偵測到的路徑：{paths}",
         "room.default_title": "新多模型對話",
+        "room.not_found": "聊天室 {room} 不存在（可能已被刪除）。",
+        "worktree.invalid_base_commit": "base_commit 無效：必須是完整的 40–64 位小寫十六進位提交 ID。",
         "dissent.partial_failure": "部分失敗：{handles} 執行失敗。",
         "dissent.divergent": "意見分歧：{pos} 與 {neg}",
         "error.no_active_seats": "尚未選擇任何啟用中的供應商或模型。",
@@ -864,6 +868,11 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "dispatch.mcp": "MCP-Berechtigungen",
         "dispatch.hooks": "Freigabedialog: {bridge} · Worktrees: {worktrees} · Gefundene Pfade: {paths}",
         "room.default_title": "Neuer Multi-Chat",
+        "room.not_found": "Raum {room} existiert nicht (er wurde möglicherweise gelöscht).",
+        "worktree.invalid_base_commit": (
+            "Ungültiger base_commit: erwartet wird eine vollständige Commit-ID "
+            "aus 40–64 kleingeschriebenen Hex-Zeichen."
+        ),
         "dissent.partial_failure": "Teilausfall: {handles} fehlgeschlagen.",
         "dissent.divergent": "Unterschiedliche Einschätzung: {pos} vs. {neg}",
         "error.no_active_seats": "Keine aktiven Provider/Modelle ausgewählt.",
