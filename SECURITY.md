@@ -1,4 +1,4 @@
-# Security Policy — Concile v1.0.0
+# Security Policy — Concile
 
 ## Security Model & Protections
 
@@ -9,10 +9,11 @@ Concile is designed as a **local-first, user-private** multi-provider agent orch
    - The optional HTTP bridge binds strictly to loopback (`127.0.0.1` / `::1`) and refuses non-loopback bind hosts.
 2. **Authenticated Loopback HTTP Sessions:**
    - `GET /` serves only the static public UI shell under strict CSP:
-     `default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'`.
+     `default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`.
+   - Every HTTP response (HTML, JSON, errors incl. malformed request lines, `304`) carries `X-Frame-Options: DENY`; responses without their own CSP get `default-src 'none'; frame-ancestors 'none'` (clickjacking protection for Approve/Apply).
    - API access (`POST /api/tool`) requires a short-lived one-time UDS capability exchanged via `POST /api/session/exchange` into a port-scoped `HttpOnly; SameSite=Strict` cookie **plus** an explicit `X-Concile-Proof` header and exact loopback `Host` & `Origin` validation.
 3. **Fail-Closed Provider Access Control:**
-   - Fresh rooms default to `read-only`. Providers without a verified read-only or workspace-edit boundary are explicitly blocked until the user elevates their access mode.
+   - New rooms and seats start with the access mode configured as product default (`turbo` / `full-access` for the built-in seats); a stored access mode that is unknown or missing (legacy rooms) always falls back to `read-only`. Providers without a verified read-only or workspace-edit boundary are explicitly blocked for those modes until the user elevates their access mode.
    - Pending interactions (`approval`, `user_input`, `reconcile_confirm`, `rewind_confirm`, `handover_confirm`) are cryptographically bound to room, seat, policy hash, and workspace anchor hash and fail closed on drift or expiration.
 4. **Worktree & Workspace Integrity:**
    - Per-seat Git worktrees enforce `0700` ownership, reject symlinks (including symlinked subdirectories inside untracked folders), validate `base_commit` / HEAD / SHA-256 patch digests before `apply_patch`, and fail closed if `.gitignore` filtering errors.
@@ -26,8 +27,20 @@ Concile is designed as a **local-first, user-private** multi-provider agent orch
      - Residual risk: an agent that can write the *main* workspace's `.git` directory (a `workspace-edit` seat working directly in the room workspace under a provider whose sandbox does not protect `.git`) can race filter configuration changes against Concile's calls; the same access already lets it plant hooks and filters for the user's own `git`. Per-seat worktrees keep `.git` out of the seat's reach.
    - Workspace anchors mark skipped/ignored untracked subtrees as `truncated=True` so recovery reconciliation fails closed rather than assuming clean state.
 5. **Secret Redaction & Native Slash Isolation:**
-   - Outbound telemetry, error logs, diffs, and persisted notes pass through `concile/redaction.py`.
+   - Outbound telemetry, log output (incl. rendered tracebacks), diffs, persisted notes and text forwarded to *other* seats pass through `concile/redaction.py`.
+   - Redaction is table-driven (`SECRET_RULES`, tested by a positive/negative corpus in `tests/test_concile_redaction_corpus.py`): private-key blocks (PEM/OpenSSH/PGP, also truncated and JSON-escaped), `Authorization`/`Proxy-Authorization` headers, bearer tokens, ~20 vendor token shapes (e.g. `ghp_`/`github_pat_`, `glpat-`, `sk-`/`sk_live_`, `hf_`, `npm_`, `ya29.`, `AKIA…`, `GOCSPX-`, `pypi-`), credentials in URL userinfo of any scheme, `Cookie`/`Set-Cookie`, signed-URL signatures, secret CLI flags and quoted/unquoted key assignments (`api_key`, `*_secret*`, `*_access_key`, `*_token`, `AccountKey`, `passwd`, …). Structured payloads are additionally redacted by key (`{"password": …}`); references such as `$GITHUB_TOKEN` stay readable because they contain no secret.
    - Raw peer chat history is never injected into native slash command prompts; normal chat turns pass `--disable-slash-commands` to prevent prompt-injected slash execution.
+6. **Provider Child-Process Environment:**
+   - Provider CLIs inherit the host environment **minus** the model-provider credential variables of *other* drivers (e.g. a Claude seat does not see `OPENAI_API_KEY`) and minus internal `CONCILE_*` variables except `CONCILE_CHILD_SEAT`.
+   - Variables a driver's own **user-level** configuration references (Codex `model_providers.*.env_key`, opencode `{env:VAR}`, Hermes `api_key_env` incl. profiles, Pi `models.json`, Claude `mcpServers`) stay visible to that driver; workspace/project config files are never consulted, so a cloned repository cannot widen the set. Generic tool credentials (`GH_TOKEN`, `HF_TOKEN`, cloud CLIs) are not filtered.
+   - Provider process trees run in their own process group and are terminated with SIGTERM → SIGKILL escalation that also completes during shutdown; process groups that only contain zombies are recognised as gone.
+7. **Room Lifecycle:**
+   - `delete_room` first fences the room against new work from every caller (UI dispatch, scheduler, slash/interaction resumption, Autopilot rounds and rolling waves, auto-live-steer), stops running seats and Autopilot sessions, and waits up to 20 s for the room to become idle; otherwise the deletion is rejected and the room stays intact.
+   - Access to an unknown or deleted room id fails with `room.not_found`; rooms are created only explicitly, never as a side effect of opening, polling or dispatching.
+8. **Patch Review Before Apply:**
+   - The worktree patch preview lists every changed file and highlights CI/automation paths, dotfiles, new executable bits, symlinks (`120000`), other mode changes and binary files. A truncated preview is announced in a visible banner; **Apply** stays disabled until the complete patch is shown, otherwise only an explicit two-step "apply unreviewed" confirmation applies it.
+9. **Logging:**
+   - All processes log to stderr (never stdout, which carries MCP JSON-RPC). The owner process (worker/standalone/HTTP) additionally writes `<data_dir>/logs/concile.log` (`0700` directory, `0600` files, symlinks refused, 5 × 5 MiB rotation). Every rendered record — message, arguments and tracebacks — is redacted. Failures on critical background paths (Codex reader, scheduler tick, lease heartbeat) are counted in `--status` (`critical_error_counts`).
 
 ---
 
