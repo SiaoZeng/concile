@@ -248,7 +248,7 @@ for raw in sys.stdin:
 def test_child_seat_env_cannot_be_cleared_and_standalone_stub(tmp_path):
     from concile.proc_utils import child_seat_env
 
-    assert child_seat_env({"CONCILE_CHILD_SEAT": "0"})["CONCILE_CHILD_SEAT"] == "1"
+    assert child_seat_env("codex", {"CONCILE_CHILD_SEAT": "0"})["CONCILE_CHILD_SEAT"] == "1"
 
     env = dict(os.environ)
     env["CONCILE_CHILD_SEAT"] = "1"

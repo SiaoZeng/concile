@@ -3,7 +3,7 @@
 Supports preset ACP providers (`agy_acp`, `opencode`, `hermes_acp`) and arbitrary
 custom stdio ACP commands with:
 - Protocol v1 `initialize` handshake & explicit capability inspection
-  (`loadSession`, `sessionCapabilities.resume`/`fork`, `_meta.steering`).
+  (`loadSession`, `sessionCapabilities.resume`/`fork`, `_meta.steering` -> `_session/steering`).
 - Dynamic slash-command discovery via `session/update` (`available_commands_update`).
 - Safe session resume with capability gating (never blindly crashes on missing
   optional `loadSession`, supports `strict_resume=True` -> `SessionResumeError`).
@@ -40,7 +40,7 @@ from concile.agy_profile import (
 )
 from concile.i18n import current_locale, t
 from concile.log import get_logger
-from concile.proc_utils import child_seat_env, popen_group_kwargs, terminate_tree
+from concile.proc_utils import child_seat_env, popen_group_kwargs, run_probe, terminate_tree
 from concile.redaction import (
     ProgressDeadline,
     SessionResumeError,
@@ -62,6 +62,8 @@ ContinuationCallback = Callable[[Dict[str, Any]], None]
 
 ACP_PROTOCOL_VERSION = 1
 ACP_ELICITATION_METHOD = "elicitation/create"
+# opencode's steering extension (advertised as `_meta.steering.supported` in the initialize result).
+ACP_STEERING_METHOD = "_session/steering"
 
 # Temporary per-provider flag table (wave-1 task 1F, assessment P1-8). Task 3F moves this flag
 # into the ACP provider flavors (docs/T3CODE_PROVIDER_PATTERNS.md §5a, t3code's
@@ -784,7 +786,7 @@ class AcpClient:
         return True
 
     def _spawn(self, cmd: List[str], *, wants_sandbox: bool, cwd: Optional[str] = None) -> None:
-        proc_env = child_seat_env(self._env)
+        proc_env = child_seat_env(self._provider_id, self._env)
         use_cwd = cwd if cwd and Path(cwd).is_dir() else None
         proc = subprocess.Popen(
             cmd,
@@ -908,6 +910,8 @@ class AcpClient:
                     "clientCapabilities": {
                         "fs": {"readTextFile": False, "writeTextFile": False},
                         "terminal": False,
+                        # `elicitation/create` form mode is bridged to `user_input` interactions.
+                        "elicitation": {"form": {}},
                     },
                     "clientInfo": dict(ACP_CLIENT_INFO),
                 }
@@ -1919,7 +1923,17 @@ class AcpClient:
         return True
 
     def steer_session(self, session_id: str, text: str) -> Dict[str, Any]:
-        """Send a mid-turn steering prompt when `_meta.steering.supported` or Antigravity >= 1.5.0 (`steersWithPrompt`)."""
+        """Steer the running turn; only when the agent advertised mid-turn steering in `initialize`.
+
+        Two transports, chosen by what the agent advertised:
+        - `_meta.steering.supported` (opencode): the `_session/steering` extension request, NOT a
+          second `session/prompt` (opencode rejects a prompt while one is active, "Session already
+          has an active ACP prompt"). The agent answers `{"outcome": "injected"}`, or
+          `{"outcome": "promptRequired", "reason": "noRunningTurn"}` when the turn already ended;
+          anything but `injected` raises, so no steer is reported that the agent never read.
+        - Antigravity ACP >= 1.5.0 (`steersWithPrompt`): a fresh `session/prompt` that becomes the
+          turn's active prompt (see below).
+        """
         with self._state_lock:
             supported = self._supports_mid_turn_steering
             steers_with_prompt = self._steers_with_prompt
@@ -1977,15 +1991,18 @@ class AcpClient:
             tracker.touch()
             return {"ok": True, "session_id": clean_sid, "steered": True}
         res = self._request(
-            "session/prompt",
-            {
-                "sessionId": clean_sid,
-                "prompt": [{"type": "text", "text": redact_text(text)}],
-                "_meta": {"steering": True},
-            },
+            ACP_STEERING_METHOD,
+            {"sessionId": clean_sid, "prompt": [{"type": "text", "text": redact_text(text)}]},
             timeout=20.0,
         )
-        return {"ok": True, "session_id": clean_sid, "result": res}
+        outcome = str(res.get("outcome") or "") if isinstance(res, dict) else ""
+        if outcome != "injected":
+            reason = str(res.get("reason") or "") if isinstance(res, dict) else ""
+            raise RuntimeError(
+                f"ACP provider `{self._provider_id}` did not inject the steering message "
+                f"(outcome={outcome or '?'}{', reason=' + reason if reason else ''}); the turn is no longer running."
+            )
+        return {"ok": True, "session_id": clean_sid, "outcome": outcome, "result": res}
 
     def _prompt_settle_hook(self, sid: str, tracker: _AcpTurnTracker) -> Callable[[Dict[str, Any]], None]:
         """Response hook of a turn's `session/prompt` (reader thread, before the next frame).
@@ -2429,16 +2446,8 @@ class AcpAdapter:
             models: List[Dict[str, Any]] = []
             seen: set[str] = set()
             try:
-                proc = subprocess.run(
-                    [binary, "models"],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=10,
-                    env=child_seat_env(),
-                )
-                if proc.returncode == 0:
+                proc = run_probe([binary, "models"], driver=self._provider_id, timeout=10, runner=subprocess.run)
+                if proc is not None and proc.returncode == 0:
                     ansi_re = re.compile(r"\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
                     line_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:@/-]*$")
                     for raw in (proc.stdout or "").splitlines():
@@ -2457,7 +2466,7 @@ class AcpAdapter:
                             }
                         )
             except Exception:
-                pass
+                _log.debug("opencode `models` output could not be parsed", exc_info=True)
             with self._cli_models_lock:
                 self._cli_models_cache = [dict(m, efforts=list(m["efforts"])) for m in models]
                 self._cli_models_ts = time.monotonic()

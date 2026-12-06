@@ -101,27 +101,18 @@ class ConcileOrchestrator(
         self.codex = codex or CodexAdapter(approval_bridge_enabled=self._interactive_approvals_enabled)
         self.claude = claude or ClaudeCodeAdapter(approval_bridge_enabled=self._interactive_approvals_enabled)
         self.hermes = hermes or HermesAdapter()
-        notify_commands = lambda _commands: self.log._notify_change()
-        notify_models = lambda _models: self.log._notify_change()
-        self.opencode = opencode or AcpAdapter(
-            "opencode",
-            on_commands_updated=notify_commands,
-            on_models_updated=notify_models,
-            approval_bridge_enabled=self._interactive_approvals_enabled,
-        )
+        acp_opts = dict(on_commands_updated=lambda _commands: self.log._notify_change(),
+                        on_models_updated=lambda _models: self.log._notify_change(),
+                        approval_bridge_enabled=self._interactive_approvals_enabled)
+        self.opencode = opencode or AcpAdapter("opencode", **acp_opts)
         self.pi = pi or PiAdapter(session_dir=str(data_dir / "pi_sessions"))
-        self.acp = acp or AcpAdapter(
-            "agy_acp",
-            on_commands_updated=notify_commands,
-            on_models_updated=notify_models,
-            approval_bridge_enabled=self._interactive_approvals_enabled,
-        )
-        self.hermes_acp = hermes_acp or AcpAdapter(
-            "hermes_acp",
-            on_commands_updated=notify_commands,
-            on_models_updated=notify_models,
-            approval_bridge_enabled=self._interactive_approvals_enabled,
-        )
+        self.acp = acp or AcpAdapter("agy_acp", **acp_opts)
+        self.hermes_acp = hermes_acp or AcpAdapter("hermes_acp", **acp_opts)
+        # Post-settle ACP replies -> seat (P1-8); AgyAdapter forwards to its internal `agy_acp` client.
+        for acp_seat in (self.opencode, self.acp, self.hermes_acp, self.agy):
+            register = getattr(acp_seat, "set_continuation_handler", None)  # duck-typed stand-ins may lack it
+            if register is not None:
+                register(self.handle_provider_continuation)
         self.worktrees = WorktreeManager(data_dir)
         self.log.register_git_filter_trust()  # user-owned filter drivers only where no seat sandbox-writes .git
         self.workflows = WorkflowEngine(self.log, self.ledger, resolve_workspace=self._seat_execution_scope)
