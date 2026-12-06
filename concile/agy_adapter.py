@@ -22,6 +22,7 @@ from concile.proc_utils import (
     is_safe_external_id,
     popen_group_kwargs,
     reap_after_stream,
+    run_probe,
     terminate_tree,
     validate_resume_id,
 )
@@ -36,6 +37,8 @@ from concile.redaction import (
     truncate_text,
     validate_cli_token,
 )
+
+_DRIVER = "antigravity"  # credential-table driver for child_seat_env()/run_probe()
 
 DeltaCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
@@ -1129,34 +1132,23 @@ class AgyAdapter:
         binary = self._agy_bin or find_agy_bin()
         if not binary:
             return []
-        try:
-            proc = subprocess.run(
-                [binary, "agents"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                stdin=subprocess.DEVNULL,
-                timeout=8,
-            )
-            if proc.returncode != 0:
-                return []
-            agents: List[Dict[str, Any]] = []
-            for raw in (proc.stdout or "").splitlines():
-                line = raw.strip()
-                if not line or line.lower().startswith("available") or line.startswith("-"):
-                    continue
-                if "\t" in line:
-                    aname, adesc = [p.strip() for p in line.split("\t", 1)]
-                else:
-                    parts = line.split(None, 1)
-                    aname = parts[0].strip()
-                    adesc = parts[1].strip() if len(parts) > 1 else "Antigravity agent"
-                if aname:
-                    agents.append({"name": aname, "description": adesc})
-            return agents
-        except Exception:
+        proc = run_probe([binary, "agents"], driver=_DRIVER, timeout=8, runner=subprocess.run)
+        if proc is None or proc.returncode != 0:
             return []
+        agents: List[Dict[str, Any]] = []
+        for raw in (proc.stdout or "").splitlines():
+            line = raw.strip()
+            if not line or line.lower().startswith("available") or line.startswith("-"):
+                continue
+            if "\t" in line:
+                aname, adesc = [p.strip() for p in line.split("\t", 1)]
+            else:
+                parts = line.split(None, 1)
+                aname = parts[0].strip()
+                adesc = parts[1].strip() if len(parts) > 1 else "Antigravity agent"
+            if aname:
+                agents.append({"name": aname, "description": adesc})
+        return agents
 
     def run_cli_internal_command(
         self,
@@ -1192,7 +1184,7 @@ class AgyAdapter:
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=child_seat_env(),
+            env=child_seat_env(_DRIVER),
             timeout=max(5, int(timeout)),
         )
         out_text = ""
@@ -1392,7 +1384,8 @@ class AgyAdapter:
                 _, lean_env = self._lean_gemini_env(mcp_profile)
                 proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
-                                        bufsize=1, env=child_seat_env(lean_env or None), **popen_group_kwargs())
+                                        bufsize=1, env=child_seat_env(_DRIVER, overlay=lean_env or None),
+                                        **popen_group_kwargs())
                 lines = queue.Queue()
                 stderr_tail: Deque[str] = collections.deque(maxlen=40)
                 def read_lines(stream, dest):
@@ -1766,19 +1759,9 @@ class AgyAdapter:
         binary = self._agy_bin or find_agy_bin()
         parsed: List[Dict[str, Any]] = []
         if binary:
-            try:
-                proc = subprocess.run(
-                    [binary, "models"],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    stdin=subprocess.DEVNULL,
-                    timeout=12,
-                )
+            proc = run_probe([binary, "models"], driver=_DRIVER, timeout=12, runner=subprocess.run)
+            if proc is not None:
                 parsed = parse_agy_models_output(proc.stdout or "")
-            except Exception:
-                parsed = []
         result = parsed or list(_FALLBACK_MODELS)
         with self._cache_lock:
             self._models_cache = (time.monotonic(), result)
@@ -1887,14 +1870,15 @@ class AgyAdapter:
             procs = list(self._active_procs.items())
             for key, _proc in procs:
                 self._cancelled_keys.add(key)
+        # Synchronous escalation: a daemon reaper thread would die with the interpreter at shutdown.
         for _key, proc in procs:
-            terminate_tree(proc, grace=1.5)
+            terminate_tree(proc, grace=1.5, wait=True)
         with self._warm_lock:
             warm_slots = list(self._warm_procs.values())
             self._warm_procs.clear()
         for slot in warm_slots:
             try:
-                terminate_tree(slot["proc"], grace=1.0)
+                terminate_tree(slot["proc"], grace=1.0, wait=True)
             except Exception:
                 pass
 
@@ -2019,7 +2003,7 @@ class AgyAdapter:
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
-                env=child_seat_env(lean_env or None),
+                env=child_seat_env(_DRIVER, overlay=lean_env or None),
                 **popen_group_kwargs(),
             )
             if run_key:
