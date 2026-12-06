@@ -227,6 +227,9 @@ def test_migrated_release_database_has_identical_schema_and_data(tmp_path, fixtu
     # composed seat states are unchanged and `seat_states_json` keeps the status parts.
     assert after_rows["seat_items"] == []
     before_rows["seat_items"] = []
+    # Migration 006: new, empty `effects` table (effects exist only for work started after the upgrade).
+    assert after_rows["effects"] == []
+    before_rows["effects"] = []
     stored_states = _assert_seat_states_composed(db, before_rows["runs"])
     before_rows["runs"] = sorted(({**r, "seat_states_json": stored_states[r["run_id"]]} for r in before_rows["runs"]),
                                  key=lambda r: json.dumps(r, sort_keys=True))
