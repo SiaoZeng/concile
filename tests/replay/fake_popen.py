@@ -468,7 +468,7 @@ class FakePopen:
                 self._gates.mark(entry.get("label"))
             self.cursor = len(entries)
             self.completed = True
-        except Exception as exc:  # harness bug: surface it instead of hanging the adapter
+        except Exception as exc:  # noqa: BLE001 - harness bug: surface it instead of hanging the adapter
             self._fail(f"{self.transcript.source}: replay driver crashed: {exc!r}")
         finally:
             if self.returncode is None:

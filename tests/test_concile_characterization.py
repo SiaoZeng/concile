@@ -102,7 +102,7 @@ class Harness:
             try:
                 box["result"] = self.orch.send_message(room_id=self.room_id, prompt=prompt, wait_seconds=SEND_WAIT,
                                                        **kwargs)
-            except BaseException as exc:  # re-raised in the test thread
+            except BaseException as exc:  # noqa: BLE001 - re-raised in the test thread
                 box["error"] = exc
 
         box["thread"] = threading.Thread(target=_run, daemon=True, name="characterization-send")

@@ -1173,7 +1173,7 @@ def run_scenario(adapter: Any, provider: str, scenario: str, *, prompt: str, wor
     def _turn() -> None:
         try:
             box["result"] = turn_fn(prompt, **kwargs)
-        except Exception as exc:  # recorded sessions may legitimately end in cancel/errors
+        except Exception as exc:  # noqa: BLE001 - recorded sessions may legitimately end in cancel/errors
             box["error"] = f"{type(exc).__name__}: {redact_text(str(exc))[:300]}"
 
     worker = threading.Thread(target=_turn, daemon=True, name=f"record-replay-turn-{provider}")

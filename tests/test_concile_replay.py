@@ -188,7 +188,7 @@ def _run_in_thread(fn: Any) -> Dict[str, Any]:
     def _target() -> None:
         try:
             box["result"] = fn()
-        except BaseException as exc:  # surfaced to the test thread
+        except BaseException as exc:  # noqa: BLE001 - surfaced to the test thread
             box["error"] = exc
 
     th = threading.Thread(target=_target, daemon=True, name="replay-test-turn")

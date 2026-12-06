@@ -64,6 +64,9 @@ extend-exclude = ["ui/node_modules", "docs/evidence"]
 # ratchets them against .ruff-baseline.json (counts may only decrease) until the swallow
 # sweep brings them to zero; then they join `select` and the ratchet is removed.
 select = ["F", "E9", "B", "PLE", "PLW0120", "RUF100", "T10", "EXE"]
+# Enforced by scripts/lint_gate.py, so `# noqa: BLE001` on intentional capture-and-surface sites is
+# not reported as unused (RUF100) by this zero-error gate.
+external = ["BLE001", "S110", "S112"]
 ignore = [
   "B008",   # function calls in defaults are used for dataclass-like factories
 ]
