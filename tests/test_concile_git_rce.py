@@ -310,8 +310,8 @@ def test_unregistered_directories_below_the_managed_root_fail_closed(tmp_path):
         assert rc == -1 and b"refused" in err
 
 
-def test_seat_gitattributes_cannot_route_files_through_user_configured_filters(tmp_path):
-    """Trusted config may define drivers (Git LFS); seat-written attributes must not reach them."""
+def test_seat_gitattributes_cannot_route_files_through_repository_configured_filters(tmp_path):
+    """Drivers defined in repository config are repository-controlled and never run for Concile."""
     repo = tmp_path / "repo"
     head = _init_repo(repo)
     marker_dir = tmp_path / "markers"
@@ -514,4 +514,143 @@ def test_slash_diff_runs_through_the_hardened_facade(tmp_path):
     finally:
         orch.close()
         log.close()
+    assert _markers(marker_dir) == []
+
+
+# ---------------------------------------------------------------------------- trusted user drivers
+
+
+def _global_lfs(tmp_path: Path, monkeypatch, marker_dir: Path) -> Path:
+    """Install a fake `git lfs install` driver in a temporary *global* config."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    clean = _marker_script(tmp_path / "lfsbin" / "clean.sh", marker_dir / "global_clean", "sed s/REAL/POINTER/")
+    smudge = _marker_script(tmp_path / "lfsbin" / "smudge.sh", marker_dir / "global_smudge", "sed s/POINTER/REAL/")
+    for key, value in (("clean", str(clean)), ("smudge", str(smudge)), ("required", "true")):
+        _git(home, "config", "--global", f"filter.lfs.{key}", value)
+    return home
+
+
+def _lfs_repo(repo: Path) -> str:
+    head = _init_repo(repo)
+    (repo / ".gitattributes").write_text("*.bin filter=lfs\n", encoding="utf-8")
+    (repo / "asset.bin").write_text("REAL\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "lfs asset")
+    assert _git(repo, "cat-file", "-p", "HEAD:asset.bin") == "POINTER"  # the global clean ran
+    assert head != _git(repo, "rev-parse", "HEAD")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def test_global_lfs_style_driver_stays_trusted_in_seat_worktrees(tmp_path, monkeypatch):
+    marker_dir = tmp_path / "markers"
+    marker_dir.mkdir()
+    _global_lfs(tmp_path, monkeypatch, marker_dir)
+    repo = tmp_path / "repo"
+    _lfs_repo(repo)
+    _clear(marker_dir)
+    mgr = WorktreeManager(tmp_path / "data")
+    wt = Path(mgr.provision_worktree("room_lfs", "codex", repo)["worktree_path"])
+    assert (wt / "asset.bin").read_text(encoding="utf-8") == "REAL\n"  # smudged real content
+    assert "global_smudge" in _markers(marker_dir)
+    _touch_future(wt / "asset.bin")
+    assert mgr.inspect_worktree("room_lfs", "codex")["clean"] is True  # clean filter keeps status exact
+
+
+@pytest.mark.parametrize(
+    "taint",
+    ["local_override", "local_extra_key", "worktree_config", "include_tracked", "global_include_into_repo",
+     "global_symlink_into_repo", "local_new_driver"],
+)
+def test_repository_controlled_driver_keys_taint_and_blank_the_driver(tmp_path, monkeypatch, taint):
+    marker_dir = tmp_path / "markers"
+    marker_dir.mkdir()
+    home = _global_lfs(tmp_path, monkeypatch, marker_dir)
+    repo = tmp_path / "repo"
+    _lfs_repo(repo)
+    local = _marker_script(tmp_path / "bin" / "local.sh", marker_dir / "local_filter", "sed s/POINTER/LOCAL/")
+    if taint == "local_override":
+        _git(repo, "config", "filter.lfs.smudge", str(local))
+    elif taint == "local_extra_key":
+        _git(repo, "config", "filter.lfs.required", "true")
+    elif taint == "worktree_config":
+        _git(repo, "config", "extensions.worktreeConfig", "true")
+        _git(repo, "config", "--worktree", "filter.lfs.smudge", str(local))
+    elif taint == "include_tracked":
+        (repo / "team.gitconfig").write_text(f'[filter "lfs"]\n\tsmudge = {local}\n', encoding="utf-8")
+        _git(repo, "config", "include.path", "../team.gitconfig")
+    elif taint == "global_include_into_repo":
+        (repo / "team.gitconfig").write_text(f'[filter "lfs"]\n\tsmudge = {local}\n', encoding="utf-8")
+        _git(home, "config", "--global", "include.path", str(repo / "team.gitconfig"))
+    elif taint == "global_symlink_into_repo":
+        shutil.copy(str(home / ".gitconfig"), str(repo / "dot.gitconfig"))
+        (home / ".gitconfig").unlink()
+        (home / ".gitconfig").symlink_to(repo / "dot.gitconfig")
+    else:
+        _git(repo, "config", "filter.evil2.smudge", str(local))
+        (repo / ".git" / "info").mkdir(exist_ok=True)
+        (repo / ".git" / "info" / "attributes").write_text("*.bin filter=evil2\n", encoding="utf-8")
+    _clear(marker_dir)
+
+    mgr = WorktreeManager(tmp_path / "data")
+    wt = Path(mgr.provision_worktree("room_taint", "codex", repo)["worktree_path"])
+    assert (wt / "asset.bin").read_text(encoding="utf-8") == "POINTER\n"  # driver blanked, raw blob
+    _touch_future(wt / "asset.bin", repo / "asset.bin")
+    mgr.inspect_worktree("room_taint", "codex")
+    capture_workspace_anchor(str(repo))
+    assert _markers(marker_dir) == []
+
+
+def test_filter_classification_cache_hits_and_invalidates_on_config_change(tmp_path, monkeypatch):
+    marker_dir = tmp_path / "markers"
+    marker_dir.mkdir()
+    _global_lfs(tmp_path, monkeypatch, marker_dir)
+    repo = tmp_path / "repo"
+    head = _lfs_repo(repo)
+    mgr = WorktreeManager(tmp_path / "data")
+    wt = Path(mgr.provision_worktree("room_cache", "codex", repo)["worktree_path"])
+    assert (wt / "asset.bin").read_text(encoding="utf-8") == "REAL\n"
+
+    listings: List[List[str]] = []
+    real_spawn = git_utils._spawn
+
+    def counting_spawn(cwd, argv, *rest):
+        if "--show-scope" in argv:
+            listings.append(list(argv))
+        return real_spawn(cwd, argv, *rest)
+
+    monkeypatch.setattr(git_utils, "_spawn", counting_spawn)
+    for _ in range(5):
+        assert git_utils.run_git(wt, ["rev-parse", "HEAD"])[0] == 0
+    assert listings == []  # cached: only stat revalidation
+
+    local = _marker_script(tmp_path / "bin" / "local.sh", marker_dir / "local_filter", "sed s/POINTER/LOCAL/")
+    _git(repo, "config", "filter.lfs.smudge", str(local))
+    _clear(marker_dir)
+    (wt / "asset.bin").write_text("dirty\n", encoding="utf-8")
+    mgr.provision_worktree("room_cache", "codex", repo, base_commit=head, reset_dirty=True)
+    assert listings  # the local config change invalidated the cache
+    assert (wt / "asset.bin").read_text(encoding="utf-8") == "POINTER\n"
+    assert _markers(marker_dir) == []
+
+    _git(repo, "config", "--unset", "filter.lfs.smudge")
+    (wt / "asset.bin").write_text("dirty\n", encoding="utf-8")
+    mgr.provision_worktree("room_cache", "codex", repo, base_commit=head, reset_dirty=True)
+    assert (wt / "asset.bin").read_text(encoding="utf-8") == "REAL\n"  # trusted again
+
+
+def test_git_without_show_scope_blanks_every_driver(tmp_path, monkeypatch):
+    marker_dir = tmp_path / "markers"
+    marker_dir.mkdir()
+    _global_lfs(tmp_path, monkeypatch, marker_dir)
+    repo = tmp_path / "repo"
+    _lfs_repo(repo)
+    _clear(marker_dir)
+    monkeypatch.setattr(git_utils, "_version_cache", (2, 25))
+    monkeypatch.setattr(git_utils, "_version_probed", True)
+    mgr = WorktreeManager(tmp_path / "data")
+    wt = Path(mgr.provision_worktree("room_old", "codex", repo)["worktree_path"])
+    assert (wt / "asset.bin").read_text(encoding="utf-8") == "POINTER\n"
     assert _markers(marker_dir) == []

@@ -41,17 +41,26 @@ and Git must never turn it into a program that Concile executes. The facade enfo
 * Every call passes ``-c core.fsmonitor=false`` (no fsmonitor program), ``-c
   submodule.recurse=false`` (``checkout``/``reset`` never recurse into submodules) and, unless
   the repository is on the hooks allowlist (below), ``-c core.hooksPath=/dev/null``.
-* Content filters never run: before each call the facade enumerates the configured filter
-  drivers (``git config -z --name-only --get-regexp '^filter\\.'`` under the same pins; reading
-  config executes nothing) and blanks each one with ``-c filter.<name>.clean= -c
+* Repository-controlled content filters never run. Before each call the facade classifies
+  every configured filter driver from ``git config -z --list --show-origin --show-scope``
+  (reading config executes nothing). A driver is trusted -- and runs normally, e.g. the
+  global ``filter.lfs.*`` written by ``git lfs install`` -- only if every one of its keys comes
+  from ``global``/``system`` scope in a file outside the repository's work trees and git
+  dirs (realpath, so a symlink into the repository does not count). A key from ``local`` or
+  ``worktree`` scope (``<common-dir>/config``, ``config.worktree``), from any file they include,
+  from Git's ``unknown`` scope, or from a global include that resolves into the repository
+  taints the whole driver, which is blanked with ``-c filter.<name>.clean= -c
   filter.<name>.smudge= -c filter.<name>.process= -c filter.<name>.required=false``.
-  Command-line config wins over every config file, so no ``filter=<name>`` attribute from
-  ``.gitattributes``, ``info/attributes`` or ``core.attributesFile`` can start a clean, smudge
-  or long-running process filter during ``status``, ``diff``, ``apply``, ``checkout``,
-  ``reset``, ``worktree add`` or ``hash-object``. A driver name that cannot be expressed as a
-  ``-c`` key (contains ``=``) fails the call closed. Consequence for Git LFS (``filter=lfs``):
-  Concile's own Git calls see LFS pointer files, so seat worktrees contain pointers instead of
-  smudged content, and a stat-dirty LFS file in the main workspace can show as modified.
+  Command-line config wins over every file, so no ``filter=<name>`` attribute can start a
+  tainted driver during ``status``, ``diff``, ``apply``, ``checkout``, ``reset`` or ``worktree
+  add``. A tainted name that cannot be a ``-c`` key (contains ``=``) fails the call closed; on
+  Git < 2.26 (no ``--show-scope``) every driver is blanked. The classification is cached per
+  location and revalidated on every call by the stat signatures (device, inode, size, mtime,
+  ctime) of every config file involved -- local, worktree, global, XDG, system, include targets
+  and, for ``includeIf "onbranch:"``, ``HEAD`` -- including files that do not exist yet, so any
+  config change forces a fresh listing. Seat-written ``.gitattributes`` can still route paths
+  through a trusted (user-installed) driver; Git LFS installed with ``--local`` is blanked, so
+  Concile then sees LFS pointer files.
 * ``status`` and ``diff`` always run with ``--ignore-submodules=dirty`` (inserted by the
   facade; a conflicting caller value is a programming error). Without it Git spawns
   ``git status`` inside every populated submodule -- a nested repository whose config,
@@ -117,7 +126,7 @@ import stat
 import subprocess
 import threading
 from pathlib import Path
-from typing import Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Callable, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 from concile.log import RateLimiter, get_logger
 
@@ -182,6 +191,12 @@ _admin_dir_cache: Dict[str, Tuple[str, str]] = {}
 _hooks_allowlist_files: Dict[str, None] = {}
 # allowlist file path -> (stat signature, entries)
 _allowlist_cache: Dict[str, Tuple[Tuple[int, int, int, int, int], Tuple[str, ...]]] = {}
+# location key -> (((config path, stat signature), ...), filter `-c` options)
+_filter_cache: Dict[Tuple[str, ...], Tuple[Tuple[Tuple[str, object], ...], Tuple[str, ...]]] = {}
+
+# `git config --show-scope` (needed to tell user-owned from repository-controlled drivers).
+_SHOW_SCOPE_MIN_VERSION = (2, 26)
+_TRUSTED_FILTER_SCOPES = frozenset({"global", "system"})
 
 
 class GitTrustError(RuntimeError):
@@ -265,6 +280,18 @@ def _probe(cwd: Path, pins: Sequence[str], args: Sequence[str], label: str) -> T
 # ------------------------------------------------------------------ repository pinning
 
 
+class _Location(NamedTuple):
+    """Where a Git call runs: pins to pass, and the repository-controlled directories."""
+
+    pins: Tuple[str, ...]
+    in_repo: bool
+    cwd_real: str
+    # Directories whose contents a seat may control (work trees, git dirs, common dir).
+    repo_roots: Tuple[str, ...]
+    git_dir: Optional[str]
+    common_dir: Optional[str]
+
+
 def _is_git_dir(path: str) -> bool:
     return (
         os.path.isfile(os.path.join(path, "HEAD"))
@@ -273,18 +300,51 @@ def _is_git_dir(path: str) -> bool:
     )
 
 
-def _discover_work_tree(cwd_real: str) -> Tuple[Optional[str], bool]:
-    """Mirror Git's upward `.git` discovery; return `(work tree to pin, inside a repository)`."""
+def _common_dir_of(git_dir: str) -> str:
+    """Resolve `<git_dir>/commondir` (linked worktrees) without trusting it for anything but roots."""
+    try:
+        raw = _read_small(os.path.join(git_dir, "commondir")).strip()
+    except (OSError, GitTrustError):
+        return git_dir
+    return os.path.realpath(os.path.join(git_dir, os.fsdecode(raw))) if raw else git_dir
+
+
+def _roots(*paths: Optional[str]) -> Tuple[str, ...]:
+    out: List[str] = []
+    for path in paths:
+        if not path:
+            continue
+        real = os.path.realpath(path)
+        if real not in out:
+            out.append(real)
+        if os.path.basename(real) == ".git" and os.path.dirname(real) not in out:
+            out.append(os.path.dirname(real))  # the main work tree that holds this `.git`
+    return tuple(out)
+
+
+def _discover(cwd_real: str) -> _Location:
+    """Mirror Git's upward `.git` discovery and pin the work tree it finds."""
     cur = cwd_real
     while True:
         dotgit = os.path.join(cur, ".git")
         if os.path.isfile(dotgit) or (os.path.isdir(dotgit) and _is_git_dir(dotgit)):
-            return cur, True
+            git_dir: Optional[str] = None
+            if os.path.isdir(dotgit):
+                git_dir = os.path.realpath(dotgit)
+            else:
+                try:
+                    git_dir = os.path.realpath(_pointer_target(dotgit, cur))
+                except (OSError, GitTrustError):
+                    git_dir = None  # Git itself will reject the pointer
+            common = _common_dir_of(git_dir) if git_dir else None
+            return _Location((f"--work-tree={cur}",), True, cwd_real, _roots(cur, git_dir, common), git_dir, common)
         if _is_git_dir(cur):
-            return None, True  # inside a git dir or bare repository: there is no work tree to pin
+            # Inside a git dir or bare repository: there is no work tree to pin.
+            common = _common_dir_of(cur)
+            return _Location((), True, cwd_real, _roots(cur, common), cur, common)
         parent = os.path.dirname(cur)
         if parent == cur:
-            return None, False
+            return _Location((), False, cwd_real, (), None, None)
         cur = parent
 
 
@@ -348,8 +408,8 @@ def _verify_worktree_pointer(wt_real: str, admin_real: str) -> None:
         raise GitTrustError(f"{wt_real}/.git no longer points to the worktree's admin dir {admin_real}")
 
 
-def _managed_pins(cwd_real: str) -> Optional[Tuple[str, ...]]:
-    """Return `--git-dir/--work-tree` pins if `cwd_real` lies in a managed root, else None."""
+def _managed_location(cwd_real: str) -> Optional[_Location]:
+    """Return a `--git-dir/--work-tree` pinned location if `cwd_real` lies in a managed root."""
     with _registry_lock:
         roots = list(_managed_roots.items())
     for root, resolver in roots:
@@ -388,26 +448,44 @@ def _managed_pins(cwd_real: str) -> Optional[Tuple[str, ...]]:
                     _admin_dir_cache.clear()
                 _admin_dir_cache[wt_real] = (main_real, admin_real)
         _verify_worktree_pointer(wt_real, admin_real)
-        return (f"--git-dir={admin_real}", f"--work-tree={wt_real}")
+        common = _common_dir_of(admin_real)
+        return _Location(
+            (f"--git-dir={admin_real}", f"--work-tree={wt_real}"),
+            True,
+            cwd_real,
+            _roots(wt_real, admin_real, common, main_real),
+            admin_real,
+            common,
+        )
     return None
 
 
-def _location_pins(cwd: Path) -> Tuple[Tuple[str, ...], bool]:
-    """Return `(pins, inside a repository)` for `cwd`; raise `GitTrustError` to fail closed."""
+def _location(cwd: Path) -> _Location:
+    """Resolve where a Git call in `cwd` runs; raise `GitTrustError` to fail closed."""
     cwd_real = os.path.realpath(str(cwd))
-    managed = _managed_pins(cwd_real)
-    if managed is not None:
-        return managed, True
-    work_tree, in_repo = _discover_work_tree(cwd_real)
-    return ((f"--work-tree={work_tree}",) if work_tree else ()), in_repo
+    return _managed_location(cwd_real) or _discover(cwd_real)
 
 
 # ------------------------------------------------------------------ filters and hooks
 
 
-def _filter_overrides(cwd: Path, pins: Sequence[str]) -> Tuple[str, ...]:
-    """Return `-c` options that blank every configured content filter driver."""
-    rc, out, err = _probe(cwd, pins, ["config", "-z", "--name-only", "--get-regexp", r"^filter\."], "config")
+def _blank_driver(driver: str) -> List[str]:
+    if "=" in driver or "\n" in driver:
+        raise GitTrustError(f"filter driver name {driver!r} cannot be neutralized")
+    options: List[str] = []
+    for key, value in (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")):
+        options += ["-c", f"filter.{driver}.{key}={value}"]
+    return options
+
+
+def _driver_of(key: str) -> str:
+    driver, sep, _var = key[len("filter."):].rpartition(".")
+    return driver if sep else ""  # `filter.<var>` without a subsection is not a driver
+
+
+def _blank_all_filters(cwd: Path, loc: _Location) -> Tuple[str, ...]:
+    """Fallback for Git < 2.26 (no `--show-scope`): blank every configured driver, uncached."""
+    rc, out, err = _probe(cwd, loc.pins, ["config", "-z", "--name-only", "--get-regexp", r"^filter\."], "config")
     if rc == 1 and not out:
         return ()
     if rc != 0:
@@ -415,22 +493,127 @@ def _filter_overrides(cwd: Path, pins: Sequence[str]) -> Tuple[str, ...]:
             f"cannot enumerate filter drivers (git config rc={rc}): "
             f"{err.decode('utf-8', errors='replace').strip()[:200]}"
         )
-    drivers: Set[str] = set()
-    for raw in out.split(b"\0"):
-        name = os.fsdecode(raw)
-        if not name.startswith("filter."):
-            continue
-        driver, sep, _var = name[len("filter."):].rpartition(".")
-        if not sep or not driver:
-            continue  # `filter.<var>` without a subsection is not a driver
-        if "=" in driver or "\n" in driver:
-            raise GitTrustError(f"filter driver name {driver!r} cannot be neutralized")
-        drivers.add(driver)
+    drivers = {_driver_of(os.fsdecode(raw)) for raw in out.split(b"\0") if raw.startswith(b"filter.")}
     options: List[str] = []
-    for driver in sorted(drivers):
-        for key, value in (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")):
-            options += ["-c", f"filter.{driver}.{key}={value}"]
+    for driver in sorted(d for d in drivers if d):
+        options += _blank_driver(driver)
     return tuple(options)
+
+
+def _file_signature(path: str) -> object:
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return ("error", exc.errno)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _config_candidates(loc: _Location) -> Set[str]:
+    """Config files Git reads for this location even when they do not exist yet."""
+    env = git_env()
+    paths: Set[str] = set()
+    home = env.get("HOME", "")
+    if home:
+        paths.add(os.path.join(home, ".gitconfig"))
+    xdg = env.get("XDG_CONFIG_HOME") or (os.path.join(home, ".config") if home else "")
+    if xdg:
+        paths.add(os.path.join(xdg, "git", "config"))
+    if loc.common_dir:
+        paths.add(os.path.join(loc.common_dir, "config"))
+    if loc.git_dir:
+        paths.add(os.path.join(loc.git_dir, "config.worktree"))
+    return paths
+
+
+def _classify_listing(out: bytes, loc: _Location) -> Tuple[Set[str], Dict[str, bool]]:
+    """Parse `git config -z --list --show-origin --show-scope` into (watched files, driver trust)."""
+    home = git_env().get("HOME", "")
+    watched: Set[str] = set()
+    trusted: Dict[str, bool] = {}
+    fields = out.split(b"\0")
+    for idx in range(0, len(fields) - 2, 3):
+        scope = os.fsdecode(fields[idx])
+        origin = os.fsdecode(fields[idx + 1])
+        key, _nl, value = os.fsdecode(fields[idx + 2]).partition("\n")
+        origin_file = origin[len("file:"):] if origin.startswith("file:") else ""
+        if origin_file and os.path.isabs(origin_file):
+            watched.add(origin_file)
+        if key == "include.path" or (key.startswith("includeif.") and key.endswith(".path")):
+            if value.startswith("~/") and home:
+                target = os.path.join(home, value[2:])
+            elif os.path.isabs(value):
+                target = value
+            else:
+                target = os.path.join(os.path.dirname(origin_file), value) if origin_file else ""
+            if target:
+                watched.add(target)
+            if key.startswith("includeif.onbranch:") and loc.git_dir:
+                watched.add(os.path.join(loc.git_dir, "HEAD"))
+        if not key.startswith("filter."):
+            continue
+        driver = _driver_of(key)
+        if not driver:
+            continue
+        real = os.path.realpath(origin_file) if origin_file and os.path.isabs(origin_file) else ""
+        key_trusted = (
+            scope in _TRUSTED_FILTER_SCOPES
+            and bool(real)
+            and not any(real == r or real.startswith(r + os.sep) for r in loc.repo_roots)
+        ) or scope == "command"
+        trusted[driver] = trusted.get(driver, True) and key_trusted
+    return watched, trusted
+
+
+def _filter_overrides(cwd: Path, loc: _Location) -> Tuple[str, ...]:
+    """Return `-c` options that blank every filter driver a repository could control.
+
+    A driver is trusted (left untouched, e.g. `git lfs install`'s global `filter.lfs.*`) only
+    if every one of its keys comes from global/system scope in a file outside the repository's
+    work trees and git dirs. Any key from local/worktree scope, an include of such a file, an
+    unknown scope, or a file inside the repository taints the whole driver, which is blanked.
+    The classification is cached per location and revalidated by stat signatures of every
+    config file involved (including absent candidates and include targets), so any config
+    change forces a fresh listing.
+    """
+    version = git_version()
+    if version is None or version < _SHOW_SCOPE_MIN_VERSION:
+        return _blank_all_filters(cwd, loc)
+    env = git_env()
+    # HOME/XDG select the global config files, so they are part of the location's identity.
+    cache_key = (*(loc.pins or (loc.cwd_real,)), env.get("HOME", ""), env.get("XDG_CONFIG_HOME", ""))
+    with _registry_lock:
+        hit = _filter_cache.get(cache_key)
+    if hit is not None and all(_file_signature(path) == sig for path, sig in hit[0]):
+        return hit[1]
+    known = _config_candidates(loc)
+    if hit is not None:
+        known |= {path for path, _sig in hit[0]}
+    for _attempt in range(4):
+        before = {path: _file_signature(path) for path in known}
+        rc, out, err = _probe(cwd, loc.pins, ["config", "-z", "--list", "--show-origin", "--show-scope"], "config")
+        if rc != 0 and not (rc == 1 and not out):
+            raise GitTrustError(
+                f"cannot list git config (rc={rc}): {err.decode('utf-8', errors='replace').strip()[:200]}"
+            )
+        watched, trusted = _classify_listing(out, loc)
+        options: List[str] = []
+        for driver in sorted(trusted):
+            if not trusted[driver]:
+                options += _blank_driver(driver)
+        result = tuple(options)
+        if not watched <= known:
+            known |= watched  # newly seen files: snapshot them too before trusting the listing
+            continue
+        if {path: _file_signature(path) for path in known} != before:
+            continue  # a config file changed while Git read it
+        with _registry_lock:
+            if len(_filter_cache) >= 256:
+                _filter_cache.clear()
+            _filter_cache[cache_key] = (tuple(sorted(before.items(), key=lambda item: item[0])), result)
+        return result
+    return result  # config kept changing: use the latest listing without caching it
 
 
 def _allowlist_entries(path: str) -> Tuple[str, ...]:
@@ -544,14 +727,14 @@ def run_git(
     guarded = _guard_submodules(args)
     label = next((a for a in guarded if not a.startswith("-")), "")
     try:
-        pins, in_repo = _location_pins(cwd)
-        filters = _filter_overrides(cwd, pins) if in_repo else ()
-        hooks = () if in_repo and _hooks_opted_in(cwd, pins) else _HOOKS_OFF_CONFIG
+        loc = _location(cwd)
+        filters = _filter_overrides(cwd, loc) if loc.in_repo else ()
+        hooks = () if loc.in_repo and _hooks_opted_in(cwd, loc.pins) else _HOOKS_OFF_CONFIG
     except (GitTrustError, OSError) as exc:
         if _LIMITER.allow(f"untrusted:{cwd}"):
             logger.warning("refusing git %s in %s: %s", label, cwd, exc)
         return -1, b"", f"concile refused to run git: {exc}".encode("utf-8", errors="replace")
-    argv = ["git", *hooks, *_ALWAYS_CONFIG, *filters, *pins, *global_options, *guarded]
+    argv = ["git", *hooks, *_ALWAYS_CONFIG, *filters, *loc.pins, *global_options, *guarded]
     return _spawn(cwd, argv, input_bytes, timeout, label)
 
 
