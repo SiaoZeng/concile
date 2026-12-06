@@ -284,7 +284,7 @@ def _seat_writable_roots() -> Optional[FrozenSet[str]]:
     for key, provider in sources:
         try:
             result = provider()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any provider failure fails closed (all drivers blanked), logged
             if _LIMITER.allow(f"trust-source:{key}"):
                 logger.warning("filter trust source %s failed; blanking every filter driver: %s", key, exc)
             return None
