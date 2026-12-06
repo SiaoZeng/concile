@@ -8,8 +8,9 @@ credential table from here. `providers.legacy_wrappers` binds these specs to the
 Drivers: `codex`, `claude`, `pi`, `antigravity` (one driver, config `transport` = auto | acp | stream-json),
 `hermes` and `acp` (generic ACP, config `flavor` = opencode | agy | hermes | generic). The legacy provider ids
 of `db_schema.VALID_PROVIDERS` are the ids of the default instances (`DEFAULT_INSTANCES`); `opencode`,
-`acp` (flavor agy, E-5) and `hermes_acp` are ACP instances. The OpenAI-compatible HTTP driver arrives with
-task 3H.
+`acp` (flavor agy, E-5) and `hermes_acp` are ACP instances. `openai_http` (OpenAI-compatible HTTP endpoints,
+task 3H) has no default instance: the user creates one per endpoint, and its seats name it as `instance`
+with `provider` = the driver kind (`INSTANCE_ONLY_DRIVERS`).
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, Mapping, Optional, Tuple
 
 from concile.providers.base import AccessModeOption, Capabilities
+from concile.providers.openai_http import config as openai_http_config
 from concile.providers.timeouts import TimeoutPolicy
 
 # --------------------------------------------------------------------------- credential sets
@@ -551,9 +553,73 @@ class AcpDriver(DriverSpec):
         return self.flavor(config).schedule_instance
 
 
+class OpenAIHttpDriverSpec(DriverSpec):
+    """OpenAI-compatible chat-completions endpoint (task 3H): stateless, tool-less, read-only by construction.
+
+    No child process, so no credential family and no env overlay: the API key is a secret reference in the
+    config (`openai_http.config`), resolved when the instance is bound.
+    """
+
+    kind = openai_http_config.DRIVER_KIND
+    label = "OpenAI-compatible HTTP"
+    multi_instance = True
+    config_keys = openai_http_config.CONFIG_KEYS
+
+    def default_config(self) -> Dict[str, Any]:
+        return openai_http_config.default_config()
+
+    def validate_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
+        return openai_http_config.validate_config(config)
+
+    def capabilities(self, config: Mapping[str, Any]) -> Capabilities:
+        return Capabilities(
+            transport="http-sse",
+            access_mode_options=(AccessModeOption("read-only", "Read-Only", "access.ro"),),
+            access_modes=frozenset({"read-only"}),  # no tools: the endpoint never touches the workspace
+            approval_bridge_modes=frozenset(),
+            read_only_enforced=True,
+            interrupt=True,  # closes the HTTP connection
+            emits_turn_started=False,
+            mid_turn_steering="never",
+            steer_via_prompt=False,
+            warm_followup=False,
+            runtime_requests=False,
+            structured_interview="never",
+            timeout_policy=TimeoutPolicy(idle_timeout=True, progress_deadline=True),
+            background_activity=False,
+            post_settle_continuation=False,
+            fork_session=False,
+            room_fork="none",
+            session_commands=False,
+            room_steer=False,
+            durable_goal=False,
+            native_goal='none',
+            native_compact=False,
+            mcp_profile=False,
+            attachments=False,
+            usd_budget=False,
+            native_schedules=False,
+            active_context_compaction=False,
+            structured_output=False,
+            slash_payload=False,
+            native_slash_expansion=False,
+            seat_profiles=False,
+            skill_discovery=False,
+            agent_discovery=False,
+            live_catalog=False,
+        )
+
+    def credential_family(self, config: Mapping[str, Any]) -> str:
+        return ""
+
+    def compat_key(self, config: Mapping[str, Any]) -> str:
+        return ""
+
+
 DRIVER_SPECS: Mapping[str, DriverSpec] = {
     spec.kind: spec
-    for spec in (CodexDriver(), ClaudeDriver(), AntigravityDriver(), PiDriver(), HermesDriver(), AcpDriver())
+    for spec in (CodexDriver(), ClaudeDriver(), AntigravityDriver(), PiDriver(), HermesDriver(), AcpDriver(),
+                 OpenAIHttpDriverSpec())
 }
 
 # --------------------------------------------------------------------------- default instances
@@ -578,6 +644,11 @@ DEFAULT_INSTANCES: Tuple[DefaultInstance, ...] = (
     DefaultInstance("hermes_acp", "acp", "Hermes (ACP)", {"flavor": "hermes", "command": "", "args": []}),
 )
 DEFAULT_INSTANCE_BY_ID: Mapping[str, DefaultInstance] = {d.instance_id: d for d in DEFAULT_INSTANCES}
+
+# Drivers without a default instance: a seat names one of their stored instances as `instance` and the driver
+# kind as `provider` (plan A.1: `seat.provider` = driver). Every other `seat.provider` is a default instance id.
+INSTANCE_ONLY_DRIVERS: FrozenSet[str] = frozenset(
+    kind for kind in DRIVER_SPECS if not any(d.driver == kind for d in DEFAULT_INSTANCES))
 
 # Ids that name an existing instance under another name: `agy` (mention/driver alias of antigravity) and
 # `agy_acp` (the ACP adapter preset behind the `acp` instance, also used by AgyAdapter's embedded client).

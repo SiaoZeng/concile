@@ -20,6 +20,7 @@ from concile.log import get_logger
 from concile.migrations_002_status_checks import migrate_002_status_checks
 from concile.migrations_003_schedules import migrate_003_schedules
 from concile.migrations_004_provider_instances import migrate_004_provider_instances
+from concile.providers.drivers import INSTANCE_ONLY_DRIVERS
 from concile.providers.instances import seat_instance
 from concile.redaction import normalize_seat_handle, redact_text
 
@@ -143,7 +144,8 @@ def sanitize_seat_configs(raw_seats: Sequence[Dict[str, Any]]) -> List[Dict[str,
         provider = str(item.get("provider") or "").strip().lower()
         config_error = ""
         requested_provider = ""
-        if provider not in VALID_PROVIDERS:
+        if provider not in VALID_PROVIDERS and provider not in INSTANCE_ONLY_DRIVERS:
+            # `provider` is a default instance id or a driver without one (its seats name a stored `instance`).
             # A missing provider is inferred from a provider-named handle (legacy configs), else the
             # historical `hermes` default. An *explicit but unknown* provider (e.g. the typo `claud`)
             # fails closed: the seat is kept so the room still loads, but it is disabled and

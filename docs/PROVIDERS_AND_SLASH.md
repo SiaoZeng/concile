@@ -23,6 +23,32 @@ Concile enforces **fail-closed access policies**: restricted modes (`read-only`,
 
 > **Default Fresh Room Behavior:** A newly created room (`create_room` / `open_room`) starts ready-to-run in **`Turbo / Full-Access`** (`antigravity: turbo`, `codex`/`claude`/`hermes`: `full-access`, zero blocked seats; existing rooms preserve their saved modes). Switching a room or seat to `read-only` or `workspace-edit` remains strictly fail-closed: **Antigravity**, **Claude Code**, and **Pi** run in verified `read-only`, while unverified modes stay blocked with a **1-click unlock button** and **provider-switch auto-heal**.
 
+### 1.1 OpenAI-compatible HTTP endpoints (`openai_http`)
+
+Local or remote servers that speak the OpenAI chat-completions API (llama.cpp `llama-server`, MLX servers, Ollama, vLLM, LM Studio, hosted gateways) run as seats through the `openai_http` driver. There is no default instance: create one per endpoint with the app dispatch action `instance_action` (`save`), then give a seat `provider: "openai_http"` and `instance: "<id>"`.
+
+```json
+{"action": "instance_action", "subaction": "save", "instance_id": "local-llm", "driver": "openai_http",
+ "label": "Local LLM", "config": {"base_url": "http://127.0.0.1:8013/v1", "default_model": "",
+ "api_key_ref": "env:LOCAL_LLM_KEY", "headers": {}, "allow_insecure_http": false, "connect_timeout_s": 10}}
+```
+
+| Config key | Meaning |
+|---|---|
+| `base_url` (required) | API root; requests go to `<base_url>/models` and `<base_url>/chat/completions`. `https`, or plain `http` for loopback hosts only (`localhost`, `127.0.0.0/8`, `::1`). No credentials, query or fragment. |
+| `api_key_ref` | Optional secret **reference** (`env:NAME` or `keychain:SERVICE:ACCOUNT`), resolved when the instance is bound and sent only as `Authorization: Bearer …`. Literal keys are refused; an unresolvable reference makes the instance unavailable. |
+| `default_model` | Model when the seat names none; otherwise the first model of `GET /models`. |
+| `headers` | Extra non-secret headers; credential-like names (`Authorization`, `*-Key`, `*Token*`, `Cookie`, …) and headers Concile sets are refused. |
+| `allow_insecure_http` | Explicit opt-in for plain `http` to a non-loopback host (e.g. a LAN GPU box without TLS): the prompt and the bearer key then cross the network unencrypted. |
+| `connect_timeout_s` | Connect timeout (1–120 s, default 10), also the read bound of the model listing. |
+
+- **Read-only by construction:** the endpoint gets no tools, so it never reads or writes the workspace. Every configured mode runs with the effective mode `read-only` (never blocked, never escalated).
+- **Context:** no server-side session; each turn sends the room projection (full transcript within the projection budget) as one `user` message.
+- **Streaming:** `stream: true` with `stream_options.include_usage`; `delta.content` streams the answer, `delta.reasoning_content` / `delta.reasoning` the thinking; usage comes from the final chunk (or the JSON body of a server that does not stream).
+- **Stop** closes the HTTP connection (no native steer, fork, compaction or durable goal). Total/idle/progress deadlines apply as for the CLI providers.
+- **Failures:** HTTP 429 → `usage_limit` with `Retry-After` as `reset_at`; 401/403 → code `auth`; 5xx, 408/409/425 and network errors are retryable.
+- The connection ignores environment proxies and never follows redirects, so the key and the prompt only reach the configured host.
+
 ---
 
 ## 2. Multi-Seat Routing & Consensus

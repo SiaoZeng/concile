@@ -154,7 +154,7 @@ def host_env(monkeypatch, tmp_path):
 
 
 def test_one_driver_per_kind_and_complete_capabilities():
-    assert set(registry.DRIVERS) == {"codex", "claude", "pi", "antigravity", "hermes", "acp"}
+    assert set(registry.DRIVERS) == {"codex", "claude", "pi", "antigravity", "hermes", "acp", "openai_http"}
     fields = {f.name for f in dataclasses.fields(Capabilities)}
     for iid in registry.DEFAULT_INSTANCE_IDS:
         caps = registry.capabilities_for(iid)
@@ -508,7 +508,7 @@ def test_instance_validation_rules():
         with pytest.raises(ValueError, match="instance_id"):
             validate_instance(instance_id=bad_id, driver="acp")
     with pytest.raises(ValueError, match="unknown driver"):
-        validate_instance(instance_id="x", driver="openai_http")
+        validate_instance(instance_id="x", driver="no_such_driver")
     with pytest.raises(ValueError, match="only its default instance"):
         validate_instance(instance_id="codex2", driver="codex")
     with pytest.raises(ValueError, match="default instance of driver"):
