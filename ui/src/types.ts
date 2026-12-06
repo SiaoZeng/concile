@@ -24,7 +24,40 @@ export interface SeatConfig {
   profile: string;
   hermes_provider?: string;
   custom_handle?: boolean;
+  /** Provider instance the seat runs on; missing = the default instance of `provider`. */
+  instance?: string;
   enabled: boolean;
+}
+
+/** Env overlay entry of a provider instance: a literal `value` (non-secret names only) or a secret `ref`. */
+export interface InstanceEnvEntry {
+  name: string;
+  value?: string;
+  ref?: string;
+}
+
+/** One entry of `instance_action` `instances` (`list_provider_instances`); never carries a secret value. */
+export interface ProviderInstance {
+  instance_id: string;
+  driver: string;
+  label: string;
+  enabled: boolean;
+  default: boolean;
+  available: boolean;
+  reason?: string;
+  config?: Record<string, any>;
+  env?: InstanceEnvEntry[];
+}
+
+/** `concile_app_dispatch` arguments of `instance_action` (schema: `concile/mcp_protocol.py`). */
+export interface InstanceActionArgs {
+  subaction: 'list' | 'save' | 'delete' | 'enable';
+  instance_id?: string;
+  driver?: string;
+  label?: string;
+  config?: Record<string, any>;
+  env?: InstanceEnvEntry[];
+  enabled?: boolean;
 }
 
 export interface Room {

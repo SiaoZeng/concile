@@ -1,12 +1,24 @@
-import { getLocale, localizedAccessModeOption, localizedProviderLabel, t } from './i18n';
+import { instanceAction } from './actions';
+import { getLocale, localizedAccessModeOption, localizedProviderLabel, t, type MessageKey } from './i18n';
 import { escapeHtml } from './markdown';
 import { D, H, S } from './state';
-import { ALL_PROVIDERS, type ModelEntry, type ProviderId, type SeatConfig } from './types';
 import {
+  ALL_PROVIDERS,
+  type InstanceActionArgs,
+  type InstanceEnvEntry,
+  type ModelEntry,
+  type ProviderId,
+  type ProviderInstance,
+  type SeatConfig,
+} from './types';
+import {
+  confirmDialog,
+  deferPanelRefreshOnBlur,
   deriveModelHandleBase,
   isAutoDerivedHandle,
   isSeatHandleLocked,
   matchesDerivedHandle,
+  mk,
   pickUniqueHandle,
   providerBadgeMeta,
   RESERVED_SEAT_HANDLES,
@@ -43,6 +55,618 @@ function findActiveModelEntry(cfg: SeatConfig, models: ModelEntry[]): ModelEntry
   return undefined;
 }
 
+// ------------------------------------------------------------ provider instances (plan A.1 / A.2, task 3I)
+
+/** Mirrors `concile/providers/env.py` (`SECRET_NAME_RE`, `ENV_NAME_RE`, `parse_ref`); the server stays authoritative. */
+export const SECRET_NAME_RE = /(key|token|secret|password|passwd|credential)/i;
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SECRET_REF_RE = /^(?:env:[A-Za-z_][A-Za-z0-9_]*|keychain:[^\x00-\x1f:]{1,255}:[^\x00-\x1f:]{1,255})$/;
+const SECRET_HEADER_RE = /^(?:authorization|proxy-authorization|cookie)$/i;
+export const INSTANCE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const MAX_ENV_ROWS = 64;
+const REF_PLACEHOLDER = 'env:NAME | keychain:SERVICE:ACCOUNT';
+
+export const isSecretName = (name: string): boolean => SECRET_NAME_RE.test(name);
+export const isSecretRef = (ref: string): boolean => SECRET_REF_RE.test(ref);
+
+type FieldKind = 'text' | 'url' | 'ref' | 'select' | 'lines' | 'headers';
+interface DriverField {
+  key: string;
+  kind: FieldKind;
+  label: MessageKey;
+  options?: string[];
+  required?: boolean;
+}
+interface DriverForm {
+  fields: DriverField[];
+  env: boolean;
+}
+
+/**
+ * Config fields of the drivers that take custom instances (`DriverSpec.multi_instance`). The backend exposes
+ * no driver config schema, so the field sets mirror `concile/providers/drivers.py` (and `openai_http`, 3H).
+ */
+export const DRIVER_FORMS: Record<string, DriverForm> = {
+  pi: { fields: [], env: true },
+  acp: {
+    fields: [
+      { key: 'flavor', kind: 'select', label: 'instance.field.flavor', options: ['generic', 'opencode', 'agy', 'hermes'] },
+      { key: 'command', kind: 'text', label: 'instance.field.command' },
+      { key: 'args', kind: 'lines', label: 'instance.field.args' },
+    ],
+    env: true,
+  },
+  openai_http: {
+    fields: [
+      { key: 'base_url', kind: 'url', label: 'instance.field.base_url', required: true },
+      { key: 'api_key', kind: 'ref', label: 'instance.field.api_key' },
+      { key: 'default_model', kind: 'text', label: 'instance.field.default_model' },
+      { key: 'headers', kind: 'headers', label: 'instance.field.headers' },
+    ],
+    env: false,
+  },
+};
+// Unknown drivers: no config fields (the stored config is kept as is), env overlay left to the server.
+const formFor = (driver: string): DriverForm => DRIVER_FORMS[driver] || { fields: [], env: true };
+
+export interface EnvRow {
+  name: string;
+  ref: boolean;
+  text: string;
+}
+
+export interface InstanceDraft {
+  isNew: boolean;
+  isDefault: boolean;
+  instance_id: string;
+  driver: string;
+  label: string;
+  enabled: boolean;
+  /** Stored config; keys the form does not edit are saved unchanged. */
+  base: Record<string, any>;
+  fields: Record<string, string>;
+  env: EnvRow[];
+}
+
+export function newInstanceDraft(driver: string, prev?: InstanceDraft): InstanceDraft {
+  return {
+    isNew: true,
+    isDefault: false,
+    instance_id: prev?.instance_id || '',
+    driver,
+    label: prev?.label || '',
+    enabled: true,
+    base: {},
+    fields: driver === 'acp' ? { flavor: 'generic' } : {},
+    env: [],
+  };
+}
+
+export function draftFromInstance(inst: ProviderInstance): InstanceDraft {
+  const base: Record<string, any> = { ...(inst.config || {}) };
+  const fields: Record<string, string> = {};
+  for (const f of formFor(inst.driver).fields) {
+    const v = base[f.key];
+    if (f.kind === 'lines') fields[f.key] = Array.isArray(v) ? v.join('\n') : '';
+    else if (f.kind === 'headers') {
+      fields[f.key] = v && typeof v === 'object' ? Object.entries(v).map(([k, x]) => `${k}: ${String(x)}`).join('\n') : '';
+    } else fields[f.key] = v == null ? '' : String(v);
+  }
+  return {
+    isNew: false,
+    isDefault: inst.default,
+    instance_id: inst.instance_id,
+    driver: inst.driver,
+    label: inst.label,
+    enabled: inst.enabled,
+    base,
+    fields,
+    env: (inst.env || []).map((e) => ({ name: e.name, ref: e.ref !== undefined, text: e.ref ?? e.value ?? '' })),
+  };
+}
+
+export type InstanceSaveResult = { args: InstanceActionArgs } | { error: string; focus: string };
+
+/**
+ * The `instance_action` `save` arguments of a draft, or the first validation error (`focus` names the field).
+ * Secret-like env names and header names, and `ref` fields, accept only `env:` / `keychain:` references;
+ * error messages name fields and env names only, never a value.
+ */
+export function buildInstanceSave(d: InstanceDraft, existingIds: readonly string[]): InstanceSaveResult {
+  const fail = (error: string, focus: string): InstanceSaveResult => ({ error, focus });
+  const id = d.instance_id.trim().toLowerCase();
+  if (!INSTANCE_ID_RE.test(id)) return fail(t('instance.err.id'), 'id');
+  if (d.isNew && existingIds.includes(id)) return fail(t('instance.err.idTaken', { id }), 'id');
+  const args: InstanceActionArgs = {
+    subaction: 'save',
+    instance_id: id,
+    driver: d.driver,
+    label: d.label.trim().slice(0, 60),
+    enabled: d.enabled,
+  };
+  if (d.isDefault) return { args }; // default instances: label / enabled only (built-in config, no env)
+  const form = formFor(d.driver);
+  const config: Record<string, any> = { ...d.base };
+  for (const f of form.fields) {
+    const raw = (d.fields[f.key] || '').trim();
+    const focus = `f:${f.key}`;
+    delete config[f.key];
+    if (!raw) {
+      if (f.required) return fail(t('instance.err.required', { field: t(f.label) }), focus);
+      continue;
+    }
+    if (f.kind === 'url' && !/^https?:\/\/\S+$/i.test(raw)) return fail(t('instance.err.url', { field: t(f.label) }), focus);
+    if (f.kind === 'ref' && !isSecretRef(raw)) return fail(t('instance.err.secretRef', { name: t(f.label) }), focus);
+    if (f.kind === 'lines') {
+      config[f.key] = raw.split('\n').map((x) => x.trim()).filter(Boolean);
+    } else if (f.kind === 'headers') {
+      const headers: Record<string, string> = {};
+      for (const line of raw.split('\n')) {
+        if (!line.trim()) continue;
+        const at = line.indexOf(':');
+        const name = at > 0 ? line.slice(0, at).trim() : '';
+        const value = line.slice(at + 1).trim();
+        if (!/^[A-Za-z0-9-]+$/.test(name)) return fail(t('instance.err.header'), focus);
+        if ((isSecretName(name) || SECRET_HEADER_RE.test(name)) && !isSecretRef(value)) {
+          return fail(t('instance.err.secretRef', { name }), focus);
+        }
+        headers[name] = value;
+      }
+      config[f.key] = headers;
+    } else {
+      config[f.key] = raw;
+    }
+  }
+  args.config = config;
+  if (!form.env) return { args };
+  const env: InstanceEnvEntry[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < d.env.length; i++) {
+    const row = d.env[i];
+    if (!row) continue;
+    const name = row.name.trim();
+    const text = row.text.trim();
+    if (!name && !text) continue;
+    if (!ENV_NAME_RE.test(name)) return fail(t('instance.err.envName'), `envn:${i}`);
+    if (name.toUpperCase().startsWith('CONCILE_')) return fail(t('instance.err.envInternal', { name }), `envn:${i}`);
+    if (seen.has(name)) return fail(t('instance.err.envDup', { name }), `envn:${i}`);
+    seen.add(name);
+    if (row.ref || isSecretName(name)) {
+      if (!isSecretRef(text)) return fail(t(isSecretName(name) ? 'instance.err.secretRef' : 'instance.err.ref', { name }), `env:${i}`);
+      env.push({ name, ref: text });
+    } else {
+      env.push({ name, value: row.text });
+    }
+  }
+  if (env.length > MAX_ENV_ROWS) return fail(t('instance.err.envMax', { max: MAX_ENV_ROWS }), 'envadd');
+  args.env = env;
+  return { args };
+}
+
+/** Instances a seat of `provider` can run on: its default instance, then the custom instances of its driver. */
+export function seatInstanceChoices(provider: string, list: readonly ProviderInstance[]): ProviderInstance[] {
+  const def = list.find((i) => i.instance_id === provider);
+  return def ? [def, ...list.filter((i) => !i.default && i.driver === def.driver)] : [];
+}
+
+const instanceUsable = (i: ProviderInstance): boolean => i.enabled && i.available;
+
+function instanceProblem(i: ProviderInstance): string {
+  return i.enabled ? t('instance.status.unavailable', { reason: i.reason || '' }) : t('instance.status.disabled');
+}
+
+const driverLabel = (driver: string): string =>
+  driver === 'openai_http' ? t('instance.driver.openai_http') : localizedProviderLabel(driver);
+
+// Panel-local state: the server list (null = not loaded), the open editor draft and the error / focus to restore.
+let instances: ProviderInstance[] | null = null;
+let instLoading = false;
+let instError = '';
+let instErrorField = '';
+let instDraft: InstanceDraft | null = null;
+let instOpen = false;
+let instRev = 0;
+let instFocus = '';
+
+/** Card look of the seat cards without their class (`.seat-cfg-card` selects seat cards only). */
+function instanceBox<T extends HTMLElement>(el: T): T {
+  Object.assign(el.style, {
+    background: 'var(--color-background-primary)',
+    border: '1px solid var(--color-border-primary)',
+    borderRadius: '9px',
+    padding: '8px 10px',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '6px',
+    minWidth: '0',
+  });
+  return el;
+}
+
+function rerenderInstances(): void {
+  instRev++;
+  updateProviderPanel();
+}
+
+function refreshInstancesLater(): void {
+  instRev++;
+  if (!deferPanelRefreshOnBlur(D.elProviderSlot, () => { S.lastProviderKey = ''; updateProviderPanel(); })) {
+    updateProviderPanel();
+  }
+}
+
+async function runInstanceAction(args: InstanceActionArgs, onOk?: () => void): Promise<void> {
+  if (args.subaction === 'list') instLoading = true;
+  try {
+    instances = await instanceAction(args);
+    instError = '';
+    instErrorField = '';
+    onOk?.();
+  } catch (err: any) {
+    instances = instances || [];
+    instError = String(err?.message || err);
+    instErrorField = '';
+  }
+  if (args.subaction === 'list') {
+    instLoading = false;
+    refreshInstancesLater(); // background load: never re-render under a field being edited
+    return;
+  }
+  rerenderInstances(); // the user's own button / checkbox: show the result at once
+  // Seat policies follow the instance state (enabled / available): pull a fresh snapshot.
+  if (S.currentRoom) void H.fetchState(S.currentRoom.room_id);
+}
+
+/** Reload the instance list (first panel render, catalog reload). */
+function reloadProviderInstances(): void {
+  if (!instLoading) void runInstanceAction({ subaction: 'list' });
+}
+
+function buildSeatInstanceField(cfg: SeatConfig, locked: boolean, onPick: (instanceId: string) => void): HTMLElement | null {
+  if (!instances) return null;
+  const cur = cfg.instance || cfg.provider;
+  const choices = seatInstanceChoices(cfg.provider, instances);
+  if (choices.length < 2 && cur === cfg.provider) return null;
+  if (!choices.some((c) => c.instance_id === cur)) {
+    choices.push({ instance_id: cur, driver: '', label: cur, enabled: true, default: false, available: false, reason: t('instance.unknown') });
+  }
+  const field = mk('label', 'seat-cfg-field');
+  field.style.gridColumn = '1 / -1';
+  field.appendChild(mk('span', '', t('instance.seatLabel')));
+  const sel = mk('select', 'cfg-select');
+  sel.disabled = locked;
+  sel.dataset.seatInstance = cfg.handle;
+  sel.setAttribute('aria-label', `@${cfg.handle} ${t('instance.seatLabel')}`);
+  for (const c of choices) {
+    const name = c.default ? t('instance.seatDefault', { label: c.label }) : `${c.label} (${c.instance_id})`;
+    const opt = mk('option', '', instanceUsable(c) ? name : `${name} — ${instanceProblem(c)}`);
+    opt.value = c.instance_id;
+    opt.disabled = !instanceUsable(c);
+    if (c.instance_id === cur) {
+      opt.selected = true;
+      sel.title = locked ? t('provider.handleLockedTitle') : opt.textContent || '';
+    }
+    sel.appendChild(opt);
+  }
+  sel.onchange = () => onPick(sel.value);
+  field.appendChild(sel);
+  return field;
+}
+
+function buildInstanceRow(inst: ProviderInstance): HTMLLIElement {
+  const li = mk('li', 'seat-cfg-top');
+  li.dataset.instanceId = inst.instance_id;
+  li.style.flexWrap = 'wrap';
+  const cb = mk('input');
+  cb.type = 'checkbox';
+  cb.checked = inst.enabled;
+  cb.dataset.ifocus = `on:${inst.instance_id}`;
+  cb.setAttribute('aria-label', t('instance.enable', { label: inst.label }));
+  cb.onchange = () => {
+    instFocus = `on:${inst.instance_id}`;
+    void runInstanceAction({ subaction: 'enable', instance_id: inst.instance_id, enabled: cb.checked });
+  };
+  const name = mk('strong', '', inst.label);
+  const id = mk('code', '', inst.default ? `${inst.instance_id} · ${t('instance.default')}` : inst.instance_id);
+  const status = mk(
+    'span',
+    'provider-badge',
+    !inst.enabled ? t('instance.status.disabled') : inst.available ? t('instance.status.ready') : t('access.unavailable'),
+  );
+  status.dataset.status = !inst.enabled ? 'disabled' : inst.available ? 'ready' : 'unavailable';
+  li.append(cb, name, id, status);
+  const editable = inst.default || Boolean(inst.config);
+  const edit = mk('button', 'btn btn-xs', t('instance.edit'));
+  edit.style.marginLeft = 'auto';
+  edit.disabled = !editable;
+  edit.dataset.ifocus = `ed:${inst.instance_id}`;
+  edit.title = editable ? t('instance.editTitle', { id: inst.instance_id }) : t('instance.noEdit');
+  edit.setAttribute('aria-label', t('instance.editTitle', { id: inst.instance_id }));
+  edit.onclick = () => {
+    instDraft = draftFromInstance(inst);
+    instError = '';
+    instFocus = 'label';
+    rerenderInstances();
+  };
+  li.appendChild(edit);
+  if (!inst.default) {
+    const del = mk('button', 'btn btn-xs btn-danger', t('instance.delete'));
+    del.setAttribute('aria-label', t('instance.deleteLabel', { id: inst.instance_id }));
+    del.onclick = async () => {
+      const ok = await confirmDialog({
+        title: t('instance.deleteTitle', { id: inst.instance_id }),
+        body: t('instance.deleteBody'),
+        confirmLabel: t('instance.delete'),
+        danger: true,
+      });
+      if (!ok) return;
+      instFocus = 'new';
+      void runInstanceAction({ subaction: 'delete', instance_id: inst.instance_id }, () => {
+        if (instDraft?.instance_id === inst.instance_id) instDraft = null;
+        showToast(t('instance.deleted', { id: inst.instance_id }));
+      });
+    };
+    li.appendChild(del);
+  }
+  if (inst.enabled && !inst.available) {
+    const why = mk('div', 'seat-policy-warn', t('instance.status.unavailable', { reason: inst.reason || '' }));
+    why.style.flexBasis = '100%';
+    li.appendChild(why);
+  }
+  return li;
+}
+
+function buildInstanceEditor(d: InstanceDraft, errEl: HTMLElement): HTMLFormElement {
+  const form = instanceBox(mk('form', 'inst-editor'));
+  form.noValidate = true;
+  form.setAttribute('aria-label', d.isNew ? t('instance.newTitle') : t('instance.editTitle', { id: d.instance_id }));
+  const cancel = () => {
+    instDraft = null;
+    instError = '';
+    instFocus = d.isNew ? 'new' : `ed:${d.instance_id}`;
+    rerenderInstances();
+  };
+  form.onkeydown = (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      cancel();
+    }
+  };
+  const grid = mk('div', 'seat-cfg-grid');
+  const field = (label: string, ctl: HTMLElement, focus: string, wide = false) => {
+    const wrap = mk('label', 'seat-cfg-field');
+    if (wide) wrap.style.gridColumn = '1 / -1';
+    ctl.dataset.ifocus = focus;
+    if (instError && instErrorField === focus) {
+      ctl.setAttribute('aria-invalid', 'true');
+      ctl.setAttribute('aria-describedby', 'inst-error');
+    }
+    wrap.append(mk('span', '', label), ctl);
+    grid.appendChild(wrap);
+  };
+  const textInput = (value: string, onInput: (v: string) => void) => {
+    const el = mk('input', 'cfg-select');
+    el.type = 'text';
+    el.value = value;
+    el.autocomplete = 'off';
+    el.spellcheck = false;
+    el.oninput = () => onInput(el.value);
+    return el;
+  };
+  if (d.isNew) {
+    const id = textInput(d.instance_id, (v) => { d.instance_id = v; });
+    id.maxLength = 48;
+    id.required = true;
+    field(t('instance.field.id'), id, 'id');
+    const drv = mk('select', 'cfg-select');
+    for (const k of Object.keys(DRIVER_FORMS)) {
+      const opt = mk('option', '', driverLabel(k));
+      opt.value = k;
+      opt.selected = k === d.driver;
+      drv.appendChild(opt);
+    }
+    drv.onchange = () => {
+      instDraft = newInstanceDraft(drv.value, d);
+      instFocus = 'driver';
+      rerenderInstances();
+    };
+    field(t('instance.field.driver'), drv, 'driver');
+  }
+  const label = textInput(d.label, (v) => { d.label = v; });
+  label.maxLength = 60;
+  field(t('instance.field.label'), label, 'label', !d.isNew);
+  form.appendChild(grid);
+  if (d.isDefault) {
+    form.appendChild(mk('div', 'seat-policy-note', t('instance.defaultLocked')));
+  } else {
+    const spec = formFor(d.driver);
+    for (const f of spec.fields) {
+      const val = d.fields[f.key] || '';
+      const set = (v: string) => { d.fields[f.key] = v; };
+      let ctl: HTMLElement;
+      if (f.kind === 'select') {
+        const sel = mk('select', 'cfg-select');
+        for (const o of f.options || []) {
+          const opt = mk('option', '', o);
+          opt.value = o;
+          opt.selected = o === val;
+          sel.appendChild(opt);
+        }
+        sel.onchange = () => set(sel.value);
+        ctl = sel;
+      } else if (f.kind === 'lines' || f.kind === 'headers') {
+        const ta = mk('textarea', 'cfg-select');
+        ta.rows = 2;
+        ta.value = val;
+        ta.spellcheck = false;
+        ta.oninput = () => set(ta.value);
+        ctl = ta;
+      } else {
+        const inp = textInput(val, set);
+        if (f.kind === 'url') inp.type = 'url';
+        if (f.kind === 'ref') inp.placeholder = REF_PLACEHOLDER;
+        inp.required = Boolean(f.required);
+        ctl = inp;
+      }
+      field(t(f.label), ctl, `f:${f.key}`, f.kind === 'lines' || f.kind === 'headers');
+    }
+    if (spec.env) form.appendChild(buildEnvEditor(d));
+  }
+  form.appendChild(errEl);
+  const actions = mk('div', 'seat-cfg-top');
+  const save = mk('button', 'btn btn-primary btn-xs', t('instance.save'));
+  save.type = 'submit';
+  const cancelBtn = mk('button', 'btn btn-xs', t('instance.cancel'));
+  cancelBtn.onclick = cancel;
+  actions.append(save, cancelBtn);
+  form.appendChild(actions);
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    const res = buildInstanceSave(d, (instances || []).map((i) => i.instance_id));
+    if ('error' in res) {
+      instError = res.error;
+      instErrorField = res.focus;
+      instFocus = res.focus;
+      rerenderInstances();
+      return;
+    }
+    // The enabled toggle may have changed since the editor opened: keep the server's current state.
+    res.args.enabled = (instances || []).find((i) => i.instance_id === res.args.instance_id)?.enabled ?? res.args.enabled;
+    const savedId = res.args.instance_id || '';
+    void runInstanceAction(res.args, () => {
+      instDraft = null;
+      instFocus = `ed:${savedId}`;
+      showToast(t('instance.saved', { id: savedId }));
+    });
+  };
+  return form;
+}
+
+function buildEnvEditor(d: InstanceDraft): HTMLFieldSetElement {
+  const fs = mk('fieldset', 'seat-cfg-field');
+  fs.style.border = '0';
+  fs.style.margin = '0';
+  fs.style.padding = '0';
+  fs.appendChild(mk('legend', '', t('instance.env')));
+  const hint = mk('div', 'seat-policy-note', t('instance.refHint'));
+  hint.id = 'inst-ref-hint';
+  fs.appendChild(hint);
+  d.env.forEach((row, i) => {
+    const line = mk('div', 'seat-cfg-top');
+    const errAt = (focus: string) => Boolean(instError) && instErrorField === focus;
+    const name = mk('input', 'cfg-select');
+    name.type = 'text';
+    name.value = row.name;
+    name.autocomplete = 'off';
+    name.spellcheck = false;
+    name.dataset.ifocus = `envn:${i}`;
+    name.setAttribute('aria-label', `${t('instance.envName')} ${i + 1}`);
+    if (errAt(`envn:${i}`)) {
+      name.setAttribute('aria-invalid', 'true');
+      name.setAttribute('aria-describedby', 'inst-error');
+    }
+    const mode = mk('select', 'cfg-select');
+    mode.setAttribute('aria-label', `${t('instance.envKind')} ${i + 1}`);
+    const plain = mk('option', '', t('instance.envValue'));
+    plain.value = 'value';
+    const ref = mk('option', '', t('instance.envRef'));
+    ref.value = 'ref';
+    mode.append(plain, ref);
+    const text = mk('input', 'cfg-select');
+    text.type = 'text';
+    text.value = row.text;
+    text.autocomplete = 'off';
+    text.spellcheck = false;
+    text.dataset.ifocus = `env:${i}`;
+    text.setAttribute('aria-label', `${t('instance.envValue')} ${i + 1}`);
+    text.setAttribute('aria-describedby', errAt(`env:${i}`) ? 'inst-error inst-ref-hint' : 'inst-ref-hint');
+    // A secret-looking name only takes a reference: the plain-value choice is disabled, the value is checked live.
+    const sync = () => {
+      const secret = isSecretName(row.name);
+      if (secret) row.ref = true;
+      plain.disabled = secret;
+      mode.value = row.ref ? 'ref' : 'value';
+      text.placeholder = row.ref ? REF_PLACEHOLDER : '';
+      const wrong = row.ref && row.text.trim() !== '' && !isSecretRef(row.text.trim());
+      text.setAttribute('aria-invalid', String(wrong || errAt(`env:${i}`)));
+    };
+    name.oninput = () => { row.name = name.value; sync(); };
+    mode.onchange = () => { row.ref = mode.value === 'ref'; sync(); };
+    text.oninput = () => { row.text = text.value; sync(); };
+    sync();
+    const rm = mk('button', 'icon-btn', '×');
+    rm.setAttribute('aria-label', t('instance.envRemove', { name: row.name || String(i + 1) }));
+    rm.onclick = () => {
+      d.env.splice(i, 1);
+      instFocus = 'envadd';
+      rerenderInstances();
+    };
+    name.style.flex = '1 1 0';
+    mode.style.flex = '0 0 auto';
+    mode.style.width = 'auto';
+    text.style.flex = '2 1 0';
+    line.append(name, mode, text, rm);
+    fs.appendChild(line);
+  });
+  const add = mk('button', 'btn btn-xs', t('instance.envAdd'));
+  add.dataset.ifocus = 'envadd';
+  add.disabled = d.env.length >= MAX_ENV_ROWS;
+  add.style.alignSelf = 'flex-start';
+  add.onclick = () => {
+    d.env.push({ name: '', ref: false, text: '' });
+    instFocus = `envn:${d.env.length - 1}`;
+    rerenderInstances();
+  };
+  fs.appendChild(add);
+  return fs;
+}
+
+function buildInstancesSection(): HTMLDetailsElement {
+  const sec = instanceBox(mk('details', 'inst-section'));
+  sec.id = 'provider-instances';
+  sec.style.gridColumn = '1 / -1';
+  sec.open = instOpen || Boolean(instDraft) || Boolean(instError);
+  sec.addEventListener('toggle', () => {
+    instOpen = sec.open;
+  });
+  const list = instances || [];
+  const summary = mk('summary', '', t('instance.section', { count: list.length }));
+  summary.style.cursor = 'pointer';
+  summary.style.fontWeight = '700';
+  sec.appendChild(summary);
+  const errEl = mk('div', instError ? 'seat-policy-warn' : '', instError);
+  errEl.id = 'inst-error';
+  errEl.setAttribute('role', 'alert');
+  if (instances === null) {
+    sec.append(errEl, mk('div', 'seat-policy-note', t('instance.loading')));
+    return sec;
+  }
+  for (const drv of [...new Set(list.map((i) => i.driver))]) {
+    const ul = mk('ul');
+    ul.setAttribute('aria-label', driverLabel(drv));
+    ul.style.listStyle = 'none';
+    ul.style.margin = '0';
+    ul.style.padding = '0';
+    for (const inst of list) if (inst.driver === drv) ul.appendChild(buildInstanceRow(inst));
+    sec.append(mk('span', 'provider-badge', driverLabel(drv)), ul);
+  }
+  if (instDraft) {
+    sec.appendChild(buildInstanceEditor(instDraft, errEl));
+  } else {
+    sec.appendChild(errEl);
+    const add = mk('button', 'btn btn-xs', t('instance.new'));
+    add.dataset.ifocus = 'new';
+    add.onclick = () => {
+      instDraft = newInstanceDraft(Object.keys(DRIVER_FORMS)[0] || 'pi');
+      instError = '';
+      instFocus = 'id';
+      rerenderInstances();
+    };
+    sec.appendChild(add);
+  }
+  return sec;
+}
+
 export function updateProviderPanel(): void {
   if (!S.currentRoom) return;
   if (!S.showConfigPanel) {
@@ -53,6 +677,7 @@ export function updateProviderPanel(): void {
     return;
   }
   const room = S.currentRoom;
+  if (instances === null && !instLoading) reloadProviderInstances();
   const lockedSeats = room.seat_configs.map((c) => isSeatHandleLocked(c.handle));
   if (S.editingSeatHandle && isSeatHandleLocked(S.editingSeatHandle)) {
     S.editingSeatHandle = null;
@@ -73,6 +698,9 @@ export function updateProviderPanel(): void {
     catModelsFp,
     editing: S.editingSeatHandle || '',
     lockedSeats,
+    instances,
+    instError,
+    instRev,
   });
   if (key === S.lastProviderKey) return;
   S.lastProviderKey = key;
@@ -428,6 +1056,7 @@ export function updateProviderPanel(): void {
                 ...s,
                 ...idPatch,
                 provider: newProv,
+                instance: newProv,
                 model: nextModel,
                 effort: firstModel?.defaultEffort || newProvCat?.defaultEffort || 'high',
                 access_mode: safeModeFor(newProv, s.access_mode),
@@ -608,6 +1237,12 @@ export function updateProviderPanel(): void {
     accField.appendChild(accSel);
 
     grid.append(provField, modelField, effField, accField);
+    const instField = buildSeatInstanceField(cfg, Boolean(locked), (instanceId) => {
+      const { seats, i } = seatAt(cfg.handle, idx);
+      if (isSeatHandleLocked(seats[i]?.handle || cfg.handle)) return;
+      void H.saveSeats(seats.map((s, j) => (j === i ? { ...s, instance: instanceId } : s)));
+    });
+    if (instField) grid.appendChild(instField);
     card.appendChild(grid);
     const seatPol = S.effectiveSeatPolicies[cfg.handle];
     if (seatPol && seatPol.blocked) {
@@ -693,10 +1328,19 @@ export function updateProviderPanel(): void {
   const refreshCatBtn = document.createElement('button');
   refreshCatBtn.className = 'btn';
   refreshCatBtn.textContent = t('provider.reloadCatalog');
-  refreshCatBtn.onclick = () => void H.fetchCatalog(true);
+  refreshCatBtn.onclick = () => {
+    reloadProviderInstances();
+    void H.fetchCatalog(true);
+  };
   addTile.append(addBtn, refreshCatBtn);
   pbar.appendChild(addTile);
+  pbar.appendChild(buildInstancesSection());
 
   D.elProviderSlot.appendChild(pbar);
+  if (instFocus) {
+    const target = D.elProviderSlot.querySelector<HTMLElement>(`[data-ifocus="${instFocus}"]`);
+    instFocus = '';
+    target?.focus();
+  }
 }
 

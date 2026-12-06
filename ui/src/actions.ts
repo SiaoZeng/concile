@@ -12,7 +12,7 @@ import {
   useLongPoll,
 } from './state';
 import { callServerTool } from './transport';
-import type { Catalog, ConcileEvent, Room, SeatConfig, Snapshot } from './types';
+import type { Catalog, ConcileEvent, InstanceActionArgs, ProviderInstance, Room, SeatConfig, Snapshot } from './types';
 import {
   copyTextToClipboard,
   deferPanelRefreshOnBlur,
@@ -596,6 +596,12 @@ export async function dispatch(args: Record<string, any>): Promise<any> {
     applySnapshot(sc, 'other');
   }
   return sc;
+}
+
+/** Global `instance_action` (no room): resolves to the server's instance list after the subaction. */
+export async function instanceAction(args: InstanceActionArgs): Promise<ProviderInstance[]> {
+  const sc = await dispatch({ action: 'instance_action', ...args });
+  return Array.isArray(sc?.instances) ? sc.instances : [];
 }
 
 export async function saveSeats(nextSeats: SeatConfig[]): Promise<void> {
