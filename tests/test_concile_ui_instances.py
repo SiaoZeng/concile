@@ -1,12 +1,15 @@
-"""Provider-instance UI (plan task 3I): instance list, secret references, seat instance choice, dispatch schema.
+"""Provider-instance UI (plan tasks 3I / 3K): instance list, secret references, seat instance choice, dispatch schema.
 
 Layers (same harness as `test_concile_ui_ux_comprehensive.py` / `test_concile_ui_e2e.py`):
 1. Node/esbuild unit tests of the pure helpers in `ui/src/provider_panel.ts` (secret-name refusal, payloads,
-   seat choices) whose `instance_action` payloads are then checked against the `concile_app_dispatch` input
-   schema (`additionalProperties: false`) and the server's own pre-write validation.
-2. Real headless Chromium against an isolated `ConcileServer` serving the built bundle: list rendering
-   (status, reason, no secret value in the DOM), client-side refusal of plain secret values, create /
-   enable / delete, keyboard close, and the seat instance select (unavailable instances disabled).
+   seat choices, forms built from the server's driver schemas `drivers.driver_catalog()`, reason codes,
+   withheld secret-looking values) whose `instance_action` payloads are then checked against the
+   `concile_app_dispatch` input schema (`additionalProperties: false`) and the server's own pre-write validation.
+2. Real headless Chromium against an isolated `ConcileServer` serving the built bundle: list rendering from the
+   catalog (status, localized reason, no secret value in the DOM), client-side refusal of plain secret values,
+   create / enable / delete, keyboard close, editing a disabled instance, a legacy secret-looking literal that
+   must be replaced by a reference, the openai_http form rendered from its schema (bool / int / help texts) with
+   its model-listing failure, and the seat instance select (unavailable instances disabled).
 
 NEVER touches `~/.concile`: everything runs in `tmp_path` on an ephemeral loopback port.
 """
@@ -23,13 +26,15 @@ from typing import Any, Dict, List
 import pytest
 
 from concile.mcp_protocol import TOOLS
-from concile.providers.drivers import DRIVER_SPECS
+from concile.providers.drivers import driver_catalog
 from concile.server_dispatch import _validate_instance_input
 from test_concile_ui_e2e import NODE_BIN, _find_playwright_module_path, _start_isolated_http_server
 from test_concile_ui_ux_comprehensive import _run_node_esm
 
 SECRET_SENTINEL = "S3CR3T-SENTINEL-3I-do-not-render"
 PLAIN_SECRET = "sk-plain-secret-3I"
+# A literal stored before 3K that egress redaction would alter: never shown, never saved back redacted.
+LEGACY_SECRET = "sk-legacy-0123456789abcdefABCDEF0123"
 
 _HELPERS_SCRIPT = r"""
 import esbuild from 'esbuild';
@@ -52,6 +57,9 @@ const built = await esbuild.build({
 });
 const ui = await import('data:text/javascript;base64,' + Buffer.from(built.outputFiles[0].text).toString('base64'));
 ui.setLocale('en', false);
+// The server's driver schemas (`concile.providers.drivers.driver_catalog()`), as the catalog delivers them.
+const DRIVERS = __DRIVERS__;
+const form = (driver) => ui.driverForm(driver, DRIVERS);
 
 // Secret-like names mirror concile/providers/env.py SECRET_NAME_RE.
 for (const n of ['API_KEY', 'OPENAI_API_KEY', 'GH_TOKEN', 'client_secret', 'DB_PASSWORD', 'PASSWD', 'AWS_CREDENTIALS']) {
@@ -75,7 +83,7 @@ const err = (res, focus) => {
 
 // Pi instance: a secret-looking name refuses a plain value, even with the plain-value mode selected.
 const PLAIN = '__PLAIN__';  // stand-in for a pasted secret value
-const pi = ui.newInstanceDraft('pi');
+const pi = ui.newInstanceDraft(form('pi'));
 pi.instance_id = 'pi-work';
 pi.label = 'Pi work';
 pi.env = [{ name: 'OPENAI_API_KEY', ref: false, text: '__PLAIN__' }, { name: 'PI_MODEL', ref: false, text: 'local' }];
@@ -107,7 +115,9 @@ pi.instance_id = 'pi-work';
 err(ui.buildInstanceSave(pi, ['pi-work']), 'id');
 
 // ACP instance: flavor / command / args (one per line).
-const acp = ui.newInstanceDraft('acp');
+const acp = ui.newInstanceDraft(form('acp'));
+assert.equal(acp.fields.flavor, 'generic', 'schema default');
+assert.deepEqual(form('acp').fields.find((f) => f.name === 'flavor').enum, ['generic', 'opencode', 'agy', 'hermes']);
 acp.instance_id = 'acp-gemini';
 acp.fields = { flavor: 'generic', command: '/usr/local/bin/gemini', args: '--experimental-acp\n\n--yolo ' };
 args = ok(ui.buildInstanceSave(acp, []));
@@ -115,7 +125,12 @@ assert.deepEqual(args.config, { flavor: 'generic', command: '/usr/local/bin/gemi
 
 // openai_http (task 3H): base_url required, api_key_ref only as reference, credential-like headers refused.
 const KEY_REF = 'keychain:llm:local';  // a reference, never a key
-const oh = ui.newInstanceDraft('openai_http');
+const oh = ui.newInstanceDraft(form('openai_http'));
+assert.deepEqual(form('openai_http').fields.map((f) => [f.name, f.kind]), [
+  ['base_url', 'url'], ['api_key_ref', 'ref'], ['default_model', 'text'], ['headers', 'headers'],
+  ['allow_insecure_http', 'bool'], ['connect_timeout_s', 'int']]);
+assert.deepEqual([oh.fields.allow_insecure_http, oh.fields.connect_timeout_s], ['false', '10'], 'schema defaults');
+assert.equal(ui.fieldLabel(form('openai_http').fields[1]), 'API key (reference)');
 oh.instance_id = 'local-llm';
 err(ui.buildInstanceSave(oh, []), 'f:base_url');
 oh.fields = { base_url: 'ftp://x' };
@@ -128,25 +143,68 @@ assert.ok(!err(ui.buildInstanceSave(oh, []), 'f:headers').includes('__PLAIN__'))
 oh.fields = { base_url: 'http://127.0.0.1:8013/v1', api_key_ref: KEY_REF, headers: 'X-Api-Key: env:LLM_KEY' };
 err(ui.buildInstanceSave(oh, []), 'f:headers');  // credential-like header names are refused, even as references
 oh.fields = { base_url: 'http://127.0.0.1:8013/v1', api_key_ref: KEY_REF, default_model: 'ornith',
-              headers: 'X-Org: acme' };
+              headers: 'X-Org: acme', allow_insecure_http: 'false', connect_timeout_s: 'abc' };
+err(ui.buildInstanceSave(oh, []), 'f:connect_timeout_s');
+oh.fields.connect_timeout_s = '15';
 args = ok(ui.buildInstanceSave(oh, []));
 assert.deepEqual(args.config, { base_url: 'http://127.0.0.1:8013/v1', api_key_ref: KEY_REF, default_model: 'ornith',
-                                headers: { 'X-Org': 'acme' } });
+                                headers: { 'X-Org': 'acme' }, allow_insecure_http: false, connect_timeout_s: 15 });
 assert.equal(args.env, undefined, 'openai_http takes no env overlay');
+oh.fields.allow_insecure_http = 'true';
+oh.fields.connect_timeout_s = '';
+args = ok(ui.buildInstanceSave(oh, []));
+assert.equal(args.config.allow_insecure_http, true);
+assert.ok(!('connect_timeout_s' in args.config), 'an empty optional field is left to the server default');
+// Editing a stored instance shows every schema field with its stored value.
+const ohStored = ui.draftFromInstance({ instance_id: 'local-llm', driver: 'openai_http', label: 'L', enabled: false,
+  default: false, available: false, reason_code: 'disabled',
+  config: { base_url: 'http://127.0.0.1:8013/v1', api_key_ref: KEY_REF, default_model: '', headers: { 'X-Org': 'a' },
+            allow_insecure_http: false, connect_timeout_s: 10 } }, form('openai_http'));
+assert.deepEqual(ohStored.fields, { base_url: 'http://127.0.0.1:8013/v1', api_key_ref: KEY_REF, default_model: '',
+  headers: 'X-Org: a', allow_insecure_http: 'false', connect_timeout_s: '10' });
 
 // Default instances: label / enabled only (built-in config, no env).
 const codex = { instance_id: 'codex', driver: 'codex', label: 'ChatGPT / Codex', enabled: true, default: true, available: true, config: {}, env: [] };
-const dd = ui.draftFromInstance(codex);
+const dd = ui.draftFromInstance(codex, form('codex'));
 dd.label = 'Codex (work)';
 args = ok(ui.buildInstanceSave(dd, ['codex']));
 assert.deepEqual(Object.keys(args).sort(), ['driver', 'enabled', 'instance_id', 'label', 'subaction']);
 // Editing a stored custom instance keeps config keys the form does not know and shows refs, never values.
 const stored = { instance_id: 'pi-work', driver: 'pi', label: 'Pi', enabled: true, default: false, available: true,
                  config: { extra: 1 }, env: [{ name: 'OPENAI_API_KEY', ref: 'env:K' }, { name: 'PI_MODEL', value: 'm' }] };
-const sd = ui.draftFromInstance(stored);
+const sd = ui.draftFromInstance(stored, form('pi'));
 assert.deepEqual(sd.env, [{ name: 'OPENAI_API_KEY', ref: true, text: 'env:K' }, { name: 'PI_MODEL', ref: false, text: 'm' }]);
 const kept = ui.buildInstanceSave(sd, ['pi-work']);  // not sent to the server: `extra` is a stand-in key
 assert.deepEqual(kept.args.config, { extra: 1 });
+// A legacy stored value that looks like a secret is withheld (`redacted`): saving needs a reference or removal.
+const legacy = ui.draftFromInstance({ instance_id: 'pi-legacy', driver: 'pi', label: 'Legacy', enabled: true,
+  default: false, available: false, reason_code: 'secret_literal', config: {},
+  env: [{ name: 'PI_HOME', value: '/opt/pi' }, { name: 'PI_PROXY', redacted: true }] }, form('pi'));
+assert.deepEqual(legacy.env[1], { name: 'PI_PROXY', ref: true, text: '', redacted: true });
+assert.ok(err(ui.buildInstanceSave(legacy, ['pi-legacy']), 'env:1').includes('PI_PROXY'));
+legacy.env[1].text = 'env:PI_PROXY_URL';
+assert.deepEqual(ok(ui.buildInstanceSave(legacy, ['pi-legacy'])).env,
+                 [{ name: 'PI_HOME', value: '/opt/pi' }, { name: 'PI_PROXY', ref: 'env:PI_PROXY_URL' }]);
+// Unknown driver: no fields, stored config kept, env left to the server.
+assert.deepEqual(ui.driverForm('future', DRIVERS), { driver: 'future', label: 'future', multi_instance: false,
+                                                     env_overlay: true, fields: [] });
+
+// Reason codes render localized (EN / DE / zh-TW); unknown codes fall back to the server's English detail.
+assert.equal(ui.reasonText('secret_unresolved', 'x'), 'a secret reference (env: or keychain:) cannot be resolved');
+assert.equal(ui.reasonText('no_such_code', 'English detail'), 'English detail');
+ui.setLocale('de', false);
+assert.equal(ui.reasonText('disabled', ''), 'die Instanz ist deaktiviert');
+ui.setLocale('zh-TW', false);
+assert.equal(ui.reasonText('models_unavailable', ''), '無法載入模型清單');
+ui.setLocale('en', false);
+
+// Seat models: a custom instance's own listing (gap 6), else the provider's catalog models.
+const provModels = [{ id: 'p' }];
+const withModels = [{ instance_id: 'local-llm', driver: 'openai_http', label: 'L', enabled: true, default: false,
+                      available: true, models: [{ id: 'ornith' }] }];
+assert.deepEqual(ui.seatModels({ provider: 'openai_http', instance: 'local-llm' }, [], withModels), [{ id: 'ornith' }]);
+assert.deepEqual(ui.seatModels({ provider: 'pi', instance: 'pi' }, provModels, withModels), provModels);
+assert.deepEqual(ui.seatModels({ provider: 'pi', instance: 'pi-x' }, provModels, withModels), provModels);
 
 payloads.push({ action: 'instance_action', subaction: 'list', client_request_id: 'req-3i' });
 payloads.push({ action: 'instance_action', subaction: 'enable', instance_id: 'pi-work', enabled: false, client_request_id: 'req-3i' });
@@ -158,7 +216,7 @@ const list = [
   { instance_id: 'opencode', driver: 'acp', label: 'OpenCode', enabled: true, default: true, available: true },
   { instance_id: 'acp', driver: 'acp', label: 'ACP', enabled: true, default: true, available: true },
   { instance_id: 'acp-gemini', driver: 'acp', label: 'Gemini', enabled: true, default: false, available: true },
-  { instance_id: 'acp-off', driver: 'acp', label: 'Off', enabled: false, default: false, available: false, reason: 'instance is disabled' },
+  { instance_id: 'acp-off', driver: 'acp', label: 'Off', enabled: false, default: false, available: false, reason_code: 'disabled', reason: 'instance is disabled' },
 ];
 assert.deepEqual(ui.seatInstanceChoices('opencode', list).map((i) => i.instance_id), ['opencode', 'acp-gemini', 'acp-off']);
 assert.deepEqual(ui.seatInstanceChoices('codex', list).map((i) => i.instance_id), ['codex']);
@@ -206,7 +264,7 @@ def _schema_errors(value: Any, schema: Dict[str, Any], path: str = "$") -> List[
 
 
 def test_ui_instance_helpers_and_dispatch_payloads_match_schema() -> None:
-    proc = _run_node_esm(_HELPERS_SCRIPT, timeout=60)
+    proc = _run_node_esm(_HELPERS_SCRIPT.replace("__DRIVERS__", json.dumps(driver_catalog())), timeout=60)
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
     line = next(x for x in proc.stdout.splitlines() if x.startswith("PAYLOADS:"))
     payloads = json.loads(line[len("PAYLOADS:"):])
@@ -215,13 +273,6 @@ def test_ui_instance_helpers_and_dispatch_payloads_match_schema() -> None:
     schema = _dispatch_schema()
     assert schema.get("additionalProperties") is False
     for payload in payloads:
-        drv = payload.get("driver")
-        if drv is not None and drv not in DRIVER_SPECS:
-            # `openai_http` arrives with task 3H; until then the schema enum (sorted DRIVER_SPECS) lacks it.
-            assert drv == "openai_http", drv
-            payload = {**payload, "driver": "pi"}
-            assert not _schema_errors(payload, schema), _schema_errors(payload, schema)
-            continue
         assert not _schema_errors(payload, schema), (payload, _schema_errors(payload, schema))
         _validate_instance_input(payload)  # the server's own pre-write checks accept every UI payload
 
@@ -238,6 +289,7 @@ const { chromium } = require(process.argv[2]);
 const startUrl = process.argv[3];
 const sentinel = process.argv[4];
 const plainSecret = process.argv[5];
+const legacySecret = process.argv[6];
 
 (async () => {
   const browser = await chromium.launch({ headless: true });
@@ -254,18 +306,36 @@ const plainSecret = process.argv[5];
   const row = (id) => sec.locator(`li[data-instance-id="${id}"]`);
   const status = (id) => row(id).locator('[data-status]').getAttribute('data-status');
 
-  // 1. List: default + custom instances with status; the unavailable one shows its reason.
+  // 1. List (from the catalog, no `instance_action list`): status and the localized reason of the code.
   assert.equal(await status('codex'), 'ready');
   assert.equal(await status('pi-work'), 'ready');
   assert.equal(await status('pi-off'), 'disabled');
   assert.equal(await status('pi-broken'), 'unavailable');
-  assert.match(await row('pi-broken').innerText(), /secret reference not resolvable/);
+  assert.match(await row('pi-broken').locator('[data-reason="secret_unresolved"]').innerText(),
+               /^Unavailable: a secret reference \(env: or keychain:\) cannot be resolved$/);
+  assert.equal(await status('pi-legacy'), 'unavailable');
+  assert.equal(await row('pi-legacy').locator('[data-reason="secret_literal"]').count(), 1);
   assert.equal(await row('codex').getByRole('button', { name: /Delete/ }).count(), 0, 'default instances cannot be deleted');
-  assert.equal(await row('pi-off').getByRole('button', { name: /Edit/ }).isDisabled(), true, 'no config to edit');
   await row('pi-work').getByRole('button', { name: 'Edit instance pi-work' }).click();
   const refInput = sec.getByRole('textbox', { name: 'Value 1' });
   assert.equal(await refInput.inputValue(), 'env:UI3I_PRESENT_SECRET');
   await sec.getByRole('button', { name: 'Cancel' }).click();
+  // A disabled instance comes with its config and env: it can be edited while disabled.
+  await row('pi-off').getByRole('button', { name: 'Edit instance pi-off' }).click();
+  assert.equal(await sec.getByRole('textbox', { name: 'Value 1' }).inputValue(), 'off-tier');
+  await sec.getByRole('button', { name: 'Cancel' }).click();
+
+  // 1b. Legacy secret-looking literal: withheld, flagged, and only a reference (or removal) can be saved.
+  await row('pi-legacy').getByRole('button', { name: 'Edit instance pi-legacy' }).click();
+  const legacyValue = sec.getByRole('textbox', { name: 'Value 2' });
+  assert.equal(await legacyValue.inputValue(), '');
+  assert.equal(await legacyValue.getAttribute('aria-invalid'), 'true');
+  await sec.getByRole('button', { name: 'Save' }).click();
+  await page.waitForFunction(() => /PI_PROXY/.test(document.getElementById('inst-error')?.textContent || ''), null, { timeout: 5000 });
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset?.ifocus), 'env:1');
+  await sec.getByRole('textbox', { name: 'Value 2' }).fill('env:UI3I_PRESENT_SECRET');
+  await sec.getByRole('button', { name: 'Save' }).click();
+  await page.waitForFunction(() => document.querySelector('li[data-instance-id="pi-legacy"] [data-status]')?.dataset.status === 'ready', null, { timeout: 8000 });
 
   // 2. Keyboard: open the editor from the keyboard, close it with Escape (focus returns to the opener).
   const newBtn = sec.getByRole('button', { name: '+ New instance' });
@@ -304,6 +374,31 @@ const plainSecret = process.argv[5];
   assert.equal(await status('pi-new'), 'ready');
   assert.ok(dispatches.every((d) => !d.includes(plainSecret)));
 
+  // 3b. Form from the openai_http schema: bool / int / help texts; a refused model listing shows as a reason.
+  await newBtn.click();
+  await sec.getByRole('combobox', { name: 'Driver' }).selectOption('openai_http');
+  const baseUrl = sec.getByRole('textbox', { name: 'Base URL' });
+  await baseUrl.waitFor({ timeout: 5000 });
+  const helpId = await baseUrl.getAttribute('aria-describedby');
+  assert.match(await page.locator(`#${helpId}`).innerText(), /API root of the OpenAI-compatible server/);
+  assert.equal(await sec.getByRole('textbox', { name: 'API key (reference)' }).count(), 1);
+  assert.equal(await sec.getByRole('textbox', { name: 'Default model' }).count(), 1);
+  assert.equal(await sec.getByRole('textbox', { name: 'Headers (Name: value per line)' }).count(), 1);
+  const insecure = sec.getByRole('checkbox', { name: 'Allow plain http to non-loopback hosts' });
+  assert.equal(await insecure.isChecked(), false);
+  const timeoutInput = sec.getByRole('spinbutton', { name: 'Connect timeout (seconds)' });
+  assert.equal(await timeoutInput.inputValue(), '10');
+  assert.equal(await sec.getByRole('button', { name: '+ Variable' }).count(), 0, 'openai_http takes no env overlay');
+  await sec.getByRole('textbox', { name: 'Instance ID' }).fill('local-llm');
+  await baseUrl.fill('http://127.0.0.1:9/v1');
+  await timeoutInput.fill('3');
+  await sec.getByRole('button', { name: 'Save' }).click();
+  await row('local-llm').waitFor({ timeout: 8000 });
+  assert.equal(await status('local-llm'), 'ready');
+  await row('local-llm').locator('[data-reason="models_unavailable"]').waitFor({ timeout: 15000 });
+  assert.match(await row('local-llm').locator('[data-reason="models_unavailable"]').innerText(),
+               /^Models: the model list could not be loaded$/);
+
   // 4. Enable toggle.
   await row('pi-off').getByRole('checkbox', { name: 'Enable Pi off' }).check();
   await page.waitForFunction(() => document.querySelector('li[data-instance-id="pi-off"] [data-status]')?.dataset.status === 'ready', null, { timeout: 8000 });
@@ -312,11 +407,11 @@ const plainSecret = process.argv[5];
   const seatSel = page.locator('select[data-seat-instance="pi"]');
   await seatSel.waitFor({ timeout: 8000 });
   const opts = await seatSel.locator('option').evaluateAll((os) => os.map((o) => [o.value, o.disabled, o.textContent]));
-  assert.deepEqual(opts.map((o) => o[0]), ['pi', 'pi-work', 'pi-off', 'pi-broken', 'pi-new']);
+  assert.deepEqual(opts.map((o) => o[0]), ['pi', 'pi-work', 'pi-off', 'pi-broken', 'pi-legacy', 'pi-new']);
   assert.equal(await seatSel.inputValue(), 'pi', 'default = the provider default instance');
   const broken = opts.find((o) => o[0] === 'pi-broken');
   assert.equal(broken[1], true);
-  assert.match(broken[2], /Unavailable: secret reference not resolvable/);
+  assert.match(broken[2], /Unavailable: a secret reference \(env: or keychain:\) cannot be resolved/);
   assert.equal(await page.locator('select[data-seat-instance="neon"]').count(), 0, 'no choice, no field');
   await seatSel.selectOption('pi-work');
   await page.waitForFunction(() => document.querySelector('select[data-seat-instance="pi"]')?.value === 'pi-work', null, { timeout: 8000 });
@@ -327,9 +422,11 @@ const plainSecret = process.argv[5];
   await row('pi-new').waitFor({ state: 'detached', timeout: 8000 });
 
   // 7. No secret value anywhere in the DOM (markup or live input values).
-  const leaked = await page.evaluate((s) => document.documentElement.outerHTML.includes(s) ||
-    [...document.querySelectorAll('input, textarea')].some((el) => el.value.includes(s)), sentinel);
-  assert.equal(leaked, false);
+  for (const secret of [sentinel, legacySecret]) {
+    const leaked = await page.evaluate((s) => document.documentElement.outerHTML.includes(s) ||
+      [...document.querySelectorAll('input, textarea')].some((el) => el.value.includes(s)), secret);
+    assert.equal(leaked, false);
+  }
 
   assert.equal(pageErrors.length, 0, `page errors: ${pageErrors.join('; ')}`);
   assert.equal(consoleErrors.length, 0, `console errors: ${consoleErrors.join('; ')}`);
@@ -346,12 +443,27 @@ def test_browser_instance_ui_list_secret_refs_and_seat_choice(tmp_path: Path, mo
     monkeypatch.setenv("UI3I_PRESENT_SECRET", SECRET_SENTINEL)
     monkeypatch.delenv("UI3I_ABSENT_SECRET", raising=False)
     srv, orch, log, httpd, thread, base = _start_isolated_http_server(tmp_path, monkeypatch)
+    # The shared harness stubs `get_catalog` (no provider CLI, no workspace scan): add the real instance part
+    # and a loaded provider fingerprint, so `catalog_revision` moves with the instances as in production.
+    stub_catalog = orch.get_catalog
+    monkeypatch.setattr(orch, "get_catalog", lambda **kw: {**stub_catalog(**kw), **orch.instance_catalog(),
+                                                           "catalogRevision": orch.catalog_revision()})
+    monkeypatch.setattr(orch, "_catalog_version", "stub-providers")
     try:
         ref_env = [{"name": "OPENAI_API_KEY", "ref": "env:UI3I_PRESENT_SECRET"}]
         orch.save_provider_instance(instance_id="pi-work", driver="pi", label="Pi work", env=ref_env)
-        orch.save_provider_instance(instance_id="pi-off", driver="pi", label="Pi off", enabled=False)
+        orch.save_provider_instance(instance_id="pi-off", driver="pi", label="Pi off", enabled=False,
+                                    env=[{"name": "PI_TIER", "value": "off-tier"}])
         orch.save_provider_instance(instance_id="pi-broken", driver="pi", label="Pi broken",
                                     env=[{"name": "PI_API_KEY", "ref": "env:UI3I_ABSENT_SECRET"}])
+        # A row written before 3K with a secret-looking literal (save refuses it now): migration-free check.
+        with log._write() as conn:
+            conn.execute(
+                "INSERT INTO provider_instances (instance_id, driver, label, config_json, env_json, enabled, "
+                "created_at, updated_at) VALUES ('pi-legacy', 'pi', 'Pi legacy', '{}', ?, 1, ?, ?)",
+                (json.dumps([{"name": "PI_HOME", "value": "/opt/pi"}, {"name": "PI_PROXY", "value": LEGACY_SECRET}]),
+                 time.time(), time.time()))
+        orch.reload_provider_instances()
         room = log.create_room(
             title="Instance UI Room",
             workspace_path=str(tmp_path / "workspace"),
@@ -366,7 +478,7 @@ def test_browser_instance_ui_list_secret_refs_and_seat_choice(tmp_path: Path, mo
         driver_path = tmp_path / "instance_ui_driver_3i.cjs"
         driver_path.write_text(_BROWSER_DRIVER, encoding="utf-8")
         proc = subprocess.run(
-            [NODE_BIN, str(driver_path), pw_path, f"{base}/#cap={cap}", SECRET_SENTINEL, PLAIN_SECRET],
+            [NODE_BIN, str(driver_path), pw_path, f"{base}/#cap={cap}", SECRET_SENTINEL, PLAIN_SECRET, LEGACY_SECRET],
             capture_output=True, text=True, timeout=120,
         )
         if proc.returncode != 0 and ("Executable doesn't exist" in proc.stderr or "Cannot find module" in proc.stderr):
@@ -385,7 +497,18 @@ def test_browser_instance_ui_list_secret_refs_and_seat_choice(tmp_path: Path, mo
         by_id = {i["instance_id"]: i for i in orch.list_provider_instances()}
         assert "pi-new" not in by_id  # created, then deleted through the UI
         assert by_id["pi-off"]["enabled"] is True
+        assert by_id["pi-legacy"]["available"] and by_id["pi-legacy"]["env"] == [
+            {"name": "PI_HOME", "value": "/opt/pi"}, {"name": "PI_PROXY", "ref": "env:UI3I_PRESENT_SECRET"}]
+        assert by_id["local-llm"]["config"]["connect_timeout_s"] == 3.0
+        assert by_id["local-llm"]["models_reason_code"] == "models_unavailable"
+        stored = json.dumps(orch._instance_store.rows())
+        assert LEGACY_SECRET not in stored and "<REDACTED>" not in stored
         assert PLAIN_SECRET not in json.dumps(log.list_rooms(limit=10))
+        # Only the five mutations were journaled; loading and re-rendering the panel journals nothing (the
+        # instances come from the catalog, no `instance_action list`).
+        with log._read() as conn:
+            journaled = conn.execute("SELECT COUNT(*) FROM request_dedup WHERE action = 'instance_action'").fetchone()[0]
+        assert journaled == 5, journaled  # save pi-legacy, save pi-new, save local-llm, enable pi-off, delete pi-new
     finally:
         httpd.shutdown()
         httpd.server_close()

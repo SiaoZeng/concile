@@ -19,7 +19,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, FrozenSet, Mapping, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 from concile.providers.acp.flavors import GENERIC_FLAVOR, AcpFlavor, build_acp_flavors
 from concile.providers.base import AccessModeOption, Capabilities
@@ -147,6 +147,77 @@ def _reject_unknown_keys(kind: str, config: Mapping[str, Any], allowed: Tuple[st
         raise ValueError(f"{kind}: unknown config keys {unknown}")
 
 
+# --------------------------------------------------------------------------- config schemas (3K)
+
+# Field kinds of a driver config schema; the UI renders one control per kind (`ui/src/provider_panel.ts`).
+CONFIG_FIELD_KINDS = ("text", "url", "ref", "select", "lines", "headers", "bool", "int")
+_KIND_CHECKS: Mapping[str, Any] = {
+    "text": lambda v: isinstance(v, str),
+    "url": lambda v: isinstance(v, str),
+    "ref": lambda v: isinstance(v, str),
+    "select": lambda v: isinstance(v, str),
+    "lines": lambda v: isinstance(v, (list, tuple)) and all(isinstance(x, str) for x in v),
+    "headers": lambda v: isinstance(v, Mapping) and all(isinstance(k, str) and isinstance(x, str) for k, x in v.items()),
+    "bool": lambda v: isinstance(v, bool),
+    "int": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+}
+
+
+@dataclass(frozen=True)
+class ConfigField:
+    """One field of a driver's declarative config schema (catalog `providerDrivers`, the UI form).
+
+    The schema is the single source of the driver's config keys, and `DriverSpec.validate_config` enforces its
+    structural part (known keys, kind, `required`, `enum`) on every config; richer rules (URL policy, secret
+    references, ranges) stay in the driver's own validator. `label_key` / `help_key` are UI i18n keys.
+    """
+
+    name: str
+    kind: str
+    required: bool = False
+    enum: Tuple[str, ...] = ()
+    label_key: str = ""
+    help_key: str = ""
+
+    def __post_init__(self) -> None:
+        if self.kind not in CONFIG_FIELD_KINDS:
+            raise ValueError(f"ConfigField {self.name}: kind must be one of {list(CONFIG_FIELD_KINDS)}")
+        if bool(self.enum) != (self.kind == "select"):
+            raise ValueError(f"ConfigField {self.name}: exactly the select fields declare an enum")
+
+    def check(self, kind: str, value: Any) -> None:
+        """Structural check of a normalized value; raises ValueError naming the field, never the value."""
+        if not _KIND_CHECKS[self.kind](value):
+            raise ValueError(f"{kind}: {self.name} has the wrong type (expected {self.kind})")
+        if self.enum and value not in self.enum:
+            raise ValueError(f"{kind}: {self.name} must be one of {list(self.enum)}")
+        if self.required and value in ("", None):
+            raise ValueError(f"{kind}: {self.name} is required")
+
+    def to_json(self, default: Any) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"name": self.name, "kind": self.kind}
+        if self.required:
+            out["required"] = True
+        if self.enum:
+            out["enum"] = list(self.enum)
+        if self.label_key:
+            out["label_key"] = self.label_key
+        if self.help_key:
+            out["help_key"] = self.help_key
+        if default not in (None, "", [], {}):
+            out["default"] = default
+        return out
+
+
+def check_config_schema(kind: str, schema: Tuple[ConfigField, ...], config: Mapping[str, Any]) -> None:
+    """Structural schema check of a complete normalized config (every schema key present, no other key)."""
+    _reject_unknown_keys(kind, config, tuple(f.name for f in schema))
+    for f in schema:
+        if f.name not in config:
+            raise ValueError(f"{kind}: config is missing `{f.name}`")
+        f.check(kind, config[f.name])
+
+
 class DriverSpec:
     """Declarative part of a driver. Subclasses set the class attributes and may override the hooks."""
 
@@ -157,14 +228,28 @@ class DriverSpec:
     # Drivers without it accept no `env` entries: an overlay they would silently ignore is rejected.
     env_overlay: bool = False
     credential_env: FrozenSet[str] = frozenset()
-    config_keys: Tuple[str, ...] = ()
+    # Declarative config schema: the single source of the config keys (`config_keys`) and of the UI form.
+    config_schema: Tuple[ConfigField, ...] = ()
+
+    @property
+    def config_keys(self) -> Tuple[str, ...]:
+        return tuple(f.name for f in self.config_schema)
 
     def default_config(self) -> Dict[str, Any]:
         return {}
 
     def validate_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
         _reject_unknown_keys(self.kind, config, self.config_keys)
-        return {**self.default_config(), **dict(config)}
+        out = {**self.default_config(), **dict(config)}
+        check_config_schema(self.kind, self.config_schema, out)
+        return out
+
+    def describe(self) -> Dict[str, Any]:
+        """Catalog entry of the driver (`providerDrivers`): what the instance editor needs, no capabilities."""
+        defaults = self.default_config()
+        return {"driver": self.kind, "label": self.label, "multi_instance": self.multi_instance,
+                "env_overlay": self.env_overlay,
+                "fields": [f.to_json(defaults.get(f.name)) for f in self.config_schema]}
 
     def capabilities(self, config: Mapping[str, Any]) -> Capabilities:
         raise NotImplementedError
@@ -282,16 +367,11 @@ class AntigravityDriver(DriverSpec):
     kind = "antigravity"
     label = "Antigravity (Gemini / Claude)"
     credential_env = ANTIGRAVITY_CREDENTIAL_ENV
-    config_keys = ("transport",)
+    config_schema = (ConfigField("transport", "select", enum=AGY_TRANSPORTS, label_key="instance.field.transport",
+                                 help_key="instance.help.transport"),)
 
     def default_config(self) -> Dict[str, Any]:
         return {"transport": "auto"}
-
-    def validate_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
-        out = super().validate_config(config)
-        if out["transport"] not in AGY_TRANSPORTS:
-            raise ValueError(f"antigravity: transport must be one of {list(AGY_TRANSPORTS)}")
-        return out
 
     def capabilities(self, config: Mapping[str, Any]) -> Capabilities:
         acp = resolve_agy_transport(config) == "acp"
@@ -446,20 +526,24 @@ class AcpDriver(DriverSpec):
     label = "ACP Agent"
     multi_instance = True
     env_overlay = True
-    config_keys = ("flavor", "command", "args")
+    config_schema = (
+        ConfigField("flavor", "select", required=True,
+                    enum=(GENERIC_FLAVOR, *(f for f in ACP_FLAVORS if f != GENERIC_FLAVOR)),
+                    label_key="instance.field.flavor", help_key="instance.help.flavor"),
+        ConfigField("command", "text", label_key="instance.field.command", help_key="instance.help.command"),
+        ConfigField("args", "lines", label_key="instance.field.args"),
+    )
 
     def default_config(self) -> Dict[str, Any]:
         return {"flavor": GENERIC_FLAVOR, "command": "", "args": []}
 
     def validate_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
         out = super().validate_config(config)
-        if out["flavor"] not in ACP_FLAVORS:
-            raise ValueError(f"acp: flavor must be one of {sorted(ACP_FLAVORS)}")
         command = out["command"]
         if command != "":
             command = _clean_arg(self.kind, "command", command)
         args = out["args"]
-        if not isinstance(args, (list, tuple)) or len(args) > _MAX_ARGS:
+        if len(args) > _MAX_ARGS:  # the schema check made it a list of strings
             raise ValueError(f"acp: args must be a list of at most {_MAX_ARGS} strings")
         args = [_clean_arg(self.kind, "args", a) for a in args]
         if args and not command:
@@ -534,13 +618,15 @@ class OpenAIHttpDriverSpec(DriverSpec):
     kind = openai_http_config.DRIVER_KIND
     label = "OpenAI-compatible HTTP"
     multi_instance = True
-    config_keys = openai_http_config.CONFIG_KEYS
+    config_schema = tuple(ConfigField(**field) for field in openai_http_config.CONFIG_SCHEMA)
 
     def default_config(self) -> Dict[str, Any]:
         return openai_http_config.default_config()
 
     def validate_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
-        return openai_http_config.validate_config(config)
+        out = openai_http_config.validate_config(config)
+        check_config_schema(self.kind, self.config_schema, out)
+        return out
 
     def capabilities(self, config: Mapping[str, Any]) -> Capabilities:
         return Capabilities(
@@ -592,6 +678,11 @@ DRIVER_SPECS: Mapping[str, DriverSpec] = {
     for spec in (CodexDriver(), ClaudeDriver(), AntigravityDriver(), PiDriver(), HermesDriver(), AcpDriver(),
                  OpenAIHttpDriverSpec())
 }
+
+
+def driver_catalog() -> List[Dict[str, Any]]:
+    """Every driver's editor description (`DriverSpec.describe`), in registration order (catalog `providerDrivers`)."""
+    return [spec.describe() for spec in DRIVER_SPECS.values()]
 
 # --------------------------------------------------------------------------- default instances
 

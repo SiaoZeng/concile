@@ -116,7 +116,9 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "concile_app_catalog",
         "title": "Concile Provider Catalog",
-        "description": "App-only catalog of live models, thinking efforts, access modes, and local project workspaces.",
+        "description": "App-only catalog of live models, thinking efforts, access modes, provider instances "
+                       "(status, reason code, config, env references) with the drivers' config schemas, and local "
+                       "project workspaces.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -187,7 +189,8 @@ TOOLS: List[Dict[str, Any]] = [
                 "env": {
                     "type": "array",
                     "maxItems": 64,
-                    "description": "Env overlay; secret-like names must use `ref` (env:NAME or keychain:SERVICE:ACCOUNT).",
+                    "description": "Env overlay; secret-like names, and literal values that look like a secret, must use "
+                                   "`ref` (env:NAME or keychain:SERVICE:ACCOUNT).",
                     "items": {
                         "type": "object",
                         "properties": {"name": {"type": "string"}, "value": {"type": "string"}, "ref": {"type": "string"}},

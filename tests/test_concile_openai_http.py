@@ -3,8 +3,9 @@
 Covers config validation (base-URL policy, secret references, non-secret headers), the model catalog, SSE
 streaming with thinking and usage, cancel mid-stream (the connection is closed, one terminal event), deadline,
 HTTP failure classification (429 / 401 / 500 / unreachable), secret handling (never logged, never echoed),
-honest capabilities and an end-to-end seat turn through the orchestrator with an instance saved via
-`instance_action`. No external endpoint is contacted.
+honest capabilities, an end-to-end seat turn through the orchestrator with an instance saved via
+`instance_action`, and (3K) the model listings of custom instances in the catalog (cached, refreshable, failures
+as a reason that never blocks the catalog). No external endpoint is contacted.
 """
 
 from __future__ import annotations
@@ -603,3 +604,68 @@ def test_seat_turn_through_the_orchestrator_with_an_instance_saved_by_dispatch(o
     # A seat of this driver on an instance of another driver is refused (fail closed).
     other = dict(seat, instance="pi")
     assert isinstance(orch._seat_instance(other), Unavailable)
+
+
+
+# --------------------------------------------------------------------------- 3K: custom instance models in the catalog
+
+
+def _instance_item(orch: ConcileOrchestrator, iid: str, until: Any, timeout: float = 10.0) -> Dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while True:
+        item = next(i for i in orch.list_provider_instances() if i["instance_id"] == iid)
+        if until(item) or time.monotonic() > deadline:
+            return item
+        time.sleep(0.02)
+
+
+def _model_gets(fake: _FakeState) -> int:
+    with fake.lock:
+        return sum(1 for r in fake.requests if r["method"] == "GET" and r["path"] == "/v1/models")
+
+
+def test_custom_instance_models_are_listed_in_the_catalog_cached_and_refreshable(orch_rig, monkeypatch, tmp_path):
+    orch, fake = orch_rig["orch"], orch_rig["fake"]
+    monkeypatch.setenv("HOME", str(tmp_path))  # workspace discovery reads ~/gh
+    orch.save_provider_instance(instance_id="local-llm", driver=DRIVER, label="Local",
+                                config={"base_url": fake.base_url, "api_key_ref": f"env:{_SECRET_ENV}"})
+    cat = orch.get_catalog()  # cold load: the listing runs alongside and lands with a new revision
+    item = _instance_item(orch, "local-llm", lambda i: "models" in i)
+    assert [(m["id"], m["displayName"]) for m in item["models"]] == [("local-model", "local-model"),
+                                                                       ("second-model", "second-model")]
+    assert orch.catalog_revision() != cat["catalogRevision"]
+    listed = next(i for i in orch.get_catalog()["providerInstances"] if i["instance_id"] == "local-llm")
+    assert listed["models"] == item["models"] and "models_reason_code" not in listed
+    gets = _model_gets(fake)
+    orch.get_catalog()
+    assert _model_gets(fake) == gets, "a cached listing is not fetched again"
+    fake.models = [{"id": "fresh-model"}]
+    orch.get_catalog(force_refresh=True)  # refresh on demand
+    item = _instance_item(orch, "local-llm", lambda i: [m["id"] for m in i.get("models", [])] == ["fresh-model"])
+    assert [m["id"] for m in item["models"]] == ["fresh-model"]
+    assert _SECRET not in json.dumps(orch.get_catalog())
+
+
+def test_failing_or_hanging_model_listing_is_a_reason_and_never_blocks_the_catalog(orch_rig, monkeypatch, tmp_path):
+    orch, fake = orch_rig["orch"], orch_rig["fake"]
+    monkeypatch.setenv("HOME", str(tmp_path))
+    hang = socket.socket()
+    hang.bind(("127.0.0.1", 0))
+    hang.listen(4)  # accepts connections (backlog) but never answers
+    try:
+        orch.get_catalog()
+        orch.save_provider_instance(instance_id="hang-llm", driver=DRIVER, config={
+            "base_url": f"http://127.0.0.1:{hang.getsockname()[1]}/v1", "connect_timeout_s": 1})
+        orch.save_provider_instance(instance_id="wrong-path", driver=DRIVER,
+                                    config={"base_url": fake.base_url.replace("/v1", "/v2")})
+        started = time.monotonic()
+        cat = orch.get_catalog()
+        assert time.monotonic() - started < 0.9, "the catalog never waits for a model listing"
+        assert all("models" not in i for i in cat["providerInstances"] if i["instance_id"] in ("hang-llm", "wrong-path"))
+        for iid in ("wrong-path", "hang-llm"):
+            item = _instance_item(orch, iid, lambda i: "models_reason_code" in i)
+            assert item["models_reason_code"] == "models_unavailable" and item["models"] == [], item
+            assert item["available"] is True and "reason_code" not in item  # the instance itself stays usable
+            assert item["models_reason"]
+    finally:
+        hang.close()

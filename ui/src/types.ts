@@ -36,7 +36,16 @@ export interface InstanceEnvEntry {
   ref?: string;
 }
 
-/** One entry of `instance_action` `instances` (`list_provider_instances`); never carries a secret value. */
+/** A listed env entry: `redacted` marks a legacy stored value that looks like a secret (shown without it). */
+export interface PublicEnvEntry extends InstanceEnvEntry {
+  redacted?: boolean;
+}
+
+/**
+ * One provider instance of the catalog (`providerInstances`, `list_provider_instances`) in any state; never
+ * carries a secret value. `reason_code` names why it is unavailable (`instance.reason.<code>`), `reason` is the
+ * server's English detail; `models` lists a non-default instance's models (`models_reason_code` on failure).
+ */
 export interface ProviderInstance {
   instance_id: string;
   driver: string;
@@ -44,9 +53,34 @@ export interface ProviderInstance {
   enabled: boolean;
   default: boolean;
   available: boolean;
+  reason_code?: string;
   reason?: string;
   config?: Record<string, any>;
-  env?: InstanceEnvEntry[];
+  env?: PublicEnvEntry[];
+  models?: ModelEntry[];
+  models_reason_code?: string;
+  models_reason?: string;
+}
+
+/** One field of a driver's config schema (`concile/providers/drivers.py` `ConfigField`). */
+export type DriverFieldKind = 'text' | 'url' | 'ref' | 'select' | 'lines' | 'headers' | 'bool' | 'int';
+export interface DriverConfigField {
+  name: string;
+  kind: DriverFieldKind;
+  required?: boolean;
+  enum?: string[];
+  label_key?: string;
+  help_key?: string;
+  default?: any;
+}
+
+/** Catalog `providerDrivers` entry (`DriverSpec.describe`): what the instance editor renders. */
+export interface DriverDescriptor {
+  driver: string;
+  label: string;
+  multi_instance: boolean;
+  env_overlay: boolean;
+  fields: DriverConfigField[];
 }
 
 /** `concile_app_dispatch` arguments of `instance_action` (schema: `concile/mcp_protocol.py`). */
@@ -314,6 +348,8 @@ export interface SlashCommandSpec {
 
 export interface Catalog {
   providers: Partial<Record<ProviderId, ProviderCatalog>>;
+  providerInstances?: ProviderInstance[];
+  providerDrivers?: DriverDescriptor[];
   workspaces: string[];
   slashCommands?: SlashCommandSpec[];
   catalogRevision?: string;
