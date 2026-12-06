@@ -14,6 +14,10 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set,
 from concile.i18n import t
 from concile.redaction import normalize_seat_handle, redact_text
 from concile.slash_commands import find_embedded_agy_slash
+from concile.log import RateLimiter, get_logger
+
+logger = get_logger(__name__)
+_LOG_LIMITER = RateLimiter(30.0)
 
 
 def _strip_leading_target_mentions(text: str, handles: Sequence[str]) -> str:
@@ -372,6 +376,7 @@ class OrchestratorCancelMixin:
             try:
                 return bool(cancel and cancel(key))
             except Exception:
+                logger.debug("adapter cancel failed", exc_info=True)
                 return False
 
     def _cancel_local(
@@ -457,13 +462,14 @@ class OrchestratorCancelMixin:
                 try:
                     self.log.request_cancel(room_id, run_id=extra_rid)
                 except Exception:
-                    pass
+                    logger.debug("could not request cancel of a related run", exc_info=True)
                 persisted_rids.add(extra_rid)
         for cb in wakers:
             try:
                 cb()
             except Exception:
-                pass
+                if _LOG_LIMITER.allow("cancel waker failed"):
+                    logger.debug("cancel waker failed", exc_info=True)
         stopped: List[str] = []
         for rid, s_lock, pending_set, unstarted_set, p_guidance, cancelled_set, loc in serial_targets:
             cancel_patches: List[str] = []
@@ -557,6 +563,8 @@ class OrchestratorCancelMixin:
                 try:
                     flagged = self.log.cancel_requested_runs(list(inflight.keys()))
                 except Exception:
+                    if _LOG_LIMITER.allow("cancel watcher could not read cancel requests"):
+                        logger.warning("cancel watcher could not read cancel requests", exc_info=True)
                     flagged = []
                 for item in flagged:
                     try:
@@ -568,7 +576,8 @@ class OrchestratorCancelMixin:
                             if new_seats:
                                 self._cancel_local(item["room_id"], run_ids={rid}, seat_handles=new_seats)
                     except Exception:
-                        pass
+                        if _LOG_LIMITER.allow("cancel watcher failed to propagate a cancel"):
+                            logger.warning("cancel watcher failed to propagate a cancel", exc_info=True)
             time.sleep(0.2)
 
     # ------------------------------------------------------------------ room deletion fencing
@@ -783,7 +792,8 @@ class OrchestratorCancelMixin:
                 try:
                     cb()
                 except Exception:
-                    pass
+                    if _LOG_LIMITER.allow("stop waker failed"):
+                        logger.debug("stop waker failed", exc_info=True)
         stopped = self._cancel_local(
             room["room_id"],
             run_ids=set(runs),

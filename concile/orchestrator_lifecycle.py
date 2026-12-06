@@ -67,7 +67,7 @@ class OrchestratorLifecycleMixin:
     def _shutdown_step(self, what: str, fn: Callable[[], Any]) -> None:
         try:
             fn()
-        except Exception:  # noqa: BLE001 - every later shutdown step must still run; the failure is logged
+        except Exception:
             logger.warning("%s failed during orchestrator close", what, exc_info=True)
 
     def _cancel_local_work(self, interrupted: Set[int]) -> None:

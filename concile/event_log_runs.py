@@ -29,6 +29,7 @@ from concile.redaction import (
 from concile.log import RateLimiter, get_logger
 
 logger = get_logger(__name__)
+_LOG_LIMITER = RateLimiter(30.0)
 _FLUSH_LIMITER = RateLimiter(30.0)
 
 STREAM_FLUSH_INTERVAL = 0.25
@@ -68,8 +69,10 @@ class EventLogRunsMixin:
         except ProcessLookupError:
             return False
         except PermissionError:
+            logger.debug("pid exists but belongs to another user", exc_info=True)
             return True
         except OSError:
+            logger.debug("pid liveness probe failed; treating the process as gone", exc_info=True)
             return False
 
     @staticmethod
@@ -116,6 +119,8 @@ class EventLogRunsMixin:
             try:
                 norm_handle = normalize_seat_handle(handle)
             except ValueError:
+                if _LOG_LIMITER.allow("run seat has an invalid handle; skipping its checkpoint"):
+                    logger.debug("run seat has an invalid handle; skipping its checkpoint", exc_info=True)
                 continue
             existing_rows = conn.execute(
                 """
@@ -226,6 +231,7 @@ class EventLogRunsMixin:
         try:
             norm_h = normalize_seat_handle(seat_handle)
         except ValueError:
+            logger.debug("invalid seat handle for a partial checkpoint", exc_info=True)
             return None
         now = time.time()
         with self._write() as conn:

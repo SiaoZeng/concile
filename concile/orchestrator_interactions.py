@@ -157,7 +157,7 @@ class OrchestratorInteractionMixin:
                 try:
                     setter(flag)
                 except Exception:
-                    pass
+                    logger.debug("adapter approval-mode setter failed", exc_info=True)
         cancelled_ids: List[str] = []
         if not flag:
             cancelled_ids = self.ledger.cancel_interactive_interactions()
@@ -180,6 +180,7 @@ class OrchestratorInteractionMixin:
         try:
             cwd, effective_mode = self._seat_execution_scope(room, cfg)
         except (ValueError, WorktreeError, OSError):
+            logger.debug("could not resolve the seat execution scope for the policy hash", exc_info=True)
             return ""
         pol = self.resolve_seat_access_policy(str(cfg.get("provider") or ""), effective_mode)
         material = {
@@ -274,7 +275,7 @@ class OrchestratorInteractionMixin:
                         status=("waiting_input" if kind == "user_input" else "waiting_approval"),
                     )
             except Exception:
-                pass
+                logger.debug("could not mark the goal waiting for the provider interaction", exc_info=True)
         self.log.update_run_seat(
             run_id,
             seat_handle,
@@ -310,7 +311,7 @@ class OrchestratorInteractionMixin:
                     if cur_g and cur_g["status"] in ("waiting_approval", "waiting_input"):
                         self.ledger.transition_goal(goal_id, status="active")
                 except Exception:
-                    pass
+                    logger.debug("could not reactivate the goal after the provider interaction", exc_info=True)
 
     def _running_autopilot_session(self, room_id: str) -> Optional[Dict[str, Any]]:
         """The room's live Autopilot session (neither stopped nor superseded), if any (caller holds `_run_lock`)."""
@@ -717,6 +718,7 @@ class OrchestratorInteractionMixin:
                     with self._goal_control_fences(goal, seat, tid):
                         clear_goal_fn(tid)
                 except Exception as exc:
+                    logger.debug("interaction resolution failed; surfacing the error", exc_info=True)
                     clear_confirmed = False
                     clear_err = redact_text(str(exc))[:400]
 
@@ -869,6 +871,7 @@ class OrchestratorInteractionMixin:
             try:
                 mode = self._seat_execution_scope(room, cfg)[1]
             except Exception as exc:
+                logger.debug("could not resolve the seat execution scope; blocking the target", exc_info=True)
                 return {"blocked": True, "reason": redact_text(str(exc))}
             policy = self.resolve_seat_access_policy(cfg["provider"], mode)
             policy["policy_hash"] = self._compute_seat_policy_hash(room_id, target_seat)

@@ -11,6 +11,10 @@ import contextvars
 import os
 from typing import Any, Dict, Iterator, Optional, Tuple
 
+from concile.log import get_logger
+
+logger = get_logger(__name__)
+
 SUPPORTED_LOCALES: Tuple[str, ...] = ("en", "zh-TW", "de")
 DEFAULT_LOCALE = "en"
 
@@ -1052,5 +1056,6 @@ def t(key: str, locale: Optional[str] = None, **kwargs: Any) -> str:
         try:
             return template.format(**kwargs)
         except Exception:
+            logger.debug("i18n template formatting failed; returning the raw template", exc_info=True)
             return template
     return template

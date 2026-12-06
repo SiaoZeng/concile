@@ -14,6 +14,9 @@ from urllib.parse import urlparse
 
 from concile import __version__
 from concile.attachments import DEFAULT_MAX_FILE_BYTES
+from concile.log import get_logger
+
+logger = get_logger(__name__)
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 SERVER_NAME = "concile"
@@ -97,6 +100,7 @@ def _is_loopback_origin(origin: str, *, bound_port: Optional[int] = None) -> boo
                 return False
         return True
     except Exception:
+        logger.debug("malformed Origin header; rejecting it", exc_info=True)
         return False
 
 
@@ -118,6 +122,7 @@ def _is_loopback_host_header(host_header: str, *, bound_port: Optional[int] = No
                 return False
         return True
     except Exception:
+        logger.debug("malformed Host header; rejecting it", exc_info=True)
         return False
 
 
@@ -182,6 +187,7 @@ def make_http_server(srv: Any, *, host: str = "127.0.0.1", port: int = 8787) -> 
             try:
                 return int(self.server.server_address[1])
             except Exception:
+                logger.debug("could not read the bound HTTP port; using the configured port", exc_info=True)
                 return int(port)
 
         def _send_bytes(self, code: int, raw: bytes, content_type: str, extra: Optional[Dict[str, str]] = None) -> None:
@@ -238,6 +244,7 @@ def make_http_server(srv: Any, *, host: str = "127.0.0.1", port: int = 8787) -> 
             try:
                 length = int(self.headers.get("Content-Length") or "0")
             except ValueError:
+                logger.debug("invalid Content-Length header", exc_info=True)
                 return False
             if length <= 0:
                 return True
@@ -247,6 +254,7 @@ def make_http_server(srv: Any, *, host: str = "127.0.0.1", port: int = 8787) -> 
                 self.rfile.read(length)
                 return True
             except Exception:
+                logger.debug("could not drain a small request body", exc_info=True)
                 return False
 
         def _read_json_body(self, max_bytes: int = 2_000_000) -> Optional[Dict[str, Any]]:
@@ -260,6 +268,7 @@ def make_http_server(srv: Any, *, host: str = "127.0.0.1", port: int = 8787) -> 
             try:
                 body = json.loads(self.rfile.read(length).decode("utf-8", errors="replace"))
             except Exception as exc:
+                logger.debug("invalid JSON request body", exc_info=True)
                 self._send_json(400, {"error": f"Invalid JSON: {exc}"})
                 return None
             if not isinstance(body, dict):

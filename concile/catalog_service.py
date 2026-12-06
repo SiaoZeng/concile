@@ -13,6 +13,11 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from concile.log import RateLimiter, get_logger
+
+logger = get_logger(__name__)
+_LOG_LIMITER = RateLimiter(30.0)
+
 
 def discover_workspaces(extra_paths: Optional[Sequence[str]] = None) -> List[str]:
     """Return local project workspace directories (e.g. ~/gh/*) for the UI project picker."""
@@ -23,6 +28,7 @@ def discover_workspaces(extra_paths: Optional[Sequence[str]] = None) -> List[str
         try:
             rp = p.resolve()
         except OSError:
+            logger.debug("could not resolve a workspace path", exc_info=True)
             return
         s = str(rp)
         if rp.is_dir() and s not in seen:
@@ -44,6 +50,8 @@ def discover_workspaces(extra_paths: Optional[Sequence[str]] = None) -> List[str
                     # One broken symlink / permission error must not drop the whole project list.
                     stamped.append((entry.stat().st_mtime, entry))
                 except OSError:
+                    if _LOG_LIMITER.allow("could not stat a workspace entry; skipping it"):
+                        logger.debug("could not stat a workspace entry; skipping it", exc_info=True)
                     continue
         except OSError:
             stamped = []

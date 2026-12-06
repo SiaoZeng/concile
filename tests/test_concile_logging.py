@@ -564,3 +564,177 @@ def test_owner_process_installs_and_removes_the_owner_sink(tmp_path: Path, monke
     assert seen["log_file"] == str(Path(canon) / "logs" / "concile.log")
     assert owner_log_file() is None, "the owner sink is detached when the owner exits"
     assert _mode(Path(canon) / "logs") == 0o700
+
+
+# ------------------------------------------------------------------ swallow sweep: fault injection on newly logged paths
+
+
+class _FakeLineProc:
+    """Minimal `subprocess.Popen` stand-in for the byte-line JSON-RPC readers (ACP, Pi)."""
+
+    def __init__(self, lines: List[bytes], *, explode_after: bool = False) -> None:
+        self._lines = list(lines)
+        self._explode_after = explode_after
+        self.stdout = self
+
+    def readline(self) -> bytes:
+        if self._lines:
+            return self._lines.pop(0)
+        if self._explode_after:
+            raise RuntimeError("injected stdout failure")
+        return b""
+
+    def poll(self) -> int:
+        return 0
+
+    def wait(self, timeout: Any = None) -> int:
+        return 0
+
+
+def test_pi_reader_isolates_a_failing_record_with_a_warning_and_keeps_reading(
+    monkeypatch: pytest.MonkeyPatch, capture_concile_log: _ListHandler
+) -> None:
+    import concile.pi_adapter as pi_mod
+
+    monkeypatch.setattr(pi_mod, "_LOG_LIMITER", _FirstPerKeyLimiter())
+    client = pi_mod.PiRpcClient(pi_bin="/bin/true")
+    proc: Any = _FakeLineProc([b'{"type": "poison"}\n', b'{"type": "poison"}\n', b'{"type": "good"}\n'])
+    client._proc = proc
+    handled: List[str] = []
+
+    def _handle(rec: Dict[str, Any]) -> None:
+        if rec["type"] == "poison":
+            raise KeyError("injected malformed record")
+        handled.append(rec["type"])
+
+    monkeypatch.setattr(client, "_handle_record", _handle)
+    client._reader_loop(proc)
+
+    assert handled == ["good"], "a failing record must not stop the reader"
+    records = [r for r in capture_concile_log.records if "Pi failed to handle an RPC record" in r.getMessage()]
+    assert len(records) == 1, "the per-record warning is rate-limited"
+    assert records[0].levelno == logging.WARNING and records[0].exc_info is not None
+    assert not [r for r in capture_concile_log.records if "Pi stdout reader loop failed" in r.getMessage()]
+    assert client._proc is None
+
+
+def test_pi_reader_stream_failure_is_a_warning_and_still_fails_pending_requests(capture_concile_log: _ListHandler) -> None:
+    from concile.pi_adapter import PiRpcClient
+
+    client = PiRpcClient(pi_bin="/bin/true")
+    proc: Any = _FakeLineProc([], explode_after=True)
+    client._proc = proc
+    pending_ev = threading.Event()
+    box: Dict[str, Any] = {}
+    client._pending["req-1"] = (pending_ev, box)
+
+    client._reader_loop(proc)
+
+    records = [r for r in capture_concile_log.records if r.name == "concile.pi_adapter" and "reader loop failed" in r.getMessage()]
+    assert records and records[0].levelno == logging.WARNING and records[0].exc_info is not None
+    # Control flow unchanged: the finally block still fails in-flight requests and drops the process.
+    assert pending_ev.is_set() and "exited unexpectedly" in box["transport_error"]
+    assert client._proc is None
+
+
+def test_acp_reader_stream_failure_is_a_warning_and_still_fails_pending_requests(
+    monkeypatch: pytest.MonkeyPatch, capture_concile_log: _ListHandler
+) -> None:
+    import concile.acp_adapter as acp_mod
+
+    monkeypatch.setattr(acp_mod, "_LOG_LIMITER", _FirstPerKeyLimiter())
+    client = acp_mod.AcpClient(provider_id="opencode", command=["/bin/true"])
+    proc: Any = _FakeLineProc([b"{not json\n"], explode_after=True)
+    client._proc = proc
+    pending_ev = threading.Event()
+    box: Dict[str, Any] = {}
+    client._pending[7] = (pending_ev, box)
+
+    client._reader_loop(proc)
+
+    records = [r for r in capture_concile_log.records if r.name == "concile.acp_adapter" and r.levelno == logging.WARNING]
+    assert records and "ACP stdout reader loop failed" in records[0].getMessage() and records[0].exc_info is not None
+    assert [r for r in capture_concile_log.records if r.levelno == logging.DEBUG and "non-JSON line" in r.getMessage()]
+    assert pending_ev.is_set() and box["error"]["code"] == -32001
+    assert client._proc is None
+
+
+def test_cancel_watcher_logs_a_failing_cancel_lookup_and_keeps_watching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capture_concile_log: _ListHandler
+) -> None:
+    import concile.orchestrator_cancel as cancel_mod
+
+    monkeypatch.setattr(cancel_mod, "_LOG_LIMITER", _FirstPerKeyLimiter())
+    log = EventLog(tmp_path / "concile.db")
+    orch = ConcileOrchestrator(log)
+    calls: List[int] = []
+
+    def _failing_lookup(run_ids: Any) -> Any:
+        calls.append(len(run_ids))
+        if len(calls) >= 3:
+            with orch._run_lock:
+                orch._inflight_runs.clear()  # let the watcher exit after a few failing rounds
+        raise RuntimeError("injected cancel lookup failure")
+
+    try:
+        monkeypatch.setattr(orch.log, "cancel_requested_runs", _failing_lookup)
+        monkeypatch.setattr(cancel_mod.time, "sleep", lambda _s: None)
+        with orch._run_lock:
+            orch._inflight_runs["run_watch_test"] = {"cancelled_seats": set()}
+        orch._cancel_watch_loop()
+        assert len(calls) == 3, "a failing lookup must not stop the watcher"
+        records = [r for r in capture_concile_log.records if "cancel watcher could not read cancel requests" in r.getMessage()]
+        assert len(records) == 1 and records[0].levelno == logging.WARNING and records[0].exc_info is not None
+        assert orch._cancel_watcher is None
+    finally:
+        orch.close()
+        log.close()
+
+
+def test_autopilot_anchor_capture_failure_is_a_warning_and_the_round_still_settles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capture_concile_log: _ListHandler
+) -> None:
+    from concile import orchestrator_turns as turns_mod
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    log = EventLog(tmp_path / "concile.db")
+    orch = ConcileOrchestrator(log)
+    orch._autopilot_rolling_grace_s = 0.05
+
+    def _done(prompt: str, **kw: Any) -> Dict[str, Any]:
+        return {"response": 'Done.\n[CONCILE_STATUS status=done reason="verified"]', "thread_id": "t1",
+                "transport": "mock", "model": str(kw.get("model") or "")}
+
+    def _failing_anchor(*_a: Any, **_kw: Any) -> Any:
+        raise OSError("injected anchor failure")
+
+    monkeypatch.setattr(orch.agy, "run_warm_turn", _done)
+    monkeypatch.setattr(orch.agy, "run_turn", _done)
+    monkeypatch.setattr(orch.agy, "run_acp_turn", _done)
+    monkeypatch.setattr(orch.codex, "run_turn", _done)
+    monkeypatch.setattr(turns_mod, "capture_workspace_anchor", _failing_anchor)
+    seats = [
+        {"handle": "antigravity", "label": "Antigravity", "provider": "antigravity", "model": "gemini-4-neon",
+         "effort": "medium", "access_mode": "turbo", "enabled": True},
+        {"handle": "codex", "label": "Codex", "provider": "codex", "model": "gpt-6.2-astra",
+         "effort": "medium", "access_mode": "full-access", "enabled": True},
+    ]
+    try:
+        room = log.create_room(title="AnchorFault", workspace_path=str(ws), seat_configs=seats,
+                               default_access_mode="full-access", auto_mode="complete", auto_max_rounds=3)
+        out = orch.send_message(room_id=room["room_id"], prompt="do it", wait_seconds=20)
+
+        warnings = [r for r in capture_concile_log.records
+                    if r.name == "concile.orchestrator_turns" and r.levelno == logging.WARNING]
+        messages = {r.getMessage() for r in warnings}
+        assert "autopilot: initial workspace anchor capture failed" in messages
+        assert "autopilot: workspace progress measurement failed" in messages
+        assert all(r.exc_info is not None for r in warnings)
+        # Control flow unchanged: the coordinator still settles the round and releases everything.
+        assert out["autopilot"]["stop_reason"]
+        assert log.list_active_runs(room_id=room["room_id"]) == []
+        assert orch.ledger.list_leases(room_id=room["room_id"]) == []
+    finally:
+        orch.close()
+        log.close()

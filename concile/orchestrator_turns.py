@@ -217,6 +217,7 @@ class OrchestratorTurnMixin:
             raise
         except Exception as exc:
             # Fail-open: record ONLY a retry cooldown timestamp without faking compaction success.
+            logger.debug("auto-compact failed; recording a retry cooldown", exc_info=True)
             cooldown_usage = with_compact_failure_cooldown(prev_usage)
             try:
                 self.log.update_seat_session_meta(room_id, handle, last_usage=cooldown_usage, guard=guard)
@@ -224,7 +225,7 @@ class OrchestratorTurnMixin:
             except (LeaseError, StaleLeaseOwnerError):
                 raise
             except Exception:
-                pass
+                logger.debug("auto-compact: could not persist the retry cooldown", exc_info=True)
             try:
                 self.log.append_event(
                     room_id,
@@ -235,12 +236,12 @@ class OrchestratorTurnMixin:
                     metadata={"auto_compact": False, "seat_handle": handle, "error": redact_text(str(exc))[:200]},
                 )
             except Exception:
-                pass
+                logger.debug("auto-compact: could not record the failure note", exc_info=True)
         finally:
             try:
                 self.log.update_run_seat(run_id, handle, {"activity": ""})
             except Exception:
-                pass
+                logger.debug("auto-compact: could not clear the seat activity", exc_info=True)
 
     def _resolve_rolling_grace_s(self) -> float:
         """Return coalesce grace window (seconds) before rolling idle Autopilot peers past a slow seat."""
@@ -399,7 +400,7 @@ class OrchestratorTurnMixin:
                         result={"error": redact_text(str(exc))[:400]},
                     )
                 except Exception:
-                    pass
+                    logger.debug("pre-dispatch rejection: could not mark the request failed", exc_info=True)
             raise exc
 
         if not targets:
@@ -521,7 +522,7 @@ class OrchestratorTurnMixin:
                             }
                         except (RuntimeError, ValueError):
                             # Turn ended or not yet steerable (e.g., pre-turn_id Codex window): fall through cleanly.
-                            pass
+                            logger.debug("live steer not possible; dispatching a regular turn instead", exc_info=True)
 
         attachment_inputs = []
         if attachment_ids:
@@ -702,6 +703,7 @@ class OrchestratorTurnMixin:
                             controlled_goals[h] = c_out["goal"]
                             last_ev_id = str(c_out.get("question_event_id") or last_ev_id)
                         except Exception as ctrl_exc:
+                            logger.debug("goal control command rejected for one seat", exc_info=True)
                             if first_err is None:
                                 first_err = ctrl_exc
                             ctrl_errors[h] = redact_text(str(ctrl_exc))[:300]
@@ -1248,7 +1250,7 @@ class OrchestratorTurnMixin:
             try:
                 cb()
             except Exception:
-                pass
+                logger.debug("superseded autopilot waker failed", exc_info=True)
         if serial_chat and len(targets) > 1:
             wait_msg = t("status.queued_serial_peer", run_locale, seat="@" + targets[0]["handle"])
             init_peer_updates: List[tuple] = []
@@ -2518,6 +2520,7 @@ class OrchestratorTurnMixin:
                             **({"signal": seat_signal} if seat_signal is not None else {}),
                         })
                 except (TimeoutError, TurnCancelledError, Exception) as exc:
+                    logger.debug("seat turn failed", exc_info=True)
                     seat_finished.set()
                     elapsed_ms = int((time.monotonic() - started) * 1000)
                     err_text = redact_text(str(exc))
@@ -2538,7 +2541,7 @@ class OrchestratorTurnMixin:
                         try:
                             tot_toks = max(tot_toks, int(exc_usage.get("total_tokens") or 0))
                         except (TypeError, ValueError):
-                            pass
+                            logger.debug("seat error usage has no integer total_tokens", exc_info=True)
                     # An error can carry an untrusted or stale thread ID. Only a
                     # successful fenced binding may replace the canonical session.
                     seat_patch: Dict[str, Any] = {
@@ -2561,7 +2564,7 @@ class OrchestratorTurnMixin:
                         # instead of waiting for slow sibling peers in `finish_run()`.
                         self.log.persist_seat_partial_checkpoint(run_id, handle)
                     except Exception:
-                        pass
+                        logger.debug("could not persist the partial checkpoint of a failed seat", exc_info=True)
                     if seat_goal_id and seat_attempt_id and seat_lease is not None:
                         # A deterministic provider usage/rate-limit failure (`TurnExecutionError` with
                         # `outcome_unknown=False`) ended cleanly on the provider side: mark the goal
@@ -2648,6 +2651,7 @@ class OrchestratorTurnMixin:
                                         reason=err_text,
                                     )
                         except Exception as recovery_error:
+                            logger.warning("recovery journal update failed for a failed seat; holding it for recovery", exc_info=True)
                             hold_for_recovery = True
                             is_unknown_outcome = True
                             err_text += " (Recovery journal: " + redact_text(str(recovery_error)) + ")"
@@ -2685,7 +2689,7 @@ class OrchestratorTurnMixin:
                                 try:
                                     self.ledger.release_leases(to_release)
                                 except Exception:
-                                    pass
+                                    logger.debug("could not release the leases of a usage-limited seat", exc_info=True)
                             with self._run_lock:
                                 if self._active_seats.get(run_key, {}).get("run_id") == run_id:
                                     self._active_seats.pop(run_key, None)
@@ -2842,7 +2846,7 @@ class OrchestratorTurnMixin:
                                 },
                             )
                         except Exception:
-                            pass
+                            logger.debug("could not record the final request status of the run", exc_info=True)
                 finally:
                     if deadline_timer is not None:
                         deadline_timer.cancel()
@@ -2924,7 +2928,7 @@ class OrchestratorTurnMixin:
                         self.log.update_run_seat(run_id, seat_h, {
                             "status": "interrupted", "error": err_text, "activity": "", "queued_note_mode": "",
                             "duration_ms": 0})
-                    except Exception:  # noqa: BLE001 - the seat must still be booked for the coordinator
+                    except Exception:
                         logger.warning("could not persist dropped rolling-wave seat @%s of run %s", seat_h, run_id,
                                      exc_info=True)
                     finally:
@@ -2950,6 +2954,7 @@ class OrchestratorTurnMixin:
                                     seat_res = r_it
                                     break
                     except Exception as exc:
+                        logger.warning("rolling-wave seat crashed outside its provider handler", exc_info=True)
                         message = redact_text(str(exc))
                         try:
                             self.log.update_run_seat(
@@ -2958,7 +2963,7 @@ class OrchestratorTurnMixin:
                                 {"status": "error", "error": message, "activity": "", "outcome_unknown": True},
                             )
                         except Exception:
-                            pass
+                            logger.warning("could not persist the error of a crashed rolling-wave seat", exc_info=True)
                         seat_res = {
                             "handle": seat_h,
                             "ok": False,
@@ -3032,7 +3037,7 @@ class OrchestratorTurnMixin:
                                 {"status": "error", "error": err_msg, "activity": "", "outcome_unknown": True},
                             )
                         except Exception:
-                            pass
+                            logger.warning("could not persist the error of a rolling-wave seat that was never submitted", exc_info=True)
                         with res_lock:
                             results.append({
                                 "handle": uh,
@@ -3084,7 +3089,7 @@ class OrchestratorTurnMixin:
                         try:
                             ap_prev_anchors[ws_p] = capture_workspace_anchor(ws_p)
                         except Exception:
-                            pass
+                            logger.warning("autopilot: initial workspace anchor capture failed", exc_info=True)
 
                 if rolling_autopilot:
                     state_cond = threading.Condition()
@@ -3140,7 +3145,7 @@ class OrchestratorTurnMixin:
                                     if p_ws:
                                         active_ws_paths.add(p_ws)
                                 except Exception:
-                                    pass
+                                    logger.warning("autopilot: could not resolve a participant workspace for progress tracking", exc_info=True)
                         if not active_ws_paths and workspace:
                             active_ws_paths.add(workspace)
                         for ws_p in sorted(active_ws_paths):
@@ -3157,7 +3162,7 @@ class OrchestratorTurnMixin:
                                     ws_cap = True
                                 ap_prev_anchors[ws_p] = cur_a
                             except Exception:
-                                pass
+                                logger.warning("autopilot: workspace progress measurement failed", exc_info=True)
                         round_refs: List[str] = []
                         for res_item in batch_results:
                             ev_obj = res_item.get("event") if isinstance(res_item.get("event"), dict) else {}
@@ -3208,9 +3213,9 @@ class OrchestratorTurnMixin:
                                                 },
                                             )
                                         except Exception:
-                                            pass
+                                            logger.debug("autopilot: could not record the external-artifacts hint", exc_info=True)
                             except Exception:
-                                pass
+                                logger.warning("autopilot: artifact progress measurement failed", exc_info=True)
                         return ws_ch, ws_cap, art_ch
 
                     def _emit_terminal_note(dec: Dict[str, Any], cur_r: int, ws_cap: bool) -> None:
@@ -3234,7 +3239,7 @@ class OrchestratorTurnMixin:
                                 },
                             )
                         except Exception:
-                            pass
+                            logger.debug("autopilot: could not record the terminal note", exc_info=True)
 
                     ap_participants = [c["handle"] for c in targets]
                     ap_room_enabled = list(all_enabled_handles)
@@ -3521,7 +3526,7 @@ class OrchestratorTurnMixin:
                                             },
                                         )
                                     except Exception:
-                                        pass
+                                        logger.debug("autopilot: could not record the coordinator note", exc_info=True)
                                 continue
 
                             if decision["action"] in ("stop_done", "stop_andon"):
@@ -3654,7 +3659,7 @@ class OrchestratorTurnMixin:
                                             if p_ws and p_ws not in ap_prev_anchors:
                                                 ap_prev_anchors[p_ws] = capture_workspace_anchor(p_ws)
                                         except Exception:
-                                            pass
+                                            logger.warning("autopilot: workspace anchor capture for a rolled-in seat failed", exc_info=True)
 
                             # Track rolled-past long-runners ONLY when independent rolling work advances past them
                             # (never on pure `late_result_sync` waves to prevent sync ping-pong!).
@@ -3694,7 +3699,7 @@ class OrchestratorTurnMixin:
                                         },
                                     )
                                 except Exception:
-                                    pass
+                                    logger.debug("autopilot: could not record the rolling-wave note", exc_info=True)
 
                             if decision["reason_code"] == "late_result_sync":
                                 next_prompt_override = (
@@ -3746,6 +3751,7 @@ class OrchestratorTurnMixin:
                                     _results_sink=inline_sink,
                                 )
                             except Exception as ap_exc:
+                                logger.warning("autopilot: launching the next rolling wave failed", exc_info=True)
                                 err_label = ", ".join(f"@{h}" for h in next_targets) + f" ({redact_text(str(ap_exc))[:140]})"
                                 err_dec = (
                                     # `close()` began between the stop check above and this launch.
@@ -3787,7 +3793,7 @@ class OrchestratorTurnMixin:
                                 try:
                                     fut.result()
                                 except Exception:
-                                    pass
+                                    logger.debug("rolling-wave seat future ended with an error or was cancelled", exc_info=True)
                         _finalize_ready_waves()
                         for w_item in all_waves:
                             if not w_item.get("finalized"):
@@ -3795,7 +3801,7 @@ class OrchestratorTurnMixin:
                                 try:
                                     w_item["finalize_fn"]()
                                 except Exception:
-                                    pass
+                                    logger.warning("rolling wave finalization failed at coordinator exit", exc_info=True)
                 else:
                     try:
                         workflow_status = ""
@@ -3805,6 +3811,7 @@ class OrchestratorTurnMixin:
                                 wf = self.workflows.drive(active_workflow_id, run_id, execute_workflow_turn, verifier_seat=workflow_verifier, verify_only=workflow_verify_only)
                                 workflow_status = wf["status"]
                             except Exception as exc:
+                                logger.debug("workflow drive failed", exc_info=True)
                                 persisted = self.workflows.get_workflow(active_workflow_id)
                                 workflow_status = persisted["status"] if persisted else "failed"
                                 workflow_error = redact_text(str(exc))[:600]
@@ -3819,7 +3826,7 @@ class OrchestratorTurnMixin:
                                             metadata={"workflow_id": active_workflow_id, "workflow_status": workflow_status, "error": workflow_error},
                                         )
                                     except Exception:
-                                        pass
+                                        logger.debug("could not record the workflow error note", exc_info=True)
                         elif serial_chat:
                             uncertain_writer = ""
                             for idx, cfg in enumerate(targets):
@@ -3873,6 +3880,7 @@ class OrchestratorTurnMixin:
                                 except Exception as exc:
                                     # A seat may fail outside its provider handler during lease cleanup.
                                     # Close this round without starting a second writer on an uncertain outcome.
+                                    logger.warning("serial seat failed outside its provider handler", exc_info=True)
                                     message = redact_text(str(exc))
                                     self.log.update_run_seat(run_id, handle, {
                                         "status": "error", "error": message, "activity": "", "outcome_unknown": True})
@@ -3938,7 +3946,7 @@ class OrchestratorTurnMixin:
                                             if p_ws:
                                                 active_ws_paths.add(p_ws)
                                         except Exception:
-                                            pass
+                                            logger.warning("autopilot: could not resolve a participant workspace for progress tracking", exc_info=True)
                                 if not active_ws_paths and workspace:
                                     active_ws_paths.add(workspace)
                                 for ws_p in sorted(active_ws_paths):
@@ -3955,7 +3963,7 @@ class OrchestratorTurnMixin:
                                             ws_scan_capped = True
                                         ap_prev_anchors[ws_p] = cur_a
                                     except Exception:
-                                        pass
+                                        logger.warning("autopilot: workspace progress measurement failed", exc_info=True)
                                 round_refs = []
                                 for res_item in cur_results:
                                     ev_obj = res_item.get("event") if isinstance(res_item.get("event"), dict) else {}
@@ -4008,9 +4016,9 @@ class OrchestratorTurnMixin:
                                                         },
                                                     )
                                                 except Exception:
-                                                    pass
+                                                    logger.debug("autopilot: could not record the external-artifacts hint", exc_info=True)
                                     except Exception:
-                                        pass
+                                        logger.warning("autopilot: artifact progress measurement failed", exc_info=True)
 
                             is_draining = bool(
                                 getattr(getattr(self, "scheduler", None), "admission", None)
@@ -4091,7 +4099,7 @@ class OrchestratorTurnMixin:
                                             },
                                         )
                                     except Exception:
-                                        pass
+                                        logger.debug("autopilot: could not record the terminal note", exc_info=True)
                                 break
 
                             live_room = self.log.get_room(room_id)
@@ -4148,7 +4156,7 @@ class OrchestratorTurnMixin:
                                             if p_ws and p_ws not in ap_prev_anchors:
                                                 ap_prev_anchors[p_ws] = capture_workspace_anchor(p_ws)
                                         except Exception:
-                                            pass
+                                            logger.warning("autopilot: workspace anchor capture for the next round failed", exc_info=True)
 
                             next_round_id_sync = f"rnd_{uuid.uuid4().hex[:8]}"
                             if decision["reason_text"]:
@@ -4169,7 +4177,7 @@ class OrchestratorTurnMixin:
                                         },
                                     )
                                 except Exception:
-                                    pass
+                                    logger.debug("autopilot: could not record the round note", exc_info=True)
 
                             next_prompt_override = (
                                 f"Autopilot Round {cur_round + 1}/{ap_max_rounds}: Resolve the open peer question, blocker, or disagreement above."
@@ -4196,6 +4204,7 @@ class OrchestratorTurnMixin:
                                     _results_sink=next_results,
                                 )
                             except Exception as ap_exc:
+                                logger.warning("autopilot: launching the next round failed", exc_info=True)
                                 err_label = ", ".join(f"@{h}" for h in next_targets) + f" ({redact_text(str(ap_exc))[:140]})"
                                 sync_err_dec = (
                                     # `close()` began between the stop check above and this launch.
@@ -4223,7 +4232,7 @@ class OrchestratorTurnMixin:
                                         },
                                     )
                                 except Exception:
-                                    pass
+                                    logger.debug("autopilot: could not record the launch-failure note", exc_info=True)
                                 break
 
                             cur_round += 1

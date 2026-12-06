@@ -16,6 +16,10 @@ import re
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
+from concile.log import get_logger
+
+logger = get_logger(__name__)
+
 _AGY_SEMVER_RE = re.compile(r"^(?:v|agy_acp_server_)?(\d+)\.(\d+)\.(\d+)")
 _AGY_EFFORT_SUFFIX_RE = re.compile(r"^(.*?)-(low|medium|high|xhigh|max)$", re.IGNORECASE)
 
@@ -78,7 +82,7 @@ def _refresh_symlink(link: Path, target: Path) -> None:
             try:
                 link.unlink()
             except OSError:
-                pass
+                logger.debug("could not remove a stale AGY profile symlink", exc_info=True)
         return
     try:
         if link.is_symlink():
@@ -86,7 +90,7 @@ def _refresh_symlink(link: Path, target: Path) -> None:
                 if link.resolve() == target.resolve():
                     return
             except OSError:
-                pass
+                logger.debug("could not resolve an AGY profile symlink", exc_info=True)
             link.unlink()
         elif link.exists():
             # Never remove a real populated file/dir; only replace an empty placeholder dir.
@@ -94,13 +98,14 @@ def _refresh_symlink(link: Path, target: Path) -> None:
                 try:
                     link.rmdir()
                 except OSError:
+                    logger.debug("could not remove an empty AGY profile directory", exc_info=True)
                     return
             else:
                 return
         link.parent.mkdir(parents=True, exist_ok=True)
         link.symlink_to(target)
     except OSError:
-        pass
+        logger.debug("could not refresh an AGY profile symlink", exc_info=True)
 
 
 def prepare_agy_lean_gemini_dir(
@@ -131,7 +136,7 @@ def prepare_agy_lean_gemini_dir(
         try:
             os.chmod(d, 0o700)
         except OSError:
-            pass
+            logger.debug("could not tighten the AGY lean profile directory permissions", exc_info=True)
 
     mcp_cfg = cfg_dir / "mcp_config.json"
     if not mcp_cfg.is_file() or mcp_cfg.read_text(encoding="utf-8", errors="replace").strip() != '{"mcpServers":{}}':
@@ -143,7 +148,7 @@ def prepare_agy_lean_gemini_dir(
         try:
             hooks_cfg.unlink()
         except OSError:
-            pass
+            logger.debug("could not remove the AGY hooks config", exc_info=True)
 
     src_gemini = Path(real_gemini_dir).expanduser() if real_gemini_dir is not None else (Path.home() / ".gemini")
     if src_gemini.is_dir():

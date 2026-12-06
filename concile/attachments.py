@@ -312,7 +312,7 @@ def _ensure_private_dir(path: Path, *, label: str) -> None:
     try:
         os.chmod(path, 0o700)
     except OSError:
-        pass
+        logger.debug("could not tighten attachment directory permissions", exc_info=True)
 
 
 def _open_nofollow_read(path: Path, *, label: str) -> int:
@@ -335,7 +335,7 @@ def _open_nofollow_read(path: Path, *, label: str) -> int:
         try:
             os.close(fd)
         except OSError:
-            pass
+            logger.debug("could not close an attachment read descriptor", exc_info=True)
         raise
     return fd
 
@@ -354,7 +354,7 @@ def _write_private_file_atomic(target: Path, data: bytes, *, label: str) -> None
         try:
             os.fchmod(fd, 0o600)
         except OSError:
-            pass
+            logger.debug("could not set attachment file permissions on the descriptor", exc_info=True)
         view = memoryview(data)
         written = 0
         while written < len(view):
@@ -367,11 +367,11 @@ def _write_private_file_atomic(target: Path, data: bytes, *, label: str) -> None
         try:
             os.close(fd)
         except OSError:
-            pass
+            logger.debug("could not close an attachment write descriptor", exc_info=True)
         try:
             os.unlink(tmp_path)
         except OSError:
-            pass
+            logger.debug("could not remove a temporary attachment file", exc_info=True)
         raise
     else:
         os.close(fd)
@@ -383,12 +383,12 @@ def _write_private_file_atomic(target: Path, data: bytes, *, label: str) -> None
         try:
             os.chmod(target, 0o600)
         except OSError:
-            pass
+            logger.debug("could not set attachment file permissions", exc_info=True)
     except BaseException:
         try:
             os.unlink(tmp_path)
         except OSError:
-            pass
+            logger.debug("could not remove a temporary attachment file", exc_info=True)
         raise
 
 
@@ -532,7 +532,7 @@ class AttachmentStore:
                 try:
                     os.chmod(self.data_dir, 0o700)
                 except OSError:
-                    pass
+                    logger.debug("could not tighten data directory permissions", exc_info=True)
             _ensure_private_dir(self.data_dir, label="data_dir")
             _ensure_private_dir(self.root_dir, label="attachments root_dir")
             room_dir = self.root_dir / room_id
@@ -854,7 +854,7 @@ class AttachmentStore:
                     try:
                         os.close(fd)
                     except OSError:
-                        pass
+                        logger.debug("could not close an attachment read descriptor", exc_info=True)
                 raise
 
     def codex_inputs(self, room_id: str, ids: Sequence[str], seats: Sequence[str]) -> List[Dict[str, str]]:

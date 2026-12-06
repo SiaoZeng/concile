@@ -107,7 +107,7 @@ class RedactingFormatter(logging.Formatter):
             from concile.redaction import redact_text
 
             return redact_text(rendered)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - surfaced in the placeholder record; logging here would recurse
             # Fail closed: never emit the unredacted text, but say why the record is missing.
             return (
                 f"{self.formatTime(record)} {record.levelname} {record.name}: "

@@ -38,6 +38,10 @@ from concile.redaction import (
     truncate_text,
     validate_cli_token,
 )
+from concile.log import RateLimiter, get_logger
+
+logger = get_logger(__name__)
+_LOG_LIMITER = RateLimiter(30.0)
 
 _DRIVER = "hermes"  # credential-table driver for child_seat_env()/run_probe()
 
@@ -144,6 +148,7 @@ def _is_valid_hermes_provider_id(pid: str) -> bool:
     try:
         return bool(validate_cli_token(pid, "provider"))
     except ValueError:
+        logger.debug("invalid Hermes provider id", exc_info=True)
         return False
 
 
@@ -151,6 +156,7 @@ def _is_valid_hermes_model_id(mid: str) -> bool:
     try:
         return bool(_validate_hermes_model_token(mid))
     except ValueError:
+        logger.debug("invalid Hermes model id", exc_info=True)
         return False
 
 
@@ -512,13 +518,13 @@ class HermesAdapter:
                         files.append((f"p/{entry.name}/config.yaml", entry / "config.yaml"))
                         files.append((f"p/{entry.name}/cache.json", entry / "provider_models_cache.json"))
             except OSError:
-                pass
+                logger.debug("could not list Hermes profiles for the catalog signature", exc_info=True)
         for rel, path in files:
             try:
                 st = path.stat()
                 parts.append(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
             except OSError:
-                pass
+                logger.debug("could not stat a Hermes profile file for the catalog signature", exc_info=True)
         return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
     def list_seats(self) -> List[Dict[str, Any]]:
@@ -553,7 +559,7 @@ class HermesAdapter:
                             }
                         )
             except OSError:
-                pass
+                logger.debug("could not list Hermes profiles for seats", exc_info=True)
         return seats
 
     def list_models(self, *, force_refresh: bool = False) -> List[Dict[str, Any]]:
@@ -578,7 +584,7 @@ class HermesAdapter:
                         if entry.is_dir() and _PROFILE_NAME_RE.fullmatch(entry.name):
                             profile_configs.append((entry.name, entry, _parse_hermes_config(entry / "config.yaml")))
                 except OSError:
-                    pass
+                    logger.debug("could not list Hermes profiles for models", exc_info=True)
 
         for prof_name, _prof_dir, cfg in profile_configs:
             res_model = str(cfg.get("default_model") or "")
@@ -789,7 +795,7 @@ class HermesAdapter:
                     last_activity[0] = time.monotonic()
                     stderr_chunks.append(ln)
             except Exception:
-                pass
+                logger.debug("Hermes stderr drain stopped on error", exc_info=True)
 
         def _watchdog() -> None:
             while not stop_watchdog.wait(0.5):
@@ -801,7 +807,8 @@ class HermesAdapter:
                     try:
                         on_status(ProgressDeadline.format_extension("Hermes", ext_info))
                     except Exception:
-                        pass
+                        if _LOG_LIMITER.allow("Hermes deadline status callback failed"):
+                            logger.debug("Hermes deadline status callback failed", exc_info=True)
                 if t_kind == "total":
                     timeout_reason[0] = t("hermes.timeout_total", turn_locale, timeout=t_lim)
                     terminate_tree(proc)
@@ -844,7 +851,7 @@ class HermesAdapter:
                 proc.stdin.close()
             except (BrokenPipeError, OSError):
                 # CLI exited early (bad flag, auth error): fall through and surface its stderr.
-                pass
+                logger.debug("could not write the prompt to Hermes stdin", exc_info=True)
 
             assert proc.stdout is not None
             for raw_line in proc.stdout:
@@ -867,6 +874,8 @@ class HermesAdapter:
                 try:
                     obj = json.loads(line)
                 except json.JSONDecodeError:
+                    if _LOG_LIMITER.allow("Hermes emitted a non-JSON line; skipping it"):
+                        logger.debug("Hermes emitted a non-JSON line; skipping it", exc_info=True)
                     continue
                 if not isinstance(obj, dict):
                     continue
@@ -892,7 +901,8 @@ class HermesAdapter:
                             try:
                                 on_delta("".join(text_parts), chunk)
                             except Exception:
-                                pass
+                                if _LOG_LIMITER.allow("Hermes on_delta callback failed"):
+                                    logger.debug("Hermes on_delta callback failed", exc_info=True)
                 elif mtype in ("thinking", "reasoning"):
                     _mark_delivered()
                     chunk = str(obj.get("text") or obj.get("thinking") or "")
@@ -904,7 +914,8 @@ class HermesAdapter:
                             try:
                                 on_thinking("".join(thought_parts), chunk)
                             except Exception:
-                                pass
+                                if _LOG_LIMITER.allow("Hermes on_thinking callback failed"):
+                                    logger.debug("Hermes on_thinking callback failed", exc_info=True)
                 elif "tool" in mtype:
                     _mark_delivered()
                     if on_status is not None:
@@ -912,7 +923,8 @@ class HermesAdapter:
                         try:
                             on_status(f"Hermes: {tname}")
                         except Exception:
-                            pass
+                            if _LOG_LIMITER.allow("Hermes tool status callback failed"):
+                                logger.debug("Hermes tool status callback failed", exc_info=True)
                 elif mtype == "error":
                     result_error = str(obj.get("error") or obj.get("message") or obj.get("text") or "Hermes error")
                     result_status = "error"
@@ -948,12 +960,14 @@ class HermesAdapter:
             try:
                 on_delta(combined_text, "")
             except Exception:
-                pass
+                if _LOG_LIMITER.allow("Hermes final on_delta callback failed"):
+                    logger.debug("Hermes final on_delta callback failed", exc_info=True)
         if on_thinking is not None and combined_thinking:
             try:
                 on_thinking(combined_thinking, "")
             except Exception:
-                pass
+                if _LOG_LIMITER.allow("Hermes final on_thinking callback failed"):
+                    logger.debug("Hermes final on_thinking callback failed", exc_info=True)
 
         if was_cancelled:
             raise TurnCancelledError(

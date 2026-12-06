@@ -26,6 +26,9 @@ from concile.execution_ledger import (
 from concile.i18n import t
 from concile.redaction import normalize_seat_handle, redact_text
 from concile.workspace_evidence import capture_workspace_anchor, compare_anchors
+from concile.log import get_logger
+
+logger = get_logger(__name__)
 
 class OrchestratorGoalMixin:
     """Durable /goal control, Codex daemon observation/reattach, and startup goal reconciliation."""
@@ -170,6 +173,7 @@ class OrchestratorGoalMixin:
         try:
             native = self.codex.get_goal(tid).get("goal")
         except Exception:
+            logger.debug("Codex goal status lookup failed; keeping the ledger state", exc_info=True)
             return self.ledger.get_goal(goal["goal_id"]) or goal
         if not isinstance(native, dict):
             return self.ledger.get_goal(goal["goal_id"]) or goal
@@ -193,7 +197,7 @@ class OrchestratorGoalMixin:
                         }
                     return sampled
                 except StaleInteractionError:
-                    pass  # A concurrent writer owns the newer revision.
+                    logger.debug("goal changed concurrently while sampling its Codex status", exc_info=True)  # A concurrent writer owns the newer revision.
         return self.ledger.get_goal(goal["goal_id"]) or goal
 
     def _handle_goal_control(
@@ -500,6 +504,7 @@ class OrchestratorGoalMixin:
                     if out["latest_turn_status"] in ACTIVE_TURN_STATES:
                         out["active_turn_id"] = latest["id"]
         except Exception as exc:
+            logger.debug("Codex turn history probe failed", exc_info=True)
             out["error"] = redact_text(str(exc)) or "Codex turn history could not be verified."
         try:
             if callable(get_goal_fn):
@@ -512,6 +517,7 @@ class OrchestratorGoalMixin:
                     raise ValueError("The observed Codex goal belongs to another thread.")
                 out["goal_observed"], out["goal"] = True, remote_goal
         except Exception as exc:
+            logger.debug("Codex goal probe failed", exc_info=True)
             out["error"] = out["error"] or redact_text(str(exc)) or "Codex goal could not be observed."
         return out
 

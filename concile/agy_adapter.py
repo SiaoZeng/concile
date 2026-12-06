@@ -17,7 +17,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 from concile.acp_adapter import AcpClient, ContinuationCallback
 from concile.agy_profile import prepare_agy_lean_gemini_dir, split_agy_model_effort
 from concile.i18n import current_locale, t
-from concile.log import get_logger
+from concile.log import RateLimiter, get_logger
 from concile.proc_utils import (
     child_seat_env,
     is_safe_external_id,
@@ -40,6 +40,7 @@ from concile.redaction import (
 )
 
 logger = get_logger(__name__)
+_LOG_LIMITER = RateLimiter(30.0)
 
 _DRIVER = "antigravity"  # credential-table driver for child_seat_env()/run_probe()
 
@@ -101,7 +102,7 @@ def _unquote_agy_arg(val: Any) -> str:
                 if isinstance(decoded, str):
                     return decoded.strip()
             except ValueError:
-                pass
+                logger.debug("AGY argument is not a JSON string literal; keeping it verbatim", exc_info=True)
         return s
     return str(val).strip()
 
@@ -324,6 +325,8 @@ class _AgyBrainMonitor:
                         try:
                             obj = json.loads(ln)
                         except json.JSONDecodeError:
+                            if _LOG_LIMITER.allow("AGY transcript line is not JSON; skipping it"):
+                                logger.debug("AGY transcript line is not JSON; skipping it", exc_info=True)
                             continue
                         if not isinstance(obj, dict):
                             continue
@@ -337,6 +340,7 @@ class _AgyBrainMonitor:
                     return hit
             return _scan_from(0)
         except OSError:
+            logger.debug("could not read the AGY user-input transcript", exc_info=True)
             return None
 
     def _sysgen_dir(self, cid: str) -> Path:
@@ -356,9 +360,11 @@ class _AgyBrainMonitor:
                     st = entry.stat()
                     target[str(entry)] = (st.st_mtime_ns, st.st_size)
                 except OSError:
+                    if _LOG_LIMITER.allow("could not stat an AGY task entry; skipping it"):
+                        logger.debug("could not stat an AGY task entry; skipping it", exc_info=True)
                     continue
         except OSError:
-            pass
+            logger.debug("could not list the AGY tasks directory", exc_info=True)
 
     def _init_cid(self, cid: str, *, from_end: bool) -> None:
         self._active_cid = cid
@@ -387,6 +393,8 @@ class _AgyBrainMonitor:
                                 try:
                                     obj = json.loads(ln)
                                 except json.JSONDecodeError:
+                                    if _LOG_LIMITER.allow("AGY task log line is not JSON; skipping it"):
+                                        logger.debug("AGY task log line is not JSON; skipping it", exc_info=True)
                                     continue
                                 if isinstance(obj, dict) and isinstance(obj.get("step_index"), int):
                                     if obj["step_index"] > best:
@@ -459,6 +467,8 @@ class _AgyBrainMonitor:
                             try:
                                 obj = json.loads(line_str)
                             except json.JSONDecodeError:
+                                if _LOG_LIMITER.allow("AGY task log line is not JSON; skipping it"):
+                                    logger.debug("AGY task log line is not JSON; skipping it", exc_info=True)
                                 continue
                             if not isinstance(obj, dict):
                                 continue
@@ -521,7 +531,7 @@ class _AgyBrainMonitor:
                                     status_step = -1
                                     status_is_tool = False
         except OSError:
-            pass
+            logger.debug("could not check the AGY transcript file", exc_info=True)
 
         # 2. Check `tasks/*.log` growth / mtime updates (e.g. MLX training stdout).
         tasks_dir = sysgen / "tasks"
@@ -533,6 +543,8 @@ class _AgyBrainMonitor:
                     try:
                         st = entry.stat()
                     except OSError:
+                        if _LOG_LIMITER.allow("could not stat an AGY task entry; skipping it"):
+                            logger.debug("could not stat an AGY task entry; skipping it", exc_info=True)
                         continue
                     key = str(entry)
                     snap = (st.st_mtime_ns, st.st_size)
@@ -546,7 +558,7 @@ class _AgyBrainMonitor:
                             status_step = -1
                             status_is_tool = False
             except OSError:
-                pass
+                logger.debug("could not list the AGY tasks directory", exc_info=True)
 
         # 3. Check spawned subagent transcripts & task logs.
         for scid in list(self._subagent_cids):
@@ -559,13 +571,16 @@ class _AgyBrainMonitor:
                 try:
                     candidates.extend(p for p in sub_tasks.iterdir() if p.suffix == ".log")
                 except OSError:
-                    pass
+                    if _LOG_LIMITER.allow("could not list an AGY sub-task directory"):
+                        logger.debug("could not list an AGY sub-task directory", exc_info=True)
             for p in candidates:
                 try:
                     if not p.is_file():
                         continue
                     st = p.stat()
                 except OSError:
+                    if _LOG_LIMITER.allow("could not stat an AGY task log; skipping it"):
+                        logger.debug("could not stat an AGY task log; skipping it", exc_info=True)
                     continue
                 key = str(p)
                 snap = (st.st_mtime_ns, st.st_size)
@@ -815,7 +830,7 @@ class AgyAdapter:
             try:
                 terminate_tree(proc, grace=0.5, wait=True)
             except Exception:
-                pass
+                logger.debug("AGY warm process termination failed during eviction", exc_info=True)
 
     def set_approval_bridge_enabled(self, enabled: bool) -> None:
         self._approval_bridge_enabled = bool(enabled)
@@ -969,7 +984,7 @@ class AgyAdapter:
             try:
                 old_client.close()
             except Exception:
-                pass
+                logger.debug("could not close the replaced AGY ACP client", exc_info=True)
 
         # Pre-flight connect so older `agy` binaries lacking `acp` fall back cleanly before prompt send.
         try:
@@ -983,7 +998,7 @@ class AgyAdapter:
             try:
                 client.close()
             except Exception:
-                pass
+                logger.debug("could not close the AGY ACP client after a failed connect", exc_info=True)
             if was_startup_cancel or isinstance(connect_exc, TurnCancelledError):
                 raise TurnCancelledError(t("agy.cancelled", turn_locale)) from connect_exc
             if fork_session:
@@ -1079,7 +1094,7 @@ class AgyAdapter:
                 try:
                     client.close()
                 except Exception:
-                    pass
+                    logger.debug("could not close the AGY ACP client", exc_info=True)
 
     def run_acp_stateless_sidecar(
         self,
@@ -1136,7 +1151,7 @@ class AgyAdapter:
             try:
                 client.close()
             except Exception:
-                pass
+                logger.debug("could not close the AGY stateless sidecar client", exc_info=True)
 
     def steer_turn(self, text: str, *, run_key: str = "", session_id: str = "") -> Dict[str, Any]:
         """Mid-turn steering for an active Antigravity ACP turn (`steersWithPrompt`, zero `session/cancel`)."""
@@ -1231,6 +1246,8 @@ class AgyAdapter:
             try:
                 obj = json.loads(ln)
             except json.JSONDecodeError:
+                if _LOG_LIMITER.allow("AGY internal command emitted a non-JSON line; skipping it"):
+                    logger.debug("AGY internal command emitted a non-JSON line; skipping it", exc_info=True)
                 continue
             if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
                 out_text = str(obj["result"].get("response") or "")
@@ -1251,7 +1268,7 @@ class AgyAdapter:
             try:
                 acp_pair[0].close()
             except Exception:
-                pass
+                logger.debug("could not close the AGY warm ACP client on reset", exc_info=True)
         with self._warm_lock:
             slot = self._warm_procs.pop(session_key, None)
         if slot is not None:
@@ -1265,7 +1282,7 @@ class AgyAdapter:
                             try:
                                 stream.close()
                             except Exception:
-                                pass
+                                logger.debug("could not close an AGY warm session stream on reset", exc_info=True)
 
     def run_warm_turn(
         self,
@@ -1375,7 +1392,7 @@ class AgyAdapter:
                         try:
                             stream.close()
                         except Exception:
-                            pass
+                            logger.debug("could not close an AGY warm pipe", exc_info=True)
 
             proc = slot["proc"]
             expected_cid = str(conversation_id or "")
@@ -1432,19 +1449,19 @@ class AgyAdapter:
                         try:
                             stream.close()
                         except Exception:
-                            pass
+                            logger.debug("could not close the AGY warm stdout stream", exc_info=True)
                         dest.put(None)
                 def drain_err(stream, dest):
                     try:
                         for line in stream:
                             dest.append(line)
                     except Exception:
-                        pass
+                        logger.debug("AGY warm stderr drain stopped on error", exc_info=True)
                     finally:
                         try:
                             stream.close()
                         except Exception:
-                            pass
+                            logger.debug("could not close the AGY warm stderr stream", exc_info=True)
                 reader_t = threading.Thread(target=read_lines, args=(proc.stdout, lines), daemon=True)
                 reader_t.start()
                 threading.Thread(target=drain_err, args=(proc.stderr, stderr_tail), daemon=True).start()
@@ -1516,7 +1533,8 @@ class AgyAdapter:
                     try:
                         on_status(text)
                     except Exception:
-                        pass
+                        if _LOG_LIMITER.allow("AGY warm status callback failed"):
+                            logger.debug("AGY warm status callback failed", exc_info=True)
 
             def _poll_warm_brain(force: bool = False) -> None:
                 nonlocal last_brain_poll, last_activity_ts, last_delta_cb, last_think_cb, rich_status_step
@@ -1540,7 +1558,8 @@ class AgyAdapter:
                     try:
                         on_delta(_build_warm_text(), added_text)
                     except Exception:
-                        pass
+                        if _LOG_LIMITER.allow("AGY warm on_delta callback failed"):
+                            logger.debug("AGY warm on_delta callback failed", exc_info=True)
                 added_think = ""
                 for s_idx, th_txt in poll_res.get("thinking") or ():
                     if transcript_thinking.get(s_idx) != th_txt:
@@ -1551,7 +1570,8 @@ class AgyAdapter:
                     try:
                         on_thinking(_build_warm_thinking(), added_think)
                     except Exception:
-                        pass
+                        if _LOG_LIMITER.allow("AGY warm on_thinking callback failed"):
+                            logger.debug("AGY warm on_thinking callback failed", exc_info=True)
                 if poll_res.get("truncated"):
                     rich_status_step = -1
                 if poll_res.get("status"):
@@ -1577,7 +1597,8 @@ class AgyAdapter:
                     try:
                         on_thinking(_build_warm_thinking(), joined_th)
                     except Exception:
-                        pass
+                        if _LOG_LIMITER.allow("AGY pending thinking flush callback failed"):
+                            logger.debug("AGY pending thinking flush callback failed", exc_info=True)
 
             turn_locale = current_locale()
             pd = ProgressDeadline(timeout, idle_timeout, max_timeout)
@@ -1654,6 +1675,8 @@ class AgyAdapter:
                     try:
                         event = json.loads(raw)
                     except ValueError:
+                        if _LOG_LIMITER.allow("AGY warm slot emitted a non-JSON event; skipping it"):
+                            logger.debug("AGY warm slot emitted a non-JSON event; skipping it", exc_info=True)
                         continue
                     if not isinstance(event, dict):
                         continue
@@ -1873,12 +1896,12 @@ class AgyAdapter:
                 try:
                     outcomes.append(client.cancel_session(sid) if sid else client.abort_connect())
                 except Exception:
-                    pass
+                    logger.debug("AGY cancel of a live ACP session failed", exc_info=True)
             for client in sidecar_matches:
                 try:
                     outcomes.append(client.abort_connect())
                 except Exception:
-                    pass
+                    logger.debug("AGY abort of a connecting ACP client failed", exc_info=True)
         with self._procs_lock:
             proc = self._active_procs.get(key)
             if proc is not None and proc.poll() is None:
@@ -1901,7 +1924,7 @@ class AgyAdapter:
             try:
                 client.close()
             except Exception:
-                pass
+                logger.debug("could not close an AGY ACP client during close", exc_info=True)
         with self._procs_lock:
             procs = list(self._active_procs.items())
             for key, _proc in procs:
@@ -1916,7 +1939,7 @@ class AgyAdapter:
             try:
                 terminate_tree(slot["proc"], grace=1.0, wait=True)
             except Exception:
-                pass
+                logger.debug("AGY warm slot termination failed during close", exc_info=True)
 
     def run_turn(
         self,
@@ -1966,7 +1989,7 @@ class AgyAdapter:
                                 try:
                                     stream.close()
                                 except Exception:
-                                    pass
+                                    logger.debug("could not close an AGY process stream", exc_info=True)
 
         conversation_id = validate_resume_id(conversation_id, "Antigravity", locale=turn_locale) or None
         clean_prompt = redact_text(prompt)
@@ -2140,7 +2163,8 @@ class AgyAdapter:
                 try:
                     on_status(text)
                 except Exception:
-                    pass
+                    if _LOG_LIMITER.allow("AGY status callback failed"):
+                        logger.debug("AGY status callback failed", exc_info=True)
 
             def _drain_stderr() -> None:
                 if proc.stderr is None:
@@ -2151,7 +2175,7 @@ class AgyAdapter:
                             last_activity[0] = time.monotonic()
                         stderr_chunks.append(ln)
                 except Exception:
-                    pass
+                    logger.debug("AGY stderr drain stopped on error", exc_info=True)
 
             def _watchdog() -> None:
                 while not stop_watchdog.wait(0.5):
@@ -2198,14 +2222,16 @@ class AgyAdapter:
                         try:
                             on_delta(live_delta_payload[0], live_delta_payload[1])
                         except Exception:
-                            pass
+                            if _LOG_LIMITER.allow("AGY watchdog live on_delta callback failed"):
+                                logger.debug("AGY watchdog live on_delta callback failed", exc_info=True)
                     if live_think_snap is not None and on_thinking is not None:
                         formatted_think = _format_thinking_snapshot(live_think_snap[0], live_think_snap[1])
                         if formatted_think:
                             try:
                                 on_thinking(formatted_think, live_think_snap[2])
                             except Exception:
-                                pass
+                                if _LOG_LIMITER.allow("AGY watchdog live on_thinking callback failed"):
+                                    logger.debug("AGY watchdog live on_thinking callback failed", exc_info=True)
                     if status_to_emit:
                         _emit_status(status_to_emit)
 
@@ -2250,6 +2276,8 @@ class AgyAdapter:
                     try:
                         obj = json.loads(line)
                     except json.JSONDecodeError:
+                        if _LOG_LIMITER.allow("AGY emitted a non-JSON line; skipping it"):
+                            logger.debug("AGY emitted a non-JSON line; skipping it", exc_info=True)
                         continue
                     if not isinstance(obj, dict):
                         continue
@@ -2323,7 +2351,8 @@ class AgyAdapter:
                                 try:
                                     on_delta(delta_to_emit, td)
                                 except Exception:
-                                    pass
+                                    if _LOG_LIMITER.allow("AGY on_delta callback failed"):
+                                        logger.debug("AGY on_delta callback failed", exc_info=True)
                         thoughts, status_msg = _extract_step_thinking_and_status(su)
                         for th in thoughts:
                             think_snap: Optional[Tuple[str, List[str]]] = None
@@ -2341,7 +2370,8 @@ class AgyAdapter:
                                     try:
                                         on_thinking(formatted_th, th)
                                     except Exception:
-                                        pass
+                                        if _LOG_LIMITER.allow("AGY on_thinking callback failed"):
+                                            logger.debug("AGY on_thinking callback failed", exc_info=True)
                         if status_msg:
                             with state_lock:
                                 superseded = isinstance(step_idx, int) and step_idx <= rich_status_step[0]
@@ -2404,12 +2434,14 @@ class AgyAdapter:
                 try:
                     on_delta(combined_text, "")
                 except Exception:
-                    pass
+                    if _LOG_LIMITER.allow("AGY final on_delta callback failed"):
+                        logger.debug("AGY final on_delta callback failed", exc_info=True)
             if on_thinking is not None and redacted_thinking:
                 try:
                     on_thinking(redacted_thinking, "")
                 except Exception:
-                    pass
+                    if _LOG_LIMITER.allow("AGY final on_thinking callback failed"):
+                        logger.debug("AGY final on_thinking callback failed", exc_info=True)
 
             if was_cancelled:
                 raise TurnCancelledError(

@@ -87,7 +87,7 @@ class EventLog(EventLogRoomsMixin, EventLogRunsMixin):
         try:
             os.chmod(parent, 0o700)
         except OSError:
-            pass
+            logger.debug("could not tighten database directory permissions", exc_info=True)
         if self.db_path.is_symlink():
             raise ValueError(f"Refusing symlinked Concile database: {self.db_path}")
 
@@ -137,7 +137,7 @@ class EventLog(EventLogRoomsMixin, EventLogRunsMixin):
         try:
             conn.close()
         except sqlite3.Error:
-            pass
+            logger.debug("could not close a SQLite connection", exc_info=True)
 
     @contextlib.contextmanager
     def _read(self) -> Iterator[sqlite3.Connection]:
@@ -229,7 +229,7 @@ class EventLog(EventLogRoomsMixin, EventLogRunsMixin):
                     if self._watch_conn is not None:
                         self._watch_conn.close()
                 except sqlite3.Error:
-                    pass
+                    logger.debug("could not close the stale data-version watch connection", exc_info=True)
                 self._watch_conn = None
                 self._watch_dv = -1
                 return -1
@@ -290,13 +290,13 @@ class EventLog(EventLogRoomsMixin, EventLogRunsMixin):
             try:
                 conn.close()
             except sqlite3.Error:
-                pass
+                logger.debug("could not close a SQLite connection during close", exc_info=True)
         with self._watch_lock:
             if self._watch_conn is not None:
                 try:
                     self._watch_conn.close()
                 except sqlite3.Error:
-                    pass
+                    logger.debug("could not close the data-version watch connection during close", exc_info=True)
                 self._watch_conn = None
         with self._change_cond:
             self._change_cond.notify_all()
@@ -308,7 +308,7 @@ class EventLog(EventLogRoomsMixin, EventLogRunsMixin):
                 try:
                     conn.execute("PRAGMA journal_mode = WAL")
                 except sqlite3.OperationalError:
-                    pass
+                    logger.debug("could not enable SQLite WAL mode", exc_info=True)
                 # executescript implicitly commits an existing transaction under Python's
                 # legacy sqlite3 transaction control. Begin inside the script instead.
                 conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA_SQL)
@@ -353,5 +353,5 @@ class EventLog(EventLogRoomsMixin, EventLogRunsMixin):
             if self.db_path.exists():
                 os.chmod(self.db_path, 0o600)
         except OSError:
-            pass
+            logger.debug("could not check the database file for permission tightening", exc_info=True)
         self.reap_orphaned_runs()

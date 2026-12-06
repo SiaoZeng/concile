@@ -592,6 +592,7 @@ class ConcileScheduler:
             if require_pid:
                 int(claim["pid"])
         except (KeyError, TypeError, ValueError, OverflowError):
+            logger.debug("scheduler claim record is malformed; ignoring it", exc_info=True)
             return None
         return claim
 
@@ -606,7 +607,7 @@ class ConcileScheduler:
                 try:
                     sid = str(row["schedule_id"])
                 except (KeyError, IndexError, TypeError):
-                    pass
+                    logger.debug("schedule row without a usable schedule_id; skipping it", exc_info=True)
                 logger.warning("scheduler: undecodable %s schedule row %r", status, sid, exc_info=True)
                 if sid:
                     self._quarantine_malformed({"schedule_id": sid}, from_status=status)
@@ -700,6 +701,7 @@ class ConcileScheduler:
                     default_reason=t("scheduler.policy"),
                 )
             except Exception:
+                logger.warning("scheduler policy gate raised; failing closed", exc_info=True)
                 policy_ok = False
                 policy_reason = t("scheduler.policy")
             if not policy_ok:
@@ -752,6 +754,7 @@ class ConcileScheduler:
                     default_reason=t("scheduler.budget"),
                 )
             except Exception:
+                logger.warning("scheduler budget gate raised; failing closed", exc_info=True)
                 budget_ok = False
                 budget_reason = t("scheduler.budget")
         if not budget_ok:
@@ -807,6 +810,7 @@ class ConcileScheduler:
                     raise_on_conflict=False,
                 )
             except Exception:
+                logger.warning("scheduler provider-conflict check raised; failing closed", exc_info=True)
                 conflict = {"error": True}
             if conflict is not None:
                 reason = t("scheduler.inventory") if conflict.get("error") else t(
@@ -846,6 +850,7 @@ class ConcileScheduler:
         try:
             dispatch_result = self.dispatch_fn(dict(sched))
         except Exception as exc:
+            logger.debug("scheduled dispatch failed; recorded on the schedule", exc_info=True)
             err_text = redact_text(str(exc))[:500]
             self._update_after_gate_failure(sid, new_status="needs_reconcile", claim_run_id=claim_run_id,
                                             budget_patch={"last_error": err_text})
@@ -905,7 +910,7 @@ class ConcileScheduler:
             try:
                 if self.is_enabled():
                     self.tick()
-            except Exception:
+            except Exception:  # noqa: BLE001 - counted and logged with traceback by warn_critical
                 # Never die silently: a persistent failure must be visible (rate-limited, always counted).
                 warn_critical(logger, CRITICAL_SCHEDULER_TICK, "scheduler tick failed",
                               limiter=_LIMITER, key="run_loop", level=logging.ERROR)

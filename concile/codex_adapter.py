@@ -51,6 +51,7 @@ _VALID_SANDBOXES = frozenset({"read-only", "workspace-write", "danger-full-acces
 _VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
 _REAL_SUBPROCESS_RUN = subprocess.run
 logger = get_logger(__name__)
+_LOG_LIMITER = RateLimiter(30.0)
 _READER_LOG_LIMIT = RateLimiter(30.0)
 _MCP_SECTION_RE = re.compile(
     r'^\s*\[mcp_servers\.(?:"([^"\r\n]+)"|\'([^\'\r\n]+)\'|([A-Za-z0-9_-]+))\]\s*(?:#.*)?$',
@@ -85,7 +86,7 @@ def _discover_codex_mcp_names(config_path: Optional[Path] = None) -> List[str]:
         if isinstance(mcps, dict):
             return [str(k) for k, v in mcps.items() if isinstance(v, dict) and str(k).strip()]
     except Exception:
-        pass
+        logger.debug("could not parse MCP server names from the Codex config", exc_info=True)
     names: List[str] = []
     seen = set()
     for match in _MCP_SECTION_RE.finditer(raw):
@@ -346,7 +347,8 @@ class _TurnTracker:
                 try:
                     cb("".join(self.deltas), delta)
                 except Exception:
-                    pass
+                    if _LOG_LIMITER.allow("Codex on_delta callback failed"):
+                        logger.debug("Codex on_delta callback failed", exc_info=True)
 
     def append_thinking(self, delta: str) -> None:
         if not delta:
@@ -361,7 +363,8 @@ class _TurnTracker:
                 try:
                     cb("".join(self.thinking_deltas), delta)
                 except Exception:
-                    pass
+                    if _LOG_LIMITER.allow("Codex on_thinking callback failed"):
+                        logger.debug("Codex on_thinking callback failed", exc_info=True)
 
     def final_text(self) -> str:
         joined = "".join(self.deltas).strip()
@@ -453,7 +456,7 @@ class CodexAppServerClient:
                 if proc.stdin:
                     proc.stdin.close()
             except OSError:
-                pass
+                logger.debug("could not close Codex app-server stdin", exc_info=True)
             terminate_tree(proc, grace=2.0, wait=True)
 
     def close(self) -> None:
@@ -521,6 +524,7 @@ class CodexAppServerClient:
                     self._spawn(args, name)
                     return name
                 except Exception as exc:
+                    logger.debug("Codex app-server spawn failed; trying the next candidate", exc_info=True)
                     errors.append(f"{name}: {exc}")
             raise RuntimeError("Failed to connect to codex app-server: " + "; ".join(errors))
 
@@ -577,6 +581,8 @@ class CodexAppServerClient:
                 try:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
+                    if _LOG_LIMITER.allow("Codex app-server emitted a non-JSON line; skipping it"):
+                        logger.debug("Codex app-server emitted a non-JSON line; skipping it", exc_info=True)
                     continue
                 if isinstance(msg, dict):
                     with self._state_lock:
@@ -586,7 +592,7 @@ class CodexAppServerClient:
                     # with it every concurrent Codex seat): isolate failures per message (F06).
                     try:
                         self._handle_incoming(msg)
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - counted and logged with traceback by warn_critical
                         warn_critical(
                             logger,
                             CRITICAL_CODEX_READER,
@@ -595,7 +601,7 @@ class CodexAppServerClient:
                             limiter=_READER_LOG_LIMIT,
                             key="codex-incoming",
                         )
-        except Exception:
+        except Exception:  # noqa: BLE001 - counted and logged with traceback by warn_critical
             warn_critical(logger, CRITICAL_CODEX_READER, "codex app-server reader stopped unexpectedly")
         finally:
             with self._state_lock:
@@ -625,7 +631,7 @@ class CodexAppServerClient:
             for line in proc.stderr:
                 self._stderr_tail.append(line)
         except Exception:
-            pass
+            logger.debug("Codex app-server stderr reader stopped on error", exc_info=True)
 
     def stderr_tail(self) -> str:
         return redact_text("".join(self._stderr_tail))[-2000:]
@@ -697,7 +703,7 @@ class CodexAppServerClient:
                     }
                 )
             except Exception:
-                pass
+                logger.debug("could not send the unsupported-method reply to Codex", exc_info=True)
             return
 
         if not has_method:
@@ -720,6 +726,7 @@ class CodexAppServerClient:
                         try:
                             comp.on_started(thread_id, turn_id)
                         except Exception as exc:
+                            logger.debug("Codex turn on_started callback failed; failing the turn", exc_info=True)
                             comp.error = redact_text(str(exc))
                             comp.done.set()
                 return
@@ -772,7 +779,8 @@ class CodexAppServerClient:
                 try:
                     tracker.on_goal_event(ev_name, ev_payload)
                 except Exception:
-                    pass
+                    if _LOG_LIMITER.allow("Codex goal event callback failed"):
+                        logger.debug("Codex goal event callback failed", exc_info=True)
 
         if method == "turn/started":
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
@@ -790,7 +798,8 @@ class CodexAppServerClient:
                     try:
                         tracker.on_turn_started(tracker.thread_id, new_tid)
                     except Exception:
-                        pass
+                        if _LOG_LIMITER.allow("Codex turn-started callback failed"):
+                            logger.debug("Codex turn-started callback failed", exc_info=True)
             _emit_goal_ev("turn/started", {"thread_id": tracker.thread_id, "turn_id": new_tid})
         elif method == "item/agentMessage/delta":
             tracker.append_delta(str(params.get("delta") or ""), str(params.get("itemId") or ""))
@@ -807,7 +816,8 @@ class CodexAppServerClient:
                 try:
                     st_cb(f"Codex: {itype}")
                 except Exception:
-                    pass
+                    if _LOG_LIMITER.allow("Codex item status callback failed"):
+                        logger.debug("Codex item status callback failed", exc_info=True)
         elif method == "item/completed":
             item = params.get("item")
             if isinstance(item, dict) and item.get("type") in ("commandExecution", "mcpToolCall", "fileChange", "toolCall"):
@@ -916,12 +926,14 @@ class CodexAppServerClient:
                     try:
                         d_cb(tracker.final_text(), "")
                     except Exception:
-                        pass
+                        if _LOG_LIMITER.allow("Codex final on_delta flush failed"):
+                            logger.debug("Codex final on_delta flush failed", exc_info=True)
                 if t_cb is not None and tracker.final_thinking():
                     try:
                         t_cb(tracker.final_thinking(), "")
                     except Exception:
-                        pass
+                        if _LOG_LIMITER.allow("Codex final on_thinking flush failed"):
+                            logger.debug("Codex final on_thinking flush failed", exc_info=True)
             tracker.turns_completed += 1
             _emit_goal_ev("turn/completed", {"turn_id": completed_tid, "status": turn_status or "completed", "turns_completed": tracker.turns_completed})
             if tracker.error or turn_status in ("failed", "interrupted", "cancelled", "canceled"):
@@ -963,6 +975,7 @@ class CodexAppServerClient:
             assert tracker.on_server_request is not None
             resp = tracker.on_server_request(req_info) or {}
         except Exception as exc:
+            logger.debug("Codex server-request handler failed; denying the request", exc_info=True)
             resp = {"decision": "deny", "error": redact_text(str(exc))}
         finally:
             tracker.end_user_input()
@@ -1008,7 +1021,7 @@ class CodexAppServerClient:
             else:
                 self._write_json({"id": req_id, "result": rpc_result})
         except Exception:
-            pass
+            logger.debug("could not send the server-request reply to Codex", exc_info=True)
 
     def supports_structured_interview(self) -> bool:
         if not self._approval_bridge_enabled:
@@ -1317,7 +1330,8 @@ class CodexAppServerClient:
                     try:
                         on_status(t("codex.goal_active", turn_locale))
                     except Exception:
-                        pass
+                        if _LOG_LIMITER.allow("Codex goal status callback failed"):
+                            logger.debug("Codex goal status callback failed", exc_info=True)
         elif slash_name == "compact":
             # `thread/resume` may return no (or a malformed) `thread` object (F08).
             thread_obj = t_obj if isinstance(t_obj, dict) else {}
@@ -1332,7 +1346,8 @@ class CodexAppServerClient:
                     try:
                         on_status("Codex: /compact (thread/compact/start)")
                     except Exception:
-                        pass
+                        if _LOG_LIMITER.allow("Codex compact status callback failed"):
+                            logger.debug("Codex compact status callback failed", exc_info=True)
                 _mark_mutating("thread/compact/start")
                 try:
                     self._request("thread/compact/start", {"threadId": tid}, timeout=30.0)
@@ -1450,7 +1465,8 @@ class CodexAppServerClient:
                     try:
                         on_status("Codex: /review (review/start)")
                     except Exception:
-                        pass
+                        if _LOG_LIMITER.allow("Codex review status callback failed"):
+                            logger.debug("Codex review status callback failed", exc_info=True)
                 _mark_mutating("review/start")
                 try:
                     turn_res = self._request(
@@ -1611,7 +1627,8 @@ class CodexAppServerClient:
                                 cap_txt = "unlimited" if unlimited_timeout else f"max {max(1, int(round(eff_max_timeout / 60.0)))}m"
                                 st_cb(f"Codex: active · timeout extended ({elapsed_m}m / {cap_txt})")
                             except Exception:
-                                pass
+                                if _LOG_LIMITER.allow("Codex wait status callback failed"):
+                                    logger.debug("Codex wait status callback failed", exc_info=True)
                 timed_out_idle = (now - tracker.last_activity) > active_idle_limit
                 timed_out_total = (now > soft_deadline) and not (timed_out_idle and (unlimited_timeout or now <= hard_deadline))
                 if timed_out_total or timed_out_idle:
@@ -1628,7 +1645,7 @@ class CodexAppServerClient:
                             self._request("turn/interrupt", {"threadId": tid, "turnId": timed_out_turn}, timeout=5.0)
                             tracker.done.wait(timeout=2.0)
                     except Exception:
-                        pass
+                        logger.debug("Codex turn/interrupt after timeout failed", exc_info=True)
                     if tracker.done.is_set() and tracker.terminal_status == "completed" and not tracker.error:
                         break
                     raise TurnTimeoutError(
@@ -1765,6 +1782,7 @@ class CodexAppServerClient:
             self._request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=5.0)
             return True
         except Exception:
+            logger.debug("Codex turn/interrupt request failed", exc_info=True)
             return False
 
 
@@ -1885,7 +1903,7 @@ def run_codex_exec_fallback(
                     if stream is not None:
                         dest.append(stream.read())
                 except Exception:
-                    pass
+                    logger.debug("Codex exec stream drain stopped on error", exc_info=True)
             t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_buf), daemon=True)
             t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_buf), daemon=True)
             t_out.start()
@@ -1896,7 +1914,7 @@ def run_codex_exec_fallback(
                         proc.stdin.write(clean_prompt)
                         proc.stdin.close()
                     except OSError:
-                        pass
+                        logger.debug("could not write the prompt to codex exec stdin", exc_info=True)
                 deadline = time.monotonic() + max(1.0, float(timeout))
                 cancelled = False
                 timed_out = False
@@ -2094,6 +2112,7 @@ class CodexAdapter:
                 try:
                     models = self._client.list_models()
                 except Exception:
+                    logger.debug("Codex model listing failed; reporting no models", exc_info=True)
                     models = []
             result = models or list(_FALLBACK_MODELS)
             with self._cache_lock:
@@ -2137,6 +2156,7 @@ class CodexAdapter:
         try:
             return self._client.list_skills(workspace_path)
         except Exception:
+            logger.debug("Codex skill listing failed; reporting no skills", exc_info=True)
             return []
 
     def run_turn(
@@ -2323,7 +2343,7 @@ class CodexAdapter:
                     try:
                         ctrl_exc.outcome_unknown = True
                     except Exception:
-                        pass
+                        logger.debug("could not mark the Codex control error as outcome-unknown", exc_info=True)
                 raise
             except Exception as app_exc:
                 from concile.execution_ledger import LeaseError
@@ -2339,7 +2359,7 @@ class CodexAdapter:
                         try:
                             app_exc.outcome_unknown = True
                         except Exception:
-                            pass
+                            logger.debug("could not mark the Codex app-server error as outcome-unknown", exc_info=True)
                     raise
                 res = _run_exec()
                 res["fallback_reason"] = redact_text(str(app_exc))[:240]
