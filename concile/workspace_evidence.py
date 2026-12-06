@@ -16,13 +16,12 @@ import json
 import os
 import re
 import stat
-import subprocess
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from concile.git_utils import run_git_stdout, sha256_bytes
+from concile.git_utils import run_git, run_git_stdout, sha256_bytes
 from concile.redaction import normalize_workspace_path, redact_text
 
 DEFAULT_MAX_FILES = 500
@@ -30,9 +29,9 @@ DEFAULT_MAX_FILE_BYTES = 2_000_000
 _GIT_ROOT_TTL_S = 15.0
 _GIT_ROOT_CACHE_LOCK = threading.Lock()
 _GIT_ROOT_CACHE: Dict[str, Tuple[float, Optional[Path]]] = {}
+# Discovery-affecting variables that git still honours (``git_utils.run_git`` strips the
+# repository-redirecting ones such as GIT_DIR/GIT_WORK_TREE); bypass the root cache when set.
 _GIT_ENV_OVERRIDE_KEYS = (
-    "GIT_DIR",
-    "GIT_WORK_TREE",
     "GIT_CEILING_DIRECTORIES",
     "GIT_DISCOVERY_ACROSS_FILESYSTEM",
 )
@@ -221,10 +220,10 @@ def apply_rewind_patch(root: Path, patch: bytes) -> None:
         return
     # git apply checks the preimage, has all-or-nothing conflict semantics, and
     # leaves staged files alone. Never invoke a repository-wide checkout.
-    proc = subprocess.run(["git", "apply", "--reverse", "--binary", "--whitespace=nowarn", "-"],
-                          cwd=str(root), input=patch, capture_output=True, timeout=30)
-    if proc.returncode:
-        raise RuntimeError(redact_text(proc.stderr.decode("utf-8", "replace"))[:400])
+    rc, _out, err = run_git(root, ["apply", "--reverse", "--binary", "--whitespace=nowarn", "-"],
+                            input_bytes=patch, timeout=30)
+    if rc:
+        raise RuntimeError(redact_text(err.decode("utf-8", "replace"))[:400])
 
 
 def _has_top_level_ignored(git_root: Path) -> int:
@@ -236,18 +235,11 @@ def _has_top_level_ignored(git_root: Path) -> int:
     if not names:
         return 0
     payload = ("\0".join(names) + "\0").encode("utf-8", errors="surrogateescape")
-    try:
-        proc = subprocess.run(
-            ["git", "check-ignore", "--stdin", "-z"],
-            cwd=str(git_root),
-            input=payload,
-            capture_output=True,
-            timeout=2.5,
-        )
-    except Exception:
-        return 1  # fail-closed: unknown ignored coverage
-    if proc.returncode == 0 and proc.stdout:
-        return sum(1 for tok in proc.stdout.split(b"\x00") if tok)
+    rc, out, _err = run_git(git_root, ["check-ignore", "--stdin", "-z"], input_bytes=payload, timeout=2.5)
+    if rc < 0:
+        return 1  # fail-closed: unknown ignored coverage (spawn failure, timeout or signal)
+    if rc == 0 and out:
+        return sum(1 for tok in out.split(b"\x00") if tok)
     return 0
 
 
@@ -256,25 +248,18 @@ def _filter_ignored_paths(git_root: Path, rel_paths: Sequence[str], *, fail_clos
     if not rel_paths:
         return set(), False
     payload = ("\0".join(rel_paths) + "\0").encode("utf-8", errors="surrogateescape")
-    try:
-        proc = subprocess.run(
-            ["git", "check-ignore", "--stdin", "-z"],
-            cwd=str(git_root),
-            input=payload,
-            capture_output=True,
-            timeout=2.5,
-        )
-    except Exception as exc:
+    rc, out, err = run_git(git_root, ["check-ignore", "--stdin", "-z"], input_bytes=payload, timeout=2.5)
+    if rc < 0:
         if fail_closed:
-            raise RuntimeError(f"git check-ignore failed: {exc}") from exc
+            raise RuntimeError(f"git check-ignore failed: {err.decode('utf-8', errors='replace')}")
         return set(), True
-    if proc.returncode == 0 and proc.stdout:
-        return {tok.decode("utf-8", errors="replace") for tok in proc.stdout.split(b"\x00") if tok}, False
-    if proc.returncode == 1:
+    if rc == 0 and out:
+        return {tok.decode("utf-8", errors="replace") for tok in out.split(b"\x00") if tok}, False
+    if rc == 1:
         # Exit code 1 means none of the candidate paths were ignored (normal git check-ignore contract).
         return set(), False
     if fail_closed:
-        raise RuntimeError(f"git check-ignore exited {proc.returncode}")
+        raise RuntimeError(f"git check-ignore exited {rc}")
     return set(), True
 
 
@@ -482,7 +467,8 @@ def _capture_non_git_anchor(
             truncated = True
             unobserved_count += omitted
         dirs[:] = sorted(d for d in dirs if d not in _IGNORED_DIRS and not os.path.islink(os.path.join(root, d)))
-        for fname in sorted(files):
+        sorted_files = sorted(files)
+        for file_idx, fname in enumerate(sorted_files):
             full = Path(root) / fname
             if os.path.islink(full):
                 truncated = True
@@ -494,10 +480,13 @@ def _capture_non_git_anchor(
                 continue
             safe_rel = redact_text(rel)
             if len(file_hashes) >= max_files:
+                # Cap reached: stop walking entirely (a huge non-git tree such as `~` must not be
+                # enumerated in full). Coverage is reported as incomplete so reconciliation fails
+                # closed; the count covers the rest of this directory only (a lower bound).
                 truncated = True
                 scan_cap_hit = True
-                unobserved_count += 1
-                continue
+                unobserved_count += len(sorted_files) - file_idx
+                break
             try:
                 st = os.lstat(full)
             except OSError:
@@ -524,6 +513,9 @@ def _capture_non_git_anchor(
             if over:
                 truncated = True
             file_hashes[safe_rel] = dig
+        if scan_cap_hit:
+            dirs[:] = []
+            break
 
     hash_basis = {
         "kind": "non_git",

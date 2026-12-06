@@ -30,7 +30,10 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
 from concile.http_transport import SERVER_VERSION, make_http_server
+from concile.log import get_logger
 from concile.redaction import redact_text
+
+_log = get_logger(__name__)
 
 WORKER_PROTOCOL_VERSION = 2
 DEFAULT_CAPABILITY_TTL_S = 90.0
@@ -39,6 +42,29 @@ _MAX_RPC_LINE_BYTES = 16_000_000
 _UNIX_PATH_SAFE_LIMIT = 100  # macOS `sun_path` max is 104 bytes including NUL
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def compute_code_fingerprint(root: Optional[Path] = None) -> str:
+    """Cheap fingerprint of the Python runtime sources (names, sizes, mtimes).
+
+    The detached worker records the fingerprint of the code it was started from. A proxy started
+    after an upgrade (``git pull`` / plugin update) sees a different fingerprint and can replace an
+    idle stale worker instead of silently serving new UI bundles against old backend code.
+    """
+    base = root or _REPO_ROOT
+    digest = hashlib.sha256(SERVER_VERSION.encode("utf-8"))
+    candidates = [base / "concile_server.py", *sorted((base / "concile").glob("*.py"))]
+    for path in candidates:
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        digest.update(f"{path.name}:{st.st_size}:{st.st_mtime_ns};".encode("utf-8"))
+    return digest.hexdigest()[:24]
+
+
+# Fingerprint of the code THIS process was started from (captured once at import time).
+CODE_FINGERPRINT = compute_code_fingerprint()
 
 
 class WorkerError(RuntimeError):
@@ -285,6 +311,14 @@ class WebSessionManager:
             return isinstance(proof, str) and proof.isascii() and hmac.compare_digest(expected, proof)
 
 
+def _request_id_of(msg: Dict[str, Any]) -> Any:
+    """Return the JSON-RPC id of a (possibly enveloped) worker request."""
+    inner = (msg.get("params") or {}).get("request") if isinstance(msg.get("params"), dict) else None
+    if msg.get("method") in ("worker/mcp", "worker/control") and isinstance(inner, dict) and "id" in inner:
+        return inner.get("id")
+    return msg.get("id")
+
+
 def _recv_json_line(sock: socket.socket) -> Optional[bytes]:
     buf = bytearray()
     while len(buf) < _MAX_RPC_LINE_BYTES:
@@ -315,6 +349,9 @@ def acquire_owner_lock(data_dir: Path, owner_id: str) -> int:
     except BaseException:
         os.close(fd)
         raise
+
+
+_CONTROL_METHODS = ("auth/mint_capability", "worker/ensure_http", "worker/drain", "worker/undrain", "worker/shutdown")
 
 
 class WorkerServer:
@@ -358,6 +395,7 @@ class WorkerServer:
             "worker_id": self.worker_id,
             "protocol_version": self.protocol_version,
             "server_version": SERVER_VERSION,
+            "code_fingerprint": CODE_FINGERPRINT,
             "data_dir": str(self.data_dir),
             "socket_path": str(self._socket_path) if self._socket_path else "",
             "boot_id": self.server.session_manager.boot_id,
@@ -508,11 +546,11 @@ class WorkerServer:
             if method == "worker/mcp":
                 return self.server.handle_rpc(request)
             method = request.get("method")
-            if method not in ("auth/mint_capability", "worker/ensure_http", "worker/drain", "worker/shutdown"):
+            if method not in _CONTROL_METHODS:
                 return {"jsonrpc": "2.0", "id": msg.get("id"),
                         "error": {"code": -32601, "message": "Unknown worker control."}}
             msg = request
-        elif method in ("auth/mint_capability", "worker/ensure_http", "worker/drain", "worker/shutdown"):
+        elif method in _CONTROL_METHODS:
             return {"jsonrpc": "2.0", "id": msg.get("id"),
                     "error": {"code": -32011, "message": "Worker control requires a compatible envelope."}}
         if "id" not in msg:
@@ -569,7 +607,7 @@ class WorkerServer:
                 except Exception:
                     pass
             if method == "worker/shutdown":
-                status = {}
+                status: Dict[str, Any] = {}
 
                 def ready_to_stop():
                     status.update(self._status_payload())
@@ -581,6 +619,19 @@ class WorkerServer:
             else:
                 status = self._status_payload()
             return {"jsonrpc": "2.0", "id": msg_id, "result": status}
+
+        if method == "worker/undrain":
+            # Reverse a drain that did not end in shutdown (e.g. an upgrade attempt that raced
+            # a new run): accept mutations again and restart the durable scheduler.
+            self.server.set_draining(False)
+            orch = getattr(self.server, "orch", None)
+            sched = getattr(orch, "scheduler", None)
+            if sched is not None and not sched.is_running():
+                try:
+                    sched.start()
+                except Exception:
+                    _log.warning("scheduler restart after undrain failed", exc_info=True)
+            return {"jsonrpc": "2.0", "id": msg_id, "result": self._status_payload()}
 
         if method == "worker/ensure_http":
             host = str(params.get("host") or "127.0.0.1")
@@ -605,6 +656,7 @@ class WorkerServer:
             "code": -32601, "message": "MCP requests require a compatible worker envelope."}}
 
     def _handle_conn(self, conn: socket.socket) -> None:
+        msg_id: Any = None
         try:
             conn.settimeout(120.0)
             raw = _recv_json_line(conn)
@@ -620,13 +672,17 @@ class WorkerServer:
                 err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
                 conn.sendall((json.dumps(err, separators=(",", ":")) + "\n").encode("utf-8"))
                 return
+            msg_id = _request_id_of(msg)
             reply = self._handle_worker_rpc(msg)
             if reply is not None:
                 encoded = (json.dumps(reply, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
                 conn.sendall(encoded)
         except Exception as exc:
+            _log.warning("worker request failed", exc_info=True)
             try:
-                err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": redact_text(str(exc))}}
+                # Always answer with the caller's request id: `id: null` is reserved for parse errors
+                # and would leave the host's original request pending forever.
+                err = {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32603, "message": redact_text(str(exc))}}
                 conn.sendall((json.dumps(err, separators=(",", ":")) + "\n").encode("utf-8"))
             except OSError:
                 pass
@@ -875,6 +931,50 @@ def _tail_file(path: Path, limit: int = 600) -> str:
         return ""
 
 
+def _replace_stale_worker(
+    canon: Path,
+    status: Dict[str, Any],
+    *,
+    local_fingerprint: Optional[str] = None,
+    wait_seconds: float = 5.0,
+) -> bool:
+    """Shut down an *idle* worker that runs older code than this process. Returns True if stopped.
+
+    Busy workers (active runs or goals) are never interrupted: they keep serving and are replaced
+    on a later connect. A shutdown that races a new run is reverted with ``worker/undrain``.
+    """
+    expected = local_fingerprint or compute_code_fingerprint()
+    running = str(status.get("code_fingerprint") or "")
+    stale = str(status.get("server_version") or "") != SERVER_VERSION or (running and running != expected)
+    if not stale:
+        return False
+    if status.get("active_run_count") or status.get("active_goal_count"):
+        _log.warning("Concile worker runs older code (%s) but is busy; keeping it for now", running or "?")
+        return False
+    client = WorkerClient(canon)
+    try:
+        res = client.call("worker/shutdown", {}, timeout=5.0)
+    except WorkerError:
+        _log.warning("stale worker shutdown request failed", exc_info=True)
+        return False
+    if not (isinstance(res, dict) and res.get("stopping")):
+        try:
+            client.call("worker/undrain", {}, timeout=5.0)
+        except WorkerError:
+            _log.warning("stale worker undrain failed", exc_info=True)
+        return False
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        try:
+            WorkerClient(canon).call("worker/status", {}, timeout=0.5)
+        except WorkerError:
+            _log.info("replaced stale Concile worker (fingerprint %s)", running or "?")
+            return True
+        time.sleep(0.05)
+    _log.warning("stale Concile worker did not exit within %.1fs", wait_seconds)
+    return False
+
+
 def ensure_worker_running(
     data_dir: Union[str, Path],
     *,
@@ -906,6 +1006,8 @@ def ensure_worker_running(
 
     # Fast path without acquiring startup lock.
     existing = _try_handshake()
+    if existing is not None and _replace_stale_worker(canon, existing):
+        existing = None
     if existing is not None:
         if http_host and http_port is not None and not existing.get("http_url"):
             WorkerClient(canon).call("worker/ensure_http", {"host": http_host, "port": int(http_port)}, timeout=5.0)

@@ -26,12 +26,12 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-import concile_server  # noqa: E402
-from concile import event_log as event_log_mod  # noqa: E402
-from concile.event_log import EventLog  # noqa: E402
-from concile.orchestrator import ConcileOrchestrator  # noqa: E402
-from concile.proc_utils import popen_group_kwargs, terminate_tree  # noqa: E402
-from concile.redaction import clear_redaction_cache, redact_text  # noqa: E402
+import concile_server
+from concile import event_log as event_log_mod
+from concile.event_log import EventLog
+from concile.orchestrator import ConcileOrchestrator
+from concile.proc_utils import popen_group_kwargs, terminate_tree
+from concile.redaction import clear_redaction_cache, redact_text
 
 
 def _free_port() -> int:
@@ -268,7 +268,7 @@ def test_state_poll_versions_unchanged_long_poll_compact_and_rooms_hash(tmp_path
         log.finish_run(run["run_id"], status="completed")
         full = _call(srv, "concile_app_state", {"room_id": rid})
         compact = _call(srv, "concile_app_state", {"room_id": rid, "compact": True})
-        pick = lambda snap: next(r for r in snap["runs"] if r["run_id"] == run["run_id"])  # noqa: E731
+        pick = lambda snap: next(r for r in snap["runs"] if r["run_id"] == run["run_id"])
         assert pick(full)["seat_states"][hd]["partial_text"] == "LONG FINAL TEXT"
         assert pick(compact)["seat_states"][hd]["partial_text"] == ""
     finally:
@@ -1261,7 +1261,8 @@ def test_stage2_katex_mathml_only_parity_and_bundle_budget():
     dist_html = ui_dir / "dist" / "concile.html"
     assert dist_html.is_file(), "ui/dist/concile.html must be built"
     html_bytes = dist_html.read_bytes()
-    assert len(html_bytes) < 400 * 1024, f"Expected slimmed concile.html < 400 KiB, got {len(html_bytes) / 1024:.1f} KiB"
+    budget = json.loads((Path(__file__).resolve().parents[1] / "ui" / "budget.json").read_text())["maxBundleBytes"]
+    assert len(html_bytes) < budget, f"Expected concile.html < {budget} B, got {len(html_bytes) / 1024:.1f} KiB"
     html_text = html_bytes.decode("utf-8")
     assert "@modelcontextprotocol/ext-apps" not in html_text
     assert not re.search(r"/Users/[^/]+/", html_text)

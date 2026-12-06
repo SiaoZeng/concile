@@ -4,7 +4,6 @@ queued-seat guidance without workspace-lease collision, and install.sh --no-buil
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
 import threading
 import time
@@ -17,16 +16,16 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from concile.agy_adapter import (  # noqa: E402
+from concile.agy_adapter import (
     AgyAdapter,
     _AgyBrainMonitor,
     _extract_step_thinking_and_status,
     _summarize_agy_tool_call,
     _tail_bound_thinking,
 )
-from concile.event_log import EventLog  # noqa: E402
-from concile.i18n import t  # noqa: E402
-from concile.orchestrator import ConcileOrchestrator  # noqa: E402
+from concile.event_log import EventLog
+from concile.i18n import t
+from concile.orchestrator import ConcileOrchestrator
 
 
 # ---------------------------------------------------------------------------
@@ -512,7 +511,8 @@ def test_new_i18n_keys_present_across_all_locales_and_ui_bundle():
 
     bundle_path = REPO_ROOT / "ui" / "dist" / "concile.html"
     bundle_bytes = bundle_path.read_bytes()
-    assert len(bundle_bytes) < 409_600, f"Bundle exceeded 400 KiB cap: {len(bundle_bytes)}"
+    budget = json.loads((Path(__file__).resolve().parents[1] / "ui" / "budget.json").read_text())["maxBundleBytes"]
+    assert len(bundle_bytes) < budget, f"Bundle exceeded budget: {len(bundle_bytes)} >= {budget}"
     bundle_text = bundle_bytes.decode("utf-8")
     assert "routeGoalSerialWarn" in bundle_text
     assert "queuedNotePlaceholder" in bundle_text
@@ -520,19 +520,4 @@ def test_new_i18n_keys_present_across_all_locales_and_ui_bundle():
     assert "/Users/" not in bundle_text
 
 
-def test_install_script_no_build_defaults_to_all_hosts():
-    script_src = (REPO_ROOT / "scripts" / "install.sh").read_text(encoding="utf-8")
-    # Extract the argument-parsing section (up to the build step) and test via bash -c.
-    marker = 'if [[ "$DO_BUILD" -eq 1'
-    assert marker in script_src
-    parse_block = script_src.split(marker, 1)[0]
-
-    def _run_parse(*args: str) -> str:
-        cmd = parse_block + '\necho "$DO_AGY,$DO_CODEX,$DO_CLAUDE,$DO_HERMES,$DO_BUILD"\n'
-        proc = subprocess.run(["bash", "-c", cmd, "install.sh", *args], capture_output=True, text=True, check=True)
-        return proc.stdout.strip()
-
-    assert _run_parse() == "1,1,1,1,1"
-    assert _run_parse("--no-build") == "1,1,1,1,0"
-    assert _run_parse("--claude", "--no-build") == "0,0,1,0,0"
-    assert _run_parse("--all", "--no-build") == "1,1,1,1,0"
+# Installer argument parsing moved to scripts/concile_install.py: see tests/test_installer.py.

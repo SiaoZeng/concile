@@ -1302,7 +1302,13 @@ def test_autopilot_artifact_progress_and_btw_leading_mention_scoping(
 def test_btw_skips_workspace_write_lease_and_enforces_readonly_where_supported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """S1 Finding #2: /btw during active workspace write lease succeeds without LeaseConflictError and uses read-only."""
+    """/btw vs. an active workspace write lease (fail-closed, CONTRIBUTING #4).
+
+    * A seat whose read-only mode IS enforceable (agy) downgrades to read-only and needs no writer fence.
+    * A seat whose read-only mode is NOT enforceable (codex without a verified sandbox here) is a potential
+      writer: it must never run concurrently with the lease holder, so it is rejected instead of starting
+      an unfenced writable process (previously it ran with only a prompt-level "READ-ONLY" instruction).
+    """
     import hashlib
     import os
     from concile.workspace_evidence import detect_git_root
@@ -1358,14 +1364,17 @@ def test_btw_skips_workspace_write_lease_and_enforces_readonly_where_supported(
             attempt_id="att_active_goal",
         )
         try:
-            # 1. `@codex /btw Stand?` MUST succeed despite active workspace write lease held by another run!
+            # 1. `@codex /btw Stand?` must NOT start an unfenced writer while another run holds the lease.
+            ro_policy = orch.resolve_seat_access_policy("codex", "read-only")
             res_codex = orch.send_message(room_id=rid, prompt="@codex /btw Stand?", wait_seconds=10)
             assert res_codex["targets"] == ["codex"]
-            assert len(codex_prompts) == 1
-            assert "READ-ONLY" in codex_prompts[0]
-            evs = [e for e in log.list_events(rid, limit=20) if e["author_seat"] == "codex"]
-            assert evs[-1]["content"] == "Codex side answer while workspace lease is held."
-            assert evs[-1]["metadata"].get("slash") == "btw"
+            if ro_policy.get("blocks_file_writes"):
+                # Enforced read-only sandbox available: the side question runs without a writer fence.
+                assert len(codex_prompts) == 1 and "READ-ONLY" in codex_prompts[0]
+            else:
+                assert codex_prompts == []
+                codex_state = ((res_codex.get("run") or {}).get("seat_states") or {}).get("codex") or {}
+                assert codex_state.get("status") == "error"
             # Held workspace lease remains untouched with original owner/generation!
             still_held = orch.ledger.get_lease(writer_key)
             assert still_held is not None

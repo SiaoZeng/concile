@@ -35,6 +35,12 @@ from concile.workspace_evidence import capture_rewind_base
 class EventLogRoomsMixin:
     """Room, event, metadata, and seat-session persistence methods for EventLog."""
 
+    # Host contract (set by `EventLog.__init__`); declared for readers and type checkers.
+    _meta_lock: Any
+    _meta_cache: Dict[str, str]
+    _meta_cache_dv: int
+    _meta_gen: int
+
     @staticmethod
     def _row_to_room(row: sqlite3.Row, *, has_running: bool = False) -> Dict[str, Any]:
         try:
@@ -396,7 +402,7 @@ class EventLogRoomsMixin:
         for ev in events:
             if ev["author_seat"] == "user":
                 tgts = ev.get("target_seats") or []
-                tpart = f" -> {', '.join('@' + t for t in tgts)}" if tgts else ""
+                tpart = f" -> {', '.join('@' + tgt for tgt in tgts)}" if tgts else ""
                 who = f"User{tpart}"
             else:
                 m = str((ev.get("metadata") or {}).get("model") or "").strip()
@@ -662,23 +668,19 @@ class EventLogRoomsMixin:
         clean_key = str(key or "").strip()[:64]
         if not clean_key:
             return default
-        meta_lock = getattr(self, "_meta_lock", None)
-        cache = getattr(self, "_meta_cache", None)
-        dv_fn = getattr(self, "_data_version", None)
-        dv_before = dv_fn(max_age=0.0) if callable(dv_fn) else -1
-        gen_before = 0
-        if meta_lock is not None and cache is not None:
-            with meta_lock:
-                if dv_before >= 0 and self._meta_cache_dv == dv_before and clean_key in cache:
-                    val = cache[clean_key]
-                    return val if val != "" else default
-                gen_before = self._meta_gen
+        cache = self._meta_cache
+        dv_before = self._data_version(max_age=0.0)
+        with self._meta_lock:
+            if dv_before >= 0 and self._meta_cache_dv == dv_before and clean_key in cache:
+                val = cache[clean_key]
+                return val if val != "" else default
+            gen_before = self._meta_gen
         with self._read() as conn:
             val = self._get_meta_conn(conn, clean_key)
-        if meta_lock is not None and cache is not None and dv_before >= 0 and callable(dv_fn):
-            dv_after = dv_fn(max_age=0.0)
+        if dv_before >= 0:
+            dv_after = self._data_version(max_age=0.0)
             if dv_after == dv_before:
-                with meta_lock:
+                with self._meta_lock:
                     if self._meta_gen == gen_before:
                         if self._meta_cache_dv != dv_before:
                             cache.clear()
@@ -700,13 +702,10 @@ class EventLogRoomsMixin:
                 """,
                 (clean_key, clean_val, now),
             )
-        meta_lock = getattr(self, "_meta_lock", None)
-        cache = getattr(self, "_meta_cache", None)
-        if meta_lock is not None and cache is not None:
-            with meta_lock:
-                self._meta_gen += 1
-                cache.clear()
-                self._meta_cache_dv = -1
+        with self._meta_lock:
+            self._meta_gen += 1
+            self._meta_cache.clear()
+            self._meta_cache_dv = -1
         return clean_val
 
     def get_locale(self) -> str:
@@ -780,8 +779,8 @@ class EventLogRoomsMixin:
 
         targets: List[str] = []
         if target_seats:
-            for t in target_seats:
-                targets.append(normalize_seat_handle(t))
+            for target_seat in target_seats:
+                targets.append(normalize_seat_handle(target_seat))
 
         meta: Dict[str, Any] = redact_nested(dict(metadata or {}))
         room = self.get_room(rid)

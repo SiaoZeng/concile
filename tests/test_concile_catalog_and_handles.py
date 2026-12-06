@@ -13,13 +13,13 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-import concile_server  # noqa: E402
-from concile.acp_adapter import AcpAdapter, AcpClient  # noqa: E402
-from concile.claude_adapter import ClaudeCodeAdapter  # noqa: E402
-from concile.db_schema import sanitize_seat_configs  # noqa: E402
-from concile.event_log import EventLog  # noqa: E402
-from concile.hermes_adapter import HermesAdapter, _parse_hermes_config  # noqa: E402
-from concile.orchestrator import ConcileOrchestrator  # noqa: E402
+import concile_server
+from concile.acp_adapter import AcpAdapter, AcpClient
+from concile.claude_adapter import ClaudeCodeAdapter
+from concile.db_schema import sanitize_seat_configs
+from concile.event_log import EventLog
+from concile.hermes_adapter import HermesAdapter, _parse_hermes_config
+from concile.orchestrator import ConcileOrchestrator
 
 
 class _CountingAdapter:

@@ -26,6 +26,10 @@ from concile.redaction import (
     truncate_text,
     validate_id,
 )
+from concile.log import RateLimiter, get_logger
+
+_log = get_logger(__name__)
+_FLUSH_LIMITER = RateLimiter(30.0)
 
 STREAM_FLUSH_INTERVAL = 0.25
 _LIVE_IDLE_EVICT_S = 45.0
@@ -46,6 +50,13 @@ def _is_streaming_patch(patch: Dict[str, Any]) -> bool:
 
 class EventLogRunsMixin:
     """Run lifecycle, buffered live streaming, orphan reaping, and context projection."""
+
+    # Host contract (set by `EventLog.__init__`); declared for readers and type checkers.
+    _live_lock: Any
+    _flush_cond: Any
+    _live_runs: Dict[str, Dict[str, Any]]
+    _flusher: Optional[threading.Thread]
+    _closed_live: bool
 
     @staticmethod
     def _pid_alive(pid: int) -> bool:
@@ -550,7 +561,7 @@ class EventLogRunsMixin:
         while True:
             due: List[str] = []
             with self._live_lock:
-                if getattr(self, "_closed_live", False):
+                if self._closed_live:
                     return
                 now = time.monotonic()
                 next_wait: Optional[float] = None
@@ -578,6 +589,11 @@ class EventLogRunsMixin:
                 try:
                     self._flush_run(rid)
                 except Exception:
+                    # The entry stays dirty and is retried after STREAM_FLUSH_INTERVAL (its
+                    # `last_flush` was bumped before the attempt), so this never hot-loops; but a
+                    # persistent failure (locked DB, non-JSON patch value) must be visible.
+                    if _FLUSH_LIMITER.allow(f"flush:{rid}"):
+                        _log.warning("live-state flush for run %s failed; will retry", rid, exc_info=True)
                     time.sleep(0.05)
 
     def _flush_run(self, run_id: str, conn: Optional[sqlite3.Connection] = None) -> bool:
@@ -616,7 +632,7 @@ class EventLogRunsMixin:
             try:
                 self._flush_run(rid)
             except Exception:
-                pass
+                _log.warning("forced live-state flush for run %s failed", rid, exc_info=True)
 
     def _overlay_run(self, run: Dict[str, Any]) -> Dict[str, Any]:
         if run["status"] != "running":

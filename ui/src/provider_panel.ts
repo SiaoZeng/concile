@@ -83,9 +83,11 @@ export function updateProviderPanel(): void {
     const m = want === 'turbo' || want === 'full-access' ? full : want;
     const list = S.catalog?.providers?.[p]?.accessModes || [];
     if (list.length > 0) {
-      return list.find((a) => a.id === m)?.blocked
-        ? list.find((a) => a.id === full && !a.blocked)?.id || list.find((a) => !a.blocked)?.id || full
-        : m;
+      if (!list.find((a) => a.id === m)?.blocked) return m;
+      // Fail closed (CONTRIBUTING #4): fall back to the LEAST permissive enforceable mode.
+      const rank = (id: string) => ['read-only', 'workspace-edit', 'full-access', 'turbo'].indexOf(id);
+      const open = list.filter((a) => !a.blocked).sort((a, b) => rank(a.id) - rank(b.id));
+      return open[0]?.id || full;
     }
     const staticBlocked =
       (p === 'hermes' && m !== 'full-access') ||

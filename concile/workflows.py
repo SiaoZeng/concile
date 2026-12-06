@@ -1267,9 +1267,11 @@ class WorkflowEngine:
             row = conn.execute("SELECT * FROM workflows WHERE workflow_id = ?", (wf["workflow_id"],)).fetchone()
 
         updated = self._row_to_workflow(row)
-        # Explicit D4 post-condition assertion
-        assert updated["objective"] == orig_objective, "D4 invariant violated: objective mutated!"
-        assert updated["acceptance_criteria"] == orig_criteria, "D4 invariant violated: acceptance_criteria mutated!"
+        # Explicit D4 post-condition (a real check: `assert` would be stripped under `python -O`).
+        if updated["objective"] != orig_objective:
+            raise WorkflowError("D4 invariant violated: objective mutated!")
+        if updated["acceptance_criteria"] != orig_criteria:
+            raise WorkflowError("D4 invariant violated: acceptance_criteria mutated!")
         return updated
 
     # ------------------------------------------------------------------ provider handover (confirmed)

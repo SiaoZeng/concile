@@ -179,9 +179,9 @@ export function createCompactI18nPlugin() {
         const start = src.indexOf('const EN = {');
         const endMarker = 'const CATALOGS: Record<Locale, Record<MessageKey, string>> = {';
         const endIdx = src.indexOf(endMarker);
-        if (start === -1 || endIdx === -1) return null;
+        if (start === -1 || endIdx === -1) throw new Error('i18n compaction markers not found in src/i18n.ts');
         const closeIdx = src.indexOf('};', endIdx);
-        if (closeIdx === -1) return null;
+        if (closeIdx === -1) throw new Error('i18n compaction end marker not found in src/i18n.ts');
         const blockTs = src.slice(start, closeIdx + 2);
         const js = (await esbuild.transform(blockTs, { loader: 'ts', target: 'es2022' })).code;
         const { EN, ZH_TW, DE } = new Function(`${js}; return { EN, ZH_TW, DE };`)();
@@ -210,6 +210,14 @@ export function createCompactI18nPlugin() {
   };
 }
 
+/** Single source of truth for the release version: `concile/__init__.py::__version__`. */
+export function readConcileVersion(repoRoot = path.join(__dirname, '..')) {
+  const src = fs.readFileSync(path.join(repoRoot, 'concile', '__init__.py'), 'utf8');
+  const m = src.match(/^__version__\s*=\s*["']([^"']+)["']/m);
+  if (!m) throw new Error('Unable to read __version__ from concile/__init__.py');
+  return m[1];
+}
+
 export async function buildUi({ write = true, metafile = false } = {}) {
   const distDir = path.join(__dirname, 'dist');
   if (write) fs.mkdirSync(distDir, { recursive: true });
@@ -222,6 +230,7 @@ export async function buildUi({ write = true, metafile = false } = {}) {
     format: 'iife',
     target: ['es2022'],
     plugins: [createKatexMathmlOnlyPlugin(), createCompactI18nPlugin()],
+    define: { __CONCILE_VERSION__: JSON.stringify(readConcileVersion()) },
     metafile,
     write: false,
   });
@@ -245,6 +254,10 @@ export async function buildUi({ write = true, metafile = false } = {}) {
 </body>
 </html>
 `;
+
+  const budget = JSON.parse(fs.readFileSync(path.join(__dirname, 'budget.json'), 'utf8')).maxBundleBytes;
+  const bytes = Buffer.byteLength(html, 'utf8');
+  if (bytes >= budget) throw new Error(`UI bundle ${bytes} B exceeds ui/budget.json maxBundleBytes=${budget}`);
 
   if (write) {
     const outFile = path.join(distDir, 'concile.html');

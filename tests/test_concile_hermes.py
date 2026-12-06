@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from concile.hermes_adapter import HermesAdapter  # noqa: E402
-from concile.redaction import SessionResumeError, TurnCancelledError  # noqa: E402
+from concile.hermes_adapter import HermesAdapter
+from concile.redaction import SessionResumeError, TurnCancelledError
 
 
 def test_hermes_adapter_streams_text_thinking_and_captures_session(tmp_path):

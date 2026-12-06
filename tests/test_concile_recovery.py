@@ -14,17 +14,17 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import concile_server  # noqa: E402
-from concile.event_log import EventLog  # noqa: E402
-from concile.execution_ledger import (  # noqa: E402
+import concile_server
+from concile.event_log import EventLog
+from concile.execution_ledger import (
     ExecutionLedger,
     LeaseConflictError,
     StaleInteractionError,
 )
-from concile.orchestrator import ConcileOrchestrator  # noqa: E402
-from concile.redaction import TurnExecutionError  # noqa: E402
-from concile.worker import WorkerClient, WorkerServer  # noqa: E402
-from concile.workspace_evidence import (  # noqa: E402
+from concile.orchestrator import ConcileOrchestrator
+from concile.redaction import TurnExecutionError
+from concile.worker import WorkerClient, WorkerServer
+from concile.workspace_evidence import (
     capture_workspace_anchor,
     compare_anchors,
 )

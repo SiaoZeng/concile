@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from concile.codex_adapter import CodexAppServerClient  # noqa: E402
-from concile.event_log import EventLog  # noqa: E402
-from concile.orchestrator import ConcileOrchestrator  # noqa: E402
-from concile.slash_commands import format_prompt_for_provider, parse_slash_command  # noqa: E402
+from concile.codex_adapter import CodexAppServerClient
+from concile.event_log import EventLog
+from concile.orchestrator import ConcileOrchestrator
+from concile.slash_commands import format_prompt_for_provider, parse_slash_command
 
 
 def test_parse_and_format_slash_commands_for_agy_and_peers():

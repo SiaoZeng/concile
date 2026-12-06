@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 import threading
 import time
@@ -14,7 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from concile.acp_adapter import (  # noqa: E402
+from concile.acp_adapter import (
     ACP_PROTOCOL_VERSION,
     ACP_PROVIDER_PRESETS,
     AcpAdapter,
@@ -23,7 +22,7 @@ from concile.acp_adapter import (  # noqa: E402
     is_path_within_workspace,
     resolve_acp_access_policy,
 )
-from concile.redaction import (  # noqa: E402
+from concile.redaction import (
     SessionResumeError,
     TurnCancelledError,
     TurnExecutionError,

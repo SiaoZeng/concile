@@ -7,6 +7,7 @@ import json
 import sqlite3
 import time
 import uuid
+from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional
 
 from concile.ledger_common import (
@@ -24,6 +25,12 @@ from concile.redaction import normalize_seat_handle, redact_nested, validate_id,
 
 class LedgerInteractionMixin:
     """Request idempotency dedup and interactive approval/input ledger operations."""
+
+    # Host contract (set by `ExecutionLedger.__init__`); declared for readers and type checkers.
+    log: Any
+    _dedup_cache_lock: Any
+    _dedup_cache: "OrderedDict[str, Dict[str, Any]]"
+    _dedup_cache_dv: int
 
     @staticmethod
     def _row_to_dedup(row: sqlite3.Row) -> Dict[str, Any]:
@@ -63,19 +70,16 @@ class LedgerInteractionMixin:
     _DEDUP_CACHE_MAX = 512
 
     def _current_dedup_dv(self) -> int:
-        dv_fn = getattr(self.log, "_data_version", None)
-        return dv_fn(max_age=0.0) if callable(dv_fn) else -1
+        return self.log._data_version(max_age=0.0)
 
     def _dedup_cache_get(self, req_id: str) -> Optional[Dict[str, Any]]:
-        lock = getattr(self, "_dedup_cache_lock", None)
-        cache = getattr(self, "_dedup_cache", None)
-        if lock is None or cache is None:
-            return None
+        lock = self._dedup_cache_lock
+        cache = self._dedup_cache
         dv = self._current_dedup_dv()
         if dv < 0:
             return None
         with lock:
-            if getattr(self, "_dedup_cache_dv", -1) != dv:
+            if self._dedup_cache_dv != dv:
                 cache.clear()
                 self._dedup_cache_dv = dv
                 return None
@@ -89,10 +93,8 @@ class LedgerInteractionMixin:
         # Cache ONLY immutable terminal receipts (`completed`/`failed`) verified against a stable PRAGMA data_version.
         if expected_dv < 0 or record.get("status") not in ("completed", "failed"):
             return
-        lock = getattr(self, "_dedup_cache_lock", None)
-        cache = getattr(self, "_dedup_cache", None)
-        if lock is None or cache is None:
-            return
+        lock = self._dedup_cache_lock
+        cache = self._dedup_cache
         req_id = str(record.get("client_request_id") or "")
         if not req_id:
             return
@@ -100,7 +102,7 @@ class LedgerInteractionMixin:
             return
         stored = copy.deepcopy(record)
         with lock:
-            if getattr(self, "_dedup_cache_dv", -1) != expected_dv:
+            if self._dedup_cache_dv != expected_dv:
                 cache.clear()
                 self._dedup_cache_dv = expected_dv
             cache[req_id] = stored
@@ -109,12 +111,9 @@ class LedgerInteractionMixin:
                 cache.popitem(last=False)
 
     def _dedup_cache_clear(self) -> None:
-        lock = getattr(self, "_dedup_cache_lock", None)
-        cache = getattr(self, "_dedup_cache", None)
-        if lock is not None and cache is not None:
-            with lock:
-                cache.clear()
-                self._dedup_cache_dv = -1
+        with self._dedup_cache_lock:
+            self._dedup_cache.clear()
+            self._dedup_cache_dv = -1
 
     def reserve_request(
         self,

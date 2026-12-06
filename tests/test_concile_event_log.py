@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from concile.event_log import EventLog  # noqa: E402
-from concile.orchestrator import parse_mentions  # noqa: E402
+from concile.event_log import EventLog
+from concile.orchestrator import parse_mentions
 
 _SYNTHETIC_SECRET = "sk" + "-conciletestsecret987654321"
 

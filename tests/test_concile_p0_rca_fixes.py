@@ -11,20 +11,17 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import concile_server  # noqa: E402
-from concile.agy_adapter import AgyAdapter  # noqa: E402
-from concile.codex_adapter import CodexAdapter, CodexAppServerClient  # noqa: E402
-from concile.event_log import EventLog  # noqa: E402
-from concile.execution_ledger import (  # noqa: E402
+import concile_server
+from concile.agy_adapter import AgyAdapter
+from concile.codex_adapter import CodexAdapter, CodexAppServerClient
+from concile.event_log import EventLog
+from concile.execution_ledger import (
     ExecutionLedger,
     LeaseConflictError,
-    LeaseExpiredNeedsRecoveryError,
-    StaleLeaseOwnerError,
 )
-from concile.orchestrator import ConcileOrchestrator  # noqa: E402
-from concile.redaction import TurnExecutionError  # noqa: E402
-from concile.slash_commands import format_prompt_for_provider, parse_slash_command  # noqa: E402
-from concile.workspace_evidence import capture_workspace_anchor  # noqa: E402
+from concile.orchestrator import ConcileOrchestrator
+from concile.redaction import TurnExecutionError
+from concile.workspace_evidence import capture_workspace_anchor
 
 
 def _wait_run(log: EventLog, run_id: str, timeout: float = 5.0) -> dict:

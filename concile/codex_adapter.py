@@ -22,8 +22,10 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
+from concile import __version__
 from concile.i18n import current_locale, t
-from concile.proc_utils import child_seat_env, popen_group_kwargs, terminate_tree
+from concile.log import RateLimiter, get_logger
+from concile.proc_utils import child_seat_env, popen_group_kwargs, terminate_tree, validate_resume_id
 from concile.redaction import (
     SessionResumeError,
     TurnCancelledError,
@@ -40,6 +42,8 @@ StatusCallback = Callable[[str], None]
 _VALID_SANDBOXES = frozenset({"read-only", "workspace-write", "danger-full-access"})
 _VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
 _REAL_SUBPROCESS_RUN = subprocess.run
+_log = get_logger(__name__)
+_READER_LOG_LIMIT = RateLimiter(30.0)
 _MCP_SECTION_RE = re.compile(
     r'^\s*\[mcp_servers\.(?:"([^"\r\n]+)"|\'([^\'\r\n]+)\'|([A-Za-z0-9_-]+))\]\s*(?:#.*)?$',
     re.MULTILINE,
@@ -492,7 +496,7 @@ class CodexAppServerClient:
         try:
             self._request(
                 "initialize",
-                {"clientInfo": {"name": "concile", "version": "1.1.0"},
+                {"clientInfo": {"name": "concile", "version": __version__},
                  "capabilities": {"experimentalApi": True}},
                 timeout=12.0,
             )
@@ -574,9 +578,19 @@ class CodexAppServerClient:
                     with self._state_lock:
                         if self._proc is not proc:
                             break
-                    self._handle_incoming(msg)
+                    # One malformed frame must never kill the shared app-server connection (and
+                    # with it every concurrent Codex seat): isolate failures per message (F06).
+                    try:
+                        self._handle_incoming(msg)
+                    except Exception:
+                        if _READER_LOG_LIMIT.allow("codex-incoming"):
+                            _log.warning(
+                                "codex app-server: dropped malformed message (method=%r)",
+                                str(msg.get("method") or "")[:80],
+                                exc_info=True,
+                            )
         except Exception:
-            pass
+            _log.warning("codex app-server reader stopped unexpectedly", exc_info=True)
         finally:
             with self._state_lock:
                 if self._proc is proc:
@@ -628,9 +642,10 @@ class CodexAppServerClient:
                     # The next frame may be a ServerRequest, before the sending thread wakes.
                     result = box["result"]
                     if box.get("method") in ("turn/start", "review/start") and isinstance(result, dict):
-                        acknowledged_turn = (result.get("turn") or {}).get("id")
+                        ack_turn_obj = result.get("turn")
+                        acknowledged_turn = ack_turn_obj.get("id") if isinstance(ack_turn_obj, dict) else None
                         with self._state_lock:
-                            tracker = self._turns_by_thread.get(box["thread_id"])
+                            tracker = self._turns_by_thread.get(str(box.get("thread_id") or ""))
                             if tracker and acknowledged_turn and not tracker.turn_id:
                                 tracker.turn_id = str(acknowledged_turn)
                                 self._turns_by_id[tracker.turn_id] = tracker
@@ -709,7 +724,7 @@ class CodexAppServerClient:
                 if isinstance(item, dict) and item.get("type") == "contextCompaction":
                     comp.compaction_item_completed = True
             elif method == "turn/completed":
-                turn = params.get("turn") or {}
+                turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
                 comp.terminal_status = str(turn.get("status") or "").lower()
                 if comp.terminal_status != "completed" or turn.get("error"):
                     error = turn.get("error")
@@ -1173,7 +1188,7 @@ class CodexAppServerClient:
                     tid = str(t_obj["id"])
             except Exception as exc:
                 if is_session_not_found_error(str(exc), expected_session_id=tid):
-                    raise SessionResumeError(f"Codex-Thread {tid} nicht mehr auffindbar: {exc}") from exc
+                    raise SessionResumeError(t("error.session_not_found", turn_locale, provider="Codex", id=tid, detail=redact_text(str(exc)))) from exc
                 raise
 
         if not tid:
@@ -1298,7 +1313,10 @@ class CodexAppServerClient:
                     except Exception:
                         pass
         elif slash_name == "compact":
-            previous_turns = {str(turn["id"]) for turn in (t_obj.get("turns") or [])
+            # `thread/resume` may return no (or a malformed) `thread` object (F08).
+            thread_obj = t_obj if isinstance(t_obj, dict) else {}
+            raw_turns = thread_obj.get("turns")
+            previous_turns = {str(turn["id"]) for turn in (raw_turns if isinstance(raw_turns, list) else [])
                               if isinstance(turn, dict) and turn.get("id")}
             comp = _CompactionTracker(tid, previous_turns, on_turn_started)
             with self._state_lock:
@@ -1405,6 +1423,7 @@ class CodexAppServerClient:
             interview=interview,
         )
         restore_needed = False
+        primary_exc: Optional[BaseException] = None
         with self._state_lock:
             self._turns_by_thread[tid] = tracker
 
@@ -1687,6 +1706,9 @@ class CodexAppServerClient:
                 "prompt_delivered": (not used_native_review),
                 **({"answered_question_batches": tracker.answered_batches} if interview else {}),
             }
+        except BaseException as turn_exc:
+            primary_exc = turn_exc
+            raise
         finally:
             tracker.detach_callbacks()
             with self._state_lock:
@@ -1696,7 +1718,18 @@ class CodexAppServerClient:
                     if seen_tid and self._turns_by_id.get(seen_tid) is tracker:
                         self._turns_by_id.pop(seen_tid, None)
             if restore_needed:
-                set_prior_mode(restore_turn=tracker.turn_id)
+                if primary_exc is None:
+                    set_prior_mode(restore_turn=tracker.turn_id)
+                else:
+                    # F09: a failed restore must never replace the original (e.g. ACK-lost) error.
+                    try:
+                        set_prior_mode(restore_turn=tracker.turn_id)
+                    except Exception:
+                        _log.warning(
+                            "codex: restoring the collaboration mode failed after %s; keeping the original error",
+                            type(primary_exc).__name__,
+                            exc_info=True,
+                        )
 
     def steer_turn(self, thread_id: str, expected_turn_id: str, text: str) -> Dict[str, Any]:
         if not self.is_connected():
@@ -1765,6 +1798,7 @@ def run_codex_exec_fallback(
         raise PermissionError(t(policy["reason_key"], current_locale()))
     if cancellation_requested is not None and cancellation_requested():
         raise TurnCancelledError(t("codex.cancelled", current_locale()), thread_id=thread_id or "")
+    thread_id = validate_resume_id(thread_id, "Codex") or None
     clean_prompt = redact_text(prompt)
     cwd = workspace_path if workspace_path and Path(workspace_path).is_dir() else None
 
@@ -1872,8 +1906,8 @@ def run_codex_exec_fallback(
                 if not cancelled and cancellation_requested is not None and cancellation_requested():
                     cancelled = True
             finally:
-                if proc.poll() is None:
-                    terminate_tree(proc, grace=1.0)
+                # Also reaps leftover process-group members after the leader exited (F01).
+                terminate_tree(proc, grace=1.0)
                 t_out.join(timeout=1.0)
                 t_err.join(timeout=1.0)
                 if on_proc_finished is not None:
@@ -1905,7 +1939,7 @@ def run_codex_exec_fallback(
         if returncode != 0:
             err_msg = redact_text(raw_stderr)[:600]
             if thread_id and is_session_not_found_error(err_msg, expected_session_id=thread_id):
-                raise SessionResumeError(f"Codex-Thread {thread_id} nicht mehr auffindbar: {err_msg}")
+                raise SessionResumeError(t("error.session_not_found", None, provider="Codex", id=thread_id, detail=err_msg))
             raise TurnExecutionError(
                 f"codex exec exited {returncode}: {err_msg or 'no output'}",
                 partial_text=truncate_text(redact_text(text), 120_000) if text else "",
@@ -2280,7 +2314,7 @@ class CodexAdapter:
             except (TimeoutError, SessionResumeError, TurnCancelledError) as ctrl_exc:
                 if isinstance(ctrl_exc, TimeoutError) and not isinstance(ctrl_exc, TurnTimeoutError) and (mutating_sent[0] or turn_started[0]):
                     try:
-                        setattr(ctrl_exc, "outcome_unknown", True)
+                        ctrl_exc.outcome_unknown = True
                     except Exception:
                         pass
                 raise
@@ -2296,7 +2330,7 @@ class CodexAdapter:
                 ):
                     if mutating_sent[0] and not isinstance(app_exc, (LeaseError, CodexRpcRejectedError, TurnExecutionError)):
                         try:
-                            setattr(app_exc, "outcome_unknown", True)
+                            app_exc.outcome_unknown = True
                         except Exception:
                             pass
                     raise

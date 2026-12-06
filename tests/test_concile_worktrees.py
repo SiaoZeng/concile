@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from concile.worktree_manager import (  # noqa: E402
+from concile.worktree_manager import (
     WorktreeDirtyError,
     WorktreeDisabledError,
     WorktreeDriftError,

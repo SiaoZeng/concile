@@ -40,7 +40,7 @@ from concile.worker import (
     canonical_data_dir,
     ensure_worker_running,
 )
-from concile.http_transport import (  # noqa: E402, F401 (re-exported)
+from concile.http_transport import (  # noqa: F401 (re-exported)
     SERVER_NAME,
     SERVER_VERSION,
     _HTML_CACHE,
@@ -58,140 +58,27 @@ from concile.http_transport import (  # noqa: E402, F401 (re-exported)
     make_http_server,
     serve_http,
 )
-from concile.server_dispatch import (  # noqa: E402, F401 (re-exported)
+from concile import jsonrpc
+from concile.log import get_logger
+from concile.mcp_protocol import (
+    APP_URI,
+    MIME_MCP_APP,
+    SUPPORTED_PROTOCOL_VERSIONS,
+    TOOLS,
+    UI_RESOURCE,
+    initialize_result,
+)
+from concile.server_dispatch import (  # noqa: F401 (re-exported)
     DISPATCH_ACTIONS,
     ServerDispatchMixin,
     _MAX_WORKFLOW_WAIT_SECONDS,
     _workflow_wait_seconds,
 )
 
-APP_URI = "ui://concile/app.html"
-MIME_MCP_APP = "text/html;profile=mcp-app"
-_SUPPORTED_PROTOCOLS = ("2025-03-26", "2024-11-05")
+_log = get_logger("concile.server")
 
-TOOLS: List[Dict[str, Any]] = [
-    {
-        "name": "concile_open",
-        "title": "Concile",
-        "description": "Open the Concile Multi-Provider Chat in the Antigravity sidebar.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "room_id": {"type": "string"},
-                "workspace": {"type": "string"},
-            },
-            "additionalProperties": False,
-        },
-        "_meta": {
-            "ui": {"resourceUri": APP_URI},
-            "openai/outputTemplate": APP_URI,
-            "openai/widgetAccessible": True,
-            "com.google.antigravity/ui": {
-                "entrypoints": [
-                    {"type": "global", "title": "Concile"},
-                    {"type": "aux_pane", "title": "Concile"},
-                ]
-            },
-        },
-    },
-    {
-        "name": "concile_app_state",
-        "title": "Concile UI State",
-        "description": "App-only live snapshot (full or incremental via after_seq) of rooms, provider configs, events, and streaming runs.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "room_id": {"type": "string"},
-                "event_limit": {"type": "integer"},
-                "after_seq": {"type": "integer"},
-                "known_version": {"type": "string"},
-                "wait_ms": {"type": "integer"},
-                "known_rooms_hash": {"type": "string"},
-                "known_runs_hash": {"type": "string"},
-                "compact": {"type": "boolean"},
-            },
-            "additionalProperties": False,
-        },
-        "_meta": {"ui": {"visibility": ["app"]}},
-    },
-    {
-        "name": "concile_app_catalog",
-        "title": "Concile Provider Catalog",
-        "description": "App-only catalog of live models, thinking efforts, access modes, and local project workspaces.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "force_refresh": {"type": "boolean"},
-                "locale": {"type": "string"},
-                "room_id": {"type": "string"},
-                "compact": {"type": "boolean"},
-            },
-            "additionalProperties": False,
-        },
-        "_meta": {"ui": {"visibility": ["app"]}},
-    },
-    {
-        "name": "concile_app_dispatch",
-        "title": "Concile UI Action",
-        "description": "App-only endpoint for sending group/@mention chat messages, updating provider/model/thinking/workspace settings, and room management.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": DISPATCH_ACTIONS,
-                },
-                "room_id": {"type": "string"},
-                "title": {"type": "string"},
-                "workspace": {"type": "string"},
-                "layout": {"type": "string", "enum": ["stream", "split"]},
-                "access_mode": {"type": "string", "enum": ["read-only", "workspace-edit", "full-access", "turbo"]},
-                "serial_writers": {"type": "boolean"},
-                "mcp_profile": {"type": "string", "enum": ["lean", "full"]},
-                "auto_mode": {"type": "string", "enum": ["off", "consensus", "complete"]},
-                "auto_max_rounds": {"type": "integer", "minimum": 1, "maximum": 50},
-                "auto_compact": {"type": "boolean"},
-                "locale": {"type": "string"},
-                "pinned": {"type": "boolean"},
-                "unread": {"type": "boolean"},
-                "archived": {"type": "boolean"},
-                "copy_mode": {"type": "string", "enum": ["markdown", "last_round", "room_id", "workspace"]},
-                "prompt": {"type": "string"},
-                "targets": {"type": "array", "items": {"type": "string"}},
-                "seat_handle": {"type": "string"},
-                "run_id": {"type": "string"},
-                "expected_turn_id": {"type": "string"},
-                "client_request_id": {"type": "string"},
-                "interaction_id": {"type": "string"},
-                "decision": {"type": "string"},
-                "resume_now": {"type": "boolean"},
-                "answers": {"type": "object"},
-                "text": {"type": "string"},
-                "expected_goal_revision": {"type": "integer"},
-                "expected_attempt_id": {"type": "string"},
-                "expected_workspace_anchor_hash": {"type": "string"},
-                "expected_policy_hash": {"type": "string"},
-                "expected_provider_request_id": {"type": "string"},
-                "seat_configs": {"type": "array", "items": {"type": "object"}},
-                "filename": {"type": "string"},
-                "mime_type": {"type": "string"},
-                "base64_data": {"type": "string"},
-                "file_path": {"type": "string"},
-                "attachment_id": {"type": "string"},
-                "attachment_ids": {"type": "array", "items": {"type": "string"}},
-                "subaction": {"type": "string"},
-                "payload": {"type": "object"},
-                "wait_seconds": {"type": "integer", "description":
-                    f"Wait up to {_MAX_WORKFLOW_WAIT_SECONDS} seconds for a started, resumed or verifying workflow."},
-            },
-            "required": ["action"],
-            "additionalProperties": False,
-        },
-        "_meta": {"ui": {"visibility": ["app"]}},
-    },
-]
-
-
+# Re-exported protocol surface (tests and external callers import these from `concile_server`).
+_SUPPORTED_PROTOCOLS = tuple(SUPPORTED_PROTOCOL_VERSIONS)
 
 
 class ConcileServer(ServerDispatchMixin):
@@ -502,116 +389,75 @@ class ConcileServer(ServerDispatchMixin):
             raise DedupConflictError(t("dispatch.app.request_conflict", locale, request_id=request_id)) from error
 
     def handle_rpc(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        method = message.get("method")
-        if "id" not in message:
+        """Handle one MCP JSON-RPC message (requests answered, notifications/responses ignored)."""
+        if jsonrpc.is_response(message) or "id" not in message:
+            # Client responses and notifications (`notifications/initialized`, `notifications/cancelled`, ...)
+            # need no reply.
             return None
+        method = message.get("method")
         msg_id = message.get("id")
+        if not isinstance(method, str):
+            return jsonrpc.err(msg_id, jsonrpc.INVALID_REQUEST, "Invalid Request")
         params = message.get("params") or {}
         if not isinstance(params, dict):
             params = {}
 
         if method == "initialize":
-            requested = str(params.get("protocolVersion") or "")
-            proto = requested if requested in _SUPPORTED_PROTOCOLS else _SUPPORTED_PROTOCOLS[0]
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": {
-                    "protocolVersion": proto,
-                    "capabilities": {"tools": {}, "resources": {}},
-                    "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-                },
-            }
+            return jsonrpc.ok(msg_id, initialize_result(params))
         if method == "ping":
-            return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+            return jsonrpc.ok(msg_id, {})
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}}
+            return jsonrpc.ok(msg_id, {"tools": TOOLS})
         if method == "resources/list":
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": {
-                    "resources": [
-                        {
-                            "uri": APP_URI,
-                            "name": "Concile Multi-Provider Chat",
-                            "description": "Full-page multi-provider group chat in Antigravity sidebar.",
-                            "mimeType": MIME_MCP_APP,
-                            "_meta": {"ui": {"prefersBorder": False}},
-                        }
-                    ]
-                },
-            }
+            return jsonrpc.ok(msg_id, {"resources": [UI_RESOURCE]})
         if method == "resources/templates/list":
-            return {"jsonrpc": "2.0", "id": msg_id, "result": {"resourceTemplates": []}}
+            return jsonrpc.ok(msg_id, {"resourceTemplates": []})
         if method == "resources/read":
             self.warm_catalog()
             uri = str(params.get("uri") or "")
             if uri != APP_URI:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"},
-                }
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": {
-                    "contents": [
-                        {
-                            "uri": APP_URI,
-                            "mimeType": MIME_MCP_APP,
-                            "text": load_app_html(),
-                            "_meta": {"ui": {"prefersBorder": False}},
-                        }
-                    ]
-                },
+                return jsonrpc.err(msg_id, jsonrpc.RESOURCE_NOT_FOUND, f"Resource not found: {uri}", {"uri": uri})
+            content = {
+                "uri": APP_URI,
+                "mimeType": MIME_MCP_APP,
+                "text": load_app_html(),
+                "_meta": UI_RESOURCE["_meta"],
             }
+            return jsonrpc.ok(msg_id, {"contents": [content]})
         if method == "prompts/list":
-            return {"jsonrpc": "2.0", "id": msg_id, "result": {"prompts": []}}
+            return jsonrpc.ok(msg_id, {"prompts": []})
         if method == "tools/call":
-            name = str(params.get("name") or "")
-            arguments = params.get("arguments") or {}
-            if not isinstance(arguments, dict):
-                arguments = {}
-            handler = self._handlers.get(name)
-            if handler is None:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "error": {"code": -32602, "message": f"Unknown tool: {name}"},
-                }
-            try:
-                out = handler(arguments)
-                text = redact_text(str(out.get("text") or ""))
-                structured = out.get("structured") or {}
-                if not out.get("pre_redacted"):
-                    structured = redact_nested(structured)
-                return {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "result": {
-                        "content": [{"type": "text", "text": text}],
-                        "structuredContent": structured,
-                        "isError": bool(out.get("is_error")),
-                    },
-                }
-            except Exception as exc:
-                err_msg = redact_text(str(exc))
-                return {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps({"error": err_msg})}],
-                        "structuredContent": {"error": err_msg},
-                        "isError": True,
-                    },
-                }
-        return {
-            "jsonrpc": "2.0",
-            "id": msg_id,
-            "error": {"code": -32601, "message": f"Method not found: {method}"},
-        }
+            return self._handle_tool_call(msg_id, params)
+        return jsonrpc.err(msg_id, jsonrpc.METHOD_NOT_FOUND, f"Method not found: {method}")
+
+    def _handle_tool_call(self, msg_id: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        name = str(params.get("name") or "")
+        arguments = params.get("arguments") or {}
+        if not isinstance(arguments, dict):
+            arguments = {}
+        handler = self._handlers.get(name)
+        if handler is None:
+            return jsonrpc.err(msg_id, jsonrpc.INVALID_PARAMS, f"Unknown tool: {name}")
+        try:
+            out = handler(arguments)
+        except Exception as exc:
+            # Tool execution failures are reported in-band (`isError`) so the caller can show them.
+            err_msg = redact_text(str(exc))
+            _log.debug("tool %s failed: %s", name, err_msg)
+            return jsonrpc.ok(msg_id, {
+                "content": [{"type": "text", "text": json.dumps({"error": err_msg})}],
+                "structuredContent": {"error": err_msg},
+                "isError": True,
+            })
+        text = redact_text(str(out.get("text") or ""))
+        structured = out.get("structured") or {}
+        if not out.get("pre_redacted"):
+            structured = redact_nested(structured)
+        return jsonrpc.ok(msg_id, {
+            "content": [{"type": "text", "text": text}],
+            "structuredContent": structured,
+            "isError": bool(out.get("is_error")),
+        })
 
 
 def _install_sigterm_handler() -> None:
@@ -630,55 +476,82 @@ def _install_sigterm_handler() -> None:
         pass
 
 
+_STDIO_MAX_CONCURRENT_CALLS = 32
+_STDIO_SHUTDOWN_GRACE_S = 3.0
+
+
 def _run_stdio_loop(dispatch_fn: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]) -> int:
+    """Newline-delimited JSON-RPC over stdio.
+
+    * `tools/call` runs on a bounded thread pool (long polls / dispatches never block the reader).
+    * Everything else is answered inline, preserving request order for lifecycle methods.
+    * A closed stdout (host went away) stops the loop instead of crashing worker threads.
+    """
+    import concurrent.futures
+
     write_lock = threading.Lock()
-    inflight: List[threading.Thread] = []
+    stdout_closed = threading.Event()
+    pool = concurrent.futures.ThreadPoolExecutor(
+        max_workers=_STDIO_MAX_CONCURRENT_CALLS, thread_name_prefix="concile-stdio"
+    )
 
     def _emit(payload: Dict[str, Any]) -> None:
+        if stdout_closed.is_set():
+            return
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
         with write_lock:
-            sys.stdout.write(encoded)
-            sys.stdout.flush()
+            try:
+                sys.stdout.write(encoded)
+                sys.stdout.flush()
+            except (BrokenPipeError, ValueError, OSError):
+                stdout_closed.set()
 
     def _dispatch(msg: Dict[str, Any]) -> None:
         try:
             reply = dispatch_fn(msg)
-            if reply is not None:
-                _emit(reply)
         except Exception as exc:
-            if "id" in msg:
-                _emit(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": msg.get("id"),
-                        "error": {"code": -32603, "message": redact_text(str(exc))},
-                    }
-                )
+            _log.warning("unhandled error while dispatching %s", msg.get("method"), exc_info=True)
+            reply = (
+                jsonrpc.err(msg.get("id"), jsonrpc.INTERNAL_ERROR, redact_text(str(exc))) if "id" in msg else None
+            )
+        if reply is not None:
+            _emit(reply)
 
     try:
         for raw in sys.stdin:
+            if stdout_closed.is_set():
+                break
             line = raw.strip()
             if not line:
                 continue
             try:
                 msg = json.loads(line)
             except json.JSONDecodeError as exc:
-                _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
+                _emit(jsonrpc.err(None, jsonrpc.PARSE_ERROR, f"Parse error: {exc}"))
                 continue
             if not isinstance(msg, dict):
-                _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
+                _emit(jsonrpc.err(None, jsonrpc.INVALID_REQUEST, "Invalid Request"))
                 continue
             if msg.get("method") == "tools/call":
-                t = threading.Thread(target=_dispatch, args=(msg,), daemon=True)
-                t.start()
-                inflight = [th for th in inflight if th.is_alive()]
-                inflight.append(t)
+                try:
+                    pool.submit(_dispatch, msg)
+                except RuntimeError:  # pool already shut down
+                    break
             else:
                 _dispatch(msg)
     finally:
-        for th in inflight:
-            th.join(timeout=1.5)
+        pool.shutdown(wait=False)
+        deadline = time.monotonic() + _STDIO_SHUTDOWN_GRACE_S
+        for th in list(getattr(pool, "_threads", ())):
+            th.join(timeout=max(0.0, deadline - time.monotonic()))
     return 0
+
+
+def _with_request_id(reply: Optional[Dict[str, Any]], request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Guarantee the host sees its own request id (never `null`) on every proxied reply."""
+    if reply is not None and "id" in request and reply.get("id") != request["id"]:
+        reply = {**reply, "id": request["id"]}
+    return reply
 
 
 def _build_local_server(data_dir: Path) -> tuple[ConcileOrchestrator, ConcileServer]:
@@ -701,10 +574,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--standalone", action="store_true", help="Run in-process (refused if a live worker owns data_dir)")
     parser.add_argument("--status", action="store_true", help="Print live worker status over private UDS")
     parser.add_argument("--drain", action="store_true", help="Put the live worker into draining mode over private UDS")
+    parser.add_argument("--undrain", action="store_true", help="Leave draining mode and accept mutations again")
+    parser.add_argument("--shutdown", action="store_true", help="Drain and stop the live worker once it is idle")
     parser.add_argument("--http", action="store_true", help="Serve local loopback HTTP bridge for Hermes Desktop / browser")
     parser.add_argument("--host", default="127.0.0.1", help="HTTP bind host (loopback only)")
     parser.add_argument("--port", type=int, default=8787, help="HTTP bind port (default: 8787)")
-    parsed, _ = parser.parse_known_args(argv)
+    parsed, unknown = parser.parse_known_args(argv)
+    if unknown:
+        # Hosts may append arguments we do not know; never ignore a mistyped flag silently.
+        sys.stderr.write(f"Concile: ignoring unknown arguments: {' '.join(unknown)}\n")
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         # JSON-RPC over stdio must be UTF-8 regardless of the host's locale (umlauts, emoji).
         try:
@@ -726,14 +604,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             sys.stderr.write(f"Concile worker status failed: {exc}\n")
             return 1
 
-    if parsed.drain:
-        try:
-            st = WorkerClient(data_dir).call("worker/drain", {}, timeout=5.0)
-            sys.stdout.write(json.dumps(st, ensure_ascii=False, indent=2) + "\n")
-            return 0
-        except WorkerError as exc:
-            sys.stderr.write(f"Concile worker drain failed: {exc}\n")
-            return 1
+    for flag, method in (("drain", "worker/drain"), ("undrain", "worker/undrain"), ("shutdown", "worker/shutdown")):
+        if getattr(parsed, flag):
+            try:
+                st = WorkerClient(data_dir).call(method, {}, timeout=5.0)
+                sys.stdout.write(json.dumps(st, ensure_ascii=False, indent=2) + "\n")
+                return 0
+            except WorkerError as exc:
+                sys.stderr.write(f"Concile worker {flag} failed: {exc}\n")
+                return 1
 
     # Anti-recursion guard: when Concile spawns a child seat CLI (`agy`, `codex`, `claude`, ...),
     # that child inherits `CONCILE_CHILD_SEAT=1`. If the child CLI still starts this MCP server
@@ -746,39 +625,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         and (os.environ.get("CONCILE_CHILD_SEAT") or "").strip().lower() in ("1", "true", "yes")
     ):
         def _child_noop_rpc(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-            if "id" not in msg:
+            if "id" not in msg or jsonrpc.is_response(msg):
                 return None
             req_id = msg.get("id")
             method = str(msg.get("method") or "")
+            raw_params = msg.get("params")
+            params = raw_params if isinstance(raw_params, dict) else {}
             if method == "initialize":
-                raw_params = msg.get("params")
-                params = raw_params if isinstance(raw_params, dict) else {}
-                req_proto = str(params.get("protocolVersion") or _SUPPORTED_PROTOCOLS[0])
-                proto = req_proto if req_proto in _SUPPORTED_PROTOCOLS else _SUPPORTED_PROTOCOLS[0]
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "protocolVersion": proto,
-                        "capabilities": {"tools": {}},
-                        "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-                    },
-                }
+                return jsonrpc.ok(req_id, initialize_result(params, tools_enabled=False))
             if method == "ping":
-                return {"jsonrpc": "2.0", "id": req_id, "result": {}}
-            if method == "tools/list":
-                return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": []}}
-            if method == "resources/list":
-                return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": []}}
-            if method == "resources/templates/list":
-                return {"jsonrpc": "2.0", "id": req_id, "result": {"resourceTemplates": []}}
-            if method == "prompts/list":
-                return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": []}}
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32601, "message": "Concile MCP disabled inside Concile child seat."},
-            }
+                return jsonrpc.ok(req_id, {})
+            empty = {"tools/list": "tools", "resources/list": "resources",
+                     "resources/templates/list": "resourceTemplates", "prompts/list": "prompts"}
+            if method in empty:
+                return jsonrpc.ok(req_id, {empty[method]: []})
+            return jsonrpc.err(req_id, jsonrpc.METHOD_NOT_FOUND, "Concile MCP disabled inside Concile child seat.")
         return _run_stdio_loop(_child_noop_rpc)
 
     if parsed.worker or parsed.standalone or parsed.http:
@@ -856,8 +717,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 args["client_request_id"] = uuid.uuid4().hex
             msg = {**msg, "params": {**params, "arguments": args}}
         try:
-            return client.forward_rpc(msg, timeout=timeout)
-        except WorkerError:
+            return _with_request_id(client.forward_rpc(msg, timeout=timeout), msg)
+        except WorkerError as lost:
             # The worker may have committed before its response was lost.
             # Recover the dispatch receipt without sending a second mutation.
             ensure_worker_running(data_dir)
@@ -866,12 +727,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "action": "request_status", "client_request_id": args["client_request_id"],
                     "room_id": args.get("room_id"),
                 }
-                return client.forward_rpc({**msg, "params": {**params, "arguments": lookup}}, timeout=180.0)
+                return _with_request_id(
+                    client.forward_rpc({**msg, "params": {**params, "arguments": lookup}}, timeout=180.0), msg)
             if not is_readonly_tool and msg.get("method") not in {
                 "ping", "initialize", "tools/list", "resources/list", "resources/templates/list", "resources/read", "prompts/list"
             }:
-                raise WorkerError("The worker response was lost. The outcome is unknown.")
-            return client.forward_rpc(msg, timeout=180.0)
+                raise WorkerError("The worker response was lost. The outcome is unknown.") from lost
+            return _with_request_id(client.forward_rpc(msg, timeout=180.0), msg)
 
     return _run_stdio_loop(_proxy_rpc)
 

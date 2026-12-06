@@ -14,6 +14,46 @@ export function mk<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
+/**
+ * Native modal confirmation (`<dialog>` + `showModal()`): the browser provides focus containment,
+ * inert page, `Esc` dismissal and focus return. Resolves `true` only for the explicit confirm button.
+ */
+export function confirmDialog(opts: { title: string; body?: string; confirmLabel: string; danger?: boolean }): Promise<boolean> {
+  return new Promise((resolve) => {
+    const dlg = mk('dialog', 'confirm-dialog');
+    const titleId = `cd-${Math.random().toString(36).slice(2)}`;
+    dlg.setAttribute('aria-labelledby', titleId);
+    const h = mk('h1', 'confirm-title', opts.title);
+    h.id = titleId;
+    dlg.appendChild(h);
+    if (opts.body) dlg.appendChild(mk('p', 'confirm-body', opts.body));
+    const form = mk('form', 'confirm-actions');
+    form.method = 'dialog';
+    const cancel = mk('button', 'btn', t('confirm.cancel'));
+    cancel.type = 'submit';
+    cancel.value = 'cancel';
+    cancel.autofocus = true;
+    const ok = mk('button', `btn ${opts.danger ? 'btn-danger' : 'btn-primary'}`, opts.confirmLabel);
+    ok.type = 'submit';
+    ok.value = 'confirm';
+    form.append(ok, cancel);
+    dlg.appendChild(form);
+    dlg.addEventListener('close', () => {
+      const confirmed = dlg.returnValue === 'confirm';
+      dlg.returnValue = '';
+      dlg.remove();
+      resolve(confirmed);
+    }, { once: true });
+    document.body.appendChild(dlg);
+    if (typeof dlg.showModal === 'function') {
+      dlg.showModal();
+    } else {
+      dlg.remove();
+      resolve(window.confirm(opts.body ? `${opts.title}\n\n${opts.body}` : opts.title));
+    }
+  });
+}
+
 export function formatTime(ts: number): string {
   if (!ts) return '';
   try {

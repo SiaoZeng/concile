@@ -183,6 +183,11 @@ const EN = {
   'menu.archive': 'Archive',
   'menu.unarchive': 'Unarchive',
   'menu.delete': 'Delete',
+  'confirm.deleteRoomTitle': 'Delete this chat?',
+  'confirm.deleteRoomBody': '“{title}” and its full history will be permanently deleted.',
+  'confirm.cancel': 'Cancel',
+  'confirm.fullAccessTitle': 'Grant full access to all seats?',
+  'confirm.fullAccessBody': '{n} enabled seat(s) will be able to run shell commands and write files without approval.',
 
   // Toasts
   'toast.nothingToCopy': 'Nothing to copy',
@@ -475,6 +480,11 @@ const ZH_TW: Record<MessageKey, string> = {
   'menu.archive': '封存',
   'menu.unarchive': '取消封存',
   'menu.delete': '刪除',
+  'confirm.deleteRoomTitle': '要刪除這個對話嗎？',
+  'confirm.deleteRoomBody': '「{title}」及其完整紀錄將被永久刪除。',
+  'confirm.cancel': '取消',
+  'confirm.fullAccessTitle': '要授予所有席位完整存取權嗎？',
+  'confirm.fullAccessBody': '{n} 個已啟用的席位將可在未經核准的情況下執行 shell 指令並寫入檔案。',
 
   // Toasts
   'toast.nothingToCopy': '沒有可複製的內容',
@@ -765,6 +775,11 @@ const DE: Record<MessageKey, string> = {
   'menu.archive': 'Archivieren',
   'menu.unarchive': 'Dearchivieren',
   'menu.delete': 'Löschen',
+  'confirm.deleteRoomTitle': 'Diesen Chat löschen?',
+  'confirm.deleteRoomBody': '„{title}“ und der gesamte Verlauf werden endgültig gelöscht.',
+  'confirm.cancel': 'Abbrechen',
+  'confirm.fullAccessTitle': 'Allen Sitzen Vollzugriff gewähren?',
+  'confirm.fullAccessBody': '{n} aktive(r) Sitz(e) dürfen dann ohne Rückfrage Shell-Befehle ausführen und Dateien schreiben.',
 
   // Toasts
   'toast.nothingToCopy': 'Nichts zum Kopieren vorhanden',

@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from concile.codex_adapter import CodexAdapter, CodexAppServerClient, map_access_to_sandbox  # noqa: E402
+from concile.codex_adapter import CodexAdapter, CodexAppServerClient, map_access_to_sandbox
 
 
 FAKE_CODEX_SCRIPT = r"""

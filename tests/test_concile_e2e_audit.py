@@ -34,7 +34,7 @@ from concile.agy_adapter import AgyAdapter
 from concile.claude_adapter import ClaudeCodeAdapter
 from concile.codex_adapter import CodexAdapter, CodexAppServerClient
 from concile.event_log import EventLog
-from concile.execution_ledger import ExecutionLedger, StaleInteractionError
+from concile.execution_ledger import StaleInteractionError
 from concile.hermes_adapter import HermesAdapter
 from concile.orchestrator import ConcileOrchestrator
 from concile.pi_adapter import PiAdapter
@@ -47,7 +47,6 @@ from concile.redaction import (
 )
 from concile.scheduler import parse_once_timestamp
 from concile.worker import WorkerClient, WorkerServer
-from concile.worktree_manager import WorktreeManager
 
 
 def _write_exec(path: Path, body: str) -> str:

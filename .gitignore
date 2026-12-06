@@ -21,9 +21,18 @@ npm-debug.log*
 .concile/
 run/
 *.sock
-*.lock
+run/*.lock
 
 # OS & Secrets
 .DS_Store
 .env
 .env.*
+
+# Tooling & editors
+.coverage
+htmlcov/
+*.egg-info/
+/build/
+/dist/
+.idea/
+.vscode/

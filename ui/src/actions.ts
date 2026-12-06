@@ -433,7 +433,7 @@ export async function fetchState(roomId?: string, fullReload = false): Promise<v
       }
     }
   }
-  const controller = S.transportMode === 'http' && typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   if (controller && longPoll) S.pollAbort = controller;
   let failed = false;
   try {
@@ -490,17 +490,29 @@ export function schedulePoll(delayOverride?: number): void {
   }, delay);
 }
 
+/** A content-derived retry key is only reused inside this window (a later identical message is a new intent). */
+const DISPATCH_RETRY_WINDOW_MS = 120_000;
+
+function reusableRequestId(stored: string | null | undefined): string | undefined {
+  if (!stored) return undefined;
+  const at = stored.lastIndexOf('@');
+  if (at <= 0) return undefined;
+  const ts = Number(stored.slice(at + 1));
+  return Number.isFinite(ts) && Date.now() - ts < DISPATCH_RETRY_WINDOW_MS ? stored.slice(0, at) : undefined;
+}
+
 export async function dispatch(args: Record<string, any>): Promise<any> {
   const key = 'concile.pending.' + (await safeDigestHex(JSON.stringify(args)));
-  let requestId = S.pendingDispatchIds.get(key);
-  try { requestId ??= sessionStorage.getItem(key) || undefined; } catch { /* Embedded storage may be disabled. */ }
+  let requestId = reusableRequestId(S.pendingDispatchIds.get(key));
+  try { requestId ??= reusableRequestId(sessionStorage.getItem(key)); } catch { /* Embedded storage may be disabled. */ }
   requestId ??= safeRandomUuid();
-  S.pendingDispatchIds.set(key, requestId);
+  const stamped = `${requestId}@${Date.now()}`;
+  S.pendingDispatchIds.set(key, stamped);
   if (S.pendingDispatchIds.size > 64) {
     const oldest = S.pendingDispatchIds.keys().next().value;
     if (oldest !== undefined) S.pendingDispatchIds.delete(oldest);
   }
-  try { sessionStorage.setItem(key, requestId); } catch { /* The in-memory identity remains valid. */ }
+  try { sessionStorage.setItem(key, stamped); } catch { /* The in-memory identity remains valid. */ }
   args = { ...args, client_request_id: requestId };
   const isIdempotentControl =
     args.action === 'stop_run' ||

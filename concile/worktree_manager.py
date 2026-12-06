@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from concile.git_utils import run_git, sha256_bytes
+from concile.log import RateLimiter, get_logger
 from concile.redaction import (
     MAX_RESULT_CHARS,
     normalize_seat_handle,
@@ -57,6 +58,10 @@ _INSPECT_CACHE_TTL_S = 2.0
 _GIT_TIMEOUT_S = 30.0
 _META_PREFIX = ".meta_"
 _META_SUFFIX = ".json"
+_META_TMP_PREFIX = ".tmpmeta_"
+
+_log = get_logger(__name__)
+_LIMITER = RateLimiter(30.0)
 
 
 class WorktreeError(RuntimeError):
@@ -304,7 +309,9 @@ class WorktreeManager:
     def _write_meta(self, room_id: str, seat_handle: str, data: Dict[str, Any]) -> None:
         mpath = self._meta_path(room_id, seat_handle, create_parent=True)
         payload = json.dumps(redact_nested(data), indent=2, sort_keys=True, ensure_ascii=False)
-        fd, tmp_name = tempfile.mkstemp(prefix=".meta_tmp_", suffix=".json", dir=str(mpath.parent))
+        # The temp prefix must NOT match the `.meta_*.json` glob, otherwise a crash leftover would be
+        # parsed as metadata for a phantom seat `tmp_xxx` and "pruned" as stale metadata.
+        fd, tmp_name = tempfile.mkstemp(prefix=_META_TMP_PREFIX, suffix=".json", dir=str(mpath.parent))
         tmp_path = Path(tmp_name)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -980,6 +987,8 @@ class WorktreeManager:
                 try:
                     meta = self._read_meta(rid, seat)
                 except Exception:
+                    if _LIMITER.allow("list_read_meta"):
+                        _log.warning("worktrees: unreadable metadata %s", item, exc_info=True)
                     continue
                 if meta is None:
                     continue
@@ -995,6 +1004,8 @@ class WorktreeManager:
                         try:
                             info = self.inspect_worktree(rid, seat, include_diff=False)
                         except Exception:
+                            if _LIMITER.allow("list_inspect"):
+                                _log.warning("worktrees: inspect failed for %s/%s", rid, seat, exc_info=True)
                             continue
                         with self._lock:
                             if len(self._inspect_cache) > 128:
@@ -1005,6 +1016,8 @@ class WorktreeManager:
                         try:
                             results.append(self.inspect_worktree(rid, seat))
                         except Exception:
+                            if _LIMITER.allow("list_inspect"):
+                                _log.warning("worktrees: inspect failed for %s/%s", rid, seat, exc_info=True)
                             continue
         return results
 

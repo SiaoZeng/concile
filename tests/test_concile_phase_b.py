@@ -12,7 +12,7 @@ from typing import Any, Dict
 import pytest
 
 from concile.event_log import EventLog
-from concile.execution_ledger import ExecutionLedger, StaleLeaseOwnerError, session_lease_key
+from concile.execution_ledger import ExecutionLedger, session_lease_key
 from concile.orchestrator import ConcileOrchestrator
 from concile.workspace_evidence import clear_git_root_cache, detect_git_root
 

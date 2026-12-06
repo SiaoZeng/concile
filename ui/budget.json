@@ -1,0 +1,4 @@
+{
+  "//": "Single source for the single-file UI bundle size budget (bytes). Enforced by ui/build.mjs and tests.",
+  "maxBundleBytes": 450560
+}

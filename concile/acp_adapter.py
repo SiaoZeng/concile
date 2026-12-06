@@ -29,10 +29,13 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
+from concile import __version__
 from concile.agy_profile import (
     agy_version_supports_prompt_steering,
     split_agy_model_effort,
 )
+from concile.i18n import current_locale, t
+from concile.log import get_logger
 from concile.proc_utils import child_seat_env, popen_group_kwargs, terminate_tree
 from concile.redaction import (
     ProgressDeadline,
@@ -49,10 +52,11 @@ from concile.redaction import (
 DeltaCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
 PermissionCallback = Callable[[Dict[str, Any]], Dict[str, Any]]
+_log = get_logger(__name__)
 CommandsCallback = Callable[[List[Dict[str, Any]]], None]
 
 ACP_PROTOCOL_VERSION = 1
-ACP_CLIENT_INFO: Dict[str, str] = {"name": "concile", "version": "1.1.0"}
+ACP_CLIENT_INFO: Dict[str, str] = {"name": "concile", "version": __version__}
 
 ACP_PROVIDER_PRESETS: Dict[str, Dict[str, Any]] = {
     "agy_acp": {
@@ -1356,7 +1360,10 @@ class AcpClient:
                         return new_sid, False, res
                     except AcpRpcError as exc:
                         if is_session_not_found_error(exc.rpc_message, expected_session_id=want_sid) or exc.code == -32002:
-                            raise SessionResumeError(f"ACP session {want_sid!r} not found for fork: {exc.rpc_message}") from exc
+                            raise SessionResumeError(t(
+                                "error.session_not_found", None, provider=f"ACP ({self._provider_id})",
+                                id=want_sid, detail=redact_text(str(exc.rpc_message)),
+                            )) from exc
                         if strict_resume:
                             raise SessionResumeError(f"ACP `session/fork` failed for {want_sid!r}: {exc.rpc_message}") from exc
                         raise
@@ -1399,7 +1406,10 @@ class AcpClient:
                     return bound_sid, False, res
                 except AcpRpcError as exc:
                     if is_session_not_found_error(exc.rpc_message, expected_session_id=want_sid) or exc.code == -32002:
-                        raise SessionResumeError(f"ACP session {want_sid!r} not found: {exc.rpc_message}") from exc
+                        raise SessionResumeError(t(
+                            "error.session_not_found", None, provider=f"ACP ({self._provider_id})",
+                            id=want_sid, detail=redact_text(str(exc.rpc_message)),
+                        )) from exc
                     if exc.code == -32601:
                         last_method_not_found = True
                         if idx + 1 < len(methods_to_try):
@@ -1702,6 +1712,9 @@ class AcpClient:
         required_command: str = "",
     ) -> Dict[str, Any]:
         mode_norm = (access_mode or "read-only").strip().lower()
+        turn_locale = current_locale()
+        provider_label = f"ACP ({self._provider_id})"
+        cancel_msg = t("provider.cancelled", turn_locale, provider=provider_label)
         with self._state_lock:
             bridge_enabled = self._approval_bridge_enabled
         if not self._use_live_permissions:
@@ -1711,9 +1724,11 @@ class AcpClient:
                 approval_bridge_enabled=bridge_enabled,
             )
             if policy.get("blocked"):
-                raise PermissionError(
-                    f"ACP `{self._provider_id}` mode `{mode_norm}` is blocked ({policy.get('reason_key') or 'unavailable'})."
-                )
+                reason_key = str(policy.get("reason_key") or "")
+                raise PermissionError(t(
+                    "policy.blocked_mode", turn_locale, provider=provider_label, mode=mode_norm,
+                    reason=t(reason_key, turn_locale) if reason_key else "unavailable",
+                ))
 
         norm_ws = normalize_workspace_path(workspace_path)
         effective_cwd = norm_ws or (workspace_path if workspace_path and Path(workspace_path).is_dir() else os.getcwd())
@@ -1721,10 +1736,10 @@ class AcpClient:
 
         try:
             if self._startup_cancelled:
-                raise TurnCancelledError(f"ACP ({self._provider_id}) turn cancelled before start")
+                raise TurnCancelledError(cancel_msg)
             self.connect(access_mode=mode_norm, cwd=effective_cwd, timeout=min(30.0, float(max(5, int(timeout)))))
             if self._startup_cancelled:
-                raise TurnCancelledError(f"ACP ({self._provider_id}) turn cancelled during connect")
+                raise TurnCancelledError(cancel_msg)
             sid, session_recreated, settings = self._open_or_resume_session(
                 cwd=effective_cwd,
                 session_id=session_id,
@@ -1732,12 +1747,12 @@ class AcpClient:
                 fork_session=fork_session,
             )
             if self._startup_cancelled:
-                raise TurnCancelledError(f"ACP ({self._provider_id}) turn cancelled during session open", thread_id=sid)
+                raise TurnCancelledError(cancel_msg, thread_id=sid)
         except TurnCancelledError:
             raise
         except Exception as exc:
             if self._startup_cancelled:
-                raise TurnCancelledError(f"ACP ({self._provider_id}) turn cancelled during startup") from exc
+                raise TurnCancelledError(cancel_msg) from exc
             raise
 
         if required_command and (sid != session_id or not any(
@@ -1767,6 +1782,7 @@ class AcpClient:
         )
         with self._state_lock:
             self._turns_by_session[sid] = tracker
+            turn_proc = self._proc
 
         try:
             prompt_params = {
@@ -1804,15 +1820,21 @@ class AcpClient:
                     try:
                         self._send_notification("session/cancel", {"sessionId": sid})
                     except Exception:
-                        pass
-                    self._teardown_proc()
+                        _log.debug("acp: session/cancel on timeout failed", exc_info=True)
+                    # F23: serialize with `connect()` and only tear down the process this turn
+                    # actually ran on (a concurrent reconnect may already have replaced it).
+                    with self._connect_lock:
+                        with self._state_lock:
+                            same_proc = self._proc is turn_proc
+                        if same_proc:
+                            self._teardown_proc()
                     tracker.flush_callbacks()
                     partial_text = truncate_text(redact_text(tracker.final_text()), 120_000) if tracker.final_text() else ""
                     partial_think = truncate_text(redact_text(tracker.final_thinking()), 16_000) if tracker.final_thinking() else ""
                     reason = (
-                        f"ACP ({self._provider_id}) exceeded total timeout ({t_lim}s)"
+                        t("provider.timeout_total", turn_locale, provider=provider_label, timeout=t_lim)
                         if t_kind == "total"
-                        else f"ACP ({self._provider_id}) exceeded idle timeout ({t_lim}s)"
+                        else t("provider.timeout_idle", turn_locale, provider=provider_label, idle=t_lim)
                     )
                     raise TurnTimeoutError(
                         reason,
@@ -1834,7 +1856,7 @@ class AcpClient:
                 exit_code = resp_box.get("exit_code")
                 if tracker.cancelled:
                     raise TurnCancelledError(
-                        f"ACP ({self._provider_id}) turn cancelled",
+                        cancel_msg,
                         partial_text=redacted_text,
                         partial_thinking=redacted_thinking,
                         thread_id=sid,
@@ -1876,7 +1898,7 @@ class AcpClient:
 
             if tracker.cancelled or stop_reason in ("cancelled", "canceled"):
                 raise TurnCancelledError(
-                    f"ACP ({self._provider_id}) turn cancelled ({stop_reason or 'stop'})",
+                    cancel_msg,
                     partial_text=redacted_text,
                     partial_thinking=redacted_thinking,
                     thread_id=sid,
@@ -2129,13 +2151,13 @@ class AcpAdapter:
         if clean_key:
             with self._active_lock:
                 if clean_key in self._active_sessions:
-                    raise RuntimeError("ACP seat already has an active turn.")
+                    raise RuntimeError(t("provider.turn_already_active", None, provider="ACP"))
                 client = self._seat_clients.get(clean_key)
                 if client is None:
                     if len(self._seat_clients) >= 32:
                         idle = next((k for k in self._seat_clients if k not in self._active_sessions), None)
                         if idle is None:
-                            raise RuntimeError("All ACP transports are busy.")
+                            raise RuntimeError(t("provider.transports_busy", None, provider="ACP"))
                         evicted = self._seat_clients.pop(idle)
                     client = AcpClient(**self._client_options, approval_bridge_enabled=self._approval_bridge_enabled)
                     self._seat_clients[clean_key] = client

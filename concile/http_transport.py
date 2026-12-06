@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import http.cookies
 import http.server
 import json
 import os
@@ -13,12 +12,12 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
+from concile import __version__
 from concile.attachments import DEFAULT_MAX_FILE_BYTES
-from concile.i18n import t
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 SERVER_NAME = "concile"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = __version__
 _MAX_HTML_BYTES = 9_500_000
 
 
@@ -144,7 +143,7 @@ def make_http_server(srv: Any, *, host: str = "127.0.0.1", port: int = 8787) -> 
         timeout = 45  # idle keep-alive sockets release their thread (long-polls are <= 25 s)
         server_version = f"Concile/{SERVER_VERSION}"
 
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: Any) -> None:
             return
 
         def _bound_port(self) -> int:
@@ -236,10 +235,10 @@ def make_http_server(srv: Any, *, host: str = "127.0.0.1", port: int = 8787) -> 
                 return None
             return body
 
-        def do_HEAD(self) -> None:  # noqa: N802
+        def do_HEAD(self) -> None:
             self.do_GET()
 
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             if not self._host_ok():
                 return
             path = urlparse(self.path).path
@@ -277,7 +276,7 @@ def make_http_server(srv: Any, *, host: str = "127.0.0.1", port: int = 8787) -> 
                 return
             self._send_json(404, {"error": "Not found"})
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             if not self._host_ok():
                 return
             origin = self.headers.get("Origin", "")

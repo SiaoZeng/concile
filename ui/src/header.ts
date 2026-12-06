@@ -1,5 +1,6 @@
 import { getLocale, LOCALE_OPTIONS, normalizeLocale, setLocale, t, type Locale } from './i18n';
 import { D, H, S } from './state';
+import { confirmDialog } from './utils';
 
 async function switchLocale(nextLoc: Locale): Promise<void> {
   if (getLocale() === nextLoc) return;
@@ -164,12 +165,25 @@ export function updateHeader(): void {
     const isCur = room.default_access_mode === id || (id === 'full-access' && room.default_access_mode === 'turbo');
     b.className = `${isCur ? 'active' : ''} ${danger ? 'danger' : ''}`;
     b.textContent = lbl;
-    b.onclick = () => {
-      const nextSeats = room.seat_configs.map((c) => ({
+    b.setAttribute('aria-pressed', String(isCur));
+    b.onclick = async () => {
+      // Fresh read (the render-cache key does not cover seat edits) + explicit consent before
+      // granting shell/file-write access to every seat at once (fail-closed UX).
+      const live = S.currentRoom?.room_id === room.room_id ? S.currentRoom : room;
+      if (id === 'full-access' && !isCur) {
+        const ok = await confirmDialog({
+          title: t('confirm.fullAccessTitle'),
+          body: t('confirm.fullAccessBody', { n: live.seat_configs.filter((c) => c.enabled).length }),
+          confirmLabel: t('header.accessFull'),
+          danger: true,
+        });
+        if (!ok) return;
+      }
+      const nextSeats = live.seat_configs.map((c) => ({
         ...c,
         access_mode: id === 'full-access' ? (c.provider === 'antigravity' ? 'turbo' : 'full-access') : id,
       }));
-      H.optimisticRoomPatch(room.room_id, { default_access_mode: id, seat_configs: nextSeats });
+      H.optimisticRoomPatch(live.room_id, { default_access_mode: id, seat_configs: nextSeats });
       void H.dispatch({ action: 'set_access_all', room_id: room.room_id, access_mode: id }).catch(H.handleActionError);
     };
     accSeg.appendChild(b);

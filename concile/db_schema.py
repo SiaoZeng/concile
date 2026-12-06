@@ -124,17 +124,24 @@ def sanitize_seat_configs(raw_seats: Sequence[Dict[str, Any]]) -> List[Dict[str,
         if handle in seen:
             continue
         provider = str(item.get("provider") or "").strip().lower()
+        config_error = ""
+        requested_provider = ""
         if provider not in VALID_PROVIDERS:
-            if handle == "codex":
-                provider = "codex"
-            elif handle == "antigravity":
-                provider = "antigravity"
-            elif handle == "claude":
-                provider = "claude"
-            else:
-                provider = "hermes"
+            # A missing provider is inferred from a provider-named handle (legacy configs), else the
+            # historical `hermes` default. An *explicit but unknown* provider (e.g. the typo `claud`)
+            # fails closed: the seat is kept so the room still loads, but it is disabled and
+            # downgraded to read-only with a machine-readable `config_error`, instead of silently
+            # switching its execution backend to `hermes` with the requested access mode.
+            if provider:
+                config_error = "unknown_provider"
+                requested_provider = redact_text(provider)[:64]
+            provider = handle if handle in ("codex", "antigravity", "claude") else "hermes"
+        elif item.get("config_error") == "unknown_provider" and not bool(item.get("enabled", True)):
+            # Re-sanitizing a previously quarantined seat keeps the diagnostic until it is re-enabled.
+            config_error = "unknown_provider"
+            requested_provider = redact_text(str(item.get("requested_provider") or ""))[:64]
         access = str(item.get("access_mode") or "read-only").strip().lower()
-        if access not in VALID_ACCESS_MODES:
+        if access not in VALID_ACCESS_MODES or config_error:
             access = "read-only"
         seen.add(handle)
         hermes_prov = (
@@ -151,8 +158,11 @@ def sanitize_seat_configs(raw_seats: Sequence[Dict[str, Any]]) -> List[Dict[str,
             "access_mode": access,
             "plan_mode": bool(item.get("plan_mode", False)),
             "profile": str(item.get("profile") or ("default" if provider == "hermes" else "")).strip()[:64],
-            "enabled": bool(item.get("enabled", True)),
+            "enabled": bool(item.get("enabled", True)) and not config_error,
         }
+        if config_error:
+            entry["config_error"] = config_error
+            entry["requested_provider"] = requested_provider
         if hermes_prov:
             entry["hermes_provider"] = hermes_prov
         if bool(item.get("custom_handle", False)):

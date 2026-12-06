@@ -31,12 +31,15 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+from concile.log import get_logger
 from concile.redaction import (
     normalize_seat_handle,
     redact_nested,
     redact_text,
     validate_id,
 )
+
+_log = get_logger(__name__)
 
 DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024
 DEFAULT_MAX_ROOM_BYTES = 50_000_000
@@ -322,10 +325,11 @@ def _open_nofollow_read(path: Path, *, label: str) -> int:
         if exc.errno == errno.ENOENT:
             raise
         raise AttachmentSecurityError(f"Failed to open {label} safely ({path}): {exc}") from exc
+    # The fd is closed in exactly one place (the handler below). Closing it twice is dangerous in a
+    # threaded process: another thread may already have been handed the same fd number.
     try:
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
-            os.close(fd)
             raise AttachmentSecurityError(f"Refusing non-regular file for {label}: {path}")
     except BaseException:
         try:
@@ -547,7 +551,14 @@ class AttachmentStore:
             raise AttachmentSecurityError(f"room_dir is not a directory: {room_dir}")
         return room_dir
 
-    def _read_index_locked(self, room_dir: Path) -> List[Dict[str, Any]]:
+    def _read_index_locked(self, room_dir: Path, *, strict: bool = True) -> List[Dict[str, Any]]:
+        """Read the room index.
+
+        A corrupt index fails closed (``AttachmentSecurityError``) instead of being treated as
+        empty: otherwise the next write would silently replace all prior metadata, orphan the
+        blobs and reset quota accounting. ``strict=False`` is only used by the cascade delete,
+        which removes the whole room directory anyway.
+        """
         idx_path = room_dir / _INDEX_FILENAME
         st = _assert_not_symlink(idx_path, label="attachment index")
         if st is None:
@@ -564,10 +575,16 @@ class AttachmentStore:
         try:
             parsed = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
-            return []
+            parsed = None
         if isinstance(parsed, dict) and isinstance(parsed.get("attachments"), list):
             return [dict(item) for item in parsed["attachments"] if isinstance(item, dict)]
-        return []
+        if not strict:
+            return []
+        _log.error("attachment index is corrupt; refusing to overwrite it: %s", idx_path)
+        raise AttachmentSecurityError(
+            f"Attachment index is corrupt ({idx_path}); refusing to overwrite existing metadata. "
+            "Repair or remove the index file manually."
+        )
 
     def _write_index_locked(self, room_dir: Path, items: List[Dict[str, Any]]) -> None:
         idx_path = room_dir / _INDEX_FILENAME
@@ -920,7 +937,7 @@ class AttachmentStore:
             room_dir = self._verify_storage_chain(rid, create=False)
             if not room_dir.exists():
                 return 0
-            items = self._read_index_locked(room_dir)
+            items = self._read_index_locked(room_dir, strict=False)
             removed_count = len(items)
             # Remove entries safely without following any symlinks.
             def _unlink_tree_nofollow(directory: Path) -> None:

@@ -23,24 +23,23 @@ from __future__ import annotations
 
 import base64
 import json
-import os
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import concile_server  # noqa: E402
-from concile.agy_adapter import AgyAdapter  # noqa: E402
-from concile.claude_adapter import ClaudeCodeAdapter  # noqa: E402
-from concile.event_log import EventLog  # noqa: E402
-from concile.execution_ledger import StaleInteractionError  # noqa: E402
-from concile.hermes_adapter import HermesAdapter  # noqa: E402
-from concile.orchestrator import ConcileOrchestrator  # noqa: E402
+import concile_server
+from concile.agy_adapter import AgyAdapter
+from concile.claude_adapter import ClaudeCodeAdapter
+from concile.event_log import EventLog
+from concile.execution_ledger import StaleInteractionError
+from concile.hermes_adapter import HermesAdapter
+from concile.orchestrator import ConcileOrchestrator
 
 
 # ---------------------------------------------------------------------------

@@ -1,8 +1,20 @@
 {
   "name": "concile",
+  "displayName": "Concile",
   "version": "1.1.0",
-  "description": "Standalone Multi-Provider Chat (Antigravity + ChatGPT/Codex + Claude Code + Hermes) as a full-page tab in the Antigravity sidebar (EN / 繁體中文 / DE).",
+  "description": "Run Antigravity, Codex, Claude Code, Pi, OpenCode/ACP and Hermes side by side as seats in one local multi-agent group chat: parallel answers, @mentions, /discuss peer review, consensus autopilot and per-seat Git worktrees (EN / DE / 繁體中文).",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open Concile for this workspace",
+    "Open Concile so Codex and Claude can review my current diff side by side",
+    "Open Concile and start a /discuss round on the refactoring plan"
+  ],
   "author": {
-    "name": "Jan"
-  }
+    "name": "Jan",
+    "url": "https://github.com/SiaoZeng"
+  },
+  "homepage": "https://github.com/SiaoZeng/concile",
+  "repository": "https://github.com/SiaoZeng/concile",
+  "license": "MIT",
+  "keywords": ["mcp-apps", "multi-agent", "group-chat", "codex", "claude-code", "antigravity", "consensus"]
 }

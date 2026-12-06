@@ -487,7 +487,7 @@ def evaluate_autopilot_round(
     has_dissent = bool(raw_dissent and not all_explicit and not failed_seats)
     discuss_requesters = [h for h, s in signals.items() if s["status"] == "discuss"]
     handoff_targets: List[str] = []
-    for h, s in signals.items():
+    for s in signals.values():
         if s["status"] == "handoff":
             for tgt in s.get("to") or []:
                 if tgt not in handoff_targets:
@@ -521,7 +521,7 @@ def evaluate_autopilot_round(
         if tgt not in all_active and tgt in mention_universe:
             all_active.append(tgt)
     if discuss_requesters:
-        for h, s in signals.items():
+        for s in signals.values():
             if s["status"] == "discuss":
                 for tgt in s.get("to") or []:
                     if tgt not in all_active and tgt in mention_universe:

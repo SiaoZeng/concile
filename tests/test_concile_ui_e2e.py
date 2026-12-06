@@ -30,10 +30,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import concile_server  # noqa: E402
-from concile.event_log import EventLog  # noqa: E402
-from concile.http_transport import make_http_server  # noqa: E402
-from concile.orchestrator import ConcileOrchestrator  # noqa: E402
+import concile_server
+from concile.event_log import EventLog
+from concile.http_transport import make_http_server
+from concile.orchestrator import ConcileOrchestrator
 
 DIST_HTML = REPO_ROOT / "ui" / "dist" / "concile.html"
 NODE_BIN = shutil.which("node")
@@ -203,7 +203,8 @@ def test_http_ui_e2e_real_bundle_and_full_api_flows(tmp_path: Path, monkeypatch:
         with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
             html_bytes = resp.read()
             csp = resp.headers.get("Content-Security-Policy", "")
-        assert len(html_bytes) < 409_600, f"Bundle exceeded 400 KiB cap: {len(html_bytes)} bytes"
+        budget = json.loads((Path(__file__).resolve().parents[1] / "ui" / "budget.json").read_text())["maxBundleBytes"]
+        assert len(html_bytes) < budget, f"Bundle exceeded budget: {len(html_bytes)} bytes"
         html_text = html_bytes.decode("utf-8")
         assert "<!doctype html>" in html_text.lower()
         assert "/Users/" not in html_text

@@ -4,13 +4,16 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node build.mjs"
+    "typecheck": "tsc --noEmit -p .",
+    "build": "node build.mjs",
+    "check": "tsc --noEmit -p . && node build.mjs"
   },
   "dependencies": {
     "katex": "0.16.47",
     "marked": "^15.0.0"
   },
   "devDependencies": {
-    "esbuild": "^0.25.0"
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.3"
   }
 }

@@ -75,5 +75,14 @@ export async function callServerTool(name: string, args: Record<string, any>, si
     S.httpAuthError = '';
     return data;
   }
-  return app.callServerTool({ name, arguments: args });
+  // MCP Apps transport: normalize in-band tool errors (`isError`) into the same thrown shape as HTTP,
+  // so every caller (polls, catalog, dispatch) handles failures identically. Abort signals cancel the
+  // host request (the bridge emits `notifications/cancelled`).
+  const res: any = await app.callServerTool({ name, arguments: args }, signal ? { signal } : undefined);
+  if (res?.isError) {
+    const sc = res.structuredContent;
+    const msg = sc?.error || res.content?.find?.((c: any) => c?.type === 'text')?.text || t('error.loadFailed');
+    throw Object.assign(new Error(String(msg)), { serverReplied: true, requestStatus: sc?.request_status });
+  }
+  return res;
 }

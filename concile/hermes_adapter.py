@@ -19,7 +19,13 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from concile.i18n import current_locale, t
-from concile.proc_utils import child_seat_env, popen_group_kwargs, reap_after_stream, terminate_tree
+from concile.proc_utils import (
+    child_seat_env,
+    popen_group_kwargs,
+    reap_after_stream,
+    terminate_tree,
+    validate_resume_id,
+)
 from concile.redaction import (
     ProgressDeadline,
     SessionResumeError,
@@ -717,6 +723,7 @@ class HermesAdapter:
         if not cli:
             raise RuntimeError(t("hermes.not_found", turn_locale))
 
+        session_id = validate_resume_id(session_id, "Hermes", locale=turn_locale) or None
         clean_profile = None if (not profile or profile in ("default", "hermes")) else validate_cli_token(profile, "profile")
         clean_provider = validate_cli_token(hermes_provider, "provider") if (hermes_provider or "").strip() else None
         clean_model = _validate_hermes_model_token(model) if (model or "").strip() else None
@@ -922,8 +929,8 @@ class HermesAdapter:
             reap_after_stream(proc, timeout=10)
         finally:
             stop_watchdog.set()
-            if proc.poll() is None:
-                terminate_tree(proc, grace=2.0)
+            # Also reaps leftover process-group members after the leader exited (F01).
+            terminate_tree(proc, grace=2.0)
             was_cancelled = False
             if run_key:
                 with self._procs_lock:
@@ -973,7 +980,7 @@ class HermesAdapter:
                 and not redacted_thinking
                 and is_session_not_found_error(err_str, expected_session_id=session_id)
             ):
-                raise SessionResumeError(f"Hermes-Session {session_id} nicht mehr auffindbar: {err_str}")
+                raise SessionResumeError(t("error.session_not_found", turn_locale, provider="Hermes", id=session_id, detail=err_str))
             term_status = "interrupted" if result_status in ("interrupted", "cancelled") else "error"
             msg = (
                 f"hermes CLI exited {proc.returncode}: {err_str or 'no output'}"

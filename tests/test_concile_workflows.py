@@ -8,9 +8,9 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from concile.event_log import EventLog  # noqa: E402
-from concile.execution_ledger import ExecutionLedger, StaleInteractionError  # noqa: E402
-from concile.workflows import (  # noqa: E402
+from concile.event_log import EventLog
+from concile.execution_ledger import ExecutionLedger, StaleInteractionError
+from concile.workflows import (
     WORKFLOW_KINDS,
     HandoverPolicyError,
     HandoverUnauthorizedError,

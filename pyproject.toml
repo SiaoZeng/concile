@@ -1,0 +1,78 @@
+# Concile project metadata & developer tooling.
+#
+# Runtime invariant: `concile/` and `concile_server.py` run on the pure Python 3.9+
+# standard library. Everything below is *tooling only* (tests, lint, type checks);
+# `dependencies` MUST stay empty.
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "concile"
+description = "Multi-provider AI group chat & consensus workspace (MCP Apps) for Antigravity, Codex, Claude, Pi, OpenCode/ACP and Hermes."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dynamic = ["version"]
+dependencies = []  # invariant: stdlib-only runtime
+classifiers = [
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.9",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+]
+
+[project.urls]
+Homepage = "https://github.com/SiaoZeng/concile"
+Repository = "https://github.com/SiaoZeng/concile"
+
+[project.scripts]
+concile-server = "concile_server:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-timeout>=2.3", "ruff>=0.15", "mypy>=1.15"]
+
+[tool.setuptools]
+py-modules = ["concile_server"]
+packages = ["concile"]
+
+[tool.setuptools.dynamic]
+version = { attr = "concile.__version__" }
+
+# --------------------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra --strict-markers"
+filterwarnings = ["error::pytest.PytestUnhandledThreadExceptionWarning"]
+markers = [
+  "live: talks to real, locally installed provider CLIs (opt-in: --run-live or CONCILE_LIVE_TESTS=1)",
+]
+
+# --------------------------------------------------------------------------- ruff
+[tool.ruff]
+target-version = "py39"
+line-length = 140
+extend-exclude = ["ui/node_modules", "docs/evidence"]
+
+[tool.ruff.lint]
+# Correctness-focused gate. Style rules (E501, UP) are intentionally not enforced yet.
+select = ["F", "E9", "B", "PLE", "PLW0120", "RUF100", "T10", "EXE"]
+ignore = [
+  "B008",   # function calls in defaults are used for dataclass-like factories
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["B011", "B017", "B023", "F841"]
+"scripts/**" = ["B"]
+
+# --------------------------------------------------------------------------- mypy
+[tool.mypy]
+python_version = "3.10"  # mypy >= 2 no longer accepts 3.9; runtime compat is checked by compileall on 3.9
+files = ["concile", "concile_server.py"]
+ignore_missing_imports = true
+check_untyped_defs = false
+warn_unused_ignores = false
+show_error_codes = true

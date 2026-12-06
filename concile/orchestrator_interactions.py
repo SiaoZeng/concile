@@ -38,7 +38,7 @@ class OrchestratorInteractionMixin:
         if not flag:
             cancelled_ids = self.ledger.cancel_interactive_interactions()
             with self._interaction_waiters_lock:
-                for iid, (ev, box) in list(self._interaction_waiters.items()):
+                for ev, box in list(self._interaction_waiters.values()):
                     box["response"] = {"decision": "deny", "cancelled": True, "reason": "Interactive bridge disabled"}
                     ev.set()
         return {"enabled": flag, "cancelled_interactions": cancelled_ids}

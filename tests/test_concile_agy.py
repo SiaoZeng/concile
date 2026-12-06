@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from concile.agy_adapter import AgyAdapter, parse_agy_models_output  # noqa: E402
+from concile.agy_adapter import AgyAdapter, parse_agy_models_output
 
 
 FAKE_AGY_SCRIPT = r"""

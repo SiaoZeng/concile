@@ -33,7 +33,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import pytest
 
@@ -41,13 +41,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import concile_server  # noqa: E402
-from concile.attachments import sanitize_preview_text  # noqa: E402
-from concile.event_log import EventLog  # noqa: E402
-from concile.http_transport import make_http_server  # noqa: E402
-from concile.orchestrator import ConcileOrchestrator  # noqa: E402
-from concile.orchestrator_common import parse_mentions  # noqa: E402
-from concile.slash_commands import (  # noqa: E402
+import concile_server
+from concile.attachments import sanitize_preview_text
+from concile.event_log import EventLog
+from concile.http_transport import make_http_server
+from concile.orchestrator import ConcileOrchestrator
+from concile.orchestrator_common import parse_mentions
+from concile.slash_commands import (
     build_capability_catalog,
     parse_slash_command,
     validate_slash_dispatch,
@@ -304,7 +304,8 @@ const { html } = await buildUi({ write: false });
 const onDisk = fs.readFileSync('./dist/concile.html', 'utf8');
 assert.equal(html, onDisk, 'ui/dist/concile.html is out of sync with ui/src (run npm run build)');
 const bytes = Buffer.byteLength(html, 'utf8');
-assert.ok(bytes > 50_000 && bytes < 409_600, `Unexpected bundle size: ${bytes} bytes`);
+const budget = JSON.parse(fs.readFileSync('./budget.json', 'utf8')).maxBundleBytes;
+assert.ok(bytes > 50_000 && bytes < budget, `Unexpected bundle size: ${bytes} bytes (budget ${budget})`);
 assert.ok(html.startsWith('<!doctype html>'), 'Missing doctype');
 assert.ok(html.includes('<div id="app"></div>'), 'Missing #app mount');
 assert.ok(!html.includes('/Users/'), 'Host path leaked into built UI bundle');

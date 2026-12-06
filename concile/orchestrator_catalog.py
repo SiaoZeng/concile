@@ -258,13 +258,13 @@ class OrchestratorCatalogMixin:
                 lambda: self._safe_call(self._get_providers, None, False),
                 lambda: self._discovery_cache.get_or_load(
                     ("agy_agents", id(self.agy)),
-                    lambda: getattr(self.agy, "list_agents")(),
+                    lambda: self.agy.list_agents(),
                     fallback=[],
                     has_fallback=True,
                 ),
                 lambda: self._discovery_cache.get_or_load(
                     ("codex_interview", id(self.codex)),
-                    lambda: bool(getattr(self.codex, "supports_structured_interview")()),
+                    lambda: bool(self.codex.supports_structured_interview()),
                     fallback=False,
                     has_fallback=True,
                 ),

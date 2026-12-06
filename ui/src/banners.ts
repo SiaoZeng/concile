@@ -1,4 +1,4 @@
-import { getLocale, t } from './i18n';
+import { getLocale, t, type MessageKey } from './i18n';
 import { escapeHtml } from './markdown';
 import { D, H, S } from './state';
 import {
@@ -14,7 +14,7 @@ function mkActionBtn(
   label: string,
   cls: string,
   onRun: () => Promise<unknown>,
-  opts: { disabled?: boolean; title?: string; toastKey?: string; onDone?: () => void } = {},
+  opts: { disabled?: boolean; title?: string; toastKey?: MessageKey; onDone?: () => void } = {},
 ): HTMLButtonElement {
   const btn = mk('button', `btn ${cls}`.trim(), label);
   btn.disabled = Boolean(opts.disabled);

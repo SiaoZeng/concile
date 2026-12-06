@@ -18,13 +18,14 @@ from concile.event_log import EventLog
 from concile.execution_ledger import ExecutionLedger
 from concile.hermes_adapter import HermesAdapter
 from concile.i18n import t
+from concile.log import RateLimiter, get_logger
 from concile.pi_adapter import PiAdapter
 from concile.redaction import normalize_seat_handle
 from concile.scheduler import ConcileScheduler
 from concile.slash_commands import parse_slash_command
 from concile.workflows import WorkflowEngine
 from concile.worktree_manager import WorktreeManager
-from concile.execution_ledger import StaleLeaseOwnerError  # noqa: F401 (re-exported)
+from concile.execution_ledger import StaleLeaseOwnerError
 from concile.workspace_evidence import apply_rewind_patch  # noqa: F401 (re-exported)
 from concile.orchestrator_cancel import OrchestratorCancelMixin
 from concile.orchestrator_catalog import OrchestratorCatalogMixin
@@ -42,6 +43,9 @@ from concile.orchestrator_goals import OrchestratorGoalMixin
 from concile.orchestrator_interactions import OrchestratorInteractionMixin
 from concile.orchestrator_slash import OrchestratorSlashMixin
 from concile.orchestrator_turns import OrchestratorTurnMixin
+
+_log = get_logger(__name__)
+_hb_limiter = RateLimiter(interval=60.0)
 
 __all__ = [
     "CATALOG_TTL_SECONDS",
@@ -266,6 +270,9 @@ class ConcileOrchestrator(
                         with self._hb_lock:
                             self._hb_slots.pop(slot_id, None)
                     except Exception:
+                        # A failing heartbeat lets 45 s leases expire mid-turn: make it visible.
+                        if _hb_limiter.allow(slot_id):
+                            _log.warning("lease heartbeat failed for slot %s", slot_id, exc_info=True)
                         continue
         finally:
             with self._hb_lock:
@@ -291,7 +298,7 @@ class ConcileOrchestrator(
         try:
             self.scheduler.stop(timeout=2.0)
         except Exception:
-            pass
+            _log.warning("scheduler stop failed during close", exc_info=True)
         with self._run_lock:
             for info in self._inflight_runs.values():
                 info["cancel_ev"].set()
@@ -309,10 +316,10 @@ class ConcileOrchestrator(
                 try:
                     closer()
                 except Exception:
-                    pass
+                    _log.warning("adapter %s close failed", type(adapter).__name__, exc_info=True)
         try:
             self.log.flush_live_states()
         except Exception:
-            pass
+            _log.warning("flushing live run states failed during close", exc_info=True)
         self._coord_pool.shutdown(wait=False)
         self._pool.shutdown(wait=False)

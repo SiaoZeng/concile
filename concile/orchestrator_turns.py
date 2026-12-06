@@ -73,6 +73,10 @@ from concile.workspace_evidence import (
     detect_external_artifact_dirs,
     detect_git_root,
 )
+from concile.log import get_logger
+
+_log = get_logger(__name__)
+
 
 class OrchestratorTurnMixin:
     """Multi-seat turn dispatch, streaming execution, dissent checks, and workflow step handoffs."""
@@ -1395,7 +1399,16 @@ class OrchestratorTurnMixin:
                 # immediately as a stateless read-only sidecar when the target seat is busy!
                 btw_sidecar = False
                 seat_lock_acquired = seat_lock.acquire(blocking=False)
-                if not seat_lock_acquired and is_btw_slash and not seat_goal_id and workflow_prompt is None:
+                # Fail-closed (CONTRIBUTING #4): a concurrent sidecar is only safe when the provider
+                # *enforces* read-only. Otherwise `/btw` queues behind the running turn like any writer.
+                btw_read_only_enforced = bool(seat_policy.get("blocks_file_writes"))
+                if (
+                    not seat_lock_acquired
+                    and is_btw_slash
+                    and btw_read_only_enforced
+                    and not seat_goal_id
+                    and workflow_prompt is None
+                ):
                     btw_sidecar = True
                     run_key = f"{room_id}:{handle}:btw:{run_id}"
                 elif not seat_lock_acquired:
@@ -1477,7 +1490,9 @@ class OrchestratorTurnMixin:
                             raise
 
                         seat_fence = (seat_lease["lease_key"], self._owner_id, seat_lease["generation"])
-                        if not seat_policy.get("blocks_file_writes") and not is_btw_slash:
+                        # `/btw` on a seat whose read-only mode is NOT enforceable is a potential
+                        # writer and therefore takes the workspace writer fence like any other turn.
+                        if not seat_policy.get("blocks_file_writes"):
                             cwd = seat_ws or os.getcwd()
                             root = str(detect_git_root(cwd) or Path(cwd).resolve())
                             writer_key = "workspace:" + hashlib.sha256(os.fsencode(root)).hexdigest()
@@ -2795,12 +2810,25 @@ class OrchestratorTurnMixin:
                             if handle in writers and results[-1].get("outcome_unknown"):
                                 uncertain_writer = handle
                     else:
-                        futs = [self._pool.submit(_run_seat, c) for c in targets]
-                        for f in futs:
+                        futs = [(c["handle"], self._pool.submit(_run_seat, c)) for c in targets]
+                        for fut_handle, f in futs:
                             try:
                                 f.result()
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                # Parity with the serial path: a seat that fails outside its provider
+                                # handler must surface as `error` + `outcome_unknown`, never vanish and
+                                # let the run be summarized as `completed`.
+                                _log.warning("seat @%s failed outside provider handler", fut_handle, exc_info=True)
+                                message = redact_text(str(exc))
+                                try:
+                                    self.log.update_run_seat(run_id, fut_handle, {
+                                        "status": "error", "error": message, "activity": "", "outcome_unknown": True})
+                                except Exception:
+                                    _log.warning("could not persist failure for seat @%s", fut_handle, exc_info=True)
+                                with res_lock:
+                                    results[:] = [r for r in results if r["handle"] != fut_handle]
+                                    results.append({"handle": fut_handle, "ok": False, "status": "error", "error": message,
+                                                    "text": "", "outcome_unknown": True})
 
                     dissent = detect_dissent(results, locale=run_locale)
                     run_status = self.log._summarize_seat_states_status(results)

@@ -3,10 +3,15 @@
     "concile": {
       "command": "/usr/bin/python3",
       "args": [
-        "/path/to/concile/concile_server.py",
+        "${PLUGIN_ROOT}/runtime/concile_server.py",
         "--data-dir",
         "~/.concile"
-      ]
+      ],
+      "tools": {
+        "concile_open": {
+          "eager": true
+        }
+      }
     }
   }
 }

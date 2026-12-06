@@ -12,16 +12,16 @@ from typing import Any, Callable, Dict, List, Optional
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import concile_server  # noqa: E402
-from concile.claude_adapter import ClaudeCodeAdapter  # noqa: E402
-from concile.codex_adapter import CodexAdapter  # noqa: E402
-from concile.event_log import EventLog  # noqa: E402
-from concile.execution_ledger import (  # noqa: E402
+import concile_server
+from concile.claude_adapter import ClaudeCodeAdapter
+from concile.codex_adapter import CodexAdapter
+from concile.event_log import EventLog
+from concile.execution_ledger import (
     ExecutionLedger,
     InteractionExpiredError,
     StaleInteractionError,
 )
-from concile.orchestrator import ConcileOrchestrator  # noqa: E402
+from concile.orchestrator import ConcileOrchestrator
 
 
 # --------------------------------------------------------------------------- Helpers

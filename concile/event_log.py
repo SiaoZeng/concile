@@ -10,6 +10,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set
+from concile.log import get_logger
 from concile.redaction import normalize_workspace_path  # noqa: F401 (re-exported)
 from concile.db_schema import (  # noqa: F401 (re-exported)
     DEFAULT_PROJECTION_BUDGET,
@@ -42,6 +43,8 @@ from concile.event_log_runs import (  # noqa: F401 (re-exported)
 
 _BUSY_TIMEOUT_S = 15.0
 _POOL_MAX_IDLE = 8
+_FLUSHER_JOIN_TIMEOUT_S = 2.0
+_log = get_logger(__name__)
 # Streaming partials are merged in memory and flushed to SQLite at most this often per run.
 
 
@@ -237,7 +240,9 @@ class EventLog(EventLogRoomsMixin, EventLogRunsMixin):
         with self._change_cond:
             lv = self._local_version
         if dv < 0:
-            return f"x{time.monotonic_ns()}.{lv}"
+            # Degraded (PRAGMA data_version unavailable): return a STABLE token so long-poll
+            # clients do not hot-loop; `wait_for_change` falls back to sleeping `poll_interval`.
+            return f"x.{lv}"
         return f"{dv}.{lv}"
 
     def wait_for_change(self, token: str, timeout: float, *, poll_interval: float = 0.15) -> str:
@@ -258,7 +263,8 @@ class EventLog(EventLogRoomsMixin, EventLogRunsMixin):
                 return current
             with self._change_cond:
                 if self._local_version == token_lv:
-                    # Local writes wake us instantly; peer-process commits are caught by the shared poll.
+                    # Local writes wake us instantly; peer-process commits are caught by the shared poll
+                    # (and, in degraded mode, by retrying `PRAGMA data_version` every `poll_interval`).
                     self._change_cond.wait(min(poll_interval, remaining))
 
     def close(self) -> None:
@@ -266,10 +272,15 @@ class EventLog(EventLogRoomsMixin, EventLogRunsMixin):
         try:
             self.flush_live_states()
         except Exception:
-            pass
+            _log.warning("flushing live states on close failed", exc_info=True)
         with self._live_lock:
             self._closed_live = True
             self._flush_cond.notify_all()
+            flusher = self._flusher
+        if flusher is not None and flusher is not threading.current_thread() and flusher.is_alive():
+            flusher.join(timeout=_FLUSHER_JOIN_TIMEOUT_S)
+            if flusher.is_alive():
+                _log.warning("live-state flusher thread did not stop within %.1fs", _FLUSHER_JOIN_TIMEOUT_S)
         with self._pool_lock:
             self._closed = True
             idle = list(self._idle)

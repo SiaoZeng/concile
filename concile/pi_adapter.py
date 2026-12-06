@@ -26,7 +26,8 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from concile.i18n import current_locale, t
-from concile.proc_utils import child_seat_env, popen_group_kwargs, terminate_tree
+from concile.log import get_logger
+from concile.proc_utils import child_seat_env, popen_group_kwargs, terminate_tree, validate_resume_id
 from concile.redaction import (
     ProgressDeadline,
     SessionResumeError,
@@ -42,6 +43,7 @@ from concile.redaction import (
 
 DeltaCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
+_log = get_logger(__name__)
 
 PI_READ_ONLY_TOOLS = "read,grep,find,ls"
 PI_WORKSPACE_EDIT_TOOLS = "read,edit,write,grep,find,ls"
@@ -859,21 +861,26 @@ class PiRpcClient:
         on_session_bound: Optional[Callable[[str, str], None]] = None,
         on_context_delivered: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
+        turn_locale = current_locale()
+        cancel_msg = t("provider.cancelled", turn_locale, provider="Pi")
         try:
             if self._cancel_requested:
-                raise TurnCancelledError("Pi turn cancelled/aborted")
+                raise TurnCancelledError(cancel_msg)
             self.start()
             state = self.get_state(timeout=min(20.0, float(max(5, int(timeout)))))
             if self._cancel_requested:
-                raise TurnCancelledError("Pi turn cancelled/aborted", thread_id=self.session_id)
+                raise TurnCancelledError(cancel_msg, thread_id=self.session_id)
         except TurnCancelledError:
             raise
         except Exception as exc:
             if self._cancel_requested:
-                raise TurnCancelledError("Pi turn cancelled/aborted", thread_id=self.session_id) from exc
+                raise TurnCancelledError(cancel_msg, thread_id=self.session_id) from exc
             tail = self.stderr_tail()
             if self._initial_session_id and is_session_not_found_error(f"{exc} {tail}", expected_session_id=self._initial_session_id):
-                raise SessionResumeError(f"Pi session {self._initial_session_id!r} not found: {exc}") from exc
+                raise SessionResumeError(t(
+                    "error.session_not_found", turn_locale,
+                    provider="Pi", id=self._initial_session_id, detail=redact_text(str(exc)),
+                )) from exc
             raise
 
         sid = self.session_id or str(state.get("sessionId") or "")
@@ -939,9 +946,9 @@ class PiRpcClient:
                         partial_text = truncate_text(redact_text(tracker.final_text()), 120_000) if tracker.final_text() else ""
                         partial_think = truncate_text(redact_text(tracker.final_thinking()), 16_000) if tracker.final_thinking() else ""
                         reason = (
-                            f"Pi exceeded total timeout ({t_lim}s)"
+                            t("provider.timeout_total", turn_locale, provider="Pi", timeout=t_lim)
                             if t_kind == "total"
-                            else f"Pi exceeded idle timeout ({t_lim}s)"
+                            else t("provider.timeout_idle", turn_locale, provider="Pi", idle=t_lim)
                         )
                         raise TurnTimeoutError(
                             reason,
@@ -959,7 +966,7 @@ class PiRpcClient:
 
             if tracker.cancelled or tracker.aborted:
                 raise TurnCancelledError(
-                    "Pi turn cancelled/aborted",
+                    cancel_msg,
                     partial_text=redacted_text,
                     partial_thinking=redacted_thinking,
                     thread_id=sid,
@@ -1195,22 +1202,34 @@ class PiAdapter:
         on_context_delivered: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         mode_norm = (access_mode or "read-only").strip().lower()
+        turn_locale = current_locale()
         policy = self.resolve_access_policy(mode_norm)
         if policy.get("blocked"):
-            raise PermissionError(f"Pi mode `{mode_norm}` is blocked ({policy.get('reason_key') or 'unavailable'}).")
+            reason_key = str(policy.get("reason_key") or "")
+            raise PermissionError(t(
+                "policy.blocked_mode", turn_locale, provider="Pi", mode=mode_norm,
+                reason=t(reason_key, turn_locale) if reason_key else "unavailable",
+            ))
 
         norm_ws = normalize_workspace_path(workspace_path) or workspace_path
         eff_session_dir = str(session_dir if session_dir is not None else self._default_session_dir).strip()
         eff_thinking = _normalize_thinking_level(thinking or effort)
-        want_sid = str(session_id or "").strip()
+        want_sid = validate_resume_id(session_id, "Pi", locale=turn_locale)
         clean_key = str(run_key or "").strip()
 
         client: Optional[PiRpcClient] = None
         if want_sid and not fork_session:
             warm_key = (want_sid, mode_norm, norm_ws, eff_session_dir)
             with self._clients_lock:
+                # F05: `PiRpcClient` has a single active-tracker slot; a second concurrent turn on
+                # the same session would steal the first turn's tracker. Reject like ACP does.
+                busy = self._active_by_session.get(want_sid)
+                if busy is not None and busy.is_alive() and self._in_use_counts.get(id(busy), 0) > 0:
+                    raise RuntimeError(t("provider.turn_already_active", turn_locale, provider="Pi"))
                 cand = self._warm_clients.get(warm_key)
                 if cand is not None and cand.is_alive():
+                    if self._in_use_counts.get(id(cand), 0) > 0:
+                        raise RuntimeError(t("provider.turn_already_active", turn_locale, provider="Pi"))
                     cand._last_used = time.monotonic()
                     self._warm_clients.move_to_end(warm_key)
                     self._in_use_counts[id(cand)] = self._in_use_counts.get(id(cand), 0) + 1
@@ -1278,6 +1297,7 @@ class PiAdapter:
             return res
         finally:
             client._last_used = time.monotonic()
+            close_client = False
             with self._clients_lock:
                 cid_int = id(client)
                 rem = self._in_use_counts.get(cid_int, 1) - 1
@@ -1293,8 +1313,15 @@ class PiAdapter:
                     for wk, wc in list(self._warm_clients.items()):
                         if wc is client:
                             self._warm_clients.pop(wk, None)
-            if no_session:
-                client.close()
+                # F04: a client that never got bound into the warm registry (startup/get_state
+                # failure, no `sessionId`, `no_session`) is unreachable by `close()`; reap it now.
+                if rem <= 0 and not any(wc is client for wc in self._warm_clients.values()):
+                    close_client = True
+            if close_client:
+                try:
+                    client.close()
+                except Exception:
+                    _log.warning("pi: closing an unbound RPC client failed", exc_info=True)
 
     def steer(self, message: str, *, run_key: str = "", session_id: str = "") -> Dict[str, Any]:
         """Send a live mid-turn steering message via Pi RPC `steer`."""

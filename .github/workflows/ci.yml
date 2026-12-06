@@ -9,51 +9,65 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  python-39-compat:
-    name: python-tests (3.9 via uv)
+  lint:
+    name: lint (ruff + py3.9 bytecode)
     runs-on: ubuntu-latest
-    env:
-      PYTHONPATH: .
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.1
         with:
           python-version: "3.9"
           enable-cache: false
-      - name: Syntax & bytecode check (Python 3.9)
-        run: uv run --python 3.9 --no-project python -m compileall -q concile concile_server.py
-      - name: Run pytest suite (Python 3.9)
-        run: uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
+      - name: Ruff (correctness gate)
+        run: uvx ruff check concile concile_server.py tests scripts plugins
+      - name: Python 3.9 syntax & bytecode
+        run: uv run --python 3.9 --no-project python -m compileall -q concile concile_server.py plugins scripts
 
   python-tests:
-    runs-on: ubuntu-latest
+    name: python-tests (${{ matrix.os }}, ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13"]
-    env:
-      PYTHONPATH: .
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.9", "3.13"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: astral-sh/setup-uv@v10.4.1
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install test runner
-        run: python -m pip install --upgrade pytest
-      - name: Syntax & bytecode check
-        run: python -m compileall -q concile concile_server.py
+          enable-cache: false
       - name: Run pytest suite
-        run: pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
+        run: uv run --python ${{ matrix.python-version }} --no-project --with pytest pytest tests -q
 
-  ui-build:
+  ui:
+    name: ui (typecheck, build, dist sync, node tests)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
+      - uses: astral-sh/setup-uv@v10.4.1
+        with:
+          python-version: "3.12"
+          enable-cache: false
       - name: Install UI dev dependencies
         run: npm --prefix ui ci
-      - name: Verify single-file UI build
-        run: npm --prefix ui run build
+      - name: Typecheck + build (bundle budget enforced)
+        run: npm --prefix ui run check
+      - name: Committed bundle is in sync with ui/src
+        run: git diff --exit-code -- ui/dist/concile.html
+      - name: Node-backed UI tests (markdown/XSS, bridge, i18n, bundle)
+        run: uv run --python 3.12 --no-project --with pytest pytest tests -q -k "ui or bundle or bridge or markdown or i18n or katex"

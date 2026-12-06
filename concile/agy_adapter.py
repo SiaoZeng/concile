@@ -17,7 +17,14 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 from concile.acp_adapter import AcpClient
 from concile.agy_profile import prepare_agy_lean_gemini_dir, split_agy_model_effort
 from concile.i18n import current_locale, t
-from concile.proc_utils import child_seat_env, popen_group_kwargs, reap_after_stream, terminate_tree
+from concile.proc_utils import (
+    child_seat_env,
+    is_safe_external_id,
+    popen_group_kwargs,
+    reap_after_stream,
+    terminate_tree,
+    validate_resume_id,
+)
 from concile.redaction import (
     ProgressDeadline,
     SessionResumeError,
@@ -34,6 +41,8 @@ DeltaCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
 
 _EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
+# One-shot `agy --print=<prompt>` carries the prompt on argv; Linux limits one argument to 128 KiB.
+_AGY_ARGV_PROMPT_LIMIT_BYTES = 100 * 1024
 _EFFORT_SUFFIX_RE = re.compile(r"^(.*?)-(low|medium|high|xhigh|max)$")
 _DISPLAY_EFFORT_RE = re.compile(r"\s*\((Low|Medium|High|XHigh|Max)\)\s*$", re.IGNORECASE)
 _SUBAGENT_CID_RE = re.compile(r'"conversationId"\s*:\s*"([0-9a-fA-F-]{8,64})"')
@@ -325,6 +334,9 @@ class _AgyBrainMonitor:
             return None
 
     def _sysgen_dir(self, cid: str) -> Path:
+        if not is_safe_external_id(cid):
+            # F33: never join an untrusted stream `conversation_id` into a filesystem path.
+            return self._brain_root / ".concile-invalid-cid" / ".system_generated"
         return self._brain_root / cid / ".system_generated"
 
     def _snapshot_tasks(self, tasks_dir: Path, target: Dict[str, Tuple[int, int]]) -> None:
@@ -861,7 +873,7 @@ class AgyAdapter:
         fork_session: bool = False,
         model: Optional[str] = None,
         effort: Optional[str] = None,
-        access_mode: str = "turbo",
+        access_mode: str = "read-only",
         timeout: int = 1800,
         idle_timeout: int = 0,
         max_timeout: Optional[int] = None,
@@ -891,6 +903,10 @@ class AgyAdapter:
 
         evicted: List[AcpClient] = []
         with self._acp_lock:
+            # F24: a second concurrent turn on the same seat key would share the client and lose
+            # track of the first turn's session (steer/cancel). Reject like `AcpAdapter.run_turn`.
+            if not ephemeral and clean_key in self._acp_active_sessions:
+                raise RuntimeError(t("provider.turn_already_active", turn_locale, provider="Antigravity"))
             existing = self._acp_clients.get(clean_key) if not ephemeral else None
             if existing is not None and existing[1] != norm_mcp:
                 self._acp_clients.pop(clean_key, None)
@@ -1164,6 +1180,7 @@ class AgyAdapter:
             raise RuntimeError("Antigravity CLI (`agy`) not found on PATH.")
         cwd = workspace_path if workspace_path and Path(workspace_path).is_dir() else None
         argv = [binary, "--output-format", "stream-json", "--sandbox", "--settings", json.dumps(build_agy_read_only_settings(), separators=(",", ":"))]
+        conversation_id = validate_resume_id(conversation_id, "Antigravity", locale=current_locale()) or None
         if conversation_id:
             argv.extend(["--resume", conversation_id])
         argv.append(f"--print=/{cmd_norm}")
@@ -1256,6 +1273,7 @@ class AgyAdapter:
         # Only this unrestricted mode has a verified stream transport contract.
         if mode_norm not in ("turbo", "full-access", "danger-full-access") or allow_slash_commands:
             raise ValueError("Unsupported AGY warm transport policy.")
+        conversation_id = validate_resume_id(conversation_id, "Antigravity", locale=current_locale()) or None
         cwd = str(Path(workspace_path).resolve()) if workspace_path and Path(workspace_path).is_dir() else None
         model_id = self.resolve_model_id(model, effort)
         norm_mcp = "full" if str(mcp_profile or "lean").strip().lower() == "full" else "lean"
@@ -1601,7 +1619,7 @@ class AgyAdapter:
                                                      partial_thinking=partial_th, thread_id=slot["cid"])
                         err_diag = redact_text("".join(slot.get("stderr_tail") or ()))[-600:]
                         if conversation_id and not bound and is_session_not_found_error(err_diag, expected_session_id=conversation_id):
-                            raise SessionResumeError(f"Antigravity-Session {conversation_id} nicht mehr auffindbar: {err_diag}")
+                            raise SessionResumeError(t("error.session_not_found", turn_locale, provider="Antigravity", id=conversation_id, detail=err_diag))
                         raise TurnExecutionError("AGY warm stream ended before result", partial_text=partial_clean,
                                                  partial_thinking=partial_th, thread_id=slot["cid"], outcome_unknown=True)
                     try:
@@ -1697,7 +1715,7 @@ class AgyAdapter:
                         str(result.get("status") or "").upper() in ("ERROR", "FAILED", "CANCELLED", "INTERRUPTED")):
                         err_msg = redact_text(str(result.get("error") or "AGY warm turn failed"))
                         if conversation_id and not chunks and is_session_not_found_error(err_msg, expected_session_id=conversation_id):
-                            raise SessionResumeError(f"Antigravity-Session {conversation_id} nicht mehr auffindbar: {err_msg}")
+                            raise SessionResumeError(t("error.session_not_found", turn_locale, provider="Antigravity", id=conversation_id, detail=err_msg))
                         raise TurnExecutionError(err_msg,
                                                  partial_text=truncate_text(redact_text(response), 120_000) if response else "",
                                                  partial_thinking=redacted_thinking,
@@ -1930,7 +1948,19 @@ class AgyAdapter:
                                 except Exception:
                                     pass
 
+        conversation_id = validate_resume_id(conversation_id, "Antigravity", locale=turn_locale) or None
         clean_prompt = redact_text(prompt)
+        # F07: the one-shot transport passes the prompt on argv (`--print=`). Linux caps a single
+        # argument at 128 KiB (E2BIG) and argv is visible to local users via `ps`; refuse oversized
+        # prompts before spawning instead of failing opaquely (warm/ACP seats use stdin).
+        prompt_bytes = len(clean_prompt.encode("utf-8", "replace"))
+        if prompt_bytes > _AGY_ARGV_PROMPT_LIMIT_BYTES:
+            raise TurnExecutionError(
+                t("agy.prompt_too_large", turn_locale,
+                  size=(prompt_bytes + 1023) // 1024, limit=_AGY_ARGV_PROMPT_LIMIT_BYTES // 1024),
+                thread_id=str(conversation_id or ""),
+                outcome_unknown=False,
+            )
         resolved_model = self.resolve_model_id(model, effort)
         clean_effort = (effort or "").strip().lower()
         if clean_effort not in _EFFORT_ORDER:
@@ -2143,7 +2173,6 @@ class AgyAdapter:
                             if p_step >= 0 and poll_res.get("status_is_tool"):
                                 rich_status_step[0] = max(rich_status_step[0], p_step)
                             status_to_emit = poll_res["status"]
-                        idle_for = now - last_activity[0]
 
                     if live_delta_payload is not None and on_delta is not None:
                         try:
@@ -2317,9 +2346,9 @@ class AgyAdapter:
                 reap_after_stream(proc, timeout=10)
             finally:
                 stop_watchdog.set()
-                if proc.poll() is None:
-                    # Exceptions while streaming must never leave an orphaned `agy` tree behind.
-                    terminate_tree(proc, grace=2.0)
+                # Exceptions while streaming must never leave an orphaned `agy` tree behind; this
+                # also reaps leftover group members after a normal exit (F01).
+                terminate_tree(proc, grace=2.0)
                 was_cancelled = False
                 if run_key:
                     with self._procs_lock:
@@ -2386,7 +2415,7 @@ class AgyAdapter:
                     and not redacted_thinking
                     and is_session_not_found_error(err_str, expected_session_id=resume_id)
                 ):
-                    raise SessionResumeError(f"Antigravity-Session {resume_id} nicht mehr auffindbar: {err_str}")
+                    raise SessionResumeError(t("error.session_not_found", turn_locale, provider="Antigravity", id=resume_id, detail=err_str))
                 term_status = "interrupted" if result_status in ("CANCELLED", "INTERRUPTED") else "error"
                 msg = (
                     f"agy exited {proc.returncode}: {err_str or 'no output'}"

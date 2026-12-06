@@ -41,13 +41,17 @@ from concile.cron_expr import (  # noqa: F401 (re-exported)
     CronExpression,
     parse_cron_expression,
 )
-from concile.scheduler_admission import (  # noqa: F401 (re-exported)
+from concile.scheduler_admission import (
     _evaluate_gate_result,
     _check_builtin_budget,
     _check_provider_conflict_conn,
     provider_scheduler_conflict_check,
     DispatchAdmission,
 )
+from concile.log import RateLimiter, get_logger
+
+_log = get_logger(__name__)
+_LIMITER = RateLimiter(30.0)
 
 
 class ConcileScheduler:
@@ -537,25 +541,94 @@ class ConcileScheduler:
     def _settle_dispatches(self) -> None:
         with self.log._read() as conn:
             rows = conn.execute("SELECT * FROM schedules WHERE status = 'dispatching'").fetchall()
+        for sched in self._rows_to_schedules(rows, "dispatching"):
+            try:
+                self._settle_one_dispatch(sched)
+            except Exception:
+                # One bad row must never stop settlement of the others (or kill the loop).
+                if _LIMITER.allow(f"settle:{sched['schedule_id']}"):
+                    _log.exception("scheduler: settling dispatch %s failed", sched["schedule_id"])
+
+    def _settle_one_dispatch(self, sched: Dict[str, Any]) -> None:
+        slot_id = sched["last_run_id"]
+        run = self.log.get_run(slot_id)
+        if run and run["completed_at"] is not None:
+            self._finish_dispatch(sched, slot_id, run)
+            return
+        if run is not None:
+            return
+        claim = self._valid_claim(sched.get("budget"), require_pid=True)
+        if claim is None:
+            self._quarantine_malformed(sched, from_status="dispatching")
+            return
+        if not self.log._pid_alive(int(claim["pid"])):
+            # Check the journal after observing owner death, inside the recovery transaction.
+            with self.log._write() as conn:
+                observed = conn.execute(
+                    "SELECT 1 FROM request_dedup WHERE client_request_id = ? "
+                    "UNION ALL SELECT 1 FROM runs WHERE run_id = ? LIMIT 1", (slot_id, slot_id),
+                ).fetchone()
+                status = "claimed" if observed is None and self.journaled_dispatch else "needs_reconcile"
+                conn.execute(
+                    "UPDATE schedules SET status = ? WHERE schedule_id = ? AND last_run_id = ? "
+                    "AND status = 'dispatching' AND NOT EXISTS (SELECT 1 FROM runs WHERE run_id = ?)",
+                    (status, sched["schedule_id"], slot_id, slot_id),
+                )
+
+    # ------------------------------------------------------------------ malformed-row containment
+
+    @staticmethod
+    def _valid_claim(budget: Any, *, require_pid: bool) -> Optional[Dict[str, Any]]:
+        """Return the persisted ``_claim`` dict if it has the expected shape, else ``None``."""
+        if not isinstance(budget, dict):
+            return None
+        claim = budget.get("_claim")
+        if not isinstance(claim, dict):
+            return None
+        try:
+            float(claim["slot"])
+            int(claim["missed"])
+            if require_pid:
+                int(claim["pid"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        return claim
+
+    def _rows_to_schedules(self, rows: Sequence[sqlite3.Row], status: str) -> List[Dict[str, Any]]:
+        """Map rows, quarantining any row that cannot even be decoded."""
+        out: List[Dict[str, Any]] = []
         for row in rows:
-            sched = self._row_to_schedule(row)
-            slot_id = sched["last_run_id"]
-            run = self.log.get_run(slot_id)
-            if run and run["completed_at"] is not None:
-                self._finish_dispatch(sched, slot_id, run)
-            elif run is None and not self.log._pid_alive(int(sched["budget"]["_claim"]["pid"])):
-                # Check the journal after observing owner death, inside the recovery transaction.
-                with self.log._write() as conn:
-                    observed = conn.execute(
-                        "SELECT 1 FROM request_dedup WHERE client_request_id = ? "
-                        "UNION ALL SELECT 1 FROM runs WHERE run_id = ? LIMIT 1", (slot_id, slot_id),
-                    ).fetchone()
-                    status = "claimed" if observed is None and self.journaled_dispatch else "needs_reconcile"
-                    conn.execute(
-                        "UPDATE schedules SET status = ? WHERE schedule_id = ? AND last_run_id = ? "
-                        "AND status = 'dispatching' AND NOT EXISTS (SELECT 1 FROM runs WHERE run_id = ?)",
-                        (status, sched["schedule_id"], slot_id, slot_id),
-                    )
+            try:
+                out.append(self._row_to_schedule(row))
+            except (KeyError, TypeError, ValueError, IndexError):
+                sid = ""
+                try:
+                    sid = str(row["schedule_id"])
+                except (KeyError, IndexError, TypeError):
+                    pass
+                _log.warning("scheduler: undecodable %s schedule row %r", status, sid, exc_info=True)
+                if sid:
+                    self._quarantine_malformed({"schedule_id": sid}, from_status=status)
+        return out
+
+    def _quarantine_malformed(self, sched: Dict[str, Any], *, from_status: str) -> None:
+        """Move a malformed claimed/dispatching row to ``needs_reconcile`` in its own transaction."""
+        sid = str(sched.get("schedule_id") or "")
+        _log.warning("scheduler: malformed claim on schedule %r (status=%s); moving to needs_reconcile",
+                     sid, from_status)
+        reason = t("scheduler.malformed_claim")
+        with self.log._write() as conn:
+            row = conn.execute("SELECT budget_json FROM schedules WHERE schedule_id = ?", (sid,)).fetchone()
+            if row is None:
+                return
+            budget = _safe_json_loads(row["budget_json"], {})
+            budget.pop("_claim", None)
+            budget["last_error"] = reason
+            conn.execute(
+                "UPDATE schedules SET status = 'needs_reconcile', budget_json = ? "
+                "WHERE schedule_id = ? AND status = ?",
+                (json.dumps(budget, ensure_ascii=False), sid, from_status),
+            )
 
     def _log_system_note(
         self,
@@ -575,7 +648,7 @@ class ConcileScheduler:
             )
         except Exception:
             # Room may have been deleted concurrently; do not break scheduler tick.
-            pass
+            _log.debug("scheduler: system note for room %s failed", room_id, exc_info=True)
 
     # ------------------------------------------------------------------ tick & background loop
 
@@ -593,8 +666,8 @@ class ConcileScheduler:
         self._settle_dispatches()
         self.claim_due_schedules(self.owner_id, now=now_ts)
         with self.log._read() as conn:
-            claimed = [self._row_to_schedule(row) for row in
-                       conn.execute("SELECT * FROM schedules WHERE status = 'claimed' ORDER BY created_at")]
+            claimed_rows = conn.execute("SELECT * FROM schedules WHERE status = 'claimed' ORDER BY created_at").fetchall()
+        claimed = self._rows_to_schedules(claimed_rows, "claimed")
         results: List[Dict[str, Any]] = []
 
         for sched in claimed:
@@ -608,12 +681,15 @@ class ConcileScheduler:
         sid = sched["schedule_id"]
         rid = sched["room_id"]
         seat = sched["seat_handle"]
+        claim = self._valid_claim(sched.get("budget"), require_pid=False)
+        if claim is None:
+            self._quarantine_malformed(sched, from_status="claimed")
+            return
         if not self.is_enabled() or not self._begin_dispatch(sched):
             return
         claim_run_id = sched["last_run_id"]
-        claim = sched["budget"]["_claim"]
-        sched.update(claim_run_id=claim_run_id, owner_id=self.owner_id, claimed_slot_at=claim["slot"],
-                     missed_intervals=claim["missed"], coalesced=bool(claim["missed"]))
+        sched.update(claim_run_id=claim_run_id, owner_id=self.owner_id, claimed_slot_at=float(claim["slot"]),
+                     missed_intervals=int(claim["missed"]), coalesced=bool(int(claim["missed"])))
 
         # 1. Runtime authorization / policy re-verification at trigger time.
         if self.check_policy_fn is not None:
@@ -829,7 +905,9 @@ class ConcileScheduler:
                 if self.is_enabled():
                     self.tick()
             except Exception:
-                pass
+                # Never die silently: a persistent failure must be visible (rate-limited).
+                if _LIMITER.allow("run_loop"):
+                    _log.exception("scheduler tick failed")
             self._stop_event.wait(self.poll_interval)
 
     def start(self) -> None:

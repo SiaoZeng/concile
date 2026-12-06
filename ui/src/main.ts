@@ -1,5 +1,5 @@
 /**
- * Concile Full-Page Multi-Provider Chat UI (v1.1.0)
+ * Concile Full-Page Multi-Provider Chat UI
  *
  * Thin bootstrap wiring the acyclic UI module DAG:
  * - Layer 0: `types`, `i18n`, `markdown`, `scroll`, `mcp_app_bridge`
@@ -143,7 +143,8 @@ async function boot(): Promise<void> {
     document.documentElement.style.height = '100%';
   } else {
     try {
-      await app.connect(undefined, { timeout: 1500 });
+      // Short probe when an HTTP fallback exists; give cold MCP hosts time to answer `ui/initialize`.
+      await app.connect(undefined, { timeout: isHttpPage ? 1500 : 10000 });
       S.transportMode = 'mcp';
       const ctx = app.getHostContext();
       if (ctx?.theme) applyDocumentTheme(ctx.theme);
@@ -200,4 +201,8 @@ async function boot(): Promise<void> {
 }
 
 
-void boot();
+boot().catch((err: unknown) => {
+  S.statusError = String((err as Error)?.message || err || t('error.mcpConnectFailed'));
+  S.statusErrorSource = 'action';
+  H.updateBanners();
+});

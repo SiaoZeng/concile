@@ -26,7 +26,13 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional
 
 from concile.i18n import current_locale, t
-from concile.proc_utils import child_seat_env, popen_group_kwargs, reap_after_stream, terminate_tree
+from concile.proc_utils import (
+    child_seat_env,
+    popen_group_kwargs,
+    reap_after_stream,
+    terminate_tree,
+    validate_resume_id,
+)
 from concile.redaction import (
     ProgressDeadline,
     SessionResumeError,
@@ -307,6 +313,7 @@ class ClaudeCodeAdapter:
         if not binary:
             raise RuntimeError(t("claude.not_found", turn_locale))
 
+        session_id = validate_resume_id(session_id, "Claude", locale=turn_locale) or None
         clean_prompt = redact_text(prompt)
         clean_model = validate_cli_token(model, "model") if model else "opus"
         clean_effort = (effort or "").strip().lower()
@@ -661,8 +668,8 @@ class ClaudeCodeAdapter:
             reap_after_stream(proc, timeout=10)
         finally:
             stop_watchdog.set()
-            if proc.poll() is None:
-                terminate_tree(proc, grace=2.0)
+            # Also reaps leftover process-group members after the leader exited (F01).
+            terminate_tree(proc, grace=2.0)
             was_cancelled = False
             if run_key:
                 with self._procs_lock:
@@ -717,7 +724,7 @@ class ClaudeCodeAdapter:
                 and not redacted_thinking
                 and is_session_not_found_error(err_str, expected_session_id=session_id)
             ):
-                raise SessionResumeError(f"Claude-Session {session_id} nicht mehr auffindbar: {err_str}")
+                raise SessionResumeError(t("error.session_not_found", turn_locale, provider="Claude", id=session_id, detail=err_str))
             msg = (
                 f"claude CLI exited {proc.returncode}: {err_str or 'no output'}"
                 if proc.returncode != 0

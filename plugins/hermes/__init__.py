@@ -194,6 +194,13 @@ def _open_authenticated_browser(target_url: Optional[str] = None) -> bool:
         return False
 
 
+def _open_reported_url(info: Optional[str]) -> bool:
+    """Open the URL reported by `_ensure_http_server` (the worker may serve a non-default port)."""
+    if info and info != CONCILE_URL:
+        return _open_authenticated_browser(info)
+    return _open_authenticated_browser()
+
+
 def _ensure_http_server(locale: Optional[str] = None) -> Tuple[bool, str]:
     loc = locale or _active_locale()
     with _START_LOCK:  # concurrent /concile invocations must not race two servers onto one port
@@ -296,8 +303,7 @@ def _handle_concile_command(raw_args: str) -> str:
     ok, info = _ensure_http_server(loc)
     if not ok:
         return _t("hermes_plugin.start_failed", loc, info=info)
-    opened = _open_authenticated_browser(info) if info != CONCILE_URL else _open_authenticated_browser()
-    if not opened:
+    if not _open_reported_url(info):
         return _t("hermes_plugin.open_failed", loc)
     return _t("hermes_plugin.running_msg", loc, url=info or CONCILE_URL, db=_db_path())
 
@@ -321,9 +327,11 @@ def register(ctx):
                 except (OSError, RuntimeError):
                     return json.dumps({"ok": False, "message": _t("hermes_plugin.lang_failed", loc)}, ensure_ascii=False)
             ok, info = _ensure_http_server(loc)
-            if ok and not _open_authenticated_browser():
-                ok, info = False, _t("hermes_plugin.open_failed", loc)
-            return json.dumps({"ok": ok, "url": CONCILE_URL if ok else "", "locale": loc, "message": info}, ensure_ascii=False)
+            # F29: open (and report) the URL the worker actually serves, exactly like `/concile`.
+            url = (info or CONCILE_URL) if ok else ""
+            if ok and not _open_reported_url(info):
+                ok, info, url = False, _t("hermes_plugin.open_failed", loc), ""
+            return json.dumps({"ok": ok, "url": url, "locale": loc, "message": info}, ensure_ascii=False)
 
         try:
             ctx.register_tool(

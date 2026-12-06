@@ -24,36 +24,35 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Tuple
 
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import concile_server  # noqa: E402
-from concile.acp_adapter import AcpAdapter  # noqa: E402
-from concile.codex_adapter import CodexAdapter  # noqa: E402
-from concile.event_log import EventLog  # noqa: E402
-from concile.execution_ledger import (  # noqa: E402
+import concile_server
+from concile.acp_adapter import AcpAdapter
+from concile.codex_adapter import CodexAdapter
+from concile.event_log import EventLog
+from concile.execution_ledger import (
     DedupConflictError,
     DedupScopeError,
     ExecutionLedger,
     LeaseConflictError,
     StaleLeaseOwnerError,
 )
-from concile.orchestrator import ConcileOrchestrator  # noqa: E402
-from concile.pi_adapter import PiAdapter  # noqa: E402
-from concile.redaction import SessionResumeError  # noqa: E402
-from concile.worker import WorkerClient, WorkerServer  # noqa: E402
-from concile.workflows import (  # noqa: E402
+from concile.orchestrator import ConcileOrchestrator
+from concile.pi_adapter import PiAdapter
+from concile.redaction import SessionResumeError
+from concile.worker import WorkerClient, WorkerServer
+from concile.workflows import (
     VerifierBudgetExceededError,
     WorkflowEngine,
 )
-from concile.workspace_evidence import (  # noqa: E402
+from concile.workspace_evidence import (
     capture_workspace_anchor,
     compare_anchors,
 )
-from concile.worktree_manager import (  # noqa: E402
+from concile.worktree_manager import (
     WorktreeDriftError,
     WorktreeManager,
 )

@@ -2,7 +2,7 @@ import { getLocale, t } from './i18n';
 import { escapeHtml } from './markdown';
 import { D, H, S } from './state';
 import type { Room } from './types';
-import { deferPanelRefreshOnBlur, formatRelativeAge, formatTime, showToast } from './utils';
+import { confirmDialog, deferPanelRefreshOnBlur, formatRelativeAge, formatTime, showToast } from './utils';
 
 export function closeRoomMenu(): void {
   if (D.elContextMenu) {
@@ -200,8 +200,15 @@ function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
     }),
     mkItem('🗑', t('menu.delete'), {
       danger: true,
-      onClick: () => {
+      onClick: async () => {
         closeRoomMenu();
+        const confirmed = await confirmDialog({
+          title: t('confirm.deleteRoomTitle'),
+          body: t('confirm.deleteRoomBody', { title: room.title || room.room_id }),
+          confirmLabel: t('menu.delete'),
+          danger: true,
+        });
+        if (!confirmed) return;
         S.allRooms = S.allRooms.filter((x) => x.room_id !== room.room_id);
         S.draftAttachments.delete(room.room_id);
         S.lastSidebarKey = '';
