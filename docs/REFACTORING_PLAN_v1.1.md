@@ -65,7 +65,7 @@ Bericht ≤ 400 Wörter: was geändert, warum, Gate-Ergebnisse, Abweichungen vom
 |---|---|---|
 | **G-test** | `/usr/bin/python3 -m compileall -q concile concile_server.py` und `uv run --with pytest pytest tests/ -q` — 0 Fehler, keine neuen Skips | sofort |
 | **G-lint** | `ruff check` mit eingefrorener Baseline: keine neuen Verstöße; `BLE001` (blindes `except`) nur abnehmend | Welle 0 |
-| **G-perf** | `tests/test_concile_bench.py` gegen `tests/bench_baseline.json`: 2- und 4-Seat-Mock-Turn (ms Overhead, Schreib-Transaktionen), `concile_app_state` inkrementell/unverändert (Bytes, ms), Leerlauf-Wakeups (0), Katalog warm (ms). Toleranz +10 %; Verbesserungen werden in die Baseline übernommen. Zähler/Bytes absolut gegen die Baseline; timings gated via interleaved A/B against the baseline commit (`scripts/bench.py --ab`). *Rebaseline 2026-12-07 (4A):* the A/B reference moved from `35d78f9` to the 4A merge `dcbc963`; accepted cumulative drift of waves 1–3 vs `35d78f9` (A/B, load ≈ 1.7): turn 2/4 seats +8.4 %/+7.9 % (≈ +0.25 ms per turn, provider registry), catalog warm ≈ +6 % (3M capability-aware slash modes), poll +7 %; 4A's own share vs `4ec43d6` +0.5..+2.9 %, write bytes per turn −19 %. Self-vs-self A/B noise reaches +9.4 %, so the reference is re-recorded at each reviewed wave/task boundary (never to absorb an unexplained regression) | Welle 0 |
+| **G-perf** | `tests/test_concile_bench.py` gegen `tests/bench_baseline.json`: 2- und 4-Seat-Mock-Turn (ms Overhead, Schreib-Transaktionen), `concile_app_state` inkrementell/unverändert (Bytes, ms), Leerlauf-Wakeups (0), Katalog warm (ms). Toleranz +10 %; Verbesserungen werden in die Baseline übernommen. Zähler/Bytes absolut gegen die Baseline; timings gated via interleaved A/B against the baseline commit (`scripts/bench.py --ab`). *Rebaseline 2026-12-07 (4A):* the A/B reference moved from `35d78f9` to the 4A merge `dcbc963`; accepted cumulative drift of waves 1–3 vs `35d78f9` (A/B, load ≈ 1.7): turn 2/4 seats +8.4 %/+7.9 % (≈ +0.25 ms per turn, provider registry), catalog warm ≈ +6 % (3M capability-aware slash modes), poll +7 %; 4A's own share vs `4ec43d6` +0.5..+2.9 %, write bytes per turn −19 %. Self-vs-self A/B noise reaches +9.4 %, so the reference is re-recorded at each reviewed wave/task boundary (never to absorb an unexplained regression). *4B (2026-12-07):* write counters grow by design (+1 txn per seat turn, +1 per Autopilot session; Anhang C.6); only the six `*_write_txns`/`*_write_bytes` baseline entries were re-recorded, timings stay gated against `dcbc963` | Welle 0 |
 | **G-sec** | Redaction-Korpus, Git-Härtung, HTTP-Header/CSP, Worktree-Symlink-Tests, Access-Mode-Fail-closed-Tests | Welle 1 |
 | **G-ui** | `npm ci && npm run check` (`tsc --noEmit`) `&& npm run build && npm run check:bundle` (Gesamt- und Komponentenbudgets in `ui/bundle-budget.json`: gesamt 512 KiB; katex 180, marked 40, i18n 50, app 200, css 48 KiB — Anhebung eines Komponentenbudgets nur mit Begründung im Commit); `git diff --exit-code ui/dist/concile.html` nach Rebuild (im Koordinator) | Welle 0 |
 | **G-replay** | Replay-Fixtures aller Provider deterministisch grün, ohne Sleeps | Welle 0 |
@@ -137,7 +137,7 @@ Reihenfolge: 3A → 3B → 3C → {3D, 3E, 3F, 3G, 3H, 3I} parallel → 3J.
 ### Welle 4 — Control Plane (seriell)
 
 - [ ] **4A [K] Coalescer und `seat_items`.** M9, P1-4 (Doppelspeicherung). Migration **005**. Neu `concile/turns/coalescer.py`; `concile/event_log_runs.py` (Snapshot-Upserts pro Item statt `seat_states_json`-Vollserialisierung; `seat_states_json` nur noch Status/Offsets), `orchestrator_turns.py` (Emit über Coalescer). *Validierung:* G-perf muss **besser** werden (Schreibvolumen); Charakterisierung.
-- [ ] **4B [K] Effects und Barriere.** Anhang C. Migration **006**. Neu `concile/turns/effects.py` (Tabelle, Claim, Worker), `server_dispatch.py` (`delete_room` als Plan), `orchestrator.py` (Start-/Shutdown-Reihenfolge), Recovery-Klassifikation. *Validierung:* G-perf (≤ 2 zusätzliche kleine Transaktionen pro Seat-Turn, im Budget), Replay „Absturz mitten im Turn“.
+- [ ] **4B [K] Effects und Barriere.** Anhang C. Migration **006**. Neu `concile/turns/effects.py` (Tabelle, Claim, Worker), `server_dispatch.py` (`delete_room` als Plan), `orchestrator.py` (Start-/Shutdown-Reihenfolge), Recovery-Klassifikation. *Validierung:* G-perf (≤ 2 zusätzliche kleine Transaktionen pro Seat-Turn, im Budget), Replay „Absturz mitten im Turn“. *Umsetzung 2026-12-07:* Anhang C (umgeschrieben, Abweichungen dort); Barriere in `orchestrator_cancel.py`, Start-/Shutdown-Reihenfolge in `orchestrator_lifecycle.py` (Fassade bleibt < 350 Zeilen); Replay `test_send_message_crash_mid_turn_recovered_on_restart` (SIGKILL des Owner-Prozesses mitten im Streaming).
 - [ ] **4C [K] `send_message` zerlegen.** P2-2. Neu `concile/turns/plan.py` (`plan_round(state, cmd) -> RoundPlan`, rein), `coordinator.py`, `seat_turn.py`; `orchestrator_turns.py` schrumpft auf Fassade. Funktionsbudget ≤ 150 LOC für neue Funktionen.
 - [ ] **4D [K] Mixins → Services.** P2-3. `orchestrator_*.py` → Services mit Konstruktor-Injection und `Protocol`-Ports; Laufzeit-Zyklen turns↔slash/interactions über `TurnDispatcher`-Port. Fassaden-LOC-Test durch Funktionsbudget + Kopplungs-Test ersetzen (`tests/test_concile_perf.py`).
 - [ ] **4E [A] Typisierte Dispatch-API.** P2-5. `server_dispatch.py`, `concile_server.py` (Schema), neu `concile/dispatch_models.py`. Request-Dataclass pro Action, Handler-Tabelle, stdlib-Validator. Nach 4D.
@@ -351,44 +351,52 @@ Coalescer: 50 ms Flush-Fenster pro Item, Writer bündelt ≤ 64 Upserts pro Tran
 
 ## Anhang C — Spec: Effects und Multi-Seat-Semantik
 
+*Stand 4B (2026-12-07): umgesetzt in `concile/migrations_006_effects.py`, `concile/turns/effects.py`, `orchestrator_cancel.py` (Barriere), `orchestrator_lifecycle.py` (Start/Shutdown), `orchestrator_turns.py` (Claims), `event_log_runs.create_run` (Admission). Abweichungen vom ursprünglichen Entwurf sind je Abschnitt als* Abweichung *markiert.*
+
 ### C.1 Tabelle (Migration 006)
 
 ```sql
 CREATE TABLE effects (
-  effect_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, seat_handle TEXT,   -- NULL = raumweit
-  kind TEXT NOT NULL, payload_json TEXT NOT NULL,
+  effect_id TEXT PRIMARY KEY,
+  room_id TEXT NOT NULL REFERENCES rooms(room_id) ON DELETE CASCADE,
+  seat_handle TEXT,                                   -- Lane; NULL = raumweit
+  kind TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}',
   status TEXT NOT NULL CHECK(status IN ('pending','running','done','failed','cancelled')),
-  process_bound INTEGER NOT NULL, attempt INTEGER NOT NULL DEFAULT 0,
-  owner_id TEXT, created_at REAL NOT NULL, claimed_at REAL, error TEXT
+  process_bound INTEGER NOT NULL CHECK(process_bound IN (0,1)),
+  attempt INTEGER NOT NULL DEFAULT 0 CHECK(attempt >= 0),
+  owner_id TEXT, created_at REAL NOT NULL, claimed_at REAL, finished_at REAL, error TEXT
 );
 CREATE INDEX idx_effects_claim ON effects(status, room_id, seat_handle, created_at);
+CREATE INDEX idx_effects_owner ON effects(owner_id, status);
 ```
 
-Kinds: `seat.turn.start`, `seat.turn.steer`, `seat.turn.interrupt` (process_bound = 1); `room.delete`, `room.cleanup`, `seat.session.release` (process_bound = 0).
+Statusmaschine in `ledger_common.ALLOWED_TRANSITIONS[effect]`: `pending → {running, cancelled}`, `running → {done, failed, cancelled, pending}` (`running → pending` nur für nicht-process-bound Effects eines gegangenen/herunterfahrenden Owners); terminal ist final.
+
+Kinds (`turns/effects.KINDS`): `seat.turn.start` (process_bound = 1, Lane = Seat-Handle, `/btw`-Sidecar `<handle>+btw:<run_id>`), `room.autopilot` (process_bound = 1, Lane `#autopilot:<run_id>` des ersten Runs der Session), `room.delete` (process_bound = 0, raumweit).
+
+*Abweichungen:* `ON DELETE CASCADE` an `rooms` (Effects samt Barriere verschwinden in derselben Transaktion wie der Raum, wie seine Runs); `finished_at`; Bereichs-Checks; zweiter Index für Owner-Tod/Shutdown/Recovery. Eine vorhandene Tabelle gleicher Form wird übernommen, eine fremde Form bricht die Migration ab. Nicht eingeführt (YAGNI, kein Aufrufer): `seat.turn.steer`/`seat.turn.interrupt` (Steer und Stop wirken nur auf einen laufenden process-bound Turn, den nur sein Owner-Prozess erreicht; sie bleiben direkte Aufrufe an den laufenden `seat.turn.start`), `room.cleanup` (Teil des `room.delete`-Plans), `seat.session.release` (Session-Leases gibt die Recovery frei).
 
 ### C.2 Claim-Regel
 
-Ein Effect E ist claimbar, wenn `status='pending'` und
+- **Lane-Effect** (Seat-Turn, Coordinator): wird in einer `BEGIN IMMEDIATE`-Transaktion direkt als `running` eingefügt, wenn der Raum keinen offenen raumweiten Effect hat (sonst `RoomDeletionRejected`, Seat endet `cancelled` mit `dispatch.app.room_deleting`) und dieselbe Lane keinen offenen Effect hat (sonst `EffectBusy`, eine `LeaseConflictError`). Ein eigener noch `running` Effect derselben Lane (Abschluss fehlgeschlagen) wird als `failed`/`stale_claim` abgeschlossen statt die Lane zu blockieren. *Abweichung:* keine `pending`-Warteschlange für Lanes — die prozesslokale Seat-Serialisierung bleibt, ein `pending`-Schritt kostete eine weitere Transaktion pro Turn.
+- **Raumweit** (`room.delete`, Barriere): wird `pending` eingefügt (höchstens eine offene je Raum) und blockiert ab da jeden neuen Claim des Raums, auch von Peer-Prozessen und `create_run`. Claim atomar per `UPDATE … SET status='running' WHERE effect_id = (SELECT … AND NOT EXISTS running AND NOT EXISTS older pending) RETURNING` (SQLite ≥ 3.35).
+- **Owner-Lebendigkeit:** über die Prozess-Lease `owner:<owner_id>` in `seat_leases` (TTL 45 s, erneuert vom Lease-Heartbeat, solange der Owner offene Effects hat). Tot = Lease fehlt/fremd, PID tot oder Lease abgelaufen (außer bei kürzlichem Host-Schlaf, `WALL_CLOCK.jumps_after`). Jeder Claim und jede Blocker-Abfrage erledigt zuerst die Effects toter Owner: process-bound → `cancelled` (`owner_gone`), sonst → besitzerloses `pending` (Replay durch den Effect-Worker).
 
-- (Seat-Effect) kein Effect desselben `(room_id, seat_handle)` `running` ist und kein älterer desselben Schlüssels `pending` ist, **und** kein raumweiter Effect des Raums `running` oder älter `pending` ist;
-- (raumweit) kein Effect des Raums `running` ist und kein älterer des Raums `pending` ist (Barriere).
+### C.3 Runde, Autopilot-Session, Wellen
 
-Claim atomar per `UPDATE effects SET status='running', owner_id=?, claimed_at=? WHERE effect_id = (SELECT … LIMIT 1) RETURNING *` (SQLite ≥ 3.35, vorhanden: 3.54).
-
-### C.3 Runde
-
-- Eine Nutzernachricht → eine Runde → N `seat.turn.start`-Effects (parallel) oder seriell verkettet (`serial_writers`).
-- Rundenstatus wird abgeleitet (kompatibel zu den bestehenden `runs.status`-Werten): `running`, solange ein Seat-Run nicht terminal ist; sonst `completed` (alle ok), `partial_error` (mind. einer ok, mind. einer nicht ok), `cancelled` (alle cancelled), `error` (sonst).
-- Steer/Cancel an den Raum → je Seat ein Effect, jeweils gebunden an `seat_run.status == running` und `attempt_id`.
+- Eine Nutzernachricht → ein Run (Runde) → je Ziel-Seat ein `seat.turn.start`-Effect (parallel, oder seriell verkettet bei `serial_writers`); der Claim läuft beim Seat-Start, der Abschluss (`done`/`failed`/`cancelled` aus dem Seat-Ergebnis) in der Lease-Freigabe-Transaktion des Seats (C.6).
+- **Autopilot (sota-1.2, Delta §3 T-1):** Nutzernachricht → **Autopilot-Session** → Wellen. Der erste Run der Session claimt in seiner `create_run`-Transaktion den `room.autopilot`-Effect (Admission); jede Welle ist ein eigener Run mit eigenen Seat-Effects; eine Welle n+1 eines Seats startet, sobald dessen Lane frei ist, während andere Seats noch Welle n laufen (Claim pro `(room, seat)`). Die Session schließt den Coordinator-Effect beim Ende (`done`, bei Stop/Abbruch `cancelled`, bei Start-Fehler `failed`).
+- Rundenstatus bleibt abgeleitet (`running`, `completed`, `partial_error`, `cancelled`, `error`), unverändert.
+- **Barriere `delete_room` als Plan** (`orchestrator_cancel.delete_room`): (1) Barriere einfügen (sonst `room_deleting`), (2) laufende Runs und Autopilot stoppen, (3) warten, bis lokale Executors, alle Seat-Effects aller Wellen, der Coordinator-Effect und Runs von Peer-Prozessen fertig sind, und die Barriere claimen, (4) Worktrees entfernen, Raum löschen (Cascade), Locks/Attachments aufräumen. Timeout (20 s) → Barriere `cancelled` (`lifted`), Raum bleibt, Fehler `room_delete_busy`. Steer/Cancel bleiben direkte Aufrufe (C.1).
 
 ### C.4 Recovery beim Start
 
-1. Migrationen. 2. `process_bound`-Effects mit `status in (pending, running)` → `cancelled`; zugehörige Seat-Runs → `interrupted` mit Systemnotiz. 3. Nicht-process_bound `running` → `pending` (Replay-sicher, idempotent implementiert). 4. Worker starten. 5. Scheduler starten.
+1. `EventLog` öffnen: Migrationen; Runs toter PIDs werden wie bisher `interrupted`/`error` (Partial-Checkpoint bleibt). 2. `EffectStore.recover`: process-bound Effects toter Owner → `cancelled` (`owner_gone`), deren noch laufende Runs (Owner per Lease tot, PID wiederverwendet) → wie 1., Nicht-Goal-Leases des Owners (Seat, Workspace, Session) und seine Prozess-Lease frei; Zählung geloggt. 3. Nicht-process-bound → besitzerloses `pending`. Danach Interactions/Request-Journal/Goal-Reconcile wie bisher. 4. Effect-Worker starten: ein unterbrochenes `room.delete` wird vom nächsten Owner zu Ende geführt (der Raum war bereits gesperrt; *Abweichung offen zur Nutzerentscheidung:* alternativ Barriere aufheben). 5. Scheduler starten (Aufrufer).
 
 ### C.5 Shutdown
 
-1. Admission schließen (neue Commands ablehnen). 2. Scheduler stoppen. 3. Laufende Seat-Turns interrupten (Timeout 15 s, danach `unresponsive` markieren). 4. Effect-Worker stoppen (`join` mit Timeout). 5. Coalescer flushen. 6. Sessions parallel schließen (`SessionPool.close_all`, je Timeout 5 s, Prozessgruppe mit Eskalation). 7. Leases freigeben. 8. DB-Verbindungen schließen.
+Wie umgesetzt (`orchestrator_lifecycle` Docstring): 1. Admission schließen. 2. Scheduler stoppen. 3. Interactions verweigern, Runs und Autopilot-Sessions abbrechen. 4./5. begrenzte Wartezeiten, Pools `shutdown(cancel_futures=True)`. 5a. Effect-Worker stoppen (`join` 2 s), offene Effects dieses Owners deterministisch abschließen: process-bound → `cancelled` (`shutdown`), sonst → besitzerlos `pending` (Replay durch den nächsten Owner). 6. Coalescer flushen. 7. Sessions parallel schließen (`SessionPool.close_all`). 8. Heartbeat stoppen, Leases inkl. Prozess-Lease freigeben. 9. DB schließen.
 
 ### C.6 Budget
 
-Pro Seat-Turn höchstens zwei zusätzliche kleine Transaktionen (Claim, Abschluss); Abschluss wird mit Lease-Freigabe und Run-Finish in einer Transaktion zusammengelegt. G-perf muss das bestätigen; sonst wird der Claim in die bestehende Start-Transaktion gefaltet.
+Ziel: pro Seat-Turn höchstens zwei zusätzliche kleine Transaktionen. *Gemessen (4B, `scripts/bench.py --ab` gegen `dcbc963`):* +1 Transaktion je Seat-Turn (Claim); der Abschluss läuft in der Lease-Freigabe-Transaktion (`release_leases(fences, guard=…)`). Coordinator: Claim in der `create_run`-Transaktion, Abschluss +1 Transaktion je Session. Schreibtransaktionen 2 Seats 25 → 27, 4 Seats 46 → 50, Autopilot 2×2 51 → 56; Schreibbytes +3,5 % / +2,4 % / +4,4 %; Overhead +6,4..6,6 % (Toleranz +10 %). Fallback, falls das Timing-Budget reißt: Claim in die Seat-Lease-Transaktion falten.
