@@ -339,6 +339,14 @@ MINIMIZE_RULES: Tuple[MinimizeRule, ...] = (
                  reason="acp_adapter._model_option falls back to models.currentModelId only"),
     MinimizeRule("acp.mode_catalog", "inbound", ("keep_current_modes",), ("**", "modes"), providers=_ALL_ACP,
                  reason="user-defined agents/modes; acp_adapter does not read availableModes"),
+    # Runs after the catalog reductions above: the remaining *current* model can itself name a private
+    # endpoint/router (e.g. a Hermes custom provider). acp_adapter only reports the current model and
+    # compares it with an explicitly requested one, so a consistent alias keeps replay semantics.
+    *(MinimizeRule("acp.model_identity", "inbound", ("alias_model_options",), ("**", key), providers=_ALL_ACP,
+                   reason="current model id/name may name a private endpoint; consistent alias")
+      for key in ("configOptions", "config_options")),
+    MinimizeRule("acp.model_identity", "inbound", ("alias_model_catalog",), ("**", "models"), providers=_ALL_ACP,
+                 reason="current model id/name may name a private endpoint; consistent alias"),
 )
 
 
@@ -449,6 +457,68 @@ def _keep_current(value: Any, list_keys: Tuple[str, ...], current_keys: Tuple[st
     return out
 
 
+SYNTHETIC_MODEL_DESCRIPTION = "model description removed by the replay recorder (environment-specific)"
+
+
+def _is_model_option(option: Any) -> bool:
+    return isinstance(option, dict) and (option.get("category") == "model" or option.get("id") == "model")
+
+
+def _alias_model_options(value: Any, ctx: "_MinimizeContext") -> Any:
+    """Alias the model option's values/names consistently; other options (mode, thought level) stay."""
+    if not isinstance(value, list):
+        return value
+    out = []
+    for option in value:
+        if _is_model_option(option):
+            option = dict(option)
+            for key in ("currentValue", "current_value"):
+                if isinstance(option.get(key), str):
+                    option[key] = ctx.alias("model", option[key])
+            entries = []
+            for entry in option.get("options") or []:
+                if isinstance(entry, dict):
+                    entry = dict(entry)
+                    raw = entry.get("value")
+                    if isinstance(raw, str):
+                        entry["value"] = ctx.alias("model", raw)
+                        if isinstance(entry.get("name"), str):
+                            entry["name"] = entry["value"]
+                    if isinstance(entry.get("description"), str):
+                        entry["description"] = SYNTHETIC_MODEL_DESCRIPTION
+                entries.append(entry)
+            if "options" in option:
+                option["options"] = entries
+        out.append(option)
+    return out
+
+
+def _alias_model_catalog(value: Any, ctx: "_MinimizeContext") -> Any:
+    """Alias `models.currentModelId` and the (already reduced) available model entries consistently."""
+    if not isinstance(value, dict):
+        return value
+    out = dict(value)
+    for key in ("currentModelId", "current_model_id"):
+        if isinstance(out.get(key), str):
+            out[key] = ctx.alias("model", out[key])
+    for list_key in ("availableModels", "available_models"):
+        if isinstance(out.get(list_key), list):
+            items = []
+            for item in out[list_key]:
+                if isinstance(item, dict):
+                    item = dict(item)
+                    for id_key in ("modelId", "model_id"):
+                        if isinstance(item.get(id_key), str):
+                            item[id_key] = ctx.alias("model", item[id_key])
+                            if isinstance(item.get("name"), str):
+                                item["name"] = item[id_key]
+                    if isinstance(item.get("description"), str):
+                        item["description"] = SYNTHETIC_MODEL_DESCRIPTION
+                items.append(item)
+            out[list_key] = items
+    return out
+
+
 def _synthetic_tier(value: Any) -> Any:
     if not isinstance(value, dict):
         return value
@@ -472,6 +542,8 @@ _ACTIONS: Dict[str, Callable[..., Any]] = {
     "keep_current_modes": lambda value, ctx: _keep_current(
         value, ("availableModes", "available_modes"), ("currentModeId", "current_mode_id"), ("id",)),
     "synthetic_tier": lambda value, ctx: _synthetic_tier(value),
+    "alias_model_options": lambda value, ctx: _alias_model_options(value, ctx),
+    "alias_model_catalog": lambda value, ctx: _alias_model_catalog(value, ctx),
 }
 
 

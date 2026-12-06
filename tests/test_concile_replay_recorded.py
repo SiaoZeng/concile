@@ -78,6 +78,8 @@ EXPECTED_RECORDINGS = {
     "pi": {"simple_turn", "cancel_during_streaming", "steer"},
     "claude": {"simple_turn", "cancel_during_streaming"},
     "hermes": {"simple_turn", "cancel_during_streaming"},
+    # Recorded 2026-12-06 with the configured Hermes default model (model id aliased by the recorder).
+    "hermes_acp": {"simple_turn", "cancel_during_streaming", "hermes_continuation"},
 }
 # Real ACP recordings that do not represent a current Concile path are parked in recorded_pending/
 # instead of being edited (see module doc), each with its reason here. None are parked right now.
@@ -376,7 +378,7 @@ def _minimize(provider: str, entries: List[Dict[str, Any]], argv: Optional[List[
     return rr.minimize_transcript(header, entries, provider=provider)
 
 
-def test_minimization_acp_keeps_parsed_shape_and_current_model():
+def test_minimization_acp_keeps_parsed_shape_and_aliases_current_model():
     entries = [
         {"type": "expect_outbound", "frame": {"id": {"$capture": "req_1"}, "method": "session/new",
                                               "params": {"cwd": "<workspace>", "mcpServers": [{"name": "private"}]}}},
@@ -398,20 +400,27 @@ def test_minimization_acp_keeps_parsed_shape_and_current_model():
     _, out, applied = _minimize("opencode", entries)
     assert out[0]["frame"]["params"]["mcpServers"] == {"$type": "array"}
     res = out[1]["frame"]["result"]
-    assert res["models"] == {"currentModelId": "m-b", "availableModels": [{"modelId": "m-b"}]}
+    # The catalog is reduced to the current model, whose id can name a private endpoint/router: it is
+    # aliased consistently (same raw id -> same alias in every frame), so replay semantics stay intact.
+    assert res["models"] == {"currentModelId": "model-1", "availableModels": [{"modelId": "model-1"}]}
     assert res["modes"]["availableModes"] == [{"id": "build"}]
-    assert res["configOptions"][0]["options"] == [{"value": "m-b"}]
+    assert res["configOptions"][0]["currentValue"] == "model-1"
+    assert res["configOptions"][0]["options"] == [{"value": "model-1"}]
     assert res["configOptions"][1]["options"] == [{"value": "low"}, {"value": "high"}]  # not a catalog
+    assert res["configOptions"][1]["currentValue"] == "high"  # only the model option is aliased
+    assert res["modes"]["currentModeId"] == "build"
     assert res["_meta"]["antigravity"]["tier"] == {"name": "Synthetic Tier", "id": "synthetic-tier",
                                                    "upgradeUri": ""}
     commands = out[2]["frame"]["params"]["update"]["availableCommands"]
     assert [c["name"] for c in commands] == ["compact", "review"] and commands[1]["input"]
     assert "private" not in json.dumps(out) and "my-skill" not in json.dumps(out)
     assert applied["acp.available_commands"] == 1 and applied["config.mcp_servers.outbound"] == 1
+    assert applied["acp.model_identity"] >= 2
+    assert "m-b" not in json.dumps(res)
     # The adapter's own parsers see the same semantics on the minimized frame.
     from concile.acp_adapter import AcpClient, _normalize_available_commands
 
-    assert AcpClient._model_option(res) == ("model", "m-b")
+    assert AcpClient._model_option(res) == ("model", "model-1")
     assert [c["name"] for c in _normalize_available_commands(commands)] == ["compact", "review"]
 
 
