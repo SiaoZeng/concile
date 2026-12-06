@@ -19,6 +19,8 @@ from concile.i18n import t
 from concile.log import get_logger
 from concile.migrations_002_status_checks import migrate_002_status_checks
 from concile.migrations_003_schedules import migrate_003_schedules
+from concile.migrations_004_provider_instances import migrate_004_provider_instances
+from concile.providers.instances import seat_instance
 from concile.redaction import normalize_seat_handle, redact_text
 
 logger = get_logger(__name__)
@@ -168,6 +170,8 @@ def sanitize_seat_configs(raw_seats: Sequence[Dict[str, Any]]) -> List[Dict[str,
             "handle": handle,
             "label": redact_text(str(item.get("label") or handle).strip())[:60],
             "provider": provider,
+            # Provider instance of the seat (plan A.1/A.2): missing or invalid -> the provider's default instance.
+            "instance": provider if config_error else seat_instance(item.get("instance"), provider),
             "model": str(item.get("model") or "").strip()[:204],
             "effort": str(item.get("effort") or "medium").strip().lower()[:24],
             "access_mode": access,
@@ -862,6 +866,7 @@ MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "baseline v1.2", _migration_001_baseline),
     (2, "status CHECK constraints", functools.partial(migrate_002_status_checks, rebuild_table=_rebuild_table)),
     (3, "schedule time zones, claims and history", migrate_003_schedules),
+    (4, "provider instances", migrate_004_provider_instances),
 ]
 
 

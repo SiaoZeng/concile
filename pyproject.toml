@@ -37,7 +37,10 @@ dev = ["pytest>=8", "pytest-timeout>=2.3", "ruff==0.17.6", "mypy>=1.15"]
 
 [tool.setuptools]
 py-modules = ["concile_server"]
-packages = ["concile"]
+packages = ["concile", "concile.providers"]
+
+[tool.setuptools.package-data]
+"concile.providers" = ["compat.json"]
 
 [tool.setuptools.dynamic]
 version = { attr = "concile.__version__" }

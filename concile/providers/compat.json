@@ -1,0 +1,8 @@
+{
+  "codex": {"pattern": "codex-cli\\s+v?(\\d+\\.\\d+\\.\\d+)", "ranges": [{"lt": "0.171.0", "status": "unsupported"}]},
+  "antigravity": {"pattern": "(?:^|\\s)v?(\\d+\\.\\d+\\.\\d+)", "ranges": [{"lt": "1.5.19", "status": "unsupported"}]},
+  "claude": {"pattern": "^v?(\\d+\\.\\d+\\.\\d+)", "ranges": [{"lt": "2.1.0", "status": "unsupported"}]},
+  "hermes": {"pattern": "(?:^|\\s)v?(\\d+\\.\\d+\\.\\d+)", "ranges": [{"lt": "0.23.0", "status": "unsupported"}]},
+  "opencode": {"pattern": "^v?(\\d+\\.\\d+\\.\\d+)", "ranges": [{"lt": "2.3.0", "status": "unsupported"}]},
+  "pi": {"pattern": "^v?(\\d+\\.\\d+\\.\\d+)", "ranges": [{"lt": "1.6.0", "status": "unsupported"}]}
+}

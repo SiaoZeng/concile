@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from concile.i18n import DEFAULT_LOCALE, normalize_locale
 from concile.log import get_logger
+from concile.providers.compat import bundled_min_versions
 
 logger = get_logger(__name__)
 
@@ -99,14 +100,8 @@ _EXEC_KIND_BADGE_LABELS: Dict[str, Dict[str, str]] = {
     },
 }
 
-_PROVIDER_MIN_VERSIONS: Dict[str, str] = {
-    "codex": "0.171.0",
-    "antigravity": "1.5.19",
-    "claude": "2.1.0",
-    "hermes": "0.23.0",
-    "opencode": "2.3.0",
-    "pi": "1.6.0",
-}
+# Minimum supported CLI versions, single-sourced in `concile/providers/compat.json` (plan A.5).
+_PROVIDER_MIN_VERSIONS: Dict[str, str] = bundled_min_versions()
 
 _COMMAND_SPECS: List[Dict[str, Any]] = [
     # --- Goal lifecycle & budget ---

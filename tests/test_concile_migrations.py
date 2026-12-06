@@ -32,6 +32,9 @@ from concile.db_schema import (
 from concile.event_log import EventLog
 from concile.i18n import SUPPORTED_LOCALES, t
 from concile.migrations_002_status_checks import REPORT_META_KEY, STATUS_TABLES, status_check_clause
+from concile.migrations_004_provider_instances import PROVIDER_INSTANCES_DDL, migrate_004_provider_instances
+from concile.providers.drivers import DEFAULT_INSTANCES
+from concile.providers.instances import insert_missing_defaults
 from concile.worker import acquire_owner_lock, worker_lock_path
 
 FIXTURES = REPO / "tests" / "fixtures"
@@ -99,6 +102,17 @@ def _rows(db_path: Path) -> dict:
     return out
 
 
+def _without_timestamps(rows: list) -> list:
+    return sorted(({k: v for k, v in r.items() if k not in ("created_at", "updated_at")} for r in rows),
+                  key=lambda r: r["instance_id"])
+
+
+def _default_instance_rows() -> list:
+    return sorted(({"instance_id": d.instance_id, "driver": d.driver, "label": d.label,
+                    "config_json": json.dumps(dict(d.config), sort_keys=True), "env_json": "[]", "enabled": 1}
+                   for d in DEFAULT_INSTANCES), key=lambda r: r["instance_id"])
+
+
 def _file_state(db_path: Path) -> dict:
     state = {}
     for path in sorted(db_path.parent.rglob("*")):
@@ -117,7 +131,7 @@ def _mode(path: Path) -> int:
 
 def test_migrations_are_strictly_ascending_and_lock_matches_worker(tmp_path, monkeypatch):
     numbers = [n for n, _, _ in db_schema.MIGRATIONS]
-    assert numbers == sorted(set(numbers)) and numbers[:3] == [1, 2, 3]
+    assert numbers == sorted(set(numbers)) and numbers[:4] == [1, 2, 3, 4]
     assert latest_schema_version() == numbers[-1] == LATEST
     assert owner_lock_path(tmp_path.resolve()) == worker_lock_path(tmp_path)
     baseline = db_schema.MIGRATIONS[0]
@@ -192,6 +206,9 @@ def test_migrated_release_database_has_identical_schema_and_data(tmp_path, fixtu
     before_rows["schedules"] = sorted(({**r, **SCHEDULE_003_DEFAULTS} for r in before_rows["schedules"]),
                                       key=lambda r: json.dumps(r, sort_keys=True))
     before_rows["schedule_runs"] = []  # migration 003: new, empty history table
+    # Migration 004: new table holding exactly the default instances (timestamps = migration time).
+    assert _without_timestamps(after_rows["provider_instances"]) == _default_instance_rows()
+    before_rows["provider_instances"] = after_rows["provider_instances"]
     expected_changes = {"request_dedup", "room_worktree_bindings", "workflow_handovers", "workflows"}
     assert set(after_rows) == set(before_rows)
     for table, rows in before_rows.items():
@@ -654,3 +671,60 @@ def test_lock_wait_times_out_with_clear_error(tmp_path):
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
     assert not (tmp_path / "backups").exists()
+
+
+# --------------------------------------------------------------------------- migration 004 (provider instances)
+
+
+def test_fresh_database_has_the_default_provider_instances(tmp_path):
+    db = tmp_path / "concile.db"
+    migrate_database(db)
+    rows = _rows(db)["provider_instances"]
+    assert _without_timestamps(rows) == _default_instance_rows()
+    assert {r["instance_id"] for r in rows} == set(db_schema.VALID_PROVIDERS)
+    assert all(r["created_at"] == r["updated_at"] > 0 for r in rows)
+
+
+def test_migration_004_never_overwrites_and_restores_only_missing_defaults(tmp_path):
+    db = _load_fixture(tmp_path / "concile.db", "db_v1_2_0.sql")
+    migrate_database(db)
+    with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+        conn.execute("UPDATE provider_instances SET label = 'Mine', enabled = 0, env_json = ? WHERE instance_id = 'codex'",
+                     (json.dumps([{"name": "OPENAI_API_KEY", "ref": "env:MY_KEY"}]),))
+        conn.execute("DELETE FROM provider_instances WHERE instance_id = 'pi'")
+        before = {r[0]: r for r in conn.execute("SELECT * FROM provider_instances")}
+        conn.execute("BEGIN IMMEDIATE")
+        assert insert_missing_defaults(conn, now=123.0) == ["pi"]
+        conn.execute("COMMIT")
+        after = {r[0]: r for r in conn.execute("SELECT * FROM provider_instances")}
+    assert {k: v for k, v in after.items() if k != "pi"} == before
+    assert after["codex"][2:6] == ("Mine", '{}', json.dumps([{"name": "OPENAI_API_KEY", "ref": "env:MY_KEY"}]), 0)
+    assert after["pi"][6] == after["pi"][7] == 123.0
+
+
+def test_migration_004_accepts_an_identical_table_and_refuses_a_foreign_one(tmp_path):
+    with closing(sqlite3.connect(":memory:", isolation_level=None)) as conn:
+        conn.execute(PROVIDER_INSTANCES_DDL)
+        conn.execute("INSERT INTO provider_instances VALUES ('codex', 'codex', 'Kept', '{}', '[]', 1, 1, 1)")
+        migrate_004_provider_instances(conn)
+        assert conn.execute("SELECT label FROM provider_instances WHERE instance_id = 'codex'").fetchone() == ("Kept",)
+        assert conn.execute("SELECT COUNT(*) FROM provider_instances").fetchone()[0] == len(DEFAULT_INSTANCES)
+    with closing(sqlite3.connect(":memory:", isolation_level=None)) as conn:
+        conn.execute("CREATE TABLE provider_instances (instance_id TEXT PRIMARY KEY, kind TEXT)")
+        with pytest.raises(RuntimeError, match="different shape"):
+            migrate_004_provider_instances(conn)
+
+
+def test_seat_configs_get_an_instance_field_defaulting_to_the_provider():
+    from concile.db_schema import sanitize_seat_configs
+
+    seats = sanitize_seat_configs([
+        {"handle": "codex", "provider": "codex"},
+        {"handle": "agy2", "provider": "acp", "instance": "agy_acp"},  # alias -> `acp` instance
+        {"handle": "oc", "provider": "opencode", "instance": "my-opencode"},
+        {"handle": "bad", "provider": "pi", "instance": "Not Valid!"},
+        {"handle": "typo", "provider": "claud", "instance": "claud"},
+    ])
+    assert {s["handle"]: s["instance"] for s in seats} == {
+        "codex": "codex", "agy2": "acp", "oc": "my-opencode", "bad": "pi", "typo": "hermes"}
+    assert sanitize_seat_configs(seats) == seats  # idempotent
