@@ -28,7 +28,7 @@ from concile.redaction import (
 )
 from concile.log import RateLimiter, get_logger
 
-_log = get_logger(__name__)
+logger = get_logger(__name__)
 _FLUSH_LIMITER = RateLimiter(30.0)
 
 STREAM_FLUSH_INTERVAL = 0.25
@@ -594,7 +594,7 @@ class EventLogRunsMixin:
                     # `last_flush` was bumped before the attempt), so this never hot-loops; but a
                     # persistent failure (locked DB, non-JSON patch value) must be visible.
                     if _FLUSH_LIMITER.allow(f"flush:{rid}"):
-                        _log.warning("live-state flush for run %s failed; will retry", rid, exc_info=True)
+                        logger.warning("live-state flush for run %s failed; will retry", rid, exc_info=True)
                     time.sleep(0.05)
 
     def _flush_run(self, run_id: str, conn: Optional[sqlite3.Connection] = None) -> bool:
@@ -633,7 +633,7 @@ class EventLogRunsMixin:
             try:
                 self._flush_run(rid)
             except Exception:
-                _log.warning("forced live-state flush for run %s failed", rid, exc_info=True)
+                logger.warning("forced live-state flush for run %s failed", rid, exc_info=True)
 
     def _overlay_run(self, run: Dict[str, Any]) -> Dict[str, Any]:
         if run["status"] != "running":

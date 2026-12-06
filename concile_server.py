@@ -75,7 +75,7 @@ from concile.server_dispatch import (  # noqa: F401 (re-exported)
     _workflow_wait_seconds,
 )
 
-_log = get_logger("concile.server")
+logger = get_logger("concile.server")
 
 # Re-exported protocol surface (tests and external callers import these from `concile_server`).
 _SUPPORTED_PROTOCOLS = tuple(SUPPORTED_PROTOCOL_VERSIONS)
@@ -446,7 +446,7 @@ class ConcileServer(ServerDispatchMixin):
         except Exception as exc:
             # Tool execution failures are reported in-band (`isError`) so the caller can show them.
             err_msg = redact_text(str(exc))
-            _log.debug("tool %s failed: %s", name, err_msg)
+            logger.debug("tool %s failed: %s", name, err_msg)
             return jsonrpc.ok(msg_id, {
                 "content": [{"type": "text", "text": json.dumps({"error": err_msg})}],
                 "structuredContent": {"error": err_msg},
@@ -513,7 +513,7 @@ def _run_stdio_loop(dispatch_fn: Callable[[Dict[str, Any]], Optional[Dict[str, A
         try:
             reply = dispatch_fn(msg)
         except Exception as exc:
-            _log.warning("unhandled error while dispatching %s", msg.get("method"), exc_info=True)
+            logger.warning("unhandled error while dispatching %s", msg.get("method"), exc_info=True)
             reply = (
                 jsonrpc.err(msg.get("id"), jsonrpc.INTERNAL_ERROR, redact_text(str(exc))) if "id" in msg else None
             )
@@ -666,9 +666,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             try:
                 log_file = setup_logging(data_dir)
             except OSError as exc:
-                _log.warning("owner log file disabled, stderr only: %s", exc)
+                logger.warning("owner log file disabled, stderr only: %s", exc)
             else:
-                _log.info("Concile %s owner started (pid=%d, log=%s)",
+                logger.info("Concile %s owner started (pid=%d, log=%s)",
                           "standalone" if parsed.standalone else "worker", os.getpid(), log_file)
             orch, srv = _build_local_server(data_dir)
             try:

@@ -44,7 +44,7 @@ from concile.event_log_runs import (  # noqa: F401 (re-exported)
 _BUSY_TIMEOUT_S = 15.0
 _POOL_MAX_IDLE = 8
 _FLUSHER_JOIN_TIMEOUT_S = 2.0
-_log = get_logger(__name__)
+logger = get_logger(__name__)
 # Streaming partials are merged in memory and flushed to SQLite at most this often per run.
 
 
@@ -272,7 +272,7 @@ class EventLog(EventLogRoomsMixin, EventLogRunsMixin):
         try:
             self.flush_live_states()
         except Exception:
-            _log.warning("flushing live states on close failed", exc_info=True)
+            logger.warning("flushing live states on close failed", exc_info=True)
         with self._live_lock:
             self._closed_live = True
             self._flush_cond.notify_all()
@@ -280,7 +280,7 @@ class EventLog(EventLogRoomsMixin, EventLogRunsMixin):
         if flusher is not None and flusher is not threading.current_thread() and flusher.is_alive():
             flusher.join(timeout=_FLUSHER_JOIN_TIMEOUT_S)
             if flusher.is_alive():
-                _log.warning("live-state flusher thread did not stop within %.1fs", _FLUSHER_JOIN_TIMEOUT_S)
+                logger.warning("live-state flusher thread did not stop within %.1fs", _FLUSHER_JOIN_TIMEOUT_S)
         with self._pool_lock:
             self._closed = True
             idle = list(self._idle)

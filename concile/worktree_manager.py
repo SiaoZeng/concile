@@ -74,7 +74,7 @@ _META_PREFIX = ".meta_"
 _META_SUFFIX = ".json"
 _META_TMP_PREFIX = ".tmpmeta_"
 
-_log = get_logger(__name__)
+logger = get_logger(__name__)
 _LIMITER = RateLimiter(30.0)
 
 
@@ -202,7 +202,7 @@ class WorktreeManager:
             meta = self._read_meta(worktree.parent.name, worktree.name)
         except (WorktreeError, WorktreeSecurityError) as exc:
             if _LIMITER.allow("trusted_main_meta"):
-                _log.warning("worktrees: no trusted metadata for %s: %s", worktree, exc)
+                logger.warning("worktrees: no trusted metadata for %s: %s", worktree, exc)
             return None
         if not meta or not meta.get("git_root"):
             return None
@@ -1045,7 +1045,7 @@ class WorktreeManager:
                     meta = self._read_meta(rid, seat)
                 except Exception:
                     if _LIMITER.allow("list_read_meta"):
-                        _log.warning("worktrees: unreadable metadata %s", item, exc_info=True)
+                        logger.warning("worktrees: unreadable metadata %s", item, exc_info=True)
                     continue
                 if meta is None:
                     continue
@@ -1062,7 +1062,7 @@ class WorktreeManager:
                             info = self.inspect_worktree(rid, seat, include_diff=False)
                         except Exception:
                             if _LIMITER.allow("list_inspect"):
-                                _log.warning("worktrees: inspect failed for %s/%s", rid, seat, exc_info=True)
+                                logger.warning("worktrees: inspect failed for %s/%s", rid, seat, exc_info=True)
                             continue
                         with self._lock:
                             if len(self._inspect_cache) > 128:
@@ -1074,7 +1074,7 @@ class WorktreeManager:
                             results.append(self.inspect_worktree(rid, seat))
                         except Exception:
                             if _LIMITER.allow("list_inspect"):
-                                _log.warning("worktrees: inspect failed for %s/%s", rid, seat, exc_info=True)
+                                logger.warning("worktrees: inspect failed for %s/%s", rid, seat, exc_info=True)
                             continue
         return results
 

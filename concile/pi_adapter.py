@@ -65,7 +65,7 @@ from concile.redaction import (
 
 DeltaCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
-_log = get_logger(__name__)
+logger = get_logger(__name__)
 _DRIVER = "pi"  # credential-table driver for child_seat_env()
 
 PI_READ_ONLY_TOOLS = "read,grep,find,ls"
@@ -989,7 +989,7 @@ class PiRpcClient:
         while not tracker.settled.is_set():
             attempt = tracker.begin_probe(generation)
             if attempt == 0:
-                _log.debug("Pi settle probe for generation %d skipped: newer activity", generation)
+                logger.debug("Pi settle probe for generation %d skipped: newer activity", generation)
                 return
             if attempt > _SETTLE_PROBE_MAX_ATTEMPTS:
                 self._replace_unsettled_process(tracker)
@@ -999,7 +999,7 @@ class PiRpcClient:
             except (TimeoutError, PiRpcError, RuntimeError) as exc:
                 if tracker.settled.is_set():
                     return
-                _log.info("Pi settle probe %d/%d failed: %s", attempt, _SETTLE_PROBE_MAX_ATTEMPTS, exc)
+                logger.info("Pi settle probe %d/%d failed: %s", attempt, _SETTLE_PROBE_MAX_ATTEMPTS, exc)
                 # Interruptible back-off; new activity makes the generation stale and stops the retries.
                 tracker.settled.wait(_SETTLE_PROBE_RETRY_DELAY_S)
                 continue
@@ -1011,11 +1011,11 @@ class PiRpcClient:
             # `busy`: Pi keeps working; its next settlement signal (or compaction/retry end) re-arms a probe.
             # `stale`: newer activity superseded this probe.
             # A re-armed probe for the same generation counts against the same budget.
-            _log.debug("Pi settle probe %d for generation %d: %s", attempt, generation, verdict)
+            logger.debug("Pi settle probe %d for generation %d: %s", attempt, generation, verdict)
             return
 
     def _replace_unsettled_process(self, tracker: _PiTurnTracker) -> None:
-        _log.warning(
+        logger.warning(
             "Pi settlement for session %s not confirmed after %d get_state probes; replacing the Pi RPC process",
             self.session_id or "-",
             _SETTLE_PROBE_MAX_ATTEMPTS,
@@ -1536,7 +1536,7 @@ class PiAdapter:
                 try:
                     client.close()
                 except Exception:
-                    _log.warning("pi: closing an unbound RPC client failed", exc_info=True)
+                    logger.warning("pi: closing an unbound RPC client failed", exc_info=True)
 
     def steer(self, message: str, *, run_key: str = "", session_id: str = "") -> Dict[str, Any]:
         """Send a live mid-turn steering message via Pi RPC `prompt` + `streamingBehavior: "steer"`."""

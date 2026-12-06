@@ -3,10 +3,10 @@
 Usage inside any module::
 
     from concile.log import get_logger
-    _log = get_logger(__name__)
+    logger = get_logger(__name__)
     ...
     except OSError:
-        _log.debug("teardown failed", exc_info=True)
+        logger.debug("teardown failed", exc_info=True)
 
 Sinks:
 
@@ -277,7 +277,7 @@ class RateLimiter:
     without flooding stderr::
 
         if _limiter.allow("hb"):
-            _log.warning("lease heartbeat failed", exc_info=True)
+            logger.warning("lease heartbeat failed", exc_info=True)
     """
 
     def __init__(self, interval: float = 30.0) -> None:

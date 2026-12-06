@@ -33,7 +33,7 @@ from typing import Any, Callable, Dict, List, Set
 from concile.i18n import t
 from concile.log import get_logger
 
-_log = get_logger(__name__)
+logger = get_logger(__name__)
 
 _POLL_S = 0.05
 
@@ -68,7 +68,7 @@ class OrchestratorLifecycleMixin:
         try:
             fn()
         except Exception:  # noqa: BLE001 - every later shutdown step must still run; the failure is logged
-            _log.warning("%s failed during orchestrator close", what, exc_info=True)
+            logger.warning("%s failed during orchestrator close", what, exc_info=True)
 
     def _cancel_local_work(self, interrupted: Set[int]) -> None:
         """Set every run/seat/Autopilot cancel event, wake coordinators, interrupt each live turn once."""
@@ -145,7 +145,7 @@ class OrchestratorLifecycleMixin:
         for pool in (self._coord_pool, self._pool):  # 5. queued coordinators/waves never start
             pool.shutdown(wait=False, cancel_futures=True)
         if left and self._await_local_work(pool_timeout, interrupted):
-            _log.warning("Local runs still active after the close timeouts; closing adapters anyway")
+            logger.warning("Local runs still active after the close timeouts; closing adapters anyway")
         self._shutdown_step("Live state flush", self.log.flush_live_states)  # 6.
         for adapter in (self.agy, self.codex, self.claude, self.hermes, self.opencode, self.pi, self.acp,
                         self.hermes_acp):  # 7.

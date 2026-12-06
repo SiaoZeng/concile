@@ -79,7 +79,7 @@ from concile.workspace_evidence import (
 )
 from concile.log import get_logger
 
-_log = get_logger(__name__)
+logger = get_logger(__name__)
 
 
 class OrchestratorTurnMixin:
@@ -2888,7 +2888,7 @@ class OrchestratorTurnMixin:
                     """Hand a finished seat to the coordinator: exactly once per seat of this wave."""
                     with state_cond:
                         if seat_h in booked_seats:
-                            _log.warning("rolling wave %s: seat @%s completed twice; second result ignored",
+                            logger.warning("rolling wave %s: seat @%s completed twice; second result ignored",
                                          run_id, seat_h)
                             return
                         booked_seats.add(seat_h)
@@ -2925,7 +2925,7 @@ class OrchestratorTurnMixin:
                             "status": "interrupted", "error": err_text, "activity": "", "queued_note_mode": "",
                             "duration_ms": 0})
                     except Exception:  # noqa: BLE001 - the seat must still be booked for the coordinator
-                        _log.warning("could not persist dropped rolling-wave seat @%s of run %s", seat_h, run_id,
+                        logger.warning("could not persist dropped rolling-wave seat @%s of run %s", seat_h, run_id,
                                      exc_info=True)
                     finally:
                         with res_lock:
@@ -3122,7 +3122,7 @@ class OrchestratorTurnMixin:
                             try:
                                 wave["finalize_fn"]()
                             except Exception:
-                                _log.warning("rolling wave finalization failed", exc_info=True)
+                                logger.warning("rolling wave finalization failed", exc_info=True)
 
                     def _measure_workspace_progress(batch_results: Sequence[Dict[str, Any]], live_rm: Optional[Dict[str, Any]], cur_r: int, participants: Sequence[str], hint_flag: List[bool]) -> tuple[bool, bool, bool]:
                         ws_ch = False
@@ -3890,13 +3890,13 @@ class OrchestratorTurnMixin:
                                     # Parity with the serial path: a seat that fails outside its provider
                                     # handler must surface as `error` + `outcome_unknown`, never vanish and
                                     # let the run be summarized as `completed`.
-                                    _log.warning("seat @%s failed outside provider handler", fut_handle, exc_info=True)
+                                    logger.warning("seat @%s failed outside provider handler", fut_handle, exc_info=True)
                                     message = redact_text(str(exc))
                                     try:
                                         self.log.update_run_seat(run_id, fut_handle, {
                                             "status": "error", "error": message, "activity": "", "outcome_unknown": True})
                                     except Exception:
-                                        _log.warning("could not persist failure for seat @%s", fut_handle, exc_info=True)
+                                        logger.warning("could not persist failure for seat @%s", fut_handle, exc_info=True)
                                     with res_lock:
                                         results[:] = [r for r in results if r["handle"] != fut_handle]
                                         results.append({"handle": fut_handle, "ok": False, "status": "error", "error": message,

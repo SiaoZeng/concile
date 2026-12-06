@@ -39,7 +39,7 @@ from concile.redaction import (
     validate_id,
 )
 
-_log = get_logger(__name__)
+logger = get_logger(__name__)
 
 DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024
 DEFAULT_MAX_ROOM_BYTES = 50_000_000
@@ -580,7 +580,7 @@ class AttachmentStore:
             return [dict(item) for item in parsed["attachments"] if isinstance(item, dict)]
         if not strict:
             return []
-        _log.error("attachment index is corrupt; refusing to overwrite it: %s", idx_path)
+        logger.error("attachment index is corrupt; refusing to overwrite it: %s", idx_path)
         raise AttachmentSecurityError(
             f"Attachment index is corrupt ({idx_path}); refusing to overwrite existing metadata. "
             "Repair or remove the index file manually."

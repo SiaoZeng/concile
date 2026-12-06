@@ -51,7 +51,7 @@ from concile.scheduler_admission import (
 )
 from concile.log import CRITICAL_SCHEDULER_TICK, RateLimiter, get_logger, warn_critical
 
-_log = get_logger(__name__)
+logger = get_logger(__name__)
 _LIMITER = RateLimiter(30.0)
 
 
@@ -548,7 +548,7 @@ class ConcileScheduler:
             except Exception:
                 # One bad row must never stop settlement of the others (or kill the loop).
                 if _LIMITER.allow(f"settle:{sched['schedule_id']}"):
-                    _log.exception("scheduler: settling dispatch %s failed", sched["schedule_id"])
+                    logger.exception("scheduler: settling dispatch %s failed", sched["schedule_id"])
 
     def _settle_one_dispatch(self, sched: Dict[str, Any]) -> None:
         slot_id = sched["last_run_id"]
@@ -607,7 +607,7 @@ class ConcileScheduler:
                     sid = str(row["schedule_id"])
                 except (KeyError, IndexError, TypeError):
                     pass
-                _log.warning("scheduler: undecodable %s schedule row %r", status, sid, exc_info=True)
+                logger.warning("scheduler: undecodable %s schedule row %r", status, sid, exc_info=True)
                 if sid:
                     self._quarantine_malformed({"schedule_id": sid}, from_status=status)
         return out
@@ -615,7 +615,7 @@ class ConcileScheduler:
     def _quarantine_malformed(self, sched: Dict[str, Any], *, from_status: str) -> None:
         """Move a malformed claimed/dispatching row to ``needs_reconcile`` in its own transaction."""
         sid = str(sched.get("schedule_id") or "")
-        _log.warning("scheduler: malformed claim on schedule %r (status=%s); moving to needs_reconcile",
+        logger.warning("scheduler: malformed claim on schedule %r (status=%s); moving to needs_reconcile",
                      sid, from_status)
         reason = t("scheduler.malformed_claim")
         with self.log._write() as conn:
@@ -649,7 +649,7 @@ class ConcileScheduler:
             )
         except Exception:
             # Room may have been deleted concurrently; do not break scheduler tick.
-            _log.debug("scheduler: system note for room %s failed", room_id, exc_info=True)
+            logger.debug("scheduler: system note for room %s failed", room_id, exc_info=True)
 
     # ------------------------------------------------------------------ tick & background loop
 
@@ -907,7 +907,7 @@ class ConcileScheduler:
                     self.tick()
             except Exception:
                 # Never die silently: a persistent failure must be visible (rate-limited, always counted).
-                warn_critical(_log, CRITICAL_SCHEDULER_TICK, "scheduler tick failed",
+                warn_critical(logger, CRITICAL_SCHEDULER_TICK, "scheduler tick failed",
                               limiter=_LIMITER, key="run_loop", level=logging.ERROR)
             self._stop_event.wait(self.poll_interval)
 

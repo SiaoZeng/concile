@@ -50,7 +50,7 @@ StatusCallback = Callable[[str], None]
 _VALID_SANDBOXES = frozenset({"read-only", "workspace-write", "danger-full-access"})
 _VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
 _REAL_SUBPROCESS_RUN = subprocess.run
-_log = get_logger(__name__)
+logger = get_logger(__name__)
 _READER_LOG_LIMIT = RateLimiter(30.0)
 _MCP_SECTION_RE = re.compile(
     r'^\s*\[mcp_servers\.(?:"([^"\r\n]+)"|\'([^\'\r\n]+)\'|([A-Za-z0-9_-]+))\]\s*(?:#.*)?$',
@@ -588,7 +588,7 @@ class CodexAppServerClient:
                         self._handle_incoming(msg)
                     except Exception:
                         warn_critical(
-                            _log,
+                            logger,
                             CRITICAL_CODEX_READER,
                             "codex app-server: dropped malformed message (method=%r)",
                             str(msg.get("method") or "")[:80],
@@ -596,7 +596,7 @@ class CodexAppServerClient:
                             key="codex-incoming",
                         )
         except Exception:
-            warn_critical(_log, CRITICAL_CODEX_READER, "codex app-server reader stopped unexpectedly")
+            warn_critical(logger, CRITICAL_CODEX_READER, "codex app-server reader stopped unexpectedly")
         finally:
             with self._state_lock:
                 if self._proc is proc:
@@ -1731,7 +1731,7 @@ class CodexAppServerClient:
                     try:
                         set_prior_mode(restore_turn=tracker.turn_id)
                     except Exception:
-                        _log.warning(
+                        logger.warning(
                             "codex: restoring the collaboration mode failed after %s; keeping the original error",
                             type(primary_exc).__name__,
                             exc_info=True,

@@ -25,7 +25,7 @@ from concile.workspace_evidence import (
 )
 from concile.worktree_manager import WorktreeError
 
-_log = get_logger(__name__)
+logger = get_logger(__name__)
 
 # Provider methods that carry an MCP/ACP-style elicitation form (`requestedSchema` with primitive
 # properties), mapped to the form modes each protocol accepts. Both persist as `user_input`
@@ -355,17 +355,17 @@ class OrchestratorInteractionMixin:
         transport = str(event.get("transport") or "")
         text = str(event.get("response") or "").strip()
         if not room_id or not handle or not sid:
-            _log.warning("Provider continuation without seat binding dropped (run_key=%r)", run_key)
+            logger.warning("Provider continuation without seat binding dropped (run_key=%r)", run_key)
             return None
         if not strip_control_footer(text).strip():
-            _log.debug("Provider continuation on %s/%s carried no reply text (end=%s)", room_id, handle,
+            logger.debug("Provider continuation on %s/%s carried no reply text (end=%s)", room_id, handle,
                        event.get("end_reason"))
             return None
         room = self.log.get_room(room_id)
         seats = (room or {}).get("seat_configs") or []
         cfg = next((c for c in seats if c.get("handle") == handle and c.get("enabled")), None)
         if cfg is None:
-            _log.info("Provider continuation for unknown/disabled seat %s/%s dropped", room_id, handle)
+            logger.info("Provider continuation for unknown/disabled seat %s/%s dropped", room_id, handle)
             return None
 
         def _still_bound(conn) -> None:
@@ -400,14 +400,14 @@ class OrchestratorInteractionMixin:
                 },
             )
         except StaleInteractionError:
-            _log.info("Provider continuation for %s/%s dropped: seat session changed", room_id, handle)
+            logger.info("Provider continuation for %s/%s dropped: seat session changed", room_id, handle)
             return None
         try:
             # The provider session already holds this reply; a rebound seat (new session) does not,
             # so the acknowledgement is only recorded while the binding is unchanged.
             self.log.acknowledge_delivered_events(room_id, handle, [int(ev["seq"])], guard=_still_bound)
         except StaleInteractionError:
-            _log.info("Provider continuation %s left unacknowledged: seat %s was rebound", ev["event_id"], handle)
+            logger.info("Provider continuation %s left unacknowledged: seat %s was rebound", ev["event_id"], handle)
         if ap_session is not None:
             with self._run_lock:
                 pending = ap_session.setdefault("late_continuations", {})
@@ -416,7 +416,7 @@ class OrchestratorInteractionMixin:
                         sources = pending.setdefault(peer, [])
                         if handle not in sources:
                             sources.append(handle)
-            _log.info("Provider continuation of @%s in %s fed into Autopilot run %s as a late result",
+            logger.info("Provider continuation of @%s in %s fed into Autopilot run %s as a late result",
                       handle, room_id, ap_run_id or "?")
         return ev
 

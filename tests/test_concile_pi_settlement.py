@@ -71,7 +71,7 @@ class _ListHandler(logging.Handler):
 @pytest.fixture
 def pi_log() -> Any:
     """Attach a handler directly to the adapter logger (the `concile` tree does not propagate to root)."""
-    logger = pi_adapter._log
+    logger = pi_adapter.logger
     handler = _ListHandler()
     logger.addHandler(handler)
     try:

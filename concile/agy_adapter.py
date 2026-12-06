@@ -39,7 +39,7 @@ from concile.redaction import (
     validate_cli_token,
 )
 
-_log = get_logger(__name__)
+logger = get_logger(__name__)
 
 _DRIVER = "antigravity"  # credential-table driver for child_seat_env()/run_probe()
 
@@ -863,7 +863,7 @@ class AgyAdapter:
             with self._acp_lock:
                 handler = self._on_continuation
             if handler is None:
-                _log.warning(
+                logger.warning(
                     "Antigravity ACP continuation for %s on session %s was not delivered: no handler registered",
                     run_key, event.get("session_id") or "?",
                 )

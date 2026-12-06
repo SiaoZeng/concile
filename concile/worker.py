@@ -33,7 +33,7 @@ from concile.http_transport import SERVER_VERSION, make_http_server
 from concile.log import LOG_MAX_BYTES, critical_error_counts, get_logger, owner_log_file
 from concile.redaction import redact_text
 
-_log = get_logger(__name__)
+logger = get_logger(__name__)
 
 WORKER_PROTOCOL_VERSION = 2
 DEFAULT_CAPABILITY_TTL_S = 90.0
@@ -118,7 +118,7 @@ def _rotate_worker_log(log_path: Path, max_bytes: int = LOG_MAX_BYTES) -> None:
     try:
         os.replace(log_path, backup)
     except OSError:
-        _log.warning("rotating %s failed; appending to the oversized file", log_path, exc_info=True)
+        logger.warning("rotating %s failed; appending to the oversized file", log_path, exc_info=True)
 
 
 def ensure_private_dir(path: Path) -> Path:
@@ -653,7 +653,7 @@ class WorkerServer:
                 try:
                     sched.start()
                 except Exception:
-                    _log.warning("scheduler restart after undrain failed", exc_info=True)
+                    logger.warning("scheduler restart after undrain failed", exc_info=True)
             return {"jsonrpc": "2.0", "id": msg_id, "result": self._status_payload()}
 
         if method == "worker/ensure_http":
@@ -701,7 +701,7 @@ class WorkerServer:
                 encoded = (json.dumps(reply, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
                 conn.sendall(encoded)
         except Exception as exc:
-            _log.warning("worker request failed", exc_info=True)
+            logger.warning("worker request failed", exc_info=True)
             try:
                 # Always answer with the caller's request id: `id: null` is reserved for parse errors
                 # and would leave the host's original request pending forever.
@@ -972,29 +972,29 @@ def _replace_stale_worker(
     if not stale:
         return False
     if status.get("active_run_count") or status.get("active_goal_count"):
-        _log.warning("Concile worker runs older code (%s) but is busy; keeping it for now", running or "?")
+        logger.warning("Concile worker runs older code (%s) but is busy; keeping it for now", running or "?")
         return False
     client = WorkerClient(canon)
     try:
         res = client.call("worker/shutdown", {}, timeout=5.0)
     except WorkerError:
-        _log.warning("stale worker shutdown request failed", exc_info=True)
+        logger.warning("stale worker shutdown request failed", exc_info=True)
         return False
     if not (isinstance(res, dict) and res.get("stopping")):
         try:
             client.call("worker/undrain", {}, timeout=5.0)
         except WorkerError:
-            _log.warning("stale worker undrain failed", exc_info=True)
+            logger.warning("stale worker undrain failed", exc_info=True)
         return False
     deadline = time.monotonic() + wait_seconds
     while time.monotonic() < deadline:
         try:
             WorkerClient(canon).call("worker/status", {}, timeout=0.5)
         except WorkerError:
-            _log.info("replaced stale Concile worker (fingerprint %s)", running or "?")
+            logger.info("replaced stale Concile worker (fingerprint %s)", running or "?")
             return True
         time.sleep(0.05)
-    _log.warning("stale Concile worker did not exit within %.1fs", wait_seconds)
+    logger.warning("stale Concile worker did not exit within %.1fs", wait_seconds)
     return False
 
 

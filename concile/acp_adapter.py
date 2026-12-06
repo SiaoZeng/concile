@@ -56,7 +56,7 @@ from concile.redaction import (
 DeltaCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
 PermissionCallback = Callable[[Dict[str, Any]], Dict[str, Any]]
-_log = get_logger(__name__)
+logger = get_logger(__name__)
 CommandsCallback = Callable[[List[Dict[str, Any]]], None]
 ContinuationCallback = Callable[[Dict[str, Any]], None]
 
@@ -997,7 +997,7 @@ class AcpClient:
                     try:
                         self._handle_incoming(msg, source_proc=proc)
                     except Exception:
-                        _log.warning("ACP (%s) failed to handle an incoming frame", self._provider_id, exc_info=True)
+                        logger.warning("ACP (%s) failed to handle an incoming frame", self._provider_id, exc_info=True)
         except Exception:
             pass
         finally:
@@ -1089,7 +1089,7 @@ class AcpClient:
                     expected_proc=source_proc,
                 )
             except RuntimeError:
-                _log.debug("ACP (%s) -32601 reply to %s could not be written", self._provider_id, req_method,
+                logger.debug("ACP (%s) -32601 reply to %s could not be written", self._provider_id, req_method,
                            exc_info=True)
             return
 
@@ -1185,7 +1185,7 @@ class AcpClient:
                     on_commands_updated=None,
                 )
                 self._continuations[sid] = cont
-                _log.debug("ACP (%s) continuation turn opened on session %s by %s", self._provider_id, sid, utype)
+                logger.debug("ACP (%s) continuation turn opened on session %s by %s", self._provider_id, sid, utype)
             if cont is not None:
                 # Continuation trackers have no callbacks, so applying under the lock is safe and
                 # keeps a concurrent supersede from delivering a half-applied update.
@@ -1194,7 +1194,7 @@ class AcpClient:
                 if utype_norm in _REPLY_END_UPDATES and self._continuations.get(sid) is cont:
                     finished = self._continuations.pop(sid)
         if cont is None:
-            _log.debug(
+            logger.debug(
                 "ACP (%s) dropped session/update %r for session %s without an active turn",
                 self._provider_id, utype or "?", sid or "?",
             )
@@ -1230,7 +1230,7 @@ class AcpClient:
         }
         handler = self._on_continuation
         if handler is None:
-            _log.warning(
+            logger.warning(
                 "ACP (%s) continuation on session %s ended (%s) but no continuation handler is registered; "
                 "%d chars of agent output were not delivered",
                 self._provider_id, cont.session_id, reason, len(raw_text),
@@ -1239,7 +1239,7 @@ class AcpClient:
         try:
             handler(event)
         except Exception:
-            _log.warning("ACP (%s) continuation handler failed for session %s", self._provider_id,
+            logger.warning("ACP (%s) continuation handler failed for session %s", self._provider_id,
                          cont.session_id, exc_info=True)
 
     def _apply_turn_update(self, tracker: _AcpTurnTracker, utype_norm: str, update: Dict[str, Any]) -> None:
@@ -1321,7 +1321,7 @@ class AcpClient:
         try:
             self._write_json(jsonrpc.ok(req_id, {"outcome": outcome}), expected_proc=source_proc)
         except RuntimeError:
-            _log.debug("ACP (%s) permission outcome could not be written", self._provider_id, exc_info=True)
+            logger.debug("ACP (%s) permission outcome could not be written", self._provider_id, exc_info=True)
 
     def _touch_bridge_tracker(self, tracker: Optional[_AcpTurnTracker]) -> None:
         """A server request proves the prompt reached the agent: refresh idleness and mark it delivered."""
@@ -1333,7 +1333,7 @@ class AcpClient:
         except Exception:
             # `on_context_delivered` is the caller's callback; its failure must not leave the
             # agent's request unanswered.
-            _log.warning("ACP (%s) context-delivered callback failed", self._provider_id, exc_info=True)
+            logger.warning("ACP (%s) context-delivered callback failed", self._provider_id, exc_info=True)
 
     def _handle_permission_request_async(self, req_id: Any, params: Dict[str, Any], source_proc=None) -> None:
         """Handle `session/request_permission` fail-closed on a worker thread without blocking reader."""
@@ -1552,7 +1552,7 @@ class AcpClient:
             try:
                 self._write_json(jsonrpc.ok(req_id, result), expected_proc=source_proc)
             except RuntimeError:
-                _log.debug("ACP (%s) elicitation result could not be written", self._provider_id, exc_info=True)
+                logger.debug("ACP (%s) elicitation result could not be written", self._provider_id, exc_info=True)
 
         self._touch_bridge_tracker(tracker)
         if mode != "form" or not isinstance(schema, dict) or not isinstance(schema.get("properties", {}), dict):
@@ -1560,7 +1560,7 @@ class AcpClient:
             return
         cb = tracker.on_permission_request if tracker is not None else None
         if not bridge_enabled or cb is None:
-            _log.debug("ACP (%s) elicitation %s declined: no interactive bridge for session %s",
+            logger.debug("ACP (%s) elicitation %s declined: no interactive bridge for session %s",
                          self._provider_id, req_id, sid or "?")
             finish({"action": "decline"}, "approval_bridge_disabled")
             return
@@ -2171,7 +2171,7 @@ class AcpClient:
                     try:
                         self._send_notification("session/cancel", {"sessionId": sid})
                     except Exception:
-                        _log.debug("acp: session/cancel on timeout failed", exc_info=True)
+                        logger.debug("acp: session/cancel on timeout failed", exc_info=True)
                     # F23: serialize with `connect()` and only tear down the process this turn
                     # actually ran on (a concurrent reconnect may already have replaced it).
                     with self._connect_lock:
@@ -2341,7 +2341,7 @@ class AcpAdapter:
             with self._active_lock:
                 handler = self._on_continuation
             if handler is None:
-                _log.warning(
+                logger.warning(
                     "ACP (%s) continuation for %s on session %s was not delivered: no handler registered",
                     self._provider_id, run_key or "<shared>", event.get("session_id") or "?",
                 )
@@ -2466,7 +2466,7 @@ class AcpAdapter:
                             }
                         )
             except Exception:
-                _log.debug("opencode `models` output could not be parsed", exc_info=True)
+                logger.debug("opencode `models` output could not be parsed", exc_info=True)
             with self._cli_models_lock:
                 self._cli_models_cache = [dict(m, efforts=list(m["efforts"])) for m in models]
                 self._cli_models_ts = time.monotonic()
