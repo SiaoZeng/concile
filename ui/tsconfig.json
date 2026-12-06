@@ -1,3 +1,16 @@
+// Type-check configuration for the Concile MCP App UI (`npm run check` = tsc --noEmit + build).
+// esbuild (ui/build.mjs) does the bundling; tsc only type-checks.
+//
+// Strictness ratchet. Flags only ever move towards stricter; each step lands in its own
+// commit and must leave `npm run check` green without `any` casts or `@ts-ignore`.
+//   done  strict: true (includes noImplicitAny), noFallthroughCasesInSwitch
+//   done  noImplicitReturns, noImplicitOverride, noUnusedLocals, noUnusedParameters
+//         (0 errors on ui/src at introduction, refactor/v1.2 task 0A)
+//   next  exactOptionalPropertyTypes: true (12 errors as of 2026-12-06: provider_panel.ts 5,
+//         banners.ts 3, mcp_app_bridge.ts 2, transport.ts 1, utils.ts 1)
+//   next  noUncheckedIndexedAccess: true   (61 errors as of 2026-12-06: markdown.ts 28,
+//         utils.ts 16, slash_popup.ts 4, provider_panel.ts 4, composer.ts 4, actions.ts 3,
+//         shell.ts 1, transcript.ts 1)
 {
   "compilerOptions": {
     "target": "ES2022",
@@ -9,6 +22,10 @@
     "isolatedModules": true,
     "skipLibCheck": true,
     "noFallthroughCasesInSwitch": true,
+    "noImplicitReturns": true,
+    "noImplicitOverride": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
     "forceConsistentCasingInFileNames": true
   },
   "include": ["src/**/*.ts"]

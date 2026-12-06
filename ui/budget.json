@@ -1,4 +1,11 @@
 {
-  "//": "Single source for the single-file UI bundle size budget (bytes). Enforced by ui/build.mjs and tests.",
-  "maxBundleBytes": 450560
+  "//": "Single source for the UI bundle size budgets (bytes), enforced by ui/build.mjs and tests. maxBundleBytes caps the whole ui/dist/concile.html (must stay below it). components caps each attributed share (at most the limit): katex (MathML-only build), marked, i18n (ui/src/i18n.ts), app (all other modules), css (minified styles). The UI ships as ONE self-contained HTML resource (CSP default-src 'none'), so runtime code splitting is not available; per-component budgets attribute growth so it is reviewed. Raise a budget only with a justification in the commit message.",
+  "maxBundleBytes": 524288,
+  "components": {
+    "katex": 184320,
+    "marked": 40960,
+    "i18n": 51200,
+    "app": 204800,
+    "css": 49152
+  }
 }

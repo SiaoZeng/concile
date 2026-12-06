@@ -1,3 +1,9 @@
+# Concile CI: the "done" gates from AGENTS.md (Ruff, Python 3.9 compileall, `npm --prefix ui run check`,
+# full pytest suite) plus the swallowed-exception ratchet (scripts/lint_gate.py).
+#
+# Python is provisioned by uv (managed interpreters only, so runner-image updates cannot change it)
+# and every Python step names its interpreter explicitly: `uv run --python X --no-project`.
+# Third-party actions are pinned by full commit SHA (resolved from the release tag noted next to each one).
 name: CI
 
 on:
@@ -13,19 +19,30 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  UV_VERSION: "0.11.23"
+  UV_PYTHON_PREFERENCE: only-managed
+  # Keep in sync with RUFF_VERSION in scripts/lint_gate.py and the ruff pin in pyproject.toml.
+  RUFF_VERSION: "0.17.6"
+  NODE_VERSION: "22"
+
 jobs:
   lint:
-    name: lint (ruff + py3.9 bytecode)
+    name: lint (ruff, swallow ratchet, py3.9 bytecode)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.9"
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: ${{ env.UV_VERSION }}
           enable-cache: false
-      - name: Ruff (correctness gate)
-        run: uvx ruff check concile concile_server.py tests scripts plugins
+      - name: Ruff (zero-error correctness gate)
+        run: uvx "ruff@${RUFF_VERSION}" check concile concile_server.py tests scripts plugins
+      - name: Ruff ratchet for BLE001/S110/S112 (counts may only decrease)
+        run: uv run --python 3.9 --no-project python scripts/lint_gate.py
       - name: Python 3.9 syntax & bytecode
         run: uv run --python 3.9 --no-project python -m compileall -q concile concile_server.py plugins scripts
 
@@ -42,32 +59,64 @@ jobs:
           - os: ubuntu-latest
             python-version: "3.12"
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: ${{ matrix.python-version }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: ${{ env.UV_VERSION }}
           enable-cache: false
+      # The Node-backed UI tests (markdown/XSS, bridge, i18n, bundle sync and budgets) skip without ui/node_modules.
+      - name: Install UI dependencies
+        run: npm --prefix ui ci
       - name: Run pytest suite
-        run: uv run --python ${{ matrix.python-version }} --no-project --with pytest pytest tests -q
+        run: >-
+          uv run --python ${{ matrix.python-version }} --no-project --with pytest
+          pytest tests -q -p no:cacheprovider -rs
+          --junitxml "$RUNNER_TEMP/pytest.xml"
+      # Live-binary probes (provider CLIs, Playwright/Chromium) legitimately skip on the runner; UI tests must not.
+      - name: Fail if UI tests were skipped
+        run: |
+          uv run --python ${{ matrix.python-version }} --no-project python - "$RUNNER_TEMP/pytest.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          ui_markers = ("node_modules", "node/esbuild")
+          skipped = []
+          for case in ET.parse(sys.argv[1]).iter("testcase"):
+              for skip in case.iter("skipped"):
+                  reason = skip.get("message", "")
+                  if any(marker in reason for marker in ui_markers):
+                      skipped.append("{}::{}: {}".format(case.get("classname"), case.get("name"), reason))
+          if skipped:
+              print("UI tests were skipped:")
+              print("\n".join(skipped))
+              sys.exit(1)
+          print("No UI tests skipped.")
+          PY
 
   ui:
-    name: ui (typecheck, build, dist sync, node tests)
+    name: ui (typecheck, build with bundle budgets, dist sync)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: "22"
-      - uses: astral-sh/setup-uv@v10.4.1
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          python-version: "3.12"
-          enable-cache: false
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
       - name: Install UI dev dependencies
         run: npm --prefix ui ci
-      - name: Typecheck + build (bundle budget enforced)
+      # Total and per-component budgets live in ui/budget.json; ui/build.mjs fails when one is exceeded.
+      - name: Typecheck + build (bundle budgets enforced)
         run: npm --prefix ui run check
       - name: Committed bundle is in sync with ui/src
         run: git diff --exit-code -- ui/dist/concile.html
-      - name: Node-backed UI tests (markdown/XSS, bridge, i18n, bundle)
-        run: uv run --python 3.12 --no-project --with pytest pytest tests -q -k "ui or bundle or bridge or markdown or i18n or katex"
