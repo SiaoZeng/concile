@@ -1,0 +1,119 @@
+{
+  "adapter_calls": {
+    "codex": [
+      {
+        "access_mode": "full-access",
+        "callbacks": [
+          "cancellation_requested",
+          "on_context_delivered",
+          "on_delta",
+          "on_mutating_send",
+          "on_server_request",
+          "on_session_bound",
+          "on_status",
+          "on_thinking",
+          "on_turn_started"
+        ],
+        "effort": "medium",
+        "goal_mode": false,
+        "mode": "stream_until_cancel",
+        "model": "gpt-6.2-sol",
+        "prompt": "[Concile Group Chat: Characterization | You are @codex]\nParticipants: @codex (codex/gpt-6.2-sol), @pi (pi/anthropic/claude-sonnet-4-5)\nWorkspace: <workspace>\n\n## Group Chat History (includes @-addressed exchanges with other participants so you stay fully in sync)\n[User -> @codex]: @codex Write a long report\n\n## Turn Instruction\nRespond naturally, concisely, and directly as part of this shared project chat.",
+        "run_key": "<room#1>:codex"
+      }
+    ]
+  },
+  "adapter_side_effects": {
+    "codex": {
+      "cancel_keys": [
+        "<room#1>:codex"
+      ],
+      "decisions": [],
+      "steers": []
+    }
+  },
+  "dispatch": [
+    {
+      "question_event_id": "<evt#1>",
+      "round_id": "<rnd#1>",
+      "run_id": "<run#1>",
+      "targets": [
+        "codex"
+      ]
+    }
+  ],
+  "events": [
+    {
+      "author_seat": "user",
+      "content": "@codex Write a long report",
+      "event_id": "<evt#1>",
+      "kind": "question",
+      "metadata": {
+        "mode": "chat"
+      },
+      "round_id": "<rnd#1>",
+      "target_seats": [
+        "codex"
+      ]
+    },
+    {
+      "author_seat": "codex",
+      "content": "Partial answer",
+      "event_id": "<evt#2>",
+      "kind": "system_note",
+      "metadata": {
+        "checkpoint_seq": 1,
+        "checkpoint_version": 1,
+        "error": "codex turn cancelled",
+        "has_partial_text": true,
+        "model": "gpt-6.2-sol",
+        "partial_checkpoint": true,
+        "provider": "codex",
+        "run_id": "<run#1>",
+        "seat_handle": "codex",
+        "terminal_notice": true,
+        "terminal_status": "cancelled"
+      },
+      "round_id": "<rnd#1>",
+      "target_seats": []
+    }
+  ],
+  "interactions": [],
+  "runs": [
+    {
+      "attempt_id": "",
+      "dissent": {
+        "detected": false,
+        "notes": []
+      },
+      "goal_id": "",
+      "mode": "chat",
+      "prompt_preview": "@codex Write a long report",
+      "round_id": "<rnd#1>",
+      "run_id": "<run#1>",
+      "seat_states": {
+        "codex": {
+          "access_mode": "full-access",
+          "activity": "",
+          "checkpoint_seq": 1,
+          "duration_ms": "<time>",
+          "effort": "medium",
+          "error": "codex turn cancelled",
+          "event_id": "",
+          "label": "Codex",
+          "model": "gpt-6.2-sol",
+          "partial_event_id": "<evt#2>",
+          "partial_text": "Partial answer",
+          "partial_thinking": "",
+          "provider": "codex",
+          "status": "cancelled",
+          "thread_id": "codex_thread_1",
+          "transport": "codex_fake",
+          "turn_id": "codex_turn_1",
+          "updated_at": "<time>"
+        }
+      },
+      "status": "cancelled"
+    }
+  ]
+}

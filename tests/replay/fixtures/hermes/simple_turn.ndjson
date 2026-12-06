@@ -1,0 +1,10 @@
+{"type": "transcript_start", "format": 1, "provider": "hermes", "protocol": "stream-json", "scenario": "simple_turn", "version": "hand-authored", "stdin_framing": "eof", "argv": ["<bin>/hermes", "chat", "--query-file", "-", "-Q", "--format", "stream-json", "--in", "<workspace>", "--yolo"], "note": "One-shot `hermes chat` (full-access): prompt on stdin, NDJSON on stdout. Hand-authored from concile/hermes_adapter.py."}
+{"type": "expect_outbound", "label": "prompt", "raw": "Say hello"}
+{"type": "expect_outbound", "label": "stdin_closed", "eof": true}
+{"type": "emit_inbound", "raw": "Session: hm_ses_01"}
+{"type": "emit_inbound", "frame": {"type": "thinking", "session_id": "hm_ses_01", "text": "Composing a greeting."}}
+{"type": "emit_inbound", "frame": {"type": "text", "session_id": "hm_ses_01", "text": "Hello"}}
+{"type": "emit_inbound", "frame": {"type": "text", "session_id": "hm_ses_01", "text": " from Hermes."}}
+{"type": "emit_inbound", "frame": {"type": "result", "session_id": "hm_ses_01", "status": "success", "model": "hermes-4-405b", "text": "Hello from Hermes."}}
+{"type": "emit_inbound", "stream": "stderr", "raw": "hermes: session saved"}
+{"type": "runtime_exit", "trigger": "self", "code": 0}

@@ -1,0 +1,13 @@
+{"type": "transcript_start", "format": 1, "provider": "claude", "protocol": "stream-json", "scenario": "simple_turn", "version": "hand-authored", "stdin_framing": "eof", "argv": ["<bin>/claude", "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", "opus", "--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"], "note": "One-shot `claude -p` (full-access, no approval bridge): prompt on stdin, stream-json on stdout. Hand-authored from concile/claude_adapter.py."}
+{"type": "expect_outbound", "label": "prompt", "raw": "Say hello"}
+{"type": "expect_outbound", "label": "stdin_closed", "eof": true}
+{"type": "emit_inbound", "frame": {"type": "system", "subtype": "init", "session_id": "cl_ses_01", "model": "claude-opus-4-6", "cwd": "<workspace>", "permissionMode": "bypassPermissions", "tools": ["Read", "Edit", "Bash"]}}
+{"type": "emit_inbound", "frame": {"type": "stream_event", "session_id": "cl_ses_01", "event": {"type": "message_start", "message": {"model": "claude-opus-4-6", "role": "assistant", "content": []}}}}
+{"type": "emit_inbound", "frame": {"type": "stream_event", "session_id": "cl_ses_01", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}}}
+{"type": "emit_inbound", "frame": {"type": "stream_event", "session_id": "cl_ses_01", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello"}}}}
+{"type": "emit_inbound", "frame": {"type": "stream_event", "session_id": "cl_ses_01", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " from Claude."}}}}
+{"type": "emit_inbound", "frame": {"type": "stream_event", "session_id": "cl_ses_01", "event": {"type": "content_block_stop", "index": 0}}}
+{"type": "emit_inbound", "frame": {"type": "stream_event", "session_id": "cl_ses_01", "event": {"type": "message_stop"}}}
+{"type": "emit_inbound", "frame": {"type": "assistant", "session_id": "cl_ses_01", "message": {"model": "claude-opus-4-6", "role": "assistant", "content": [{"type": "text", "text": "Hello from Claude."}], "usage": {"input_tokens": 30, "output_tokens": 12}}}}
+{"type": "emit_inbound", "frame": {"type": "result", "subtype": "success", "is_error": false, "session_id": "cl_ses_01", "result": "Hello from Claude.", "total_cost_usd": 0.0123, "usage": {"input_tokens": 30, "output_tokens": 12}}}
+{"type": "runtime_exit", "trigger": "self", "code": 0}

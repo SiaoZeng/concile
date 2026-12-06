@@ -1,0 +1,159 @@
+{
+  "adapter_calls": {
+    "codex": [
+      {
+        "access_mode": "full-access",
+        "callbacks": [
+          "cancellation_requested",
+          "on_context_delivered",
+          "on_delta",
+          "on_mutating_send",
+          "on_server_request",
+          "on_session_bound",
+          "on_status",
+          "on_thinking",
+          "on_turn_started"
+        ],
+        "effort": "medium",
+        "goal_mode": false,
+        "mode": "approval",
+        "model": "gpt-6.2-sol",
+        "prompt": "[Concile Group Chat: Characterization | You are @codex]\nParticipants: @codex (codex/gpt-6.2-sol), @pi (pi/anthropic/claude-sonnet-4-5)\nWorkspace: <workspace>\n\n## Group Chat History (includes @-addressed exchanges with other participants so you stay fully in sync)\n[User -> @codex]: @codex Run the test suite\n\n## Turn Instruction\nRespond naturally, concisely, and directly as part of this shared project chat.",
+        "run_key": "<room#1>:codex"
+      }
+    ]
+  },
+  "adapter_side_effects": {
+    "codex": {
+      "cancel_keys": [],
+      "decisions": [
+        {
+          "decision": "approve"
+        }
+      ],
+      "steers": []
+    }
+  },
+  "dispatch": [
+    {
+      "question_event_id": "<evt#1>",
+      "round_id": "<rnd#1>",
+      "run_id": "<run#1>",
+      "targets": [
+        "codex"
+      ]
+    }
+  ],
+  "events": [
+    {
+      "author_seat": "user",
+      "content": "@codex Run the test suite",
+      "event_id": "<evt#1>",
+      "kind": "question",
+      "metadata": {
+        "mode": "chat"
+      },
+      "round_id": "<rnd#1>",
+      "target_seats": [
+        "codex"
+      ]
+    },
+    {
+      "author_seat": "user",
+      "content": "[Interaction approval · @codex] Decision recorded: `approve`.",
+      "event_id": "<evt#2>",
+      "kind": "system_note",
+      "metadata": {
+        "decision": "approve",
+        "interaction_id": "<int#1>",
+        "interaction_kind": "approval"
+      },
+      "round_id": "",
+      "target_seats": [
+        "codex"
+      ]
+    },
+    {
+      "author_seat": "codex",
+      "content": "approval decision: approve",
+      "event_id": "<evt#3>",
+      "kind": "proposal",
+      "metadata": {
+        "access_mode": "full-access",
+        "configured_access_mode": "full-access",
+        "cost_reported": false,
+        "duration_ms": "<time>",
+        "effective_access_mode": "full-access",
+        "effort": "medium",
+        "label": "Codex",
+        "model": "gpt-6.2-sol",
+        "provider": "codex",
+        "run_id": "<run#1>",
+        "transport": "codex_fake",
+        "usage": {
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15
+        }
+      },
+      "round_id": "<rnd#1>",
+      "target_seats": []
+    }
+  ],
+  "interactions": [
+    {
+      "decision": "approve",
+      "interaction_id": "<int#1>",
+      "kind": "approval",
+      "method": "item/commandExecution/requestApproval",
+      "params": {
+        "command": "pytest -q",
+        "reason": "run the test suite"
+      },
+      "provider_request_id": "codex_req_1",
+      "seat_handle": "codex",
+      "status": "resolved"
+    }
+  ],
+  "runs": [
+    {
+      "attempt_id": "",
+      "dissent": {
+        "detected": false,
+        "notes": []
+      },
+      "goal_id": "",
+      "mode": "chat",
+      "prompt_preview": "@codex Run the test suite",
+      "round_id": "<rnd#1>",
+      "run_id": "<run#1>",
+      "seat_states": {
+        "codex": {
+          "access_mode": "full-access",
+          "activity": "",
+          "cost_reported": false,
+          "duration_ms": "<time>",
+          "effort": "medium",
+          "error": "",
+          "event_id": "<evt#3>",
+          "label": "Codex",
+          "model": "gpt-6.2-sol",
+          "partial_text": "approval decision: approve",
+          "partial_thinking": "",
+          "provider": "codex",
+          "status": "completed",
+          "thread_id": "codex_thread_1",
+          "transport": "codex_fake",
+          "turn_id": "codex_turn_1",
+          "updated_at": "<time>",
+          "usage": {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "total_tokens": 15
+          }
+        }
+      },
+      "status": "completed"
+    }
+  ]
+}
