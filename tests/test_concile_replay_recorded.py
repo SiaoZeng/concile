@@ -65,7 +65,8 @@ RECORDED = list_recorded()
 PENDING = list_recorded(RECORDED_PENDING_DIR)
 EXPECTED_RECORDINGS = {
     "codex": {"simple_turn", "cancel_during_streaming", "steer"},
-    # `agy` (stream-json one-shot) is parked in recorded_pending/ until re-recorded (PENDING_RECORDINGS).
+    # Re-recorded 2026-12-07 with the prompt as an NDJSON frame on stdin (task 3G, agy 1.5.25).
+    "agy": {"simple_turn", "cancel_during_streaming"},
     # Un-parked by port task 1Ha (initialize advertises `clientCapabilities.elicitation`, opencode
     # steers via `_session/steering`). The two cancelled recordings carry the sota-1.2 summary text:
     # the recorder derives `summary.error` from Concile's own `TurnCancelledError`, which sota-1.2
@@ -83,13 +84,7 @@ EXPECTED_RECORDINGS = {
 }
 # Real recordings that do not represent a current Concile path are parked in recorded_pending/
 # instead of being edited (see module doc), each with its reason here.
-_AGY_STDIN_PROMPT = ("task 3G (P2-10): the AGY stream-json one-shot sends the prompt as an NDJSON user frame on stdin "
-                     "(`--input-format stream-json`) instead of `--print=<prompt>` on argv; recorded with argv framing "
-                     "and stdin=DEVNULL, re-record with scripts/record_replay.py against agy >= 1.5.25")
-PENDING_RECORDINGS: Dict[str, str] = {
-    "agy/simple_turn": _AGY_STDIN_PROMPT,
-    "agy/cancel_during_streaming": _AGY_STDIN_PROMPT,
-}
+PENDING_RECORDINGS: Dict[str, str] = {}
 
 
 def _load_recorder() -> Any:
