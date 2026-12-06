@@ -21,7 +21,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from concile.log import get_logger
-from concile.providers.base import Capabilities, InstanceSpec, ProbeResult, SeatRef
+from concile.providers.acp.session import AcpProviderDriver
+from concile.providers.base import Capabilities, InstanceSpec, ProbeResult, SeatRef, SeatSession
 from concile.providers.compat import CompatTable
 from concile.providers.drivers import (
     AGY_TRANSPORT_ENV,
@@ -29,6 +30,7 @@ from concile.providers.drivers import (
     DEFAULT_INSTANCES,
     DRIVER_SPECS,
     PICKER_UNENFORCED,
+    AcpDriver,
     resolve_instance_id,
 )
 from concile.providers.env import KeychainRunner, SecretRefError, instance_env, resolve_overlay
@@ -38,7 +40,12 @@ from concile.providers.legacy_wrappers import LegacyDriver, LegacySeatSession, a
 
 logger = get_logger(__name__)
 
-DRIVERS: Mapping[str, LegacyDriver] = {kind: LegacyDriver(spec) for kind, spec in DRIVER_SPECS.items()}
+# The generic ACP driver runs native seat sessions (task 3F); the other drivers still wrap their legacy adapter.
+Driver = Union[LegacyDriver, AcpProviderDriver]
+DRIVERS: Mapping[str, Driver] = {
+    kind: AcpProviderDriver(spec) if isinstance(spec, AcpDriver) else LegacyDriver(spec)
+    for kind, spec in DRIVER_SPECS.items()
+}
 
 DEFAULT_INSTANCE_IDS = tuple(d.instance_id for d in DEFAULT_INSTANCES)
 
@@ -48,7 +55,7 @@ class Instance:
     """A startable instance: validated spec, driver, capabilities, child environment, bound adapter."""
 
     spec: InstanceSpec
-    driver: LegacyDriver = field(compare=False, repr=False)
+    driver: Driver = field(compare=False, repr=False)
     capabilities: Capabilities = field(compare=False)
     probe: Optional[ProbeResult] = None
     env: Mapping[str, str] = field(default_factory=dict, compare=False, repr=False)  # resolved secrets inside
@@ -58,7 +65,7 @@ class Instance:
     def instance_id(self) -> str:
         return self.spec.instance_id
 
-    def open_session(self, seat: SeatRef) -> LegacySeatSession:
+    def open_session(self, seat: SeatRef) -> Union[LegacySeatSession, SeatSession]:
         return self.driver.open_session(self, seat)
 
 
@@ -110,7 +117,9 @@ def build_instance(
         if not valid.enabled:
             return _unavailable(valid.instance_id, "instance is disabled", valid.driver, warn=False)
         driver = DRIVERS[valid.driver]
-        caps = adapter_capabilities(driver.spec, valid, adapter) if adapter is not None else driver.capabilities(valid)
+        # Native drivers declare their capabilities; only legacy adapters still override them with their flags.
+        caps = (adapter_capabilities(driver.spec, valid, adapter) if adapter is not None and isinstance(driver, LegacyDriver)
+                else driver.capabilities(valid))
         family = driver.spec.credential_family(valid.config)
         env = instance_env(family, valid.env, environ=environ, keychain_runner=keychain_runner)
         result: Optional[ProbeResult] = None
@@ -280,6 +289,8 @@ def bind_instance(
 
 def access_policy(inst: Instance, access_mode: str, *, approval_bridge_enabled: bool) -> Dict[str, Any]:
     """Raw access policy (`resolve_*_access_policy` shape) of `access_mode` on a bound instance."""
+    if isinstance(inst.driver, AcpProviderDriver):
+        return inst.driver.access_policy(inst, access_mode, approval_bridge_enabled=approval_bridge_enabled)
     return legacy_wrappers.legacy_access_policy(inst.driver.spec, inst.spec, inst.adapter, access_mode,
                                                 approval_bridge_enabled=approval_bridge_enabled)
 
@@ -318,4 +329,6 @@ def schedule_instance_for(inst: Instance) -> str:
 
 def turn_extras(inst: Instance, caps: Capabilities, facts: Mapping[str, Any]) -> Dict[str, Any]:
     """Driver-specific `TurnInput.extras` of a seat turn from the turn engine's provider-neutral facts."""
+    if isinstance(inst.driver, AcpProviderDriver):
+        return inst.driver.turn_extras(facts)
     return legacy_wrappers.legacy_turn_extras(inst.spec.driver, caps, facts)

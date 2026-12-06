@@ -33,7 +33,6 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
-from concile.acp_adapter import AcpAdapter, find_acp_command, resolve_acp_access_policy
 from concile.agy_adapter import AgyAdapter, find_agy_bin, resolve_agy_access_policy
 from concile.claude_adapter import ClaudeCodeAdapter, find_claude_bin, resolve_claude_access_policy
 from concile.codex_adapter import CodexAdapter, find_codex_bin, resolve_codex_access_policy
@@ -41,6 +40,7 @@ from concile.hermes_adapter import HermesAdapter, find_hermes_bin, resolve_herme
 from concile.log import get_logger
 from concile.pi_adapter import PiAdapter, find_pi_bin, resolve_pi_access_policy
 from concile.proc_utils import run_probe
+from concile.providers.acp.session import create_acp_adapter
 from concile.providers.base import (
     Capabilities,
     ContextDelivered,
@@ -82,7 +82,6 @@ _EXTRAS: Mapping[str, FrozenSet[str]] = {
     "claude": frozenset({"json_schema", "fork_session", "max_budget_usd", "add_dirs"}),
     "hermes": frozenset({"profile", "hermes_provider"}),
     "pi": frozenset(),
-    "acp": frozenset({"required_command", "strict_resume"}),
     # `sidecar`: stateless read-only `/btw` sidecar; `warm`: stream-json warm follow-up process.
     "antigravity": frozenset({"agent", "allow_slash_commands", "fork_session", "strict_resume", "warm", "sidecar"}),
 }
@@ -184,13 +183,8 @@ def create_adapter(
         return HermesAdapter()
     if spec.kind == "pi":
         return PiAdapter(session_dir=str(data_dir / "pi_sessions"), **({"env": env} if env else {}))
-    if isinstance(spec, AcpDriver):
-        command = [inst.config["command"], *inst.config.get("args", [])] if inst.config.get("command") else None
-        return AcpAdapter(spec.adapter_id(inst.config, inst.instance_id),
-                          **({"command": command} if command else {}), **({"env": env} if env else {}),
-                          on_commands_updated=lambda _commands: on_change(),
-                          on_models_updated=lambda _models: on_change(),
-                          approval_bridge_enabled=approval_bridge_enabled)
+    if isinstance(spec, AcpDriver):  # ACP instances run native sessions (`providers.acp`, task 3F)
+        return create_acp_adapter(spec, inst, approval_bridge_enabled=approval_bridge_enabled, on_change=on_change, env=env)
     raise ValueError(f"no legacy adapter for driver `{spec.kind}`")
 
 
@@ -210,8 +204,7 @@ def legacy_access_policy(spec: DriverSpec, inst: InstanceSpec, adapter: Any, acc
         return resolve_hermes_access_policy(access_mode)
     if spec.kind == "pi":
         return resolve_pi_access_policy(access_mode)
-    return resolve_acp_access_policy(spec.adapter_id(inst.config, inst.instance_id), access_mode,
-                                     approval_bridge_enabled=approval_bridge_enabled)
+    raise ValueError(f"driver `{spec.kind}` has no legacy access policy (native drivers answer through the registry)")
 
 
 def legacy_steer(spec: DriverSpec, adapter: Any, text: str, *, room_id: str, seat: str, run_id: str, run_key: str,
@@ -255,8 +248,8 @@ def legacy_turn_extras(kind: str, caps: Capabilities, facts: Mapping[str, Any]) 
 
     Facts (all optional): `slash` (structured slash payload), `output_schema`, `goal_mode`, `budget_tokens`,
     `on_goal_event`, `on_mutating_send`, `max_budget_usd`, `fork_pending` (first turn after a room fork),
-    `add_dirs`, `seat` (the seat config), `session_command` (ACP command wire name), `sidecar`, `btw_fork`,
-    `native_slash`, `agent`, `warm`.
+    `add_dirs`, `seat` (the seat config), `sidecar`, `btw_fork`, `native_slash`, `agent`, `warm` (ACP instances:
+    `providers.acp.session.acp_turn_extras`).
     """
     if kind == "codex":
         out: Dict[str, Any] = {"slash_command": facts.get("slash"), "goal_mode": bool(facts.get("goal_mode")),
@@ -281,9 +274,6 @@ def legacy_turn_extras(kind: str, caps: Capabilities, facts: Mapping[str, Any]) 
         if provider:
             out["hermes_provider"] = provider
         return out
-    if kind == "acp":
-        command = facts.get("session_command")
-        return {"required_command": command, "strict_resume": True} if command else {}
     if kind == "antigravity":
         if facts.get("sidecar") and caps.transport == "acp":
             return {"sidecar": True}
@@ -378,11 +368,6 @@ class LegacyDriver:
         return self.spec.capabilities(inst.config)
 
     def _binary(self, inst: InstanceSpec) -> Optional[str]:
-        if isinstance(self.spec, AcpDriver):
-            flavor = self.spec.flavor(inst.config)
-            custom = [inst.config["command"], *inst.config.get("args", [])] if inst.config.get("command") else None
-            argv = find_acp_command(flavor.adapter_id or inst.instance_id, command=custom)
-            return argv[0] if argv else None
         return _BINARY_FINDERS[self.kind]()
 
     def probe(self, inst: InstanceSpec, *, compat_table: Optional[CompatTable] = None) -> ProbeResult:
@@ -618,8 +603,6 @@ class LegacySeatSession:
             return adapter.run_turn(inp.prompt, session_id=sid, effort=inp.effort, **kwargs, **extras)
         if kind == "pi":
             return adapter.run_turn(inp.prompt, session_id=sid, effort=inp.effort, **kwargs)
-        if kind == "acp":
-            return adapter.run_turn(inp.prompt, session_id=sid, on_permission_request=bridge, **kwargs, **extras)
         return self._invoke_antigravity(inp, kwargs, extras, bridge)
 
     def _invoke_antigravity(self, inp: TurnInput, kwargs: Dict[str, Any], extras: Dict[str, Any],

@@ -35,7 +35,6 @@ _IDENTIFIER_LIKE = re.compile(r"\S+")
 PROVIDER_LITERAL_ALLOWLIST: Dict[str, int] = {
     # Legacy adapters (strangler phase): they move behind native sessions in 3D-3G (3D codex, 3E pi, 3F acp,
     # 3G claude / hermes / agy). `codex_recovery.py` holds only prose and needs no entry.
-    "concile/acp_adapter.py": 41,
     "concile/agy_adapter.py": 59,
     "concile/claude_adapter.py": 26,
     "concile/codex_adapter.py": 56,
@@ -58,7 +57,6 @@ PROVIDER_LITERAL_ALLOWLIST: Dict[str, int] = {
 
 # "file::qualname" -> LOC of the functions already over MAX_FUNCTION_LOC. MAY ONLY SHRINK.
 OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
-    "concile/acp_adapter.py::AcpClient.run_turn": 261,
     "concile/agy_adapter.py::AgyAdapter._run_warm_slot_turn": 431,
     "concile/agy_adapter.py::AgyAdapter.run_acp_turn": 184,
     "concile/agy_adapter.py::AgyAdapter.run_turn": 555,

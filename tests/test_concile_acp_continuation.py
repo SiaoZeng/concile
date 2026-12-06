@@ -21,8 +21,8 @@ for _p in (ROOT, ROOT / "tests"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from concile import acp_adapter
-from concile.acp_adapter import AcpAdapter, elicitation_result_from_response
+from concile.providers.acp import adapter as acp_adapter
+from concile.providers.acp.adapter import AcpAdapter, elicitation_result_from_response
 from concile.agy_adapter import AgyAdapter
 from concile.event_log import EventLog
 from concile.log import ROOT_LOGGER_NAME

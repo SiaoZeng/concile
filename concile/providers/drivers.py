@@ -6,7 +6,8 @@ credential table from here. `providers.legacy_wrappers` binds these specs to the
 `providers.registry` exposes the complete drivers as `DRIVERS`.
 
 Drivers: `codex`, `claude`, `pi`, `antigravity` (one driver, config `transport` = auto | acp | stream-json),
-`hermes` and `acp` (generic ACP, config `flavor` = opencode | agy | hermes | generic). The legacy provider ids
+`hermes` and `acp` (generic ACP, config `flavor` = opencode | agy | hermes | generic, plus `command`/`args` for
+custom agents; the flavors' data and runtime hooks live in `providers.acp.flavors`). The legacy provider ids
 of `db_schema.VALID_PROVIDERS` are the ids of the default instances (`DEFAULT_INSTANCES`); `opencode`,
 `acp` (flavor agy, E-5) and `hermes_acp` are ACP instances. The OpenAI-compatible HTTP driver arrives with
 task 3H.
@@ -19,6 +20,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, Mapping, Optional, Tuple
 
+from concile.providers.acp.flavors import GENERIC_FLAVOR, AcpFlavor, build_acp_flavors
 from concile.providers.base import AccessModeOption, Capabilities
 from concile.providers.timeouts import TimeoutPolicy
 
@@ -423,40 +425,9 @@ class PiDriver(DriverSpec):
         )
 
 
-@dataclass(frozen=True)
-class AcpFlavor:
-    """The ~per-agent differences of the generic ACP driver (task 3F moves the adapter hooks here)."""
-
-    name: str
-    label: str
-    adapter_id: str  # `acp_adapter.ACP_PROVIDER_PRESETS` key; '' = custom command (generic)
-    credential_family: str  # credential-table key of the agent's CLI; '' = keeps no declared credential
-    credential_env: FrozenSet[str]  # names this flavor declares itself (only flavors with their own CLI family)
-    compat_key: str  # '' = not rated
-    mid_turn_steering: str
-    steer_via_prompt: bool
-    post_settle_continuation: bool
-    native_schedules: bool
-    live_catalog: bool  # models come from the live ACP session (`models_revision`), not from a CLI listing
-    schedule_instance: str = ""  # default instance whose CLI lists the native schedules ('' = this instance)
-
-
-ACP_FLAVORS: Mapping[str, AcpFlavor] = {
-    "opencode": AcpFlavor("opencode", "OpenCode (ACP)", "opencode", "opencode", OPENCODE_CREDENTIAL_ENV, "opencode",
-                          mid_turn_steering="unless_declined", steer_via_prompt=False,
-                          post_settle_continuation=False, native_schedules=False, live_catalog=False),
-    # E-5: the legacy provider id `acp` runs `agy acp --stdio` (adapter preset `agy_acp`).
-    "agy": AcpFlavor("agy", "ACP Agent", "agy_acp", "antigravity", frozenset(), "antigravity",
-                     mid_turn_steering="if_advertised", steer_via_prompt=True,
-                     post_settle_continuation=True, native_schedules=False, live_catalog=True),
-    "hermes": AcpFlavor("hermes", "Hermes (ACP)", "hermes_acp", "hermes", frozenset(), "hermes",
-                        mid_turn_steering="if_advertised", steer_via_prompt=False,
-                        post_settle_continuation=True, native_schedules=True, live_catalog=True,
-                        schedule_instance="hermes"),
-    "generic": AcpFlavor("generic", "ACP Agent", "", "", frozenset(), "",
-                         mid_turn_steering="if_advertised", steer_via_prompt=False,
-                         post_settle_continuation=False, native_schedules=False, live_catalog=True),
-}
+# The ACP agents' per-flavor data and runtime hooks live in `providers.acp.flavors` (task 3F); their
+# credential sets stay here with the other drivers' sets.
+ACP_FLAVORS: Mapping[str, AcpFlavor] = build_acp_flavors(OPENCODE_CREDENTIAL_ENV)
 
 _MAX_ARGS = 64
 _MAX_ARG_CHARS = 4096
@@ -476,7 +447,7 @@ class AcpDriver(DriverSpec):
     config_keys = ("flavor", "command", "args")
 
     def default_config(self) -> Dict[str, Any]:
-        return {"flavor": "generic", "command": "", "args": []}
+        return {"flavor": GENERIC_FLAVOR, "command": "", "args": []}
 
     def validate_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
         out = super().validate_config(config)
@@ -491,13 +462,13 @@ class AcpDriver(DriverSpec):
         args = [_clean_arg(self.kind, "args", a) for a in args]
         if args and not command:
             raise ValueError("acp: args need a command")
-        if out["flavor"] == "generic" and not command:
+        if out["flavor"] == GENERIC_FLAVOR and not command:
             raise ValueError("acp: the generic flavor needs a command")
         return {"flavor": out["flavor"], "command": command, "args": args}
 
     @staticmethod
     def flavor(config: Mapping[str, Any]) -> AcpFlavor:
-        return ACP_FLAVORS[str(config.get("flavor") or "generic")]
+        return ACP_FLAVORS[str(config.get("flavor") or GENERIC_FLAVOR)]
 
     def capabilities(self, config: Mapping[str, Any]) -> Capabilities:
         flavor = self.flavor(config)
