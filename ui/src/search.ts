@@ -7,6 +7,7 @@
  */
 import { t } from './i18n';
 import { D, H, S, ST, store } from './state';
+import { shallowEqual } from './store';
 import type { SearchHit, SearchPage } from './types';
 import { formatRelativeAge, mk, openModal, showToast } from './utils';
 
@@ -63,17 +64,38 @@ export function revealEvent(seq: number): boolean {
   return true;
 }
 
-/** A hit in another room: switch there and reveal the message once that room's snapshot is applied. */
-function jumpTo(hit: SearchHit): void {
+/** Cancels the cross-room jump that waits for its room's snapshot (there is at most one). */
+let cancelPendingJump: (() => void) | null = null;
+
+/**
+ * Reveals `hit`; a hit in another room switches there and reveals the message once that room's snapshot is
+ * applied. Only the latest jump waits, and only for the very next room change: a newer jump, a switch to
+ * another room (the user moved on) or a failed load cancels it, so opening that room later never jumps.
+ */
+export function jumpTo(hit: SearchHit): void {
+  cancelPendingJump?.();
   if (ST.currentRoom?.room_id === hit.room_id) {
     revealEvent(hit.seq);
     return;
   }
-  const off = store.subscribe((s) => s.currentRoom?.room_id, (roomId) => {
-    if (roomId !== hit.room_id) return;
+  let off = () => {};
+  const cancel = () => {
     off();
-    window.requestAnimationFrame(() => revealEvent(hit.seq));
-  });
+    if (cancelPendingJump === cancel) cancelPendingJump = null;
+  };
+  off = store.subscribe(
+    (s) => [s.currentRoom?.room_id, s.statusErrorSource === 'poll' ? s.statusError : ''] as const,
+    ([roomId, loadError], [prevRoomId]) => {
+      if (roomId === prevRoomId && !loadError) return;
+      cancel();
+      if (roomId !== hit.room_id || S.desiredRoomId !== hit.room_id) return;
+      window.requestAnimationFrame(() => {
+        if (ST.currentRoom?.room_id === hit.room_id && S.desiredRoomId === hit.room_id) revealEvent(hit.seq);
+      });
+    },
+    shallowEqual,
+  );
+  cancelPendingJump = cancel;
   H.switchRoom(hit.room_id);
 }
 
@@ -169,7 +191,7 @@ export function openSearch(): void {
   });
 }
 
-function hitItem(hit: SearchHit, page: SearchPage, close: () => void): HTMLLIElement {
+function hitItem(hit: SearchHit, page: SearchPage, close: (then?: () => void) => void): HTMLLIElement {
   const li = mk('li');
   const btn = mk('button', 'search-hit');
   const meta = mk('span', 'search-hit-meta', t('search.hitMeta', {
@@ -178,18 +200,32 @@ function hitItem(hit: SearchHit, page: SearchPage, close: () => void): HTMLLIEle
     age: formatRelativeAge(hit.created_at),
   }));
   btn.append(meta, snippetNode(hit.snippet, page));
-  btn.onclick = () => {
-    close();
-    jumpTo(hit);
-  };
+  // The jump runs after the dialog returned the focus to its opener, so the revealed message keeps it.
+  btn.onclick = () => close(() => jumpTo(hit));
   li.appendChild(btn);
   return li;
 }
 
-/** Global shortcut: Ctrl+K / Cmd+K opens the search. */
+/** Apple platforms, where Ctrl+K is the text fields' kill-line binding and the shortcut modifier is Cmd. */
+export function isApplePlatform(): boolean {
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+  return /mac|iphone|ipad|ipod/i.test(nav.userAgentData?.platform || nav.platform || '');
+}
+
+/** The search shortcut: Cmd+K on Apple platforms (Ctrl+K stays kill-line there), Ctrl+K elsewhere. */
+export function isSearchShortcut(
+  e: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>,
+  apple: boolean,
+): boolean {
+  const mod = apple ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+  return mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k';
+}
+
+/** Global shortcut: Cmd+K (Apple) / Ctrl+K (other platforms) opens the search. */
 export function bindSearchShortcut(): void {
+  const apple = isApplePlatform();
   document.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+    if (isSearchShortcut(e, apple)) {
       e.preventDefault();
       openSearch();
     }

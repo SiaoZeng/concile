@@ -361,3 +361,300 @@ const collapsed = ui.renderDiffView(files, state, () => {});
 btn(collapsed, 'Expand all').onclick();
 assert.ok(files.every((f, i) => !f.path || ui.isOpen(f, i, state)));
 """)
+
+
+# --------------------------------------------------------------------------- UI review fixes (store, search, a11y)
+
+_BROWSER_FAKE = r"""
+class ClassList {
+  constructor() { this.set = new Set(); }
+  add(...c) { c.forEach((x) => this.set.add(x)); }
+  remove(...c) { c.forEach((x) => this.set.delete(x)); }
+  contains(c) { return this.set.has(c); }
+  toggle(c, on) { (on ?? !this.set.has(c)) ? this.set.add(c) : this.set.delete(c); }
+}
+class El {
+  constructor(tag) {
+    Object.assign(this, { tagName: tag.toUpperCase(), children: [], parent: null, _t: '', className: '', dataset: {},
+                          style: {}, attrs: {}, classList: new ClassList(), type: '' });
+  }
+  appendChild(x) { x.parent?.removeChild?.(x); x.parent = this; this.children.push(x); return x; }
+  append(...xs) { xs.forEach((x) => this.appendChild(typeof x === 'string' ? Object.assign(new El('#text'), { _t: x }) : x)); }
+  replaceChildren(...xs) { this.children.forEach((c) => { c.parent = null; }); this.children = []; this.append(...xs); }
+  removeChild(x) { this.children = this.children.filter((c) => c !== x); x.parent = null; }
+  remove() { this.parent?.removeChild(this); }
+  get textContent() { return this._t + this.children.map((c) => c.textContent).join(''); }
+  set textContent(v) { this._t = String(v); this.children = []; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  contains(n) { return n === this || this.children.some((c) => c.contains(n)); }
+  focus() { globalThis.document.activeElement = this; }
+  scrollIntoView() {}
+  querySelector() { return null; }
+}
+globalThis.window = globalThis;
+globalThis.requestAnimationFrame = (fn) => { fn(); return 0; };
+globalThis.document = {
+  createElement: (tag) => new El(tag), body: new El('body'), activeElement: null, hidden: false,
+  hasFocus: () => true, documentElement: new El('html'), querySelector: () => null,
+};
+const lines = (el) => el.children.map((c) => c.textContent);
+const tick = () => new Promise((r) => setTimeout(r, 0));
+"""
+
+
+def test_store_isolates_a_throwing_listener_and_reports_it():
+    """One listener that throws (a render bug) neither starves the other subscribers nor aborts the caller after
+    `set` (snapshot application renders the transcript after it); the error is reported on the console."""
+    _run("export { Store } from './src/store.ts';", r"""
+const reported = [];
+console.error = (...args) => reported.push(args);
+const store = new ui.Store({ a: 1 });
+const seen = [];
+store.subscribe((s) => s.a, () => { throw new Error('listener boom'); });
+store.subscribe((s) => s.a, (a) => seen.push(a));
+store.set({ a: 2 });                         // does not throw
+assert.deepEqual(seen, [2]);
+assert.equal(reported.length, 1);
+assert.match(String(reported[0].at(-1)), /listener boom/);
+store.batch(() => store.set({ a: 3 }));
+assert.deepEqual(seen, [2, 3]);
+assert.equal(reported.length, 2);
+""")
+
+
+def test_search_jump_waits_for_one_room_change_and_never_jumps_later():
+    """A cross-room jump waits only for its own switch: a newer jump, a switch elsewhere or a failed load
+    cancels it (no subscription left), so opening that room by hand later never steals scroll and focus."""
+    _run("export { jumpTo } from './src/search.ts'; export { D, H, S, ST, store, setStatusError } from './src/state.ts';",
+         _BROWSER_FAKE + r"""
+const msgs = new Map([7, 9, 10].map((seq) => [seq, new El('div')]));
+ui.D.elHistoryZone = { querySelector: (sel) => msgs.get(Number(/data-seq="(\d+)"/.exec(sel)[1])) || null };
+const follow = [];
+ui.S.scrollCtrl = { setFollowing: (f) => follow.push(f) };
+const switches = [];
+ui.H.switchRoom = (id) => { switches.push(id); ui.S.desiredRoomId = id; };
+const open = (id) => { ui.S.desiredRoomId = id; ui.store.set({ currentRoom: { room_id: id, title: id, seat_configs: [] } }); };
+const hit = (room_id, seq) => ({ room_id, seq, room_title: room_id, author_seat: 'codex', created_at: 0, snippet: '' });
+const subs = () => ui.store.subs.size;
+open('A');
+const base = subs();
+const focused = () => document.activeElement === null ? null : [...msgs].find(([, el]) => el === document.activeElement)?.[0];
+
+// Same room: revealed at once, no subscription.
+ui.jumpTo(hit('A', 10));
+assert.equal(focused(), 10);
+assert.deepEqual(follow, [false]);
+assert.equal(subs(), base);
+document.activeElement = null;
+follow.length = 0;
+
+// 1. The switch fails (load error): the jump is dropped; opening B by hand later does not jump.
+ui.jumpTo(hit('B', 7));
+assert.deepEqual(switches, ['B']);
+assert.equal(subs(), base + 1);
+ui.setStatusError('network down', 'poll');
+assert.equal(subs(), base);
+ui.store.set({ statusError: '', statusErrorSource: '' });
+open('B');
+assert.equal(focused(), null);
+assert.deepEqual(follow, []);
+
+// 2. The user moves on to another room before the switch lands.
+open('A');
+ui.jumpTo(hit('B', 7));
+open('C');
+assert.equal(subs(), base);
+open('B');
+assert.equal(focused(), null);
+
+// 3. Several jumps: only the latest waits (one subscription), and it jumps once.
+open('A');
+ui.jumpTo(hit('B', 7));
+ui.jumpTo(hit('D', 9));
+assert.equal(subs(), base + 1);
+open('D');
+assert.equal(focused(), 9);
+assert.deepEqual(follow, [false]);
+assert.equal(subs(), base);
+document.activeElement = null;
+open('B');
+assert.equal(focused(), null);
+
+// 4. A snapshot of the target room that is no longer the desired one (user clicked elsewhere) does not jump.
+open('A');
+ui.jumpTo(hit('B', 7));
+ui.S.desiredRoomId = 'C';
+ui.store.set({ currentRoom: { room_id: 'B', title: 'B', seat_configs: [] } });
+assert.equal(focused(), null);
+assert.equal(subs(), base);
+""")
+
+
+def test_live_region_and_toasts_coalesce_the_notices_of_one_snapshot():
+    """One applied snapshot announces its notices, replies and seat transitions together: the screen reader hears
+    all of them in one update, "waiting for your decision" first; two approvals show two toasts."""
+    _run("export { applySnapshot } from './src/actions.ts'; export { bindNotifications } from './src/notify.ts';"
+         " export { announce } from './src/utils.ts'; export { D, H, S } from './src/state.ts';"
+         " export { setLocale } from './src/i18n.ts';", _BROWSER_FAKE + r"""
+ui.setLocale('en', false);
+globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ structuredContent: {} }) });
+ui.S.transportMode = 'http';
+const live = new El('div');
+ui.D.elLiveRegion = live;
+for (const k of ['elCanvas', 'elProviderSlot', 'elHeader', 'elEmptyZone']) ui.D[k] = new El('div');
+for (const k of ['mountShell', 'updateShellLocale', 'relayoutHistory', 'closeSlashPopup', 'resetHistoryDOM',
+                 'appendCommittedEvents', 'updateSidebar', 'updateHeader', 'updateProviderPanel', 'updateMentionBar',
+                 'updateAttachmentBar', 'updateComposerActions', 'syncAutopilotPauseCards']) ui.H[k] = () => {};
+// The live zone announces seat transitions after the transcript (same `announce`, same order as the real one).
+let transitions = [];
+ui.H.reconcileLiveZone = () => transitions.forEach((text) => ui.announce(text, 'seatStatus'));
+ui.bindNotifications();
+const room = { room_id: 'A', title: 'Room A', layout: 'stream', seat_configs: [] };
+const run = (seats) => ({ run_id: 'r1', status: 'running', seat_states: seats });
+const ev = (seq, seat) => ({ seq, event_id: `e${seq}`, author_seat: seat, kind: 'proposal', content: 'hi', created_at: 0, metadata: {} });
+const approval = (id, seat) => ({ interaction_id: id, kind: 'approval', status: 'pending', seat_handle: seat, room_id: 'A' });
+const apply = (snap) => ui.applySnapshot({ room: { ...room }, rooms: [room], ...snap }, 'poll');
+
+apply({ events: [ev(1, 'user')], active_runs: [run({ codex: { status: 'running' } })] });
+await tick();
+// A reply lands, claude starts, two approvals wait: everything is read, the decisions first.
+transitions = ['@claude: Running'];
+apply({ incremental: true, events: [ev(2, 'codex')], active_runs: [run({ claude: { status: 'running' } })],
+        pending_interactions: [approval('i1', 'claude'), approval('i2', 'gemini')] });
+assert.deepEqual(lines(live), []);           // coalesced: one update after the snapshot
+await tick();
+assert.deepEqual(lines(live), ['@claude is waiting for your decision in Room A',
+                               '@gemini is waiting for your decision in Room A',
+                               'New reply from @codex', '@claude: Running']);
+assert.deepEqual(lines(ui.D.elToast), ['@claude is waiting for your decision in Room A',
+                                       '@gemini is waiting for your decision in Room A']);
+// The turn ends with the last reply: "turn finished" before the reply; the same toasts are not repeated.
+transitions = [];
+apply({ incremental: true, events: [ev(3, 'claude')], active_runs: [],
+        pending_interactions: [approval('i1', 'claude'), approval('i2', 'gemini')] });
+await tick();
+assert.deepEqual(lines(live), ['Turn finished: Room A', 'New reply from @claude']);
+assert.equal(lines(ui.D.elToast).length, 2);
+// The same text again is still announced (changed by a no-break space).
+ui.announce('Turn finished: Room A', 'turnEnd');
+ui.announce('New reply from @claude', 'reply');
+await tick();
+assert.deepEqual(lines(live), ['Turn finished: Room A\u00a0', 'New reply from @claude']);
+process.exit(0);   // the applied snapshots scheduled the next poll
+""")
+
+
+def test_toasts_stack_by_key_and_expire_one_by_one():
+    _run("export { showToast } from './src/utils.ts'; export { D } from './src/state.ts';", _BROWSER_FAKE + r"""
+const timers = [];
+globalThis.setTimeout = (fn, ms) => timers.push({ fn, ms }) - 1;
+globalThis.clearTimeout = (id) => { if (timers[id]) timers[id].fn = () => {}; };
+ui.showToast('Exporting… 0%', 'roomio');
+ui.showToast('Exporting… 50%', 'roomio');    // progress updates its own line
+ui.showToast('@a is waiting');
+ui.showToast('@b is waiting');
+assert.deepEqual(lines(ui.D.elToast), ['Exporting… 50%', '@a is waiting', '@b is waiting']);
+assert.ok(ui.D.elToast.classList.contains('visible'));
+ui.showToast('@c is waiting');               // at most three: the oldest goes
+assert.deepEqual(lines(ui.D.elToast), ['@a is waiting', '@b is waiting', '@c is waiting']);
+timers.forEach((t) => t.fn());
+assert.ok(!ui.D.elToast.classList.contains('visible'));
+""")
+
+
+def test_system_notifications_only_when_the_page_is_hidden():
+    """A visible page without focus (the app in an MCP host's iframe while the user types in the host) gets the
+    in-app notice only; a hidden page also gets the system notification."""
+    _run("export { bindNotifications, toggleBrowserNotifications } from './src/notify.ts';"
+         " export { store } from './src/state.ts'; export { setLocale } from './src/i18n.ts';", _BROWSER_FAKE + r"""
+ui.setLocale('en', false);
+const shown = [];
+globalThis.Notification = class { static permission = 'granted'; constructor(title, opts) { shown.push(opts.body); } };
+assert.equal(await ui.toggleBrowserNotifications(), true);
+ui.bindNotifications();
+const room = { room_id: 'A', title: 'Room A', seat_configs: [] };
+const waiting = (id) => ({ interaction_id: id, kind: 'approval', status: 'pending', seat_handle: 'codex', room_id: 'A' });
+ui.store.set({ currentRoom: room, pendingInteractions: [] });
+document.hasFocus = () => false;
+ui.store.set({ pendingInteractions: [waiting('i1')] });
+assert.deepEqual(shown, []);
+document.hidden = true;
+ui.store.set({ pendingInteractions: [waiting('i1'), waiting('i2')] });
+assert.deepEqual(shown, ['@codex is waiting for your decision in Room A']);
+""")
+
+
+def test_read_only_dispatch_keeps_the_action_error_and_sends_no_retry_identity():
+    """`search` and `export_room_chunk` are queries: no client request id or retry key, no `request_status`
+    recovery, and an action error on screen survives them; a real action still clears it."""
+    _run("export { dispatch } from './src/actions.ts'; export { S, ST, store, setStatusError } from './src/state.ts';",
+         _BROWSER_FAKE + r"""
+const sent = [];
+let reply = { structuredContent: { hits: [], has_more: false } };
+globalThis.fetch = async (_url, init) => { sent.push(JSON.parse(init.body)); return { ok: true, status: 200, json: async () => reply }; };
+const stored = [];
+globalThis.sessionStorage = { getItem: () => null, setItem: (k) => stored.push(k), removeItem: () => {} };
+ui.S.transportMode = 'http';
+ui.store.set({ currentRoom: { room_id: 'A', title: 'A', seat_configs: [] } });
+ui.setStatusError('Send failed', 'action');
+const page = await ui.dispatch({ action: 'search', query: 'needle', limit: 20, offset: 0 });
+assert.deepEqual(page, { hits: [], has_more: false });
+await ui.dispatch({ action: 'export_room_chunk', room_id: 'A', byte_offset: 0, chunk_bytes: 1024 });
+assert.equal(ui.ST.statusError, 'Send failed');
+assert.deepEqual(sent.map((b) => [b.arguments.action, 'client_request_id' in b.arguments]),
+                 [['search', false], ['export_room_chunk', false]]);
+assert.deepEqual(stored, []);
+// A refused query throws its error; no request_status follow-up.
+reply = { structuredContent: { error: 'bad query' } };
+await assert.rejects(ui.dispatch({ action: 'search', query: '"' }), /bad query/);
+assert.equal(sent.length, 3);
+assert.equal(ui.ST.statusError, 'Send failed');
+// A state-changing action keeps its journal identity and clears the action error.
+reply = { structuredContent: { ok: true } };
+await ui.dispatch({ action: 'set_locale', locale: 'en' });
+assert.ok(sent.at(-1).arguments.client_request_id);
+assert.equal(ui.ST.statusError, '');
+""")
+
+
+def test_export_reports_a_download_the_host_refused_or_cancelled():
+    _run("export { exportRoom } from './src/room_io_ui.ts'; export { app, D, H, S, ST, store } from './src/state.ts';"
+         " export { setLocale } from './src/i18n.ts';", _BROWSER_FAKE + r"""
+import { createHash } from 'node:crypto';
+ui.setLocale('en', false);
+const doc = Buffer.from('{"format":"concile.room"}');
+ui.H.dispatch = async () => ({ exported_at: 1, byte_offset: 0, chunk_length: doc.length, total_bytes: doc.length,
+  sha256: createHash('sha256').update(doc).digest('hex'), chunk_base64: doc.toString('base64'), next_offset: null,
+  filename: 'concile-room-A.json' });
+ui.S.transportMode = 'mcp';
+ui.app.getHostCapabilities = () => ({ downloadFile: {} });
+const toast = () => lines(ui.D.elToast).join(' | ');
+for (const [answer, error] of [
+  [async () => ({ isError: true }), 'Export not saved: the host refused or cancelled the download.'],
+  [async () => { throw new Error('User cancelled the save dialog'); }, 'User cancelled the save dialog'],
+]) {
+  ui.store.set({ statusError: '', statusErrorSource: '' });
+  ui.app.downloadFile = answer;
+  await ui.exportRoom('A');
+  assert.equal(ui.ST.statusError, error);
+  assert.doesNotMatch(toast(), /exported/);
+}
+ui.app.downloadFile = async () => ({});
+ui.store.set({ statusError: '', statusErrorSource: '' });
+await ui.exportRoom('A');
+assert.equal(ui.ST.statusError, '');
+assert.match(toast(), /Chat exported \(1 KiB\)/);
+""")
+
+
+def test_search_shortcut_leaves_ctrl_k_to_text_fields_on_apple_platforms():
+    _run("export { isSearchShortcut } from './src/search.ts';", r"""
+const key = (over) => ({ key: 'k', ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, ...over });
+assert.equal(ui.isSearchShortcut(key({ metaKey: true }), true), true);
+assert.equal(ui.isSearchShortcut(key({ ctrlKey: true }), true), false);   // Emacs kill-line in the composer
+assert.equal(ui.isSearchShortcut(key({ ctrlKey: true }), false), true);
+assert.equal(ui.isSearchShortcut(key({ metaKey: true }), false), false);
+assert.equal(ui.isSearchShortcut(key({ key: 'K', metaKey: true }), true), true);
+assert.equal(ui.isSearchShortcut(key({ metaKey: true, shiftKey: true }), true), false);
+""")

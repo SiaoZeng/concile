@@ -239,12 +239,13 @@ export class App {
 
   /**
    * `ui/download-file` (MCP Apps): the host saves the embedded resources (the app sandbox has no
-   * `allow-downloads`). Only call it when `getHostCapabilities().downloadFile` is present.
+   * `allow-downloads`). Only call it when `getHostCapabilities().downloadFile` is present. The host answers
+   * `isError: true` when it refused the download or the user cancelled it.
    */
   async downloadFile(
     params: { contents: Array<{ type: 'resource'; resource: { uri: string; mimeType: string; blob: string } }> },
     options?: RequestOptions,
-  ): Promise<Record<string, unknown>> {
+  ): Promise<{ isError?: boolean }> {
     this._assertInitialized('downloadFile');
     return this._request('ui/download-file', params, options);
   }

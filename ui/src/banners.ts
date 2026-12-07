@@ -187,7 +187,7 @@ function renderPatchPreview(activePreview: WorktreePatchPreview, wtRoomId: strin
   const prevBox = mk('div', 'worktree-preview');
   const prevHead = mk('div', 'worktree-preview-head');
   prevHead.appendChild(mk('strong', undefined, t('worktree.previewTitle', { seat: activePreview.seat_handle })));
-  if (activePreview.base_commit) prevHead.appendChild(mk('span', 'interaction-kv-pill', `base ${activePreview.base_commit.slice(0, 10)}`));
+  if (activePreview.base_commit) prevHead.appendChild(mk('span', 'interaction-kv-pill', t('worktree.baseCommit', { commit: activePreview.base_commit.slice(0, 10) })));
   if (activePreview.patch_sha256) prevHead.appendChild(mk('span', 'interaction-kv-pill', `sha256 ${activePreview.patch_sha256.slice(0, 10)}`));
   if (typeof activePreview.can_apply === 'boolean') {
     prevHead.appendChild(mk(
@@ -435,7 +435,7 @@ export function updateBanners(): void {
       const totalSteps = Array.isArray(wf.steps) ? wf.steps.length : 0;
       const curStep = Number(wf.current_step_index || 0);
       pill.append(
-        mk('span', 'wf-kind', `${t('workflow.label')}: ${wf.kind || 'workflow'}`),
+        mk('span', 'wf-kind', wf.kind ? `${t('workflow.label')}: ${wf.kind}` : t('workflow.label')),
         mk('span', `wf-status ${stNorm}`, stNorm),
         mk('span', 'wf-progress', t('workflow.stepProgress', { current: curStep, total: totalSteps })),
       );
@@ -455,11 +455,13 @@ export function updateBanners(): void {
       }
       if (ST.currentRoom && ['created', 'paused', 'failed', 'rejected', 'verifying', 'running'].includes(stNorm)) {
         const room = ST.currentRoom;
+        // Compact snapshots may omit the seat list; a render must never throw on it.
+        const seats = room.seat_configs || [];
         const configuredVerifier =
-          wf.verifier_seat && room.seat_configs.some((seat) => seat.enabled && seat.handle === wf.verifier_seat)
+          wf.verifier_seat && seats.some((seat) => seat.enabled && seat.handle === wf.verifier_seat)
             ? wf.verifier_seat
             : undefined;
-        const verifier = configuredVerifier || room.seat_configs.find((seat) =>
+        const verifier = configuredVerifier || seats.find((seat) =>
           seat.enabled && seat.handle !== wf.builder_seat && !wf.steps?.some((step) => step.seat === seat.handle))?.handle;
         const verify = stNorm === 'verifying';
         pill.appendChild(mkActionBtn(

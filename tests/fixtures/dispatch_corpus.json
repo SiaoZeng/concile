@@ -3108,7 +3108,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/banners.ts:459",
+   "source": "ui/src/banners.ts:461",
    "action": "workflow_action",
    "args": {
     "action": "workflow_action",
@@ -3124,7 +3124,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/banners.ts:459",
+   "source": "ui/src/banners.ts:461",
    "action": "workflow_action",
    "args": {
     "action": "workflow_action",
@@ -3139,7 +3139,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/banners.ts:487",
+   "source": "ui/src/banners.ts:489",
    "action": "worktree_action",
    "args": {
     "action": "worktree_action",
@@ -3152,7 +3152,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/banners.ts:530",
+   "source": "ui/src/banners.ts:532",
    "action": "worktree_action",
    "args": {
     "action": "worktree_action",
@@ -3164,7 +3164,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/banners.ts:574",
+   "source": "ui/src/banners.ts:576",
    "action": "resolve_interaction",
    "args": {
     "action": "resolve_interaction",
@@ -3180,7 +3180,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/banners.ts:575",
+   "source": "ui/src/banners.ts:577",
    "action": "resolve_interaction",
    "args": {
     "action": "resolve_interaction",
@@ -3196,7 +3196,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/banners.ts:646",
+   "source": "ui/src/banners.ts:648",
    "action": "resolve_interaction",
    "args": {
     "action": "resolve_interaction",
@@ -3219,7 +3219,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/banners.ts:697",
+   "source": "ui/src/banners.ts:699",
    "action": "resolve_interaction",
    "args": {
     "action": "resolve_interaction",
@@ -3233,7 +3233,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/banners.ts:751",
+   "source": "ui/src/banners.ts:753",
    "action": "resolve_interaction",
    "args": {
     "action": "resolve_interaction",
@@ -3249,7 +3249,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/banners.ts:777",
+   "source": "ui/src/banners.ts:779",
    "action": "resolve_interaction",
    "args": {
     "action": "resolve_interaction",
@@ -3266,7 +3266,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/banners.ts:777",
+   "source": "ui/src/banners.ts:779",
    "action": "resolve_interaction",
    "args": {
     "action": "resolve_interaction",
@@ -3369,7 +3369,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/actions.ts:541",
+   "source": "ui/src/actions.ts:555",
    "action": "request_status",
    "args": {
     "action": "request_status",
@@ -3380,7 +3380,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/actions.ts:607",
+   "source": "ui/src/actions.ts:621",
    "action": "instance_action",
    "args": {
     "action": "instance_action",
@@ -3391,7 +3391,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/actions.ts:607",
+   "source": "ui/src/actions.ts:621",
    "action": "instance_action",
    "args": {
     "action": "instance_action",
@@ -3404,7 +3404,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/actions.ts:617",
+   "source": "ui/src/actions.ts:631",
    "action": "update_seats",
    "args": {
     "action": "update_seats",
@@ -3427,7 +3427,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/actions.ts:664",
+   "source": "ui/src/actions.ts:678",
    "action": "send",
    "args": {
     "action": "send",
@@ -3439,7 +3439,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/actions.ts:664",
+   "source": "ui/src/actions.ts:678",
    "action": "send",
    "args": {
     "action": "send",
@@ -3455,7 +3455,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/actions.ts:727",
+   "source": "ui/src/actions.ts:741",
    "action": "discuss",
    "args": {
     "action": "discuss",
@@ -3616,7 +3616,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/search.ts:124",
+   "source": "ui/src/search.ts:146",
    "action": "search",
    "args": {
     "action": "search",
@@ -3629,7 +3629,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/search.ts:124",
+   "source": "ui/src/search.ts:146",
    "action": "search",
    "args": {
     "action": "search",
@@ -3641,7 +3641,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/room_io_ui.ts:118",
+   "source": "ui/src/room_io_ui.ts:122",
    "action": "export_room_chunk",
    "args": {
     "action": "export_room_chunk",
@@ -3653,7 +3653,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/room_io_ui.ts:118",
+   "source": "ui/src/room_io_ui.ts:122",
    "action": "export_room_chunk",
    "args": {
     "action": "export_room_chunk",
@@ -3666,7 +3666,7 @@
    "expect": "accept"
   },
   {
-   "source": "ui/src/room_io_ui.ts:144",
+   "source": "ui/src/room_io_ui.ts:148",
    "action": "import_room",
    "args": {
     "action": "import_room",

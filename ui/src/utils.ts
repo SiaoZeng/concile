@@ -1,5 +1,5 @@
 import { getLocale, localizedAccessBadge, t } from './i18n';
-import { D, H, S, ST } from './state';
+import { D, H, ST } from './state';
 import type { ModelEntry, ProviderId, SeatConfig } from './types';
 
 export function mk<K extends keyof HTMLElementTagNameMap>(
@@ -57,10 +57,6 @@ export function confirmDialog(opts: { title: string; body?: string; confirmLabel
 }
 
 /**
- * Native modal dialog (`<dialog>` + `showModal()`: focus containment, inert page, `Esc`) with a labelled title,
- * a close button and focus return to the element that opened it. `build` fills the body; returns the dialog.
- */
-/**
  * Returns a function that puts the focus back on `el`, or on its replacement when a re-render rebuilt it (rows
  * of the sidebar and the transcript are rebuilt from state): by id, else by the nearest keyed ancestor
  * (`data-room-id`, `data-seq`) and the element's first class. The keyed ancestor is focused first, because
@@ -90,7 +86,17 @@ export function focusReturner(el: Element | null): () => void {
   };
 }
 
-export function openModal(opts: { title: string; className: string; build: (body: HTMLElement, close: () => void) => void }): HTMLDialogElement {
+/**
+ * Native modal dialog (`<dialog>` + `showModal()`: focus containment, inert page, `Esc`) with a labelled title,
+ * a close button and focus return to the element that opened it. `build` fills the body; returns the dialog.
+ * `close(then)` closes it; `then` runs after the focus went back to the opener (it is registered after the
+ * focus-return listener), so a follow-up that moves the focus itself (search: jump to a message) keeps it.
+ */
+export function openModal(opts: {
+  title: string;
+  className: string;
+  build: (body: HTMLElement, close: (then?: () => void) => void) => void;
+}): HTMLDialogElement {
   const opener = focusReturner(document.activeElement);
   const dlg = mk('dialog', `modal ${opts.className}`);
   const titleId = `md-${Math.random().toString(36).slice(2)}`;
@@ -98,10 +104,13 @@ export function openModal(opts: { title: string; className: string; build: (body
   const head = mk('div', 'modal-head');
   const h = mk('h1', 'modal-title', opts.title);
   h.id = titleId;
-  const close = () => dlg.close();
+  const close = (then?: () => void) => {
+    if (then) dlg.addEventListener('close', then, { once: true });
+    dlg.close();
+  };
   const x = mk('button', 'icon-btn modal-close', '×');
   x.setAttribute('aria-label', t('dialog.close'));
-  x.onclick = close;
+  x.onclick = () => close();
   head.append(h, x);
   const body = mk('div', 'modal-body');
   dlg.append(head, body);
@@ -137,28 +146,73 @@ export function formatRelativeAge(ts: number): string {
   return t('time.month', { n: Math.floor(days / 30) });
 }
 
+/** What an announcement is about, most urgent first: the order in which coalesced announcements are read. */
+export const ANNOUNCE_ORDER = ['waiting', 'turnEnd', 'reply', 'seatStatus'] as const;
+export type AnnounceKind = (typeof ANNOUNCE_ORDER)[number];
+
+let pendingAnnouncements: Array<{ kind: AnnounceKind; text: string }> = [];
+
 /**
  * Reads `message` to screen readers through the polite live region (status changes, new replies, notices).
- * A repeat of the same text is changed by a no-break space so assistive tech announces it again.
+ * Every announcement of one task (one applied snapshot announces a notice, its replies and the seat transitions
+ * together) is coalesced in a microtask into one region update: most urgent first (`ANNOUNCE_ORDER`), each
+ * message its own line, duplicates once, so a later message never overwrites "waiting for your decision".
  */
-export function announce(message: string): void {
-  const region = D.elLiveRegion;
-  if (!region || !message) return;
-  region.textContent = region.textContent === message ? `${message}\u00a0` : message;
+export function announce(message: string, kind: AnnounceKind): void {
+  if (!message) return;
+  if (!pendingAnnouncements.length) queueMicrotask(flushAnnouncements);
+  pendingAnnouncements.push({ kind, text: message });
 }
 
-export function showToast(message: string): void {
+function flushAnnouncements(): void {
+  const items = pendingAnnouncements;
+  pendingAnnouncements = [];
+  const region = D.elLiveRegion;
+  if (!region) return;
+  const rank = (k: AnnounceKind) => ANNOUNCE_ORDER.indexOf(k);
+  const texts = [...new Set(items.sort((a, b) => rank(a.kind) - rank(b.kind)).map((it) => it.text))];
+  // A repeat of the same text is changed by a no-break space so assistive tech announces it again.
+  if (region.textContent === texts.join('')) texts[0] = `${texts[0]}\u00a0`;
+  region.replaceChildren(...texts.map((text) => mk('div', undefined, text)));
+}
+
+const TOAST_MS = 2000;
+const TOAST_MAX = 3;
+const toasts: Array<{ key: string; el: HTMLDivElement; timer: number }> = [];
+
+function dropToast(entry: (typeof toasts)[number]): void {
+  window.clearTimeout(entry.timer);
+  const idx = toasts.indexOf(entry);
+  if (idx >= 0) toasts.splice(idx, 1);
+  // The last line stays in place while the box fades out; the next toast replaces it.
+  if (toasts.length) entry.el.remove();
+  else D.elToast?.classList.remove('visible');
+}
+
+/**
+ * Shows `message` for two seconds. Toasts stack (at most three, oldest dropped first), so several notices of one
+ * snapshot (two approvals) are all shown; a toast with the same `key` (default: its text) is updated in place, so
+ * progress (`roomio`) does not pile up.
+ */
+export function showToast(message: string, key: string = message): void {
+  if (!message) return;
   if (!D.elToast) {
-    D.elToast = document.createElement('div');
-    D.elToast.className = 'concile-toast';
+    D.elToast = mk('div', 'concile-toast');
     document.body.appendChild(D.elToast);
   }
-  D.elToast.textContent = message;
+  let entry = toasts.find((e) => e.key === key);
+  if (entry) {
+    window.clearTimeout(entry.timer);
+    entry.el.textContent = message;
+  } else {
+    entry = { key, el: mk('div', undefined, message), timer: 0 };
+    toasts.push(entry);
+    while (toasts.length > TOAST_MAX) dropToast(toasts[0]);
+    D.elToast.replaceChildren(...toasts.map((e) => e.el));
+  }
+  const shown = entry;
+  shown.timer = window.setTimeout(() => dropToast(shown), TOAST_MS);
   D.elToast.classList.add('visible');
-  if (S.toastTimer !== null) window.clearTimeout(S.toastTimer);
-  S.toastTimer = window.setTimeout(() => {
-    D.elToast?.classList.remove('visible');
-  }, 2000);
 }
 
 export async function copyTextToClipboard(text: string): Promise<boolean> {

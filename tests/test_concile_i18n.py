@@ -537,9 +537,16 @@ try {
     "showToast(t('x.y', { n }));",
     "el.textContent = '/btw';",
     "el.placeholder = prov === 'codex' ? t('k') : t('k2');",
+    "mk('span', 'pill', `base ${sha}`);",
+    "el.append(mk('b'), 'Plain words', t('k'));",
+    "el.prepend(ok ? t('k') : 'Fallback');",
+    "mk('span', 'many class names');",
+    "mk('span', 'pill', `sha256 ${hash}`);",
+    "list.append(' · ', `@${seat}`);",
   ].join('\n'));
   assert.deepEqual(untranslatedUiLiterals(dir).map((hit) => hit.split(': ')[0]),
-                   ['ui/src/x.ts:1', 'ui/src/x.ts:2', 'ui/src/x.ts:3']);
+                   ['ui/src/x.ts:1', 'ui/src/x.ts:2', 'ui/src/x.ts:3', 'ui/src/x.ts:7', 'ui/src/x.ts:8',
+                    'ui/src/x.ts:9']);
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
 }

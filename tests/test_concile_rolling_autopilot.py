@@ -3036,6 +3036,7 @@ class FakeEl {
     return c;
   }
   append(...nodes) { for (const n of nodes) this.appendChild(n); }
+  replaceChildren(...nodes) { for (const ch of this.children.slice()) ch.remove(); this.append(...nodes); }
   remove() {
     if (!this.parentNode) return;
     const idx = this.parentNode.children.indexOf(this);

@@ -1,7 +1,8 @@
 """Accessibility smoke test (plan 5E) of the real built UI in headless Chromium against an isolated server.
 
 Checks landmark/widget roles (navigation, main, log, live region, listbox/combobox, dialog, menu) and the
-keyboard paths: arrow keys in the room list, Ctrl+K search dialog with focus entry and return, the room menu
+keyboard paths: arrow keys in the room list, Ctrl+K (Cmd+K on macOS) search dialog with focus entry and return,
+a same-chat jump that keeps the focus on the revealed message, the room menu
 (arrows, Escape back to its trigger), an export started from the keyboard whose download equals the server's
 document, and the tabs of the cost dashboard. Never touches `~/.concile` (tmp DB, ephemeral port); no provider turns run.
 """
@@ -80,7 +81,8 @@ const downloadPath = process.argv[4];
                await rows.nth(0).getAttribute('data-room-id'));
 
   // 4. Ctrl+K: modal dialog with a name, focus inside, results reachable by arrows, Escape returns focus.
-  await page.keyboard.press('Control+k');
+  // Cmd+K on macOS (Ctrl+K stays the text fields' kill-line there), Ctrl+K elsewhere.
+  await page.keyboard.press('ControlOrMeta+k');
   const dlg = page.locator('dialog.search-dialog[open]');
   await dlg.waitFor({ timeout: 5000 });
   const named = await page.evaluate(() => {
@@ -98,6 +100,21 @@ const downloadPath = process.argv[4];
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('dialog.search-dialog'));
   assert.ok(await page.evaluate(() => document.activeElement?.classList.contains('room-item')), 'focus returned to the opener');
+
+  // 4b. Jump to a hit in this chat: the revealed message keeps the focus (the dialog's focus return runs first).
+  await page.keyboard.press('ControlOrMeta+k');
+  await dlg.waitFor({ timeout: 5000 });
+  await page.keyboard.type('needle');
+  await page.waitForSelector('dialog.search-dialog .search-hit', { timeout: 5000 });
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => !document.querySelector('dialog.search-dialog'));
+  await page.waitForTimeout(150);
+  const jumped = await page.evaluate(() => ({
+    seq: document.activeElement?.dataset?.seq || '', flash: document.activeElement?.classList.contains('search-flash'),
+  }));
+  assert.ok(jumped.seq && jumped.flash, `focus stays on the revealed message: ${JSON.stringify(jumped)}`);
+  await rows.nth(0).focus();
 
   // 5. Room menu: opens on Enter with focus on the first item, arrows move, Escape returns to the trigger.
   const roomId = await rows.nth(0).getAttribute('data-room-id');
