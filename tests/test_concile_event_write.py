@@ -81,15 +81,75 @@ def _sql_strings(path: Path) -> List[Tuple[int, str]]:
     return found
 
 
+# The functions of the writer allowed to write `events`, with the statements they own. `reredact_event_rows` is the
+# one in-place rewrite: explicit, user-triggered maintenance (`--maintenance --reredact-events`) that applies
+# today's redaction to legacy rows; stored history is rewritten only by that opt-in command, never by a write path.
+WRITER_STATEMENTS = {"insert_event": ["INSERT"], "reredact_event_rows": ["UPDATE", "UPDATE"]}
+
+
+def _writer_statement_owners(path: Path = WRITER) -> dict:
+    """{function: [verb, ...]} for every events write in the writer; a module constant counts for its one user."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    docstrings = _docstring_ids(tree)
+    functions = [stmt for stmt in tree.body if isinstance(stmt, ast.FunctionDef)]
+    owners: dict = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.FunctionDef):
+            owner = stmt.name
+        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            users = [fn.name for fn in functions if any(isinstance(node, ast.Name) and node.id == stmt.targets[0].id
+                                                        for node in ast.walk(fn))]
+            assert len(users) <= 1, f"{stmt.targets[0].id} is used by {users}"
+            owner = users[0] if users else stmt.targets[0].id
+        else:
+            owner = f"<module line {stmt.lineno}>"
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
+                match = _EVENTS_WRITE_RE.search(node.value)
+                if match:
+                    owners.setdefault(owner, []).append(match.group(0).split()[0].upper())
+    return owners
+
+
 def test_insert_event_is_the_only_events_writer():
-    outside, inside = [], []
+    outside = []
     for path in _python_files():
         rel = path.relative_to(REPO).as_posix()
         for line, text in _sql_strings(path):
-            if _EVENTS_WRITE_RE.search(text):
-                (inside if path == WRITER else outside).append(f"{rel}:{line}")
+            if _EVENTS_WRITE_RE.search(text) and path != WRITER:
+                outside.append(f"{rel}:{line}")
     assert outside == [], f"raw events writes outside concile/event_log_write.py: {outside}"
-    assert len(inside) == 1  # the one INSERT statement of `insert_event`
+    assert _writer_statement_owners() == WRITER_STATEMENTS
+
+
+def test_writer_guard_refuses_any_other_update_of_events(tmp_path):
+    allowed = (
+        '_INSERT = "INSERT INTO events (a) VALUES (?)"\n'
+        "def insert_event(conn):\n    conn.execute(_INSERT)\n"
+        "def reredact_event_rows(conn):\n"
+        '    conn.execute("UPDATE events SET content = ? WHERE seq = ?")\n'
+        '    conn.execute("UPDATE events SET metadata_json = ? WHERE seq = ?")\n'
+    )
+    module = tmp_path / "writer.py"
+    module.write_text(allowed, encoding="utf-8")
+    assert _writer_statement_owners(module) == WRITER_STATEMENTS
+    for rogue in ('def touch(conn):\n    conn.execute("UPDATE events SET kind = ?")\n',
+                  '_FIX = "UPDATE OR IGNORE events SET content = ?"\ndef fix(conn):\n    conn.execute(_FIX)\n',
+                  'def insert_event2(conn):\n    conn.execute(_INSERT)\n'):
+        module.write_text(allowed + rogue, encoding="utf-8")
+        with pytest.raises(AssertionError):
+            assert _writer_statement_owners(module) == WRITER_STATEMENTS
+
+
+def test_reredact_event_rows_is_reached_only_from_the_maintenance_command():
+    callers = set()
+    for path in _python_files():
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", "")) == \
+                    "reredact_event_rows":
+                callers.add(path.relative_to(REPO).as_posix())
+    assert callers == {"concile/db_maintenance.py"}
 
 
 def test_dynamic_table_inserts_are_reviewed():

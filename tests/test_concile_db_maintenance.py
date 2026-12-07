@@ -14,6 +14,7 @@ import threading
 import time
 from contextlib import closing
 from pathlib import Path
+from typing import Dict, Tuple
 
 import pytest
 
@@ -24,7 +25,10 @@ from concile import db_maintenance
 from concile.db_maintenance import BackupVerificationError, MaintenanceRefusedError, backup, maintenance
 from concile.db_schema import latest_schema_version, schema_signature
 from concile.event_log import EventLog
+from concile.migrations_007_search import SEARCH_TRIGGERS, fts5_supported
 from concile.orchestrator import ConcileOrchestrator
+from concile.redaction import redact_nested, redact_text
+from concile.search import search_events
 from concile.worker import WorkerServer, acquire_owner_lock
 
 BACKUP_NAME = re.compile(r"^concile-\d{8}T\d{6}Z-v\d+(-\d+)?\.db$")
@@ -334,3 +338,161 @@ def test_cli_exit_codes_and_flag_validation(tmp_path, monkeypatch, capsys):
     assert report["ok"] is True and report["auto_vacuum_switch"] == "pending"
     assert concile_server.main(["--maintenance", "--vacuum", "--data-dir", str(tmp_path)]) == 0
     assert json.loads(capsys.readouterr().out)["auto_vacuum_switch"] == "done"
+
+
+# --------------------------------------------------------------------------- re-redaction of legacy events (5G)
+
+LEGACY_SECRET = "sk-ant-api03-" + "r8Q" * 16  # an Anthropic key shape that `redact_text` replaces
+# Three keys: the redacted row is so much shorter that, without `secure_delete`, the first key would stay readable
+# in the page's free space (SQLite places the new, smaller cell at the end of the freed one).
+LEGACY_TEXT = f"old keys {LEGACY_SECRET}, {LEGACY_SECRET} and {LEGACY_SECRET} in a legacy row"
+LEGACY_METADATA = {"token": "raw-legacy-value", "note": LEGACY_SECRET, "lang": "zh-TW 測試"}
+
+
+def _legacy_events(data_dir: Path) -> Tuple[Path, int, int]:
+    """A database with ordinary events and two rows a pre-redaction writer stored raw (one secret in the content,
+    one in the metadata), written directly as they were; returns (db, content seq, metadata seq)."""
+    db = _make_db(data_dir, runs=1)
+    with closing(EventLog(db)) as log:
+        rid = log.ensure_room(workspace_path=str(data_dir))["room_id"]
+        log.append_event(rid, author_seat="user", kind="question", content="Wie steht die Migration?")
+        with log._write() as conn:
+            content_seq = conn.execute(
+                "INSERT INTO events (event_id, room_id, author_seat, kind, content, metadata_json, created_at) "
+                "VALUES ('evt_legacy5g01', ?, 'claude', 'proposal', ?, '{}', 1.0)", (rid, LEGACY_TEXT)).lastrowid
+            metadata_seq = conn.execute(
+                "INSERT INTO events (event_id, room_id, author_seat, kind, content, metadata_json, created_at) "
+                "VALUES ('evt_legacy5g02', ?, 'codex', 'answer', 'plain legacy answer', ?, 2.0)",
+                (rid, json.dumps(LEGACY_METADATA))).lastrowid  # ensure_ascii spelling, as old writers stored it
+        log.append_event(rid, author_seat="user", kind="question", content="Und danach?",
+                         metadata={"lang": "zh-TW 測試"})
+    return db, int(content_seq), int(metadata_seq)
+
+
+def _events_by_seq(db_path: Path) -> Dict[int, dict]:
+    return {row["seq"]: row for row in _rows(db_path)["events"]}
+
+
+def _non_index_tables(db_path: Path) -> dict:
+    return {table: rows for table, rows in _rows(db_path).items() if not table.startswith("events_fts")}
+
+
+def test_reredact_events_rewrites_only_legacy_rows_after_a_verified_backup(tmp_path):
+    data_dir = tmp_path / "data"
+    db, content_seq, metadata_seq = _legacy_events(data_dir)
+    before_events, before_tables = _events_by_seq(db), _non_index_tables(db)
+    if fts5_supported():
+        with closing(EventLog(db)) as log:
+            assert [hit["seq"] for hit in search_events(log, LEGACY_SECRET)["hits"]] == [content_seq]  # the raw row was indexed as stored
+
+    report = maintenance(data_dir, reredact_events=True)
+    assert report["ok"] is True
+    result = report["reredact_events"]
+    assert set(result) == {"backup_path", "done", "rows_scanned", "content_changed", "metadata_changed",
+                           "search_index", "duration_ms"}  # counts only: no row content in the result
+    assert result["done"] is True and result["rows_scanned"] == len(before_events)
+    assert result["content_changed"] == 1 and result["metadata_changed"] == 1
+    assert result["search_index"] == ("reindexed" if fts5_supported() else "absent")
+    assert LEGACY_SECRET not in json.dumps(report) and "raw-legacy-value" not in json.dumps(report)
+
+    # The backup is the verified pre-image: same rows as before, legacy text included.
+    backup_path = Path(result["backup_path"])
+    assert backup_path.parent == (data_dir / "backups").resolve() and BACKUP_NAME.match(backup_path.name)
+    assert _events_by_seq(backup_path) == before_events
+    with closing(sqlite3.connect(backup_path)) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+
+    after_events = _events_by_seq(db)
+    assert after_events[content_seq] == dict(before_events[content_seq], content=redact_text(LEGACY_TEXT))
+    assert LEGACY_SECRET not in after_events[content_seq]["content"]
+    assert after_events[metadata_seq] == dict(
+        before_events[metadata_seq], metadata_json=json.dumps(redact_nested(LEGACY_METADATA), ensure_ascii=False))
+    assert "raw-legacy-value" not in after_events[metadata_seq]["metadata_json"]
+    # Every other row of every table is byte-identical.
+    assert {seq: row for seq, row in after_events.items() if seq not in (content_seq, metadata_seq)} == {
+        seq: row for seq, row in before_events.items() if seq not in (content_seq, metadata_seq)}
+    after_tables = _non_index_tables(db)
+    assert {t: r for t, r in after_tables.items() if t != "events"} == {
+        t: r for t, r in before_tables.items() if t != "events"}
+    # The replaced text is overwritten in the file, not left in free space (WAL checkpointed by maintenance).
+    assert LEGACY_SECRET.encode() not in db.read_bytes()
+    assert not Path(f"{db}-wal").exists() or LEGACY_SECRET.encode() not in Path(f"{db}-wal").read_bytes()
+
+    if fts5_supported():
+        with closing(EventLog(db)) as log:
+            assert search_events(log, LEGACY_SECRET)["hits"] == []
+            hits = search_events(log, "in a legacy row")["hits"]  # re-indexed from the redacted text
+            assert [hit["seq"] for hit in hits] == [content_seq]
+
+    # Idempotent: a second run changes nothing (and writes its own backup).
+    again = maintenance(data_dir, reredact_events=True)["reredact_events"]
+    assert again["content_changed"] == again["metadata_changed"] == 0
+    assert again["rows_scanned"] == len(before_events) and again["backup_path"] != result["backup_path"]
+    assert _events_by_seq(db) == after_events
+
+
+def test_reredact_events_without_search_index(tmp_path):
+    """On SQLite without FTS5 migration 007 creates no index and no triggers; the rewrite still runs."""
+    data_dir = tmp_path / "data"
+    db, content_seq, _metadata_seq = _legacy_events(data_dir)
+    with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+        for name, _ddl in SEARCH_TRIGGERS:
+            conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+        conn.execute("DROP TABLE IF EXISTS events_fts")
+    result = maintenance(data_dir, reredact_events=True)["reredact_events"]
+    assert result["search_index"] == "absent"
+    assert result["content_changed"] == result["metadata_changed"] == 1
+    assert _events_by_seq(db)[content_seq]["content"] == redact_text(LEGACY_TEXT)
+
+
+@pytest.mark.skipif(not fts5_supported(), reason="this SQLite build has no FTS5 contentless_delete")
+def test_reredact_events_refused_when_the_index_update_trigger_is_missing(tmp_path):
+    data_dir = tmp_path / "data"
+    db, _content_seq, _metadata_seq = _legacy_events(data_dir)
+    with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+        conn.execute("DROP TRIGGER events_fts_au")
+    before = _events_by_seq(db)
+    with pytest.raises(MaintenanceRefusedError, match="events_fts_au"):
+        maintenance(data_dir, reredact_events=True)
+    assert _events_by_seq(db) == before
+
+
+def test_reredact_events_rolls_back_on_unparsable_metadata(tmp_path):
+    data_dir = tmp_path / "data"
+    db, _content_seq, _metadata_seq = _legacy_events(data_dir)
+    with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+        conn.execute("UPDATE events SET metadata_json = 'not json' WHERE event_id = 'evt_legacy5g02'")
+    before = _events_by_seq(db)
+    with pytest.raises(sqlite3.DataError, match=r"seq \d+: metadata_json is not valid JSON") as caught:
+        maintenance(data_dir, reredact_events=True)
+    assert "not json" not in str(caught.value)
+    assert _events_by_seq(db) == before  # one transaction: the content fix of the other row rolled back too
+
+
+def test_reredact_events_refusals(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CONCILE_DATA_DIR", str(tmp_path))
+    db, _content_seq, _metadata_seq = _legacy_events(tmp_path)
+    before = _events_by_seq(db)
+    assert concile_server.main(["--reredact-events", "--data-dir", str(tmp_path)]) == 2
+    assert "--reredact-events requires --maintenance" in capsys.readouterr().err
+
+    owner_fd = acquire_owner_lock(tmp_path, "test-owner")  # a live worker, standalone or HTTP owner
+    try:
+        with pytest.raises(MaintenanceRefusedError, match="--shutdown"):
+            maintenance(tmp_path, reredact_events=True)
+        assert concile_server.main(["--maintenance", "--reredact-events", "--data-dir", str(tmp_path)]) == 2
+        assert "refused" in capsys.readouterr().err
+    finally:
+        os.close(owner_fd)
+    assert _events_by_seq(db) == before and not (tmp_path / "backups").exists()  # refused before any backup
+
+    monkeypatch.setattr(db_maintenance, "_row_counts", lambda conn, _calls=iter(range(10**6)): {"x": next(_calls)})
+    assert concile_server.main(["--maintenance", "--reredact-events", "--data-dir", str(tmp_path)]) == 1
+    assert "failed verification" in capsys.readouterr().err
+    assert _events_by_seq(db) == before and list((tmp_path / "backups").iterdir()) == []
+    monkeypatch.undo()
+
+    assert concile_server.main(["--maintenance", "--reredact-events", "--data-dir", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert LEGACY_SECRET not in out and "raw-legacy-value" not in out
+    assert json.loads(out)["reredact_events"]["content_changed"] == 1

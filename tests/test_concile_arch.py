@@ -73,7 +73,7 @@ OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
     "concile/workspace_evidence.py::_capture_git_anchor": 176,
     "concile/worktree_manager.py::WorktreeManager.provision_worktree": 152,
     "concile_server.py::ConcileServer._tool_app_state": 191,
-    "concile_server.py::main": 216,
+    "concile_server.py::main": 197,
 }
 
 
