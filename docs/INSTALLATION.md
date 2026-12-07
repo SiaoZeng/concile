@@ -1,8 +1,8 @@
-# Installation & Operations Guide — Concile v1.1.0
+# Installation & Operations Guide — Concile
 
 > 🌐 Languages: [English README](../README.md) · [Deutsch](../README.de.md) · [繁體中文（台灣）](../README.zh-TW.md)
 
-Concile runs on pure **Python 3.9+ standard library** (zero external Python runtime dependencies) and ships with a pre-built, single-file, CSP-safe UI bundle (`ui/dist/concile.html`, `399.4 KiB`).  
+Concile runs on pure **Python 3.9+ standard library** (zero external Python runtime dependencies) and ships with a pre-built, single-file, CSP-safe UI bundle (`ui/dist/concile.html`, `471.2 KiB`).  
 **Node.js is only required if you modify TypeScript/CSS sources under `ui/src/`** and want to rebuild the UI bundle.
 
 ---
@@ -136,7 +136,7 @@ CONCILE_CODEX_MCP_ALLOWLIST="github,postgres" \
 npm --prefix ui install
 npm --prefix ui run build
 
-# 3. Run the complete 391-test suite (CI verifies Python 3.9 via uv, 3.12 & 3.13)
+# 3. Run the complete 1972-test suite (CI verifies Python 3.9 via uv, 3.12 & 3.13)
 uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
 ```
 
@@ -194,7 +194,7 @@ Writes `<data_dir>/backups/concile-<UTC timestamp>-v<schema version>.db` with SQ
 
 - **Owner lock.** `--maintenance` takes the data directory's owner lock (`run/worker.lock`). If a worker, standalone or HTTP server owns the directory, it refuses with exit code `2` and changes nothing: stop the worker with `--shutdown` (repeat `--status` until it fails), run the maintenance, then let your MCP host start the worker again. While maintenance runs, an MCP host cannot start the worker ("Concile worker unavailable"); retry afterwards.
 - **What it does.** `PRAGMA integrity_check` and `PRAGMA foreign_key_check`. Only on a database that passes the integrity check: `PRAGMA incremental_vacuum` (once `auto_vacuum` is `INCREMENTAL`), `VACUUM` with `--vacuum`, `PRAGMA optimize` and a WAL checkpoint. A damaged database is only reported, never written.
-- **auto_vacuum.** Databases created by Concile start with `auto_vacuum=NONE`. Switching to `INCREMENTAL` requires a full `VACUUM`, so it happens only with `--vacuum` (once); without it the report says `"auto_vacuum_switch": "pending"`. Afterwards every `--maintenance` run returns free pages to the file system without a full `VACUUM` (`"not_needed"`).
+- **auto_vacuum.** Databases created since 1.3.0 start with `auto_vacuum=INCREMENTAL`; databases created by older versions start with `auto_vacuum=NONE`. Switching to `INCREMENTAL` requires a full `VACUUM`, so it happens only with `--vacuum` (once); without it the report says `"auto_vacuum_switch": "pending"`. Afterwards every `--maintenance` run returns free pages to the file system without a full `VACUUM` (`"not_needed"`).
 - **Nothing is deleted.** Retention is unlimited: maintenance never removes events, runs, goals, interactions, workflows or backups. Foreign key violations (dangling references from old versions) are listed, not repaired.
 - **Re-redacting old events (`--reredact-events`, opt-in, never automatic).** Messages stored before a redaction rule existed may still hold text that today's rules would mask; new messages, forks and the search index are already redacted. With `--reredact-events` maintenance first writes a verified backup (under the owner lock, so it is exactly the state before the change; if the backup fails, nothing is changed and the exit code is `1`), then, on a database that passes the integrity check, rewrites in one transaction every event whose stored text or metadata differs from what Concile would store today. The search index is updated by its trigger and merged, and the old text is overwritten in the database file (`secure_delete`). The report's `reredact_events` holds counts only: `rows_scanned`, `content_changed`, `metadata_changed`, `search_index` (`reindexed` or `absent` without FTS5), `duration_ms`, `backup_path`, `done`. A second run changes nothing. **The backup still holds the unredacted rows**: delete it (`<data_dir>/backups/…`) once you no longer need it.
 - **Report (JSON on stdout).** `ok`, `integrity_ok`, `integrity_check` (up to 100 messages), `foreign_key_violation_count` / `foreign_key_violations`, `schema_version` / `latest_schema_version`, `journal_mode`, `auto_vacuum`, `auto_vacuum_switch` (`pending`, `done`, `not_needed`, `skipped`, `failed`), `vacuumed`, `optimized`, `incremental_vacuum_pages`, `wal_checkpoint`, `before` / `after` (`db_size_bytes`, `wal_size_bytes`, `page_size`, `page_count`, `free_pages`), `backups` (`dir`, `count`, `total_bytes`) and `messages`.

@@ -1,6 +1,6 @@
 <div align="center">
 
-# Concile v1.1.0
+# Concile
 
 **獨立多模型 AI 群組協作聊天室與共識工作區**  
 支援 **Google Antigravity**、**ChatGPT / Codex Desktop**、**Claude Desktop** 與 **Hermes Desktop / CLI**
@@ -9,8 +9,8 @@
 [![授權: MIT](https://img.shields.io/badge/授權-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20純標準函式庫-3776AB)](#)
 [![協定](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
-[![UI 封裝](https://img.shields.io/badge/UI%20單檔-399.4%20KiB%20CSP%20安全-orange)](docs/RELEASE_v1.0.0.md)
-[![測試](https://img.shields.io/badge/測試-391%20項通過-brightgreen)](#測試與開發)
+[![UI 封裝](https://img.shields.io/badge/UI%20單檔-471.2%20KiB%20CSP%20安全-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc--26-acyclic-typescript-modules)
+[![測試](https://img.shields.io/badge/測試-1972%20項通過-brightgreen)](#測試與開發)
 
 <p>
   <a href="README.md">English</a> ·
@@ -24,14 +24,29 @@
 
 ## 專案簡介
 
-**Concile** 讓你能在同一個同步群組對話視窗中，同時操作 **Antigravity**、**ChatGPT / Codex**、**Claude Code**、**Pi Coding Agent**、**OpenCode (ACP)**、**Antigravity / Hermes ACP** 與 **Hermes Agent**，共同針對本機專案工作區協作與達成共識。
+**Concile** 讓你能在同一個同步群組對話視窗中，同時操作 **Antigravity**、**ChatGPT / Codex**、**Claude Code**、**Pi Coding Agent**、**OpenCode (ACP)**、**Antigravity / Hermes ACP**、**Hermes Agent**、你自己的 **ACP Agent** 與 **OpenAI 相容 HTTP 端點**（本機或遠端），共同針對本機專案工作區協作與達成共識。
 
 - **真正的平行多席次（Parallel Multi-Seat）共識協作：** 發送一次訊息或 Slash 指令，所有已啟用的席次**預設平行執行**（各聊天室可按需切換為 `Serial` 序列模式），共享完整上下文，支援 `@seat` 指定模型與 `/discuss` 同儕討論回合及分歧偵測。
 - **單層防遞迴與精簡 MCP 模式（Lean / Full MCPs）：** `concile` MCP 僅存在於宿主層（`CONCILE_CHILD_SEAT=1` 阻止子席次遞迴啟動 Concile 伺服器），聊天室預設啟用 `Lean MCPs`（可一鍵切換為 `Full MCPs`），並內建聊天室一鍵 Effort 切換與 `/compact` 上下文使用率徽章。
 - **跨宿主即時同步：** 所有桌面宿主共用一份本機 SQLite WAL 資料庫（`~/.concile/concile.db`，首次啟動時自動建立全新空白資料庫），並透過單一擁有者、使用者私有的 Worker（`~/.concile/run/worker.sock`，權限 `0700`/`0600`）連線。
-- **零外部 Python 執行期相依套件：** 後端完全以 **Python 3.9+ 標準函式庫** 運作，並內附預先編譯完成的單檔零連線 UI（`ui/dist/concile.html`，`399.4 KiB`，完全符合 `default-src 'none'` CSP）。
+- **零外部 Python 執行期相依套件：** 後端完全以 **Python 3.9+ 標準函式庫** 運作，並內附預先編譯完成的單檔零連線 UI（`ui/dist/concile.html`，`471.2 KiB`，完全符合 `default-src 'none'` CSP）。
 - **Concile Autopilot 與原生 Auto-Compact：** 提供可選的自主共識／收斂迴圈（`concile/autopilot.py`）與長對話自動壓縮機制。
 - **內建即時多語系切換（`EN` / `DE` / `zh-TW`）：** 可在標頭列即時切換（`🌐 EN` / `🌐 繁中` / `🌐 DE`），或透過網址參數 `?lang=zh-TW`、Hermes 指令 `/concile lang zh-TW` 與環境變數 `CONCILE_LANG=zh-TW` 設定。
+
+---
+
+## 1.3.0 新功能
+
+- **全文搜尋：** 按 `Ctrl+K`（macOS 為 `Cmd+K`）或 ⌕ 按鈕，即可搜尋目前聊天室或所有聊天室，並標示命中片段；子字串比對也能找到德文複合字內的單字與中文內容。
+- **聊天室匯出與匯入：** 可從聊天室選單將對話匯出為 JSON 文件（分段傳輸，因此即使主機將工具結果限制在 1 MiB，也能匯出最大 8 MiB 的聊天室；機密資訊會遮蔽）；可從側邊欄（⇪）匯入為新的**隔離**聊天室：所有席次皆為 `read-only`、Autopilot 關閉、不綁定工作區（由你自行選擇）、使用 Lean MCP 設定檔。
+- **通知與無障礙：** 回合結束或席次等待你回應時，會以應用程式內通知（Toast 與螢幕閱讀器）提示，並可透過標頭列的鈴鐺（🔔）啟用瀏覽器通知；提供地標區域、即時播報區域，以及可用鍵盤操作的選單、分頁與對話框。
+- **費用儀表板與差異檢視器：** 標頭列的 ¤ 按鈕會依席次與 Provider 實例顯示回覆數、Token 數與回報的費用；Worktree 補丁預覽可逐檔顯示差異（行內或並排），大型檔案必須先展開檢視才能 **Apply**。
+- **Provider 實例：** 每種驅動程式可建立多個實例（例如兩個設定不同的 Pi 席次）、**自訂 ACP Agent**（自訂指令與參數），以及適用於 llama.cpp、MLX、Ollama、vLLM 或託管 `/v1` API 的 **OpenAI 相容 HTTP 驅動程式**（唯讀席次）。機密資訊僅以參照形式儲存（`env:NAME`、`keychain:SERVICE:ACCOUNT`）；可能注入程式碼的環境變數（例如 `LD_PRELOAD`、`DYLD_*`、`NODE_OPTIONS`、`GIT_CONFIG_*`）一律拒絕。
+- **重試與用量上限：** 失敗的 Provider 回合會依實例的重試策略重試（`openai_http`：3 次並遵循 `Retry-After`；CLI 驅動程式：預設關閉）；Provider 回報用量上限時，Autopilot 會停止，並在已知時標示重置時間。
+- **資料庫維護：** 版本化結構描述遷移（遷移前自動備份）、`--backup`、`--maintenance [--vacuum]`，以及選用的 `--maintenance --reredact-events`，可將目前的機密遮蔽規則套用到較舊的已儲存訊息。
+- **版本標示：** 側邊欄會顯示目前執行的 Concile 版本。
+
+完整變更： **[CHANGELOG.md](CHANGELOG.md)**。
 
 ---
 
@@ -71,7 +86,13 @@ chmod +x scripts/install.sh
 # 檢查 Worker 執行狀態，或於升級前安全排空（Drain）
 /usr/bin/python3 concile_server.py --status --data-dir ~/.concile
 /usr/bin/python3 concile_server.py --drain --data-dir ~/.concile
+
+# 經驗證的備份（Worker 執行中亦可）；維護作業需先停止 Worker
+/usr/bin/python3 concile_server.py --backup --data-dir ~/.concile
+/usr/bin/python3 concile_server.py --maintenance --reredact-events --data-dir ~/.concile
 ```
+
+備份、還原、維護與重新遮蔽說明： [docs/INSTALLATION.md](docs/INSTALLATION.md#8-database-upgrades--backups)。
 
 關於 `CONCILE_CODEX_MCP_ALLOWLIST`、`Lean / Full MCPs` 與各聊天室 `Parallel / Serial` 執行模式設定，請參閱 [docs/INSTALLATION.md](docs/INSTALLATION.md#5-runtime-tuning-lean-mcp-diet--parallel-mode)。
 
@@ -87,8 +108,10 @@ Concile 採用 **Fail-Closed（預設封閉）** 權限模型：全新建立的�
 - **Pi Coding Agent (`pi --mode rpc`)：** **經實測驗證之 `read-only`**（`--tools read,grep,find,ls --no-mcp --no-extensions`）、持久化 RPC 串流、原生即時 `/steer`、LRU+TTL 預熱池。
 - **OpenCode / Antigravity / Hermes ACP (`* acp`)：** ACP v1 能力閘控、動態指令探索與一次性 `session/request_permission` 權限核准。
 - **Hermes Agent (`hermes` CLI)：** 選用設定檔與 `--reasoning` 整合（`full-access`）。
+- **自訂 ACP Agent（`acp` 實例，flavor `generic`）：** 任何支援 Agent Client Protocol v1、以你自訂指令啟動的 Agent（`full-access`）。
+- **OpenAI 相容 HTTP 端點（`openai_http`）：** 將本機或遠端 `/v1` chat-completions 伺服器作為席次，串流顯示回答與思考過程；設計上即為唯讀（不提供工具），未加密的 `http` 僅限本機迴路，除非明確允許。
 
-完整 8 種 Provider 權限對照表與 Slash 指令總覽： **[docs/PROVIDERS_AND_SLASH.md](docs/PROVIDERS_AND_SLASH.md)**。
+完整 Provider 權限對照表、Provider 實例、重試策略與 Slash 指令總覽： **[docs/PROVIDERS_AND_SLASH.md](docs/PROVIDERS_AND_SLASH.md)**。
 
 ---
 
@@ -106,20 +129,18 @@ Concile 採用 **Fail-Closed（預設封閉）** 權限模型：全新建立的�
 
 ---
 
-## v1.0.1 效能與模組化實測數據
+## 效能閘門
 
-| 指標項目 | 優化前 | Concile v1.0.1 實測 | 改善幅度 |
-|---|---:|---:|---:|
-| 單檔 UI 封裝大小（`ui/dist/concile.html`） | `759.1 KiB` | **`399.4 KiB`** | **-47.4%** |
-| UI npm 相依套件數 | `103` 個套件 | **`6` 個套件**（`0` 漏洞） | **-97 個套件** |
-| 雙席次平行回合開銷（Mock 穩態） | `65.4 ms` / `63` 交易 | **`1.73 ms`** / **`17` 寫入交易** | **-97.4% 開銷** |
-| `concile_app_state` 增量輪詢 | `25.4 KiB` | **`3.7 KiB`**（`1.25 ms`） | **-85.4%** |
-| `concile_app_state` 無變更快速路徑 | 完整快照 | **`302 B`**（`0.93 ms`） | **-99.9%** |
-| `concile_app_catalog` 精簡模式（預熱） | `230.2 KiB` | **`149.4 KiB`**（`11.34 ms`） | **-35.1%** |
-| SQLite 熱路徑查詢 `TEMP B-TREE` | 4 張資料表 | **`0`**（5 組複合索引） | **100% 索引覆蓋** |
-| 模組架構 | 巨石檔案（`4.6k–5.3k LOC`） | **19 UI + 42 Python 無環模組** | **0 循環匯入** |
+| 指標項目（1.3.0 基準測試基線） | 數值 |
+|---|---:|
+| 單檔 UI 封裝大小（`ui/dist/concile.html`） | **`471.2 KiB`**（預算 `512 KiB`） |
+| 雙席次平行回合開銷（Mock Provider） | **`4.0 ms`** / `25` 次寫入交易 |
+| 四席次平行回合開銷（Mock Provider） | **`7.8 ms`** / `46` 次寫入交易 |
+| Autopilot，2 席次 × 2 輪 | **`10.0 ms`** / `52` 次寫入交易 |
+| `concile_app_state` 無變更輪詢 | **`278 B`** |
+| 閒置喚醒次數 | **`0`** |
 
-完整效能報告與獨立唯讀複審結果： **[docs/RELEASE_v1.0.0.md](docs/RELEASE_v1.0.0.md)**。
+於 Apple M5 Max、Python 3.9 環境量測；`tests/test_concile_bench.py` 在退步超過 10% 時即判定失敗（時間以交錯 A/B 執行比較）。閘門與模組總覽： [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#9-performance-and-architecture-gates)；v1.0.0 基準測試歷史： [docs/RELEASE_v1.0.0.md](docs/RELEASE_v1.0.0.md)。
 
 ---
 
@@ -129,12 +150,15 @@ Concile 採用 **Fail-Closed（預設封閉）** 權限模型：全新建立的�
 # 驗證 Python 3.9+ 語法與位元組碼相容性
 /usr/bin/python3 -m compileall -q concile concile_server.py
 
-# 執行完整回歸測試套件（391 項測試 — CI 驗證 Python 3.9 via uv、3.12 與 3.13）
+# 執行完整回歸測試套件（1972 項測試 — CI 驗證 Python 3.9 via uv、3.12 與 3.13）
 uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
 
-# 修改 ui/src/* 後重新建置單檔 UI
-npm --prefix ui install
-npm --prefix ui run build
+# 修改 ui/src/* 後重新建置單檔 UI（型別檢查 + 建置 + 大小預算）
+npm --prefix ui ci
+npm --prefix ui run check
+
+# 發佈版本：單一來源（concile/__init__.py）；會更新所有副本，--check 可回報不一致
+uv run --python 3.9 --no-project python scripts/bump_version.py --check
 ```
 
 ---
@@ -144,8 +168,8 @@ npm --prefix ui run build
 | 文件 | 說明 |
 |---|---|
 | **[docs/INSTALLATION.md](docs/INSTALLATION.md)** | 系統需求、安裝腳本參數、手動 MCP 設定、Lean MCP 調校、HTTP 認證、升級回滾與疑難排解 |
-| **[docs/PROVIDERS_AND_SLASH.md](docs/PROVIDERS_AND_SLASH.md)** | 8 種 Provider 傳輸協定、實測權限矩陣、完整 Slash 指令、Worktree 隔離與工作流說明 |
-| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 系統架構圖、UDS v2 Worker、SQLite WAL 設計、19 個 UI 模組與 42 個 Python 模組 DAG |
+| **[docs/PROVIDERS_AND_SLASH.md](docs/PROVIDERS_AND_SLASH.md)** | Provider 驅動程式與實例（自訂 ACP Agent、OpenAI 相容 HTTP）、機密參照、重試策略、實測權限矩陣、完整 Slash 指令、Worktree 隔離與工作流說明 |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 套件總覽、請求生命週期、Autopilot 協調器、停止語意、持久化與遷移、安全模型、效能閘門 |
 | **[docs/RELEASE_v1.0.0.md](docs/RELEASE_v1.0.0.md)** | v1.0.0 完整發佈、效能基準與 3 輪 Gemini 4 Neon 複審報告 |
 | **[CHANGELOG.md](CHANGELOG.md)** | 版本異動紀錄與發佈重點 |
 | **[CONTRIBUTING.md](CONTRIBUTING.md)** | 開發準則、無環 DAG 規範、建置與 PR 檢查清單 |
