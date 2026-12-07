@@ -71,9 +71,9 @@ OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
     "concile/orchestrator_goals.py::OrchestratorGoalMixin._reconcile_goals": 208,
     "concile/orchestrator_interactions.py::OrchestratorInteractionMixin.resolve_interaction": 352,
     "concile/orchestrator_slash.py::OrchestratorSlashMixin._handle_concile_slash": 560,
-    "concile/orchestrator_turns.py::OrchestratorTurnMixin.send_message": 3811,
-    "concile/orchestrator_turns.py::OrchestratorTurnMixin.send_message.<locals>._execute": 2679,
-    "concile/orchestrator_turns.py::OrchestratorTurnMixin.send_message.<locals>._execute.<locals>._run_seat": 1149,
+    "concile/orchestrator_turns.py::OrchestratorTurnMixin.send_message": 3593,
+    "concile/orchestrator_turns.py::OrchestratorTurnMixin.send_message.<locals>._execute": 2664,
+    "concile/orchestrator_turns.py::OrchestratorTurnMixin.send_message.<locals>._execute.<locals>._run_seat": 1140,
     "concile/orchestrator_turns.py::OrchestratorTurnMixin.send_message.<locals>._execute.<locals>._submit_rolling_wave": 166,
     "concile/scheduler.py::ConcileScheduler._dispatch_claim": 230,
     "concile/server_dispatch.py::ServerDispatchMixin._execute_room_action": 430,
@@ -87,6 +87,18 @@ OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
     "concile_server.py::ConcileServer._tool_app_state": 191,
     "concile_server.py::main": 216,
 }
+
+
+# Pure planning modules of the turn engine (plan task 4C): per-function LOC budget (never above
+# MAX_FUNCTION_LOC) and no I/O, locking, clock or randomness imports. MAY ONLY SHRINK (budgets) / GROW (modules).
+PURE_MODULE_BUDGETS: Dict[str, int] = {
+    "concile/turns/plan.py": 150,
+}
+_IMPURE_IMPORTS = frozenset({
+    "os", "time", "threading", "sqlite3", "subprocess", "socket", "uuid", "random", "datetime", "select", "signal",
+    "concurrent", "asyncio", "pathlib", "shutil", "tempfile", "io",
+})
+_IMPURE_CALLS = frozenset({"open", "print", "input", "exec", "eval", "__import__"})
 
 
 def _provider_literals(path: Path) -> List[Tuple[int, str]]:
@@ -134,6 +146,25 @@ def test_function_loc_budget():
         assert name in sizes, f"{name} no longer exists; remove its budget entry (it may only shrink)"
         assert sizes[name] <= budget, f"{name} grew to {sizes[name]} LOC (budget {budget})"
         assert sizes[name] > MAX_FUNCTION_LOC, f"{name} is within {MAX_FUNCTION_LOC} LOC now; remove its entry"
+
+
+def test_pure_turn_planning_modules():
+    for rel, budget in PURE_MODULE_BUDGETS.items():
+        assert budget <= MAX_FUNCTION_LOC, rel
+        path = REPO / rel
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                roots = {alias.name.split(".", 1)[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                roots = {(node.module or "").split(".", 1)[0]}
+            else:
+                roots = set()
+            assert not roots & _IMPURE_IMPORTS, f"{rel}:{node.lineno} imports {roots & _IMPURE_IMPORTS} (must stay pure)"
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                assert node.func.id not in _IMPURE_CALLS, f"{rel}:{node.lineno} calls {node.func.id}()"
+        for fn in arch_report.function_sizes(path, REPO):
+            assert fn["loc"] <= budget, f"{rel}::{fn['function']} has {fn['loc']} LOC (budget {budget})"
 
 
 def test_allowlists_name_existing_files():
