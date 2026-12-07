@@ -180,3 +180,98 @@ def test_sync_session_launches_its_rounds_without_reentering_send_message(env):
     finally:
         orch.close()
         log.close()
+
+
+# --------------------------------------------------------------------------- one rule for both loops (4C-d)
+
+
+def _session_room(tmp_path: Path, log: EventLog, handles: List[str]) -> str:
+    ws = tmp_path / "ws"
+    ws.mkdir(exist_ok=True)
+    return log.create_room(
+        title="Loops", workspace_path=normalize_workspace_path(str(ws)),
+        seat_configs=[_seat(h, h) for h in handles], default_access_mode="full-access", auto_mode="complete",
+        auto_max_rounds=4,
+    )["room_id"]
+
+
+@pytest.mark.parametrize("handles,kind", [(["codex"], "round"), (["codex", "pi"], "rolling")])
+def test_a_stop_racing_a_supersession_ends_the_session_as_stopped_in_both_loops(env, handles, kind):
+    """The coordinator's precedence is "an explicit Stop wins over a supersession" (top of a step and the
+    evaluation). A Stop and a supersession that both arrive while a decision is taken used to end the
+    synchronous loop as `superseded` (it checked supersession first) and the rolling loop as `user_stop`."""
+    tmp_path, gates = env
+    providers = scripted_providers(gates)
+    for h in handles:
+        providers[h].default_text = "Step.\n" + _STATUS.format("continue", f"{h} continues with the next step")
+    log = EventLog(db_path=tmp_path / "concile.db")
+    orch = ConcileOrchestrator(event_log=log, **providers)
+    orch._autopilot_rolling_grace_s = 0.0
+    room_id = _session_room(tmp_path, log, handles)
+    policies: List[str] = []
+
+    def _hook(coord: Any, transition: Transition, _info: Dict[str, Any]) -> None:
+        if transition is Transition.EVALUATE and not policies:
+            policies.append("rolling" if coord.policy.stream_seats else "round")
+            decide = coord._decide
+
+            def _decide_then_race(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+                decision = decide(*args, **kwargs)
+                coord.session.superseded_ev.set()
+                coord.session.cancel_ev.set()
+                return decision
+
+            coord._decide = _decide_then_race
+
+    orch._autopilot_transition_hook = _hook
+    try:
+        prompt = " ".join(f"@{h}" for h in handles) + " Build the compiler"
+        out = orch.send_message(room_id=room_id, prompt=prompt, wait_seconds=SEND_WAIT)
+        assert policies == [kind]
+        assert out["autopilot"]["stop_reason"] == "user_stop"
+        with log._read() as conn:
+            (status,) = conn.execute("SELECT status FROM effects WHERE room_id = ? AND kind = 'room.autopilot'",
+                                     (room_id,)).fetchone()
+        assert status == "cancelled"
+    finally:
+        orch.close()
+        log.close()
+
+
+@pytest.mark.parametrize("handles,kind", [(["codex"], "round"), (["codex", "pi"], "rolling")])
+def test_a_failed_wave_launch_writes_the_same_terminal_note_in_both_loops(env, handles, kind, monkeypatch):
+    """A launch failure ends the session through the one terminal path (`_terminal`): the same `seat_error`
+    note (incl. `workspace_scan_capped`) in both loops, after the running seats drained."""
+    tmp_path, gates = env
+    providers = scripted_providers(gates)
+    for h in handles:
+        providers[h].default_text = "Step.\n" + _STATUS.format("continue", f"{h} continues with the next step")
+    log = EventLog(db_path=tmp_path / "concile.db")
+    orch = ConcileOrchestrator(event_log=log, **providers)
+    orch._autopilot_rolling_grace_s = 0.0
+    room_id = _session_room(tmp_path, log, handles)
+    policies: List[str] = []
+
+    def _hook(coord: Any, transition: Transition, _info: Dict[str, Any]) -> None:
+        if not policies:
+            policies.append("rolling" if coord.policy.stream_seats else "round")
+
+    def _no_wave(_coord: Any, _launch: Any) -> Any:
+        raise RuntimeError("no capacity for the next wave")
+
+    orch._autopilot_transition_hook = _hook
+    monkeypatch.setattr(orch, "_launch_autopilot_wave", _no_wave)
+    try:
+        prompt = " ".join(f"@{h}" for h in handles) + " Build the compiler"
+        out = orch.send_message(room_id=room_id, prompt=prompt, wait_seconds=SEND_WAIT)
+        assert policies == [kind]
+        assert out["autopilot"]["stop_reason"] == "seat_error"
+        notes = [e for e in log.list_events(room_id) if (e.get("metadata") or {}).get("reason_code") == "seat_error"]
+        assert len(notes) == 1
+        assert notes[0]["metadata"] == {"autopilot": True, "autopilot_event": "stop_andon", "reason_code": "seat_error",
+                                        "auto_mode": "complete", "round": 1, "workspace_scan_capped": False,
+                                        "resumable": True}
+        assert "no capacity for the next wave" in notes[0]["content"]
+    finally:
+        orch.close()
+        log.close()

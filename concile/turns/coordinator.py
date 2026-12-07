@@ -18,8 +18,9 @@ its `room.autopilot` effect settles (`turns.effects.autopilot_outcome`: `cancell
 `failed` after a seat failure or a coordinator error, else `done`), the root run's `done_ev` is set and the room
 executor is released.
 
-`LoopPolicy` keeps the behavioral differences of the two former loops that the characterization goldens pin
-(`ROLLING`, `ROUND`); each one is a candidate for unification in plan task 4C-d.
+`LoopPolicy` keeps the two differences between a rolling session (streaming waves of a multi-seat parallel
+session) and a synchronous one (single-seat and serial sessions, batch waves) that are part of their behavior
+(`ROLLING`, `ROUND`); every other step is the same for both (plan task 4C-d unified the rest).
 
 Tests observe the transitions through `orchestrator._autopilot_transition_hook(coordinator, Transition, info)`.
 """
@@ -75,21 +76,22 @@ class Transition(enum.Enum):
 
 @dataclass(frozen=True)
 class LoopPolicy:
-    """Pinned differences between the former rolling loop and the former synchronous round loop."""
+    """The differences between a rolling and a synchronous Autopilot session (see the module docstring)."""
 
-    stream_seats: bool  # seats are booked one by one; stops and supersession drain at the top of every step
-    early_room_check: bool  # a deleted room / `auto_mode=off` ends the session before the evaluation
-    filter_before_measure: bool  # disabled participants are dropped before the progress measurement
-    rolling_inputs: bool  # the evaluation sees in-flight seats, pending wakes, late results and sync peers
-    superseded_first: bool  # after the decision, supersession is checked before an explicit stop
-    pass_serial_override: bool  # the next wave plans with the live `serial_writers` setting
-    legacy_launch_note: bool  # a failed launch always notes `stop_andon` (no scan-cap flag, always resumable)
+    # Intended: the wave kind. Streaming waves book their seats one by one (a session advances while slower
+    # peers still run), so a stop or supersession drains the running seats at the top of every step and a
+    # coalescing grace window applies; batch waves settle as a whole before the coordinator evaluates them.
+    stream_seats: bool
+    # Kept pending a product decision (4C-d report): a deleted room or `auto_mode=off` ends a rolling session
+    # before its evaluation, so no `waiting_inflight` note and no terminal note of the last batch (need_human,
+    # seat_error, quorum, ...) is written after the user switched Autopilot off. A synchronous session evaluates
+    # the batch first and stops on the switch only when it would continue (`_advance`): its terminal note still
+    # appears. Unifying either way changes which note the user sees.
+    early_room_check: bool
 
 
-ROLLING = LoopPolicy(stream_seats=True, early_room_check=True, filter_before_measure=True, rolling_inputs=True,
-                     superseded_first=False, pass_serial_override=True, legacy_launch_note=False)
-ROUND = LoopPolicy(stream_seats=False, early_room_check=False, filter_before_measure=False, rolling_inputs=False,
-                   superseded_first=True, pass_serial_override=False, legacy_launch_note=True)
+ROLLING = LoopPolicy(stream_seats=True, early_room_check=True)
+ROUND = LoopPolicy(stream_seats=False, early_room_check=False)
 
 
 @dataclass
@@ -480,8 +482,7 @@ class AutopilotCoordinator:
             _explicit, auto_off = self._stop_flags(live_room)
             if live_room is None or auto_off:
                 return self._terminal(self._flag_stop(auto_off), False)
-        if pol.filter_before_measure:
-            self._filter_participants(live_room)
+        self._filter_participants(live_room)
         late_arrivals_now, batch_wave_rids = self._absorb(batch, inflight_turns)
         cur_results = [c.result for c in batch]
         cur_dissent = detect_dissent(cur_results, locale=self.locale)
@@ -491,8 +492,6 @@ class AutopilotCoordinator:
             if inflight_now:
                 return True
             return self._finish("superseded")
-        if not pol.filter_before_measure:
-            self._filter_participants(live_room)
         prev_streak, prev_stance = st.no_progress_streak, st.stance_key
         decision = self._decide(cur_results, cur_dissent, progress, user_stopped, inflight_now, late_arrivals_now,
                                 batch_wave_rids)
@@ -524,25 +523,25 @@ class AutopilotCoordinator:
             artifact_changed=progress.artifact_changed, prev_progress_sig=st.progress_sig,
             seen_progress_sigs=st.seen_progress_sigs,
         )
-        if self.policy.rolling_inputs:
-            sync_peers_now = [p for p in st.participants if st.pending_sync_sources.get(p)]
-            sync_sources_now: List[str] = list(late_arrivals_now)
-            for p in sync_peers_now:
-                for src in st.pending_sync_sources.get(p) or ():
-                    if src not in sync_sources_now:
-                        sync_sources_now.append(src)
-            kwargs.update(
-                in_flight_handles=inflight_now, pending_wakes=st.pending_wakes, late_result_handles=sync_sources_now,
-                pending_sync_peers=sync_peers_now, pending_discuss=st.pending_discuss,
-                allow_partial_failure_retry=any(st.wave_had_ok.get(wr, False) for wr in batch_wave_rids),
-            )
+        # In-flight seats, pending wakes, late results and sync peers exist only in rolling sessions; a synchronous
+        # session passes them empty, which `evaluate_autopilot_round` treats exactly like their absence.
+        sync_peers_now = [p for p in st.participants if st.pending_sync_sources.get(p)]
+        sync_sources_now: List[str] = list(late_arrivals_now)
+        for p in sync_peers_now:
+            for src in st.pending_sync_sources.get(p) or ():
+                if src not in sync_sources_now:
+                    sync_sources_now.append(src)
+        kwargs.update(
+            in_flight_handles=inflight_now, pending_wakes=st.pending_wakes, late_result_handles=sync_sources_now,
+            pending_sync_peers=sync_peers_now, pending_discuss=st.pending_discuss,
+            allow_partial_failure_retry=any(st.wave_had_ok.get(wr, False) for wr in batch_wave_rids),
+        )
         decision = evaluate_autopilot_round(**kwargs)
         st.done_seats = decision["done_seats"]
         st.no_progress_streak = decision["no_progress_streak"]
         st.stance_key = decision["stance_key"]
-        if self.policy.rolling_inputs:
-            st.pending_wakes = list(decision.get("pending_wakes") or ())
-            st.pending_discuss = bool(decision.get("pending_discuss", False))
+        st.pending_wakes = list(decision.get("pending_wakes") or ())
+        st.pending_discuss = bool(decision.get("pending_discuss", False))
         next_sig = str(decision.get("progress_sig") or "")
         if st.no_progress_streak == 0:
             st.seen_progress_sigs.clear()
@@ -556,8 +555,7 @@ class AutopilotCoordinator:
         """The decision continues the session: re-check stops, then launch the next wave or wait."""
         st = self.state
         live_room = self.host.log.get_room(self.room_id)
-        if self.policy.superseded_first and self.session.superseded_ev.is_set():
-            return self._superseded_stop()
+        # An explicit stop wins over a supersession, as at the top of a step and in the evaluation.
         explicit, auto_off = self._stop_flags(live_room)
         if explicit or auto_off:
             return self._terminal(self._flag_stop(auto_off), False)
@@ -645,7 +643,7 @@ class AutopilotCoordinator:
             mode=decision["next_mode"], targets=tuple(next_targets), round_num=st.round + 1, round_id=next_round_id,
             prompt_override=self._prompt_override(decision, wave_handoff_hints),
             in_flight=tuple(live_inflight.keys()), late_results=tuple(wave_late_sources),
-            serial_writers=live_serial_now if pol.pass_serial_override else None,
+            serial_writers=live_serial_now,  # the setting this decision saw (stream / serial inline)
             stream=pol.stream_seats and not serial_inline,
         )
         try:
@@ -681,18 +679,7 @@ class AutopilotCoordinator:
             else {"action": "stop_andon", "reason_code": "seat_error",
                   "reason_text": t("autopilot.stop.error", self.locale, seats=err_label)}
         )
-        if not self.policy.legacy_launch_note:
-            return self._terminal(decision, False)
-        st = self.state
-        self.summary.rounds = st.round
-        self.summary.stop_reason = decision["reason_code"]
-        self.summary.final_run_id = st.final_run_id
-        self._note(decision["reason_text"], {
-            "autopilot": True, "autopilot_event": "stop_andon", "reason_code": decision["reason_code"],
-            "auto_mode": self.auto_mode, "round": st.round, "resumable": True,
-        }, what="launch-failure note")
-        self._end()
-        return False
+        return self._terminal(decision, False)
 
     # ------------------------------------------------------------------ evaluation helpers
 
