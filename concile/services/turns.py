@@ -353,18 +353,18 @@ class TurnService:
 
     def _reject_send(self, request: Tuple[str, str], exc: Exception) -> NoReturn:
         """Refuse the message before dispatch: mark its journaled request failed, then raise `exc`."""
+        try:
+            self._journal_rejection(request, exc)
+        except Exception:
+            logger.debug("pre-dispatch rejection: could not mark the request failed", exc_info=True)
+        raise exc
+
+    def _journal_rejection(self, request: Tuple[str, str], exc: BaseException) -> None:
+        """Mark the journaled request (if any) `failed` with the user-facing text of `exc`."""
         req_id, req_scope = request
         if req_id:
-            try:
-                self.ledger.update_request(
-                    req_id,
-                    scope_room_id=req_scope,
-                    status="failed",
-                    result={"error": redact_text(error_text(exc))[:400]},
-                )
-            except Exception:
-                logger.debug("pre-dispatch rejection: could not mark the request failed", exc_info=True)
-        raise exc
+            self.ledger.update_request(req_id, scope_room_id=req_scope, status="failed",
+                                       result={"error": redact_text(error_text(exc))[:400]})
 
     def _send_side_path(self, spec: WaveSpec) -> Optional[Dict[str, Any]]:
         """Refuse a message without targets or into a room being deleted; else queued guidance or a live steer."""
@@ -874,55 +874,67 @@ class TurnService:
             ap_session = AutopilotSession(cancel_ev=threading.Event(), superseded_ev=threading.Event(),
                                           participants=[c["handle"] for c in targets])
         admission, run_id = self._create_wave_run(spec, round_id, active_goal_id, active_workflow_id, ap_session)
-        seat_attempts, seat_before_anchors = self._reserve_goal_attempts(spec, run_id, seat_scopes, target_policies)
-        timeouts = plan_timeouts(
-            os.environ, timeout=spec.cmd.timeout, long_horizon=plan.long_horizon, scheduled_limits=spec.scheduled_limits,
-            workflow_active=bool(active_workflow_id),
-            goal_budget=(
-                (int(spec.active_goal["budget_seconds"]), int(spec.active_goal.get("used_seconds") or 0))
-                if spec.active_goal is not None and spec.active_goal.get("budget_seconds") is not None else None),
-        )
-        inflight = InflightRun(
-            room_id=room_id, cancel_ev=threading.Event(),
-            seat_cancel_evs={c["handle"]: threading.Event() for c in targets}, locale=locale,
-            pending_serial_seats={c["handle"] for c in targets} if plan.serial_chat else set(),
-            unstarted_seats=set() if plan.is_workflow_run else {c["handle"] for c in targets},
-            native_slash_handles=set(plan.native_slash_handles),
-            serial_current_seat=targets[0]["handle"] if (plan.serial_chat and targets) else "",
-        )
-        ctx = WaveContext(
-            room=room, room_id=room_id, run_id=run_id, round_id=round_id, mode=spec.route.mode,
-            prompt=spec.raw_prompt, targets=targets, run_locale=locale, inflight=inflight, done_ev=threading.Event(),
-            admission_effect_id=admission.effect_id, parsed_slash=slash,
-            slash_payload=slash.to_dict() if slash else None, command_entry=spec.command_entry,
-            skill_text=spec.skill_text, attachment_inputs=spec.attachment_inputs, seat_goals=spec.seat_goals,
-            seat_attempts=seat_attempts, seat_before_anchors=seat_before_anchors,
-            multi_seat_goal=bool(slash and slash.name == "goal" and len(targets) > 1), active_goal_id=active_goal_id,
-            workflow_id=spec.cmd.workflow_id, active_workflow_id=active_workflow_id,
-            workflow_verifier=spec.cmd.workflow_verifier, workflow_verify_only=spec.workflow_verify_only,
-            confirmed_resume_revision=spec.confirmed_resume_revision, scheduled_limits=spec.scheduled_limits,
-            question_ev=question_ev, run_request=spec.request[0], request_scope=spec.request[1],
-            seat_scopes=seat_scopes, target_policies=target_policies, dispatch_policy_hashes=dispatch_policy_hashes,
-            writers=list(plan.writers), strict_serial=plan.strict_serial, serial_chat=plan.serial_chat,
-            parallel_shared_writers=plan.parallel_shared_writers, is_btw_slash=spec.route.is_btw,
-            is_goal_slash=spec.route.is_goal, is_workflow_run=plan.is_workflow_run,
-            effective_parallel=plan.parallel_writers, timeout_clamped=timeouts.timeout, idle_clamped=timeouts.idle,
-            turn_auto_max_timeout=timeouts.auto_max, autopilot_active=plan.autopilot.active,
-            effective_auto_mode=plan.autopilot.mode, ap_round=spec.cmd.autopilot_round,
-            ap_max_rounds=plan.autopilot.max_rounds, ap_session=ap_session,
-            all_enabled_handles=[c["handle"] for c in room["seat_configs"] if c.get("enabled")],
-            ap_in_flight=spec.in_flight, ap_late_results=spec.late_results, ap_prompt_override=spec.prompt_override,
-        )
-        if active_workflow_id:
-            kind = WaveKind.WORKFLOW
-        elif plan.serial_chat:
-            kind = WaveKind.SERIAL
-        elif plan.autopilot.rolling or spec.stream:
-            kind = WaveKind.STREAMING
-        else:
-            kind = WaveKind.PARALLEL
-        wave = WaveRunner(self, ctx, kind, session_root=plan.autopilot.session == SESSION_START)
-        self._register_wave(wave, spec.request)
+        # From here on the run exists (and a session root's `room.autopilot` effect is claimed): every failure
+        # until the wave is registered is compensated before it propagates (`_abandon_unstarted`).
+        seat_attempts: Dict[str, Dict[str, Any]] = {}
+        seat_before_anchors: Dict[str, Dict[str, Any]] = {}
+        wave: Optional[WaveRunner] = None
+        try:
+            self._reserve_goal_attempts(spec, run_id, seat_scopes, target_policies, seat_attempts, seat_before_anchors)
+            timeouts = plan_timeouts(
+                os.environ, timeout=spec.cmd.timeout, long_horizon=plan.long_horizon, scheduled_limits=spec.scheduled_limits,
+                workflow_active=bool(active_workflow_id),
+                goal_budget=(
+                    (int(spec.active_goal["budget_seconds"]), int(spec.active_goal.get("used_seconds") or 0))
+                    if spec.active_goal is not None and spec.active_goal.get("budget_seconds") is not None else None),
+            )
+            inflight = InflightRun(
+                room_id=room_id, cancel_ev=threading.Event(),
+                seat_cancel_evs={c["handle"]: threading.Event() for c in targets}, locale=locale,
+                pending_serial_seats={c["handle"] for c in targets} if plan.serial_chat else set(),
+                unstarted_seats=set() if plan.is_workflow_run else {c["handle"] for c in targets},
+                native_slash_handles=set(plan.native_slash_handles),
+                serial_current_seat=targets[0]["handle"] if (plan.serial_chat and targets) else "",
+            )
+            ctx = WaveContext(
+                room=room, room_id=room_id, run_id=run_id, round_id=round_id, mode=spec.route.mode,
+                prompt=spec.raw_prompt, targets=targets, run_locale=locale, inflight=inflight, done_ev=threading.Event(),
+                admission_effect_id=admission.effect_id, parsed_slash=slash,
+                slash_payload=slash.to_dict() if slash else None, command_entry=spec.command_entry,
+                skill_text=spec.skill_text, attachment_inputs=spec.attachment_inputs, seat_goals=spec.seat_goals,
+                seat_attempts=seat_attempts, seat_before_anchors=seat_before_anchors,
+                multi_seat_goal=bool(slash and slash.name == "goal" and len(targets) > 1), active_goal_id=active_goal_id,
+                workflow_id=spec.cmd.workflow_id, active_workflow_id=active_workflow_id,
+                workflow_verifier=spec.cmd.workflow_verifier, workflow_verify_only=spec.workflow_verify_only,
+                confirmed_resume_revision=spec.confirmed_resume_revision, scheduled_limits=spec.scheduled_limits,
+                question_ev=question_ev, run_request=spec.request[0], request_scope=spec.request[1],
+                seat_scopes=seat_scopes, target_policies=target_policies, dispatch_policy_hashes=dispatch_policy_hashes,
+                writers=list(plan.writers), strict_serial=plan.strict_serial, serial_chat=plan.serial_chat,
+                parallel_shared_writers=plan.parallel_shared_writers, is_btw_slash=spec.route.is_btw,
+                is_goal_slash=spec.route.is_goal, is_workflow_run=plan.is_workflow_run,
+                effective_parallel=plan.parallel_writers, timeout_clamped=timeouts.timeout, idle_clamped=timeouts.idle,
+                turn_auto_max_timeout=timeouts.auto_max, autopilot_active=plan.autopilot.active,
+                effective_auto_mode=plan.autopilot.mode, ap_round=spec.cmd.autopilot_round,
+                ap_max_rounds=plan.autopilot.max_rounds, ap_session=ap_session,
+                all_enabled_handles=[c["handle"] for c in room["seat_configs"] if c.get("enabled")],
+                ap_in_flight=spec.in_flight, ap_late_results=spec.late_results, ap_prompt_override=spec.prompt_override,
+            )
+            if active_workflow_id:
+                kind = WaveKind.WORKFLOW
+            elif plan.serial_chat:
+                kind = WaveKind.SERIAL
+            elif plan.autopilot.rolling or spec.stream:
+                kind = WaveKind.STREAMING
+            else:
+                kind = WaveKind.PARALLEL
+            wave = WaveRunner(self, ctx, kind, session_root=plan.autopilot.session == SESSION_START)
+            self._register_wave(wave)
+        except BaseException as exc:
+            self._abandon_unstarted(
+                exc, room_id=room_id, run_id=run_id, locale=locale, targets=targets, seat_attempts=seat_attempts,
+                resume=bool(slash and slash.action == "resume"), effect_id=admission.effect_id,
+                request=spec.request, wave=wave)
+            raise
         return wave
 
     def _plan_wave(self, spec: WaveSpec, seat_scopes: Dict[str, Tuple[str, str]],
@@ -1015,15 +1027,15 @@ class TurnService:
 
     def _reserve_goal_attempts(
         self, spec: WaveSpec, run_id: str, seat_scopes: Dict[str, Tuple[str, str]],
-        target_policies: Dict[str, Dict[str, Any]],
-    ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+        target_policies: Dict[str, Dict[str, Any]], seat_attempts: Dict[str, Dict[str, Any]],
+        seat_before_anchors: Dict[str, Dict[str, Any]],
+    ) -> None:
         """Reserve a goal attempt per goal seat (with its workspace anchor) and journal the request in flight.
 
-        Returns `(seat_attempts, seat_before_anchors)`.
+        Fills `seat_attempts` and `seat_before_anchors` as it goes, so the caller settles what was reserved
+        when a later step fails.
         """
         room = spec.room
-        seat_before_anchors: Dict[str, Dict[str, Any]] = {}
-        seat_attempts: Dict[str, Dict[str, Any]] = {}
         ws_anchor_cache: Dict[str, Dict[str, Any]] = {}
         for cfg in spec.targets:
             h = cfg["handle"]
@@ -1075,11 +1087,10 @@ class TurnService:
                 run_id=run_id,
                 attempt_id=(active_attempt["attempt_id"] if active_attempt else ""),
             )
-        return seat_attempts, seat_before_anchors
 
-    def _register_wave(self, wave: WaveRunner, request: Tuple[str, str]) -> None:
+    def _register_wave(self, wave: WaveRunner) -> None:
         """Register the run (Stop, queued notes, shutdown find it); a session root supersedes the room's older
-        sessions. Refused when the room's deletion barrier rose after `create_run`."""
+        sessions. Refused (`RoomDeletionRejected`) when the room's deletion barrier rose after `create_run`."""
         ctx = wave.ctx
         room_id, run_id, ap_session = ctx.room_id, ctx.run_id, ctx.ap_session
         superseded_wakers: List[Callable[[], None]] = []
@@ -1097,17 +1108,9 @@ class TurnService:
                     ap_session.run_ids.add(run_id)
                 self.runs.inflight_runs[run_id] = ctx.inflight
         if room_deleting:
-            # Nothing was started: close the persisted run and its reserved attempts so the deletion
-            # does not wait for a writer that never existed.
-            rejected_msg = t("dispatch.app.room_deleting", ctx.run_locale, room=room_id)
-            for attempt in ctx.seat_attempts.values():
-                self.ledger.update_attempt(attempt["attempt_id"], status="cancelled", ended=True)
-            for cfg in ctx.targets:
-                self.log.coalescer.update_seat(
-                    run_id, cfg["handle"], {"status": "cancelled", "error": rejected_msg, "activity": ""})
-            self.log.finish_run(run_id, status="cancelled")
-            self.effects.settle(ctx.admission_effect_id, "cancelled")
-            self._reject_send(request, RoomDeletionRejected(rejected_msg))
+            # Nothing was started: `open_wave` closes the persisted run and its reserved attempts (as `cancelled`)
+            # so the deletion does not wait for a writer that never existed.
+            raise RoomDeletionRejected(t("dispatch.app.room_deleting", ctx.run_locale, room=room_id))
         for cb in superseded_wakers:
             try:
                 cb()
@@ -1141,8 +1144,8 @@ class TurnService:
         self._room_work.track_room_executor(wave.ctx.room_id)
         try:
             self.executors.coord.submit(job)
-        except Exception:
-            self._abort_dispatch(wave)
+        except Exception as exc:
+            self._abort_dispatch(wave, exc)
             raise
         return coordinator
 
@@ -1158,22 +1161,61 @@ class TurnService:
     def _release_wave_executor(self, wave: WaveRunner) -> None:
         self._room_work.release_room_executor(wave.ctx.room_id)
 
-    def _abort_dispatch(self, wave: WaveRunner) -> None:
-        """The dispatch job could not be submitted: unregister the run that never started."""
+    def _abort_dispatch(self, wave: WaveRunner, exc: BaseException) -> None:
+        """The dispatch job could not be submitted: release the room executor and abandon the unstarted run."""
         ctx = wave.ctx
         self._room_work.release_room_executor(ctx.room_id)
-        with self.runs.lock:
-            if wave.session_root and ctx.ap_session is not None:
+        self._abandon_unstarted(
+            exc, room_id=ctx.room_id, run_id=ctx.run_id, locale=ctx.run_locale, targets=ctx.targets,
+            seat_attempts=ctx.seat_attempts, resume=bool(ctx.parsed_slash and ctx.parsed_slash.action == "resume"),
+            effect_id=ctx.admission_effect_id, request=(ctx.run_request, ctx.request_scope), wave=wave)
+
+    def _abandon_unstarted(self, exc: BaseException, *, room_id: str, run_id: str, locale: str,
+                           targets: Sequence[Dict[str, Any]], seat_attempts: Dict[str, Dict[str, Any]], resume: bool,
+                           effect_id: Optional[str], request: Tuple[str, str], wave: Optional[WaveRunner]) -> None:
+        """Compensate a run whose seats never started (its wave failed to open or to be dispatched; `exc`).
+
+        Undo the wave's registration (and list a session root no more), settle the reserved goal attempts, end
+        the seats and the run (`cancelled` with `dispatch.app.room_deleting` when the room's deletion barrier
+        refused it, as a refused seat claim ends; else `error` with `error.not_started`), settle a session
+        root's `room.autopilot` effect and fail the request journal: nothing was sent to a provider, so the
+        outcome is known. Each step is logged on failure and never masks `exc`, which the caller re-raises.
+        """
+        refused = isinstance(exc, RoomDeletionRejected)
+        if refused:
+            status, note = "cancelled", t("dispatch.app.room_deleting", locale, room=room_id)
+        else:
+            status, note = "error", t("error.not_started", locale, error=redact_text(error_text(exc, locale)))
+        steps: List[Tuple[str, Callable[[], Any]]] = []
+        if wave is not None:
+            steps.append(("unregister the wave", functools.partial(self._unregister_unstarted, wave)))
+        steps.extend((f"settle goal attempt {attempt['attempt_id']}", functools.partial(
+            self.ledger.finish_unstarted_attempt, attempt["attempt_id"], run_id=run_id, cancelled=refused,
+            resume=resume)) for attempt in seat_attempts.values())
+        steps.extend((f"end seat @{cfg['handle']}", functools.partial(
+            self.log.coalescer.update_seat, run_id, cfg["handle"], {"status": status, "error": note, "activity": ""}))
+            for cfg in targets)
+        steps.append(("finish the run", functools.partial(self.log.finish_run, run_id, status=status)))
+        steps.append(("settle the session effect", functools.partial(
+            settle_effect, self.effects, effect_id, "cancelled" if refused else "failed")))
+        steps.append(("fail the request journal", functools.partial(self._journal_rejection, request, exc)))
+        for what, step in steps:
+            try:
+                step()
+            except Exception:
+                logger.warning("run %s never started: could not %s", run_id, what, exc_info=True)
+        if wave is not None:
+            wave.ctx.done_ev.set()
+
+    def _unregister_unstarted(self, wave: WaveRunner) -> None:
+        """Undo `_register_wave` (deadline timer, run registry, a session root's listing); idempotent."""
+        ctx = wave.ctx
+        if ctx.deadline_timer is not None:
+            ctx.deadline_timer.cancel()
+        if wave.session_root and ctx.ap_session is not None:
+            with self.runs.lock:
                 self.autopilot.unlist_locked(ctx.room_id, ctx.ap_session)
-            evs = self.runs.room_cancel_events.get(ctx.room_id)
-            if evs and ctx.cancel_ev in evs:
-                evs.remove(ctx.cancel_ev)
-            if evs is not None and not evs:
-                self.runs.room_cancel_events.pop(ctx.room_id, None)
-            self.runs.inflight_runs.pop(ctx.run_id, None)
-            self.runs.run_events.pop(ctx.run_id, None)
-        settle_effect(self.effects, ctx.admission_effect_id, "failed")
-        ctx.done_ev.set()
+        wave.unregister()
 
     def _send_response(self, wave: WaveRunner, coordinator: Optional[AutopilotCoordinator]) -> Dict[str, Any]:
         ctx = wave.ctx
