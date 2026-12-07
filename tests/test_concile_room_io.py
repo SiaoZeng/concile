@@ -3,6 +3,8 @@ quarantine of imported rooms, all-or-nothing writes and no secrets in exports; p
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import re
 import sys
@@ -21,7 +23,17 @@ from concile import room_io
 from concile.event_log import EventLog
 from concile.ledger_common import GLOBAL_REQUEST_SCOPE
 from concile.orchestrator import ConcileOrchestrator
-from concile.room_io import FORMAT, SCHEMA_VERSION, RoomDocumentError, export_room, import_room, parse_document
+from concile.room_io import (
+    FORMAT,
+    MAX_CHUNK_BYTES,
+    MIN_CHUNK_BYTES,
+    SCHEMA_VERSION,
+    RoomDocumentError,
+    export_room,
+    export_room_chunk,
+    import_room,
+    parse_document,
+)
 from concile.turns.effects import RoomDeletionRejected
 
 SECRET = "ghp_" + "Kd7" * 12
@@ -382,3 +394,84 @@ def test_export_and_import_dispatch_actions(log, tmp_path):
         assert _call(srv, {"action": "import_room", "document": data["document"]})["isError"] is True
     finally:
         srv.set_draining(False)
+
+
+# --------------------------------------------------------------------------- chunked export (plan task 5E)
+
+
+def _download(fetch, chunk_bytes: int) -> bytes:
+    """Client-side assembly as the UI does it: pin `exported_at`, join bytes, require one hash, verify it."""
+    first = fetch(0, chunk_bytes, None)
+    parts, sha, total = [base64.b64decode(first["chunk_base64"])], first["sha256"], first["total_bytes"]
+    offset = first["next_offset"]
+    while offset is not None:
+        chunk = fetch(offset, chunk_bytes, first["exported_at"])
+        assert (chunk["sha256"], chunk["total_bytes"], chunk["byte_offset"]) == (sha, total, offset)
+        parts.append(base64.b64decode(chunk["chunk_base64"]))
+        offset = chunk["next_offset"]
+    raw = b"".join(parts)
+    assert len(raw) == total and hashlib.sha256(raw).hexdigest() == sha
+    return raw
+
+
+def test_chunked_export_round_trip_across_chunk_boundaries(log, tmp_path):
+    rid = _populate(log, tmp_path)
+    # Multi-byte text so that chunk boundaries fall inside UTF-8 sequences (3-byte CJK, 4-byte emoji).
+    for i in range(40):
+        log.append_event(rid, author_seat="codex", kind="proposal", content=f"{i} 你好世界 🧪 " * 900)
+    whole, _ = export_room(log, rid, exported_at=1234.5)
+    raw = whole.encode("utf-8")
+    assert len(raw) > 3 * MIN_CHUNK_BYTES
+
+    def fetch(offset, size, stamp):
+        return export_room_chunk(log, rid, byte_offset=offset, chunk_bytes=size,
+                                 exported_at=1234.5 if stamp is None else stamp)
+
+    for size in (MIN_CHUNK_BYTES, MIN_CHUNK_BYTES + 1, MAX_CHUNK_BYTES):
+        assert _download(fetch, size) == raw
+    split = [o for o in range(MIN_CHUNK_BYTES, len(raw), MIN_CHUNK_BYTES) if (raw[o] & 0xC0) == 0x80]
+    assert split, "no chunk boundary fell inside a multi-byte character"
+    imported = import_room(log, _download(fetch, MIN_CHUNK_BYTES).decode("utf-8"))
+    assert imported["counts"]["events"] == 42
+    first = export_room_chunk(log, rid)  # without a pin, the first chunk names the stamp the next ones reuse
+    again = export_room_chunk(log, rid, byte_offset=first["next_offset"], exported_at=first["exported_at"])
+    assert again["sha256"] == first["sha256"] and again["byte_offset"] == first["chunk_length"]
+
+
+def test_chunked_export_detects_a_room_change_and_refuses_bad_offsets(log, tmp_path):
+    rid = _populate(log, tmp_path)
+    first = export_room_chunk(log, rid, chunk_bytes=MIN_CHUNK_BYTES)
+    log.append_event(rid, author_seat="user", kind="question", content="changed between two chunks")
+    later = export_room_chunk(log, rid, exported_at=first["exported_at"])
+    assert later["sha256"] != first["sha256"]  # the client compares hashes and refuses to assemble
+    with pytest.raises(RoomDocumentError):
+        export_room_chunk(log, rid, byte_offset=later["total_bytes"], exported_at=first["exported_at"])
+    with pytest.raises(RoomDocumentError):
+        export_room_chunk(log, rid, byte_offset=-1)
+
+
+def test_export_room_chunk_dispatch_action(log, tmp_path):
+    rid = _populate(log, tmp_path)
+    log.append_event(rid, author_seat="codex", kind="proposal", content="x" * (3 * MIN_CHUNK_BYTES))
+    srv = concile_server.ConcileServer(ConcileOrchestrator(event_log=log))
+
+    def fetch(offset, size, stamp):
+        args = {"action": "export_room_chunk", "room_id": rid, "byte_offset": offset, "chunk_bytes": size}
+        if stamp is not None:
+            args["exported_at"] = stamp
+        reply = _call(srv, args)
+        assert not reply.get("isError"), reply
+        # The base64 chunk is sent unredacted (`pre_redacted`) and stays far below the 1 MiB result cap.
+        assert len(json.dumps(reply)) < 1024 * 1024
+        return reply["structuredContent"]
+
+    raw = _download(fetch, MIN_CHUNK_BYTES)
+    assert json.loads(raw.decode("utf-8"))["format"] == FORMAT
+    receipt_args = {"action": "export_room_chunk", "room_id": rid, "client_request_id": "req_5e_chunk"}
+    _call(srv, receipt_args)
+    receipt = srv.orch.ledger.get_request("req_5e_chunk", scope_room_id=rid)
+    assert receipt["status"] == "completed" and "chunk_base64" not in json.dumps(receipt["result"])
+    for bad in ({"chunk_bytes": MIN_CHUNK_BYTES - 1}, {"chunk_bytes": MAX_CHUNK_BYTES + 1}, {"byte_offset": -1},
+                {"exported_at": -1.0}, {"byte_offset": 2 * len(raw)}):
+        refused = _call(srv, {"action": "export_room_chunk", "room_id": rid, **bad})
+        assert refused["isError"] is True, bad

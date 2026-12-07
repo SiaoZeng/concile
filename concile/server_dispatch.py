@@ -22,6 +22,7 @@ from concile.dispatch_models import (
     DiscussRequest,
     DispatchInputError,
     DispatchRequest,
+    ExportRoomChunkRequest,
     ExportRoomRequest,
     ForkRoomRequest,
     ImportRoomRequest,
@@ -52,7 +53,7 @@ from concile.i18n import error_text, normalize_locale, t
 from concile.log import get_logger
 from concile.providers.registry import full_access_mode_for
 from concile.redaction import normalize_seat_handle, redact_text
-from concile.room_io import RoomDocumentError, export_room, import_room
+from concile.room_io import RoomDocumentError, export_room, export_room_chunk, import_room
 from concile.search import SearchQueryError, SearchUnavailable, search_events
 from concile.services.runtime import ROOM_DELETE_IDLE_TIMEOUT_S, InstanceRejected, RoomDeletionRejected
 from concile.slash_commands import parse_slash_command
@@ -67,7 +68,8 @@ _GLOBAL_ACTIONS: FrozenSet[str] = frozenset({"instance_action", "set_locale", "c
 # Room-scoped actions that stay available while the room is being deleted (they start no work).
 _ROOM_ACTIONS_ALLOWED_WHILE_DELETING: FrozenSet[str] = frozenset({"stop_run"})
 # Actions, and subactions, that stay available while the server drains (they start no work).
-_ALWAYS_ADMITTED_WHILE_DRAINING: FrozenSet[str] = frozenset({"stop_run", "copy_room", "search", "export_room"})
+_ALWAYS_ADMITTED_WHILE_DRAINING: FrozenSet[str] = frozenset({"stop_run", "copy_room", "search", "export_room",
+                                                               "export_room_chunk"})
 _DRAIN_SUBACTIONS: Dict[str, FrozenSet[str]] = {
     "schedule_action": frozenset({"list"}),
     "workflow_action": frozenset({"list", "get", "export", "pause", "cancel"}),
@@ -357,6 +359,20 @@ class ServerDispatchMixin:
         return {"text": t("dispatch.app.room_exported", room=rid, size=counts["bytes"]),
                 "structured": {"action": request.action, "room_id": rid, "document": document, "counts": counts,
                                "filename": f"concile-room-{rid}.json"}}
+
+    def _on_export_room_chunk(self, request: ExportRoomChunkRequest, room: Dict[str, Any],
+                              _reserved: Reserved) -> Reply:
+        """One base64 byte range of the export document (`room_io.export_room_chunk`); exported text is redacted
+        already, and re-redacting base64 could corrupt it, so the reply is marked `pre_redacted`."""
+        rid = room["room_id"]
+        chunk = export_room_chunk(self.orch.log, rid, byte_offset=request.byte_offset, chunk_bytes=request.chunk_bytes,
+                                  exported_at=request.exported_at, locale=self.orch.effective_locale())
+        end = chunk["byte_offset"] + chunk["chunk_length"]
+        return {"text": t("dispatch.app.room_export_chunk", room=rid, start=chunk["byte_offset"], end=end,
+                          size=chunk["total_bytes"]),
+                "pre_redacted": True,
+                "structured": {"action": request.action, "room_id": rid, "filename": f"concile-room-{rid}.json",
+                               **chunk}}
 
     def _on_update_room(self, request: UpdateRoomRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
         rid = room["room_id"]
@@ -684,6 +700,7 @@ _HANDLERS: Dict[Type[DispatchRequest], Handler] = {
     InstanceActionRequest: ServerDispatchMixin._on_instance_action,
     SearchRequest: ServerDispatchMixin._on_search,
     ExportRoomRequest: ServerDispatchMixin._on_export_room,
+    ExportRoomChunkRequest: ServerDispatchMixin._on_export_room_chunk,
     ImportRoomRequest: ServerDispatchMixin._on_import_room,
 }
 # `request_status` reads the journal and is answered before journaling (`ConcileServer._tool_app_dispatch`).
