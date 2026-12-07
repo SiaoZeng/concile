@@ -95,7 +95,7 @@ def normalize_usage(raw: Any, *, cost_usd: Any = None) -> Usage:
 
 
 def turn_token_counts(usage_raw: Mapping[str, Any]) -> Tuple[int, int, int]:
-    """(input, output, total) exactly as the turn engine derives them today (orchestrator_turns.py:2350-2352).
+    """(input, output, total) exactly as the turn engine derives them today (`turns/seat_turn.SeatTurn._measure_usage`).
 
     Kept bit-for-bit (including `int()` of the first truthy value) so 3B can switch call sites without drift.
     """
