@@ -1517,6 +1517,13 @@ class AgyAdapter:
                         if _LOG_LIMITER.allow("AGY pending thinking flush callback failed"):
                             logger.debug("AGY pending thinking flush callback failed", exc_info=True)
 
+            def _raise_if_stopped() -> None:  # a Stop before the turn's end was classified wins over any outcome
+                if self._active_procs.is_cancelled(run_key):
+                    live = _build_warm_text()
+                    partial = truncate_text(redact_text(live), 120_000) if live else ""
+                    raise TurnCancelledError("AGY warm turn stopped", partial_text=partial,
+                                             partial_thinking=_build_warm_thinking(), thread_id=slot["cid"])
+
             turn_locale = current_locale()
             pd = ProgressDeadline(timeout, idle_timeout, max_timeout)
             bound = False
@@ -1526,12 +1533,7 @@ class AgyAdapter:
                 proc.stdin.flush()
                 last_activity_ts = time.monotonic()
                 while True:
-                    if self._active_procs.is_cancelled(run_key):
-                        live_txt = _build_warm_text()
-                        partial_clean = truncate_text(redact_text(live_txt), 120_000) if live_txt else ""
-                        partial_th = _build_warm_thinking()
-                        raise TurnCancelledError("AGY warm turn stopped", partial_text=partial_clean,
-                                                 partial_thinking=partial_th, thread_id=slot["cid"])
+                    _raise_if_stopped()
                     now_ts = time.monotonic()
                     if now_ts >= pd.soft_deadline - 2.0:
                         _poll_warm_brain(force=True)
@@ -1574,13 +1576,10 @@ class AgyAdapter:
                         _flush_pending_deltas()
                         _flush_pending_thinking()
                         _poll_warm_brain(force=True)
-                        cancelled = self._active_procs.is_cancelled(run_key)
+                        _raise_if_stopped()
                         live_txt = _build_warm_text()
                         partial_clean = truncate_text(redact_text(live_txt), 120_000) if live_txt else ""
                         partial_th = _build_warm_thinking()
-                        if cancelled:
-                            raise TurnCancelledError("AGY warm turn stopped", partial_text=partial_clean,
-                                                     partial_thinking=partial_th, thread_id=slot["cid"])
                         tail = slot.get("stderr_tail")
                         err_diag = tail.text()[-600:] if tail is not None else ""
                         if conversation_id and not bound and is_session_not_found_error(err_diag, expected_session_id=conversation_id):
@@ -1675,6 +1674,7 @@ class AgyAdapter:
                     _flush_pending_deltas()
                     _flush_pending_thinking()
                     _poll_warm_brain(force=True)
+                    _raise_if_stopped()  # AGY answers the Stop's SIGTERM with an ERROR "interrupted" result
                     live_warm_text = _build_warm_text().strip()
                     response = str(result.get("response") or live_warm_text)
                     redacted_thinking = _build_warm_thinking()
