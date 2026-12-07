@@ -23,6 +23,11 @@ per-turn generation counter, so a probe answered for an older generation is igno
 `_SETTLE_PROBE_MAX_ATTEMPTS` probes are spent per generation; when they cannot confirm settlement
 the process is replaced (terminated and evicted from the warm pool, so the next turn resumes the
 session in a fresh process) and the turn fails with an explicit `outcome_unknown` terminal status.
+The same holds for a `prompt` Pi never answers (timeout, connection lost after the send): Pi may
+already run it, so the run is aborted (the process closed if the abort is not confirmed), the turn
+fails `outcome_unknown` and every outcome-unknown turn retires its warm process. A Stop before the
+prompt was sent (while the model or thinking level is set) ends the turn as cancelled and never
+starts a new process for it.
 
 Steering uses `prompt` with `streamingBehavior: "steer"` (`docs/rpc-commands.md` "prompt"): it
 expands skill commands and prompt templates, reports a `disposition`, and starts a run when Pi is
@@ -72,6 +77,7 @@ from concile.providers.transport.rpc_connection import (
     JsonRpcConnection,
     Notification,
     RpcConnectionClosed,
+    RpcError,
     RpcRemoteError,
     ServerRequest,
 )
@@ -101,6 +107,8 @@ _SETTLE_PROBE_RETRY_DELAY_S = 0.1
 _CLOSE_GRACE_S = 1.5
 # Bound for handling the events read before a connection terminated (they still belong into the turn).
 _DRAIN_TIMEOUT_S = 2.0
+# Bounds (seconds) for Pi's answer to `prompt` (it answers after preflight, once the run started or was queued).
+_PROMPT_ACK_TIMEOUT_BOUNDS = (5.0, 30.0)
 _MAX_TEXT_CHARS = 120_000
 _MAX_THINKING_CHARS = 16_000
 
@@ -628,6 +636,9 @@ class PiRpcClient:
         with self._start_lock:
             if self.is_alive():
                 return
+            if self._cancel_requested:
+                # A Stop closed the process (or is closing it): never spawn a new one for the stopped turn.
+                raise TurnCancelledError("Pi turn was stopped; the RPC process is not restarted.")
             cmd = self.build_command()
             cwd = self._workspace_path if self._workspace_path and Path(self._workspace_path).is_dir() else None
             proc = subprocess.Popen(
@@ -882,17 +893,49 @@ class PiRpcClient:
                 )) from exc
             raise
 
-    def _apply_turn_settings(self, model: Optional[str], thinking: Optional[str]) -> str:
-        want_model = (model or "").strip()
-        if want_model and want_model != self._current_model:
-            self.set_model(want_model, timeout=15.0)
-        want_thinking = normalize_thinking_level(thinking)
-        if want_thinking and want_thinking != self._current_thinking:
-            try:
-                self.set_thinking_level(want_thinking, timeout=15.0)
-            except PiRpcError:
-                logger.debug("Pi rejected the thinking level; keeping its default", exc_info=True)
-        return want_model
+    def _apply_turn_settings(self, model: Optional[str], thinking: Optional[str], *, cancel_msg: str,
+                             sid: str) -> str:
+        """Switch model / thinking level for the turn; a Stop meanwhile ends the turn as cancelled."""
+        try:
+            self._raise_if_cancelled(cancel_msg, sid)
+            want_model = (model or "").strip()
+            if want_model and want_model != self._current_model:
+                self.set_model(want_model, timeout=15.0)
+            want_thinking = normalize_thinking_level(thinking)
+            if want_thinking and want_thinking != self._current_thinking:
+                self._raise_if_cancelled(cancel_msg, sid)
+                try:
+                    self.set_thinking_level(want_thinking, timeout=15.0)
+                except PiRpcError:
+                    logger.debug("Pi rejected the thinking level; keeping its default", exc_info=True)
+            self._raise_if_cancelled(cancel_msg, sid)
+            return want_model
+        except TurnCancelledError:
+            raise
+        except Exception as exc:
+            if self._cancel_requested:  # the Stop closed the process under the in-flight command
+                raise TurnCancelledError(cancel_msg, thread_id=sid) from exc
+            raise
+
+    def _raise_if_cancelled(self, cancel_msg: str, sid: str) -> None:
+        if self._cancel_requested:
+            raise TurnCancelledError(cancel_msg, thread_id=sid)
+
+    def _unacknowledged_prompt(self, exc: RpcError, tracker: _PiTurnTracker, *, cancel_msg: str,
+                               sid: str) -> BaseException:
+        """The error of a `prompt` that Pi never answered (timeout, connection lost after the send).
+
+        Pi may already run the prompt: abort it (close the process if the abort is not confirmed) so no run
+        outlives the turn, and report the outcome as unknown (the caller retires the warm process).
+        """
+        stopped = tracker.cancelled or self._cancel_requested
+        if not self.abort(timeout=2.0):
+            self.close()
+        partials, usage = tracker.partials(), tracker.usage.as_dict()
+        if stopped:
+            return TurnCancelledError(cancel_msg, **partials, thread_id=sid, outcome_unknown=True, usage=usage)
+        return TurnExecutionError(f"Pi did not acknowledge the prompt: {exc}", **partials, thread_id=sid,
+                                  terminal_status="error", outcome_unknown=True, usage=usage)
 
     def _await_settlement(self, tracker: _PiTurnTracker, deadline: ProgressDeadline, *, turn_locale: str,
                           sid: str) -> None:
@@ -978,17 +1021,26 @@ class PiRpcClient:
         sfile = self.session_file or str(state.get("sessionFile") or "")
         if sid and on_session_bound is not None:
             on_session_bound(sid, TRANSPORT)
-        want_model = self._apply_turn_settings(model, thinking)
+        want_model = self._apply_turn_settings(model, thinking, cancel_msg=cancel_msg, sid=sid)
 
         tracker = _PiTurnTracker(on_delta=on_delta, on_thinking=on_thinking, on_status=on_status)
         with self._state_lock:
-            self._active_tracker = tracker
+            stopped = self._cancel_requested
+            if not stopped:
+                self._active_tracker = tracker
+        if stopped:  # Stop between the settings and the prompt: nothing was sent
+            raise TurnCancelledError(cancel_msg, thread_id=sid)
+        low, high = _PROMPT_ACK_TIMEOUT_BOUNDS
         try:
-            prompt_res = self._command(
-                "prompt",
-                {"message": redact_text(prompt)},
-                timeout=min(30.0, float(max(5, int(timeout)))),
-            )
+            try:
+                prompt_res = self._command("prompt", {"message": redact_text(prompt)},
+                                           timeout=min(high, max(low, float(timeout))))
+            except RpcError as exc:  # sent, but never answered: Pi may be running it
+                raise self._unacknowledged_prompt(exc, tracker, cancel_msg=cancel_msg, sid=sid) from exc
+            except RuntimeError as exc:  # the process was gone before the send
+                if tracker.cancelled or self._cancel_requested:
+                    raise TurnCancelledError(cancel_msg, thread_id=sid) from exc
+                raise
             if on_context_delivered is not None:
                 on_context_delivered()
             if str(prompt_res.get("disposition") or "started").strip().lower() != "handled":
@@ -1252,6 +1304,12 @@ class PiAdapter:
             )
             res["cli_flags"] = list(policy["cli_flags"])
             return res
+        except BaseException as exc:
+            if getattr(exc, "outcome_unknown", False):
+                # The warm process may still run (or be in an unknown state after) this turn: retire it, the next
+                # turn resumes the session in a fresh process instead of meeting a running agent.
+                lease.discard()
+            raise
         finally:
             with self._clients_lock:
                 if clean_key and self._active_by_run_key.get(clean_key) is client:
@@ -1262,6 +1320,12 @@ class PiAdapter:
                 lease.discard()
             # F04: the pool closes an unbound (ephemeral), retired or exited client when its lease ends.
             lease.release()
+
+    def reset_warm_session(self, session_id: str) -> None:
+        """Retire the warm `pi --mode rpc` process of `session_id` (closed now when idle, else when released)."""
+        clean_sid = str(session_id or "").strip()
+        if clean_sid:
+            self._warm.discard(clean_sid)
 
     def steer(self, message: str, *, run_key: str = "", session_id: str = "") -> Dict[str, Any]:
         """Send a live mid-turn steering message via Pi RPC `prompt` + `streamingBehavior: "steer"`."""

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -12,7 +13,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from concile import pi_adapter
 from concile.pi_adapter import PiAdapter
+from concile.providers.failure import classify_failure
 from concile.providers import registry
 from concile.providers.pi.protocol import PI_READ_ONLY_TOOLS, find_pi_bin, resolve_pi_access_policy
 from concile.redaction import (
@@ -196,6 +199,8 @@ while True:
             },
         })
     elif ctype == "set_model":
+        if cmd.get("modelId") == "slow-model":
+            time.sleep(1.5)  # a Stop lands while this command is in flight
         current_model = {
             "id": cmd.get("modelId", current_model["id"]),
             "name": cmd.get("modelId", current_model["id"]),
@@ -214,6 +219,11 @@ while True:
         msg_text = cmd.get("message", "")
         if "REJECT_PROMPT" in msg_text:
             send({"id": cid, "type": "response", "command": "prompt", "success": False, "error": "session busy"})
+        elif "NO_PROMPT_ACK" in msg_text:
+            # The run starts, but the answer to `prompt` never arrives (slow preflight / extension hook).
+            threading.Thread(target=run_prompt_bg, args=("WAIT_ABORT",), daemon=True).start()
+        elif "EXIT_ON_PROMPT" in msg_text:
+            os._exit(3)
         else:
             send({"id": cid, "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
             threading.Thread(target=run_prompt_bg, args=(msg_text,), daemon=True).start()
@@ -502,3 +512,70 @@ def test_namespaced_pi_selectors_reach_matching_rpc_routes(tmp_path):
         assert sum(c["type"] == "prompt" for c in commands) == 3
     finally:
         adapter.close()
+
+
+def _cmd_types(log: Path) -> List[str]:
+    if not log.exists():
+        return []
+    return [json.loads(line).get("type") for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+@pytest.mark.parametrize("prompt", ["NO_PROMPT_ACK", "EXIT_ON_PROMPT"])
+def test_pi_unanswered_prompt_aborts_the_run_and_retires_the_warm_process(tmp_path, monkeypatch, prompt):
+    """A `prompt` Pi never answered (timeout, connection lost after the send) may already run: the turn aborts
+    it, ends as `outcome_unknown`, and the warm process leaves the pool instead of carrying an orphan run."""
+    monkeypatch.setattr(pi_adapter, "_PROMPT_ACK_TIMEOUT_BOUNDS", (0.5, 0.5))
+    fake_pi = _write_fake_pi(tmp_path, "fake_pi_ack", FAKE_PI_RPC_SCRIPT)
+    argv_log, cmd_log = tmp_path / "argv.jsonl", tmp_path / "cmd.jsonl"
+    adapter = PiAdapter(pi_bin=str(fake_pi), env={"FAKE_PI_ARGV_LOG": str(argv_log), "FAKE_PI_CMD_LOG": str(cmd_log)})
+    delivered: List[bool] = []
+    try:
+        with pytest.raises(TurnExecutionError) as info:
+            adapter.run_turn(prompt, run_key="room:pi", workspace_path=str(tmp_path), access_mode="full-access",
+                             timeout=10, idle_timeout=10, on_context_delivered=lambda: delivered.append(True))
+        assert info.value.outcome_unknown is True and classify_failure(info.value).cls == "outcome_unknown"
+        assert delivered == []
+        if prompt == "NO_PROMPT_ACK":
+            assert _cmd_types(cmd_log)[-2:] == ["prompt", "abort"]
+        assert adapter._warm.peek("pi_sess_001") is None, "the warm process must not serve the next turn"
+        assert adapter.cancel("room:pi") is False
+        # The next turn resumes the session in a fresh process.
+        res = adapter.run_turn("hello again", run_key="room:pi", workspace_path=str(tmp_path),
+                               session_id="pi_sess_001", access_mode="full-access", timeout=10)
+        assert "hello again" in res["response"]
+        assert len(argv_log.read_text(encoding="utf-8").splitlines()) == 2
+    finally:
+        adapter.close()
+
+
+def test_pi_stop_during_set_model_ends_cancelled_without_restarting_pi(tmp_path):
+    """A Stop while `set_model` is in flight closes the process: the turn ends as cancelled (not as a provider
+    error) and no new `pi` process is started for the stopped turn."""
+    fake_pi = _write_fake_pi(tmp_path, "fake_pi_stop", FAKE_PI_RPC_SCRIPT)
+    argv_log, cmd_log = tmp_path / "argv.jsonl", tmp_path / "cmd.jsonl"
+    adapter = PiAdapter(pi_bin=str(fake_pi), env={"FAKE_PI_ARGV_LOG": str(argv_log), "FAKE_PI_CMD_LOG": str(cmd_log)})
+    box: Dict[str, Any] = {}
+
+    def turn() -> None:
+        try:
+            box["result"] = adapter.run_turn("hello", run_key="room:pi", workspace_path=str(tmp_path),
+                                             model="local/slow-model", access_mode="full-access", timeout=30)
+        except BaseException as exc:  # noqa: BLE001 - the test inspects the turn's exception
+            box["error"] = exc
+
+    worker = threading.Thread(target=turn)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 10
+        while "set_model" not in _cmd_types(cmd_log) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert "set_model" in _cmd_types(cmd_log)
+        assert adapter.cancel("room:pi") is True
+        worker.join(15)
+        assert not worker.is_alive()
+        assert isinstance(box.get("error"), TurnCancelledError), box
+        assert "prompt" not in _cmd_types(cmd_log)
+        assert len(argv_log.read_text(encoding="utf-8").splitlines()) == 1
+    finally:
+        adapter.close()
+
