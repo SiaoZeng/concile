@@ -241,3 +241,39 @@ print(json.dumps({{"type": "result", "session_id": "cl_fork" if fork else "cl_pa
     terminal = events[-1]
     assert isinstance(terminal, TurnTerminal) and terminal.status == "completed"
     assert terminal.details["thread_id"] == "cl_fork"
+
+
+def test_claude_native_seat_session_classifies_a_structured_usage_limit(tmp_path):
+    """Claude Code 2.x: the seat session's terminal carries `usage_limit` with the `rate_limit_event` reset time,
+    although the CLI's message text names the limit in a phrasing of its own."""
+    from concile.providers.base import SeatRef, TurnInput, TurnTerminal
+    from concile.providers.instances import default_instance_spec
+    from concile.providers.registry import build_instance
+
+    script = f"""#!{sys.executable}
+import json, sys
+sys.stdin.read()
+sid = "11111111-1111-1111-1111-111111111111"
+msg = "Request refused \u00b7 resets 3pm"
+print(json.dumps({{"type": "system", "subtype": "init", "session_id": sid, "model": "opus"}}), flush=True)
+print(json.dumps({{"type": "rate_limit_event", "session_id": sid, "uuid": "u1", "rate_limit_info": {{
+    "status": "rejected", "resetsAt": 1765119600, "rateLimitType": "five_hour", "isUsingOverage": False}}}}), flush=True)
+print(json.dumps({{"type": "assistant", "error": "rate_limit", "session_id": sid, "message": {{
+    "model": "<synthetic>", "role": "assistant", "content": [{{"type": "text", "text": msg}}]}}}}), flush=True)
+print(json.dumps({{"type": "result", "subtype": "success", "is_error": True, "result": msg, "session_id": sid}}), flush=True)
+sys.exit(1)
+"""
+    fake_bin = tmp_path / "fake_claude_limit"
+    fake_bin.write_text(script, encoding="utf-8")
+    fake_bin.chmod(0o755)
+    inst = build_instance(default_instance_spec("claude"), adapter=ClaudeCodeAdapter(claude_bin=str(fake_bin)))
+    session = inst.open_session(SeatRef("room", "claude"))
+    events: list = []
+    session.start_turn(TurnInput(room_id="room", seat="claude", run_id="run", run_key="room:claude", prompt="hi",
+                                 workspace_path=str(tmp_path), access_mode="full-access"), events.append)
+    terminal = events[-1]
+    assert isinstance(terminal, TurnTerminal) and terminal.status == "failed"
+    assert terminal.failure is not None
+    assert (terminal.failure.cls, terminal.failure.code, terminal.failure.reset_at, terminal.failure.retryable) == (
+        "usage_limit", "rate_limit", 1765119600.0, True)
+

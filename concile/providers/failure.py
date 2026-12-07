@@ -3,7 +3,7 @@
 Every failed turn becomes one `ProviderFailure(cls, message, code, retryable, reset_at)` (the contract type
 lives in `providers.base` and is re-exported here) with a redacted message of at most 4096 characters. Drivers
 with structured error data classify from it first (Codex `codexErrorInfo` + rate-limit windows, the HTTP status
-and `Retry-After` of `openai_http`); `classify_failure` is the shared fallback for the exception types and for
+and `Retry-After` of `openai_http`, Claude Code's `rate_limit_event` / typed refusals); `classify_failure` is the shared fallback for the exception types and for
 CLIs that report a quota or rate limit only as text (`reads_as_usage_limit`). The class is the single source the
 retry policy (`providers.retry`), goals (`usage_limited`) and the Autopilot (`cls == "usage_limit"`, plan 5D)
 read; none of them matches error text again.
@@ -26,10 +26,17 @@ __all__ = ["FAILURE_CLASSES", "MAX_FAILURE_MESSAGE", "ProviderFailure", "classif
 
 # Quota / rate-limit wording of the CLIs that report it only as text (Claude Code, Antigravity, Hermes, Pi, ACP
 # agents, and Codex messages without `codexErrorInfo`). No bare `429`: line or port numbers must not match.
+# Claude Code 2.x names the exhausted limit between "hit/reached your" and "limit" ("You've hit your session
+# limit", "... Opus limit", "... channel's monthly spend limit", "You've reached your Fable limit for this week")
+# and reports exhausted credits as "You're out of usage credits" / "Your org is out of usage". Only that
+# second-person sentence counts for an arbitrary limit name (ordinary text such as "may hit your memory limit"
+# does not), and never a context-window limit.
 _USAGE_LIMIT_TEXT_RE = re.compile(
     r"(?:usage\s+limit|rate\s+limit|quota\s+exceeded|too\s+many\s+requests|"
     r"try\s+again\s+at|credit\s+balance\s+is\s+too\s+low|"
     r"hit\s+your\s+(?:usage|rate|quota|plan|weekly|daily|token|message|spend)\s+limit|"
+    r"\byou(?:['’]ve|\s+have)\s+(?:hit|reached)\s+your\s+(?:(?!context\b)[\w'’.-]+\s+){0,3}limit\b|"
+    r"\bout\s+of\s+usage(?:\s+credits)?\b|"
     r"\b(?:http|status|code|error)\s*[:=]?\s*429\b|\b429\s+too\s+many)",
     re.IGNORECASE,
 )

@@ -17,7 +17,8 @@ own seat session. Steering and fork are the `DriverBase` defaults (live steering
 * `UsageReport` only when the provider reported token counts or a cost: Hermes (and AGY results without `usage`)
   leave the usage unknown, never zero.
 * Exactly one `TurnTerminal` ends every started turn: completed, cancelled/interrupted (Stop or timeout) or failed
-  with a `classify_failure`d `ProviderFailure`; open requests are resolved first.
+  with a `classify_failure`d `ProviderFailure` (Claude refines it from the CLI's structured limit data,
+  `claude_failure`); open requests are resolved first.
 * `emit` runs on the adapter's callback thread and must not block (rule A.3/3); an exception raised by `emit`
   propagates into the adapter (it aborts the turn).
 
@@ -35,7 +36,7 @@ import uuid
 from typing import Any, Callable, Dict, FrozenSet, Mapping, Optional, Tuple, Type
 
 from concile.agy_adapter import find_agy_bin, resolve_agy_access_policy
-from concile.claude_adapter import find_claude_bin, resolve_claude_access_policy
+from concile.claude_adapter import ClaudeTurnError, find_claude_bin, resolve_claude_access_policy
 from concile.hermes_adapter import find_hermes_bin, resolve_hermes_access_policy
 from concile.log import get_logger
 from concile.providers.base import (
@@ -43,6 +44,7 @@ from concile.providers.base import (
     ContextDelivered,
     InstanceSpec,
     ProviderEvent,
+    ProviderFailure,
     RuntimeRequest,
     RuntimeRequestResolved,
     SeatRef,
@@ -150,7 +152,7 @@ class OneShotSeatSession:
             usage = getattr(exc, "usage", None)
             self._report_usage(usage if isinstance(usage, dict) else None)
             broken = isinstance(exc, SessionResumeError) or (isinstance(exc, TurnExecutionError) and exc.outcome_unknown)
-            terminal = TurnTerminal("failed", classify_failure(exc), "broken" if broken else "reusable", error=exc)
+            terminal = TurnTerminal("failed", self._classify(exc), "broken" if broken else "reusable", error=exc)
         except BaseException as exc:
             terminal = TurnTerminal("failed", classify_failure(failure_message(exc) or type(exc).__name__), "broken",
                                     error=exc)
@@ -162,6 +164,10 @@ class OneShotSeatSession:
                 self._active, self._emit = None, None
             if terminal is not None:
                 emit(terminal)
+
+    def _classify(self, exc: BaseException) -> ProviderFailure:
+        """The failure of a failed turn; a driver with structured error data refines `classify_failure`."""
+        return classify_failure(exc)
 
     def _validate_extras(self, inp: TurnInput) -> None:
         unknown = sorted(k for k in inp.extras if k not in self.EXTRAS)
@@ -335,6 +341,19 @@ class OneShotSeatSession:
             self.interrupt()
 
 
+def claude_failure(exc: BaseException) -> ProviderFailure:
+    """`classify_failure` plus Claude Code's structured limit data (`ClaudeTurnError.limit_code`): a typed
+    `usage_limit_reached` / `rate_limit` refusal or a rejected `rate_limit_event` window on a failed turn becomes
+    `usage_limit` with the window's `resetsAt`. An uncertain outcome stays `outcome_unknown` (5D)."""
+    failure = classify_failure(exc)
+    if not isinstance(exc, ClaudeTurnError) or failure.cls not in ("usage_limit", "provider_error"):
+        return failure
+    if not exc.limit_code and failure.cls != "usage_limit":
+        return failure
+    return ProviderFailure("usage_limit", failure.message, code=exc.limit_code or failure.code, retryable=True,
+                           reset_at=exc.reset_at)
+
+
 class ClaudeSeatSession(OneShotSeatSession):
     """Claude Code (`claude -p` stream-json, one process per turn; `--resume` / `--fork-session`)."""
 
@@ -353,6 +372,9 @@ class ClaudeSeatSession(OneShotSeatSession):
         return self._adapter.run_turn(inp.prompt, session_id=inp.native_session_id, effort=inp.effort,
                                       on_permission_request=self._request_bridge(inp), **self._common_kwargs(inp),
                                       **dict(inp.extras))
+
+    def _classify(self, exc: BaseException) -> ProviderFailure:
+        return claude_failure(exc)
 
 
 class HermesSeatSession(OneShotSeatSession):
