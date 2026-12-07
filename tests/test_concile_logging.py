@@ -511,16 +511,16 @@ def test_lease_heartbeat_failure_is_logged_counted_and_slot_kept(tmp_path: Path,
         raise RuntimeError("injected heartbeat failure")
 
     try:
-        orch._hb_stop = _SingleRoundStop()
-        orch._hb_slots["slot-log-test"] = _failing_fences
+        orch.heartbeat.stop_event = _SingleRoundStop()
+        orch.heartbeat.slots["slot-log-test"] = _failing_fences
         before = critical_error_counts()[CRITICAL_LEASE_HEARTBEAT]
-        orch._shared_hb_loop()
-        records = [r for r in capture_concile_log.records if r.name == "concile.orchestrator" and r.levelno == logging.WARNING]
+        orch.heartbeat._loop()
+        records = [r for r in capture_concile_log.records if r.name == "concile.services.runtime" and r.levelno == logging.WARNING]
         assert records and records[0].exc_info is not None
         assert "lease heartbeat failed for slot slot-log-test" in records[0].getMessage()
         assert critical_error_counts()[CRITICAL_LEASE_HEARTBEAT] == before + 1
         # `continue` semantics preserved: a generic failure does not unregister the slot.
-        assert "slot-log-test" in orch._hb_slots
+        assert "slot-log-test" in orch.heartbeat.slots
     finally:
         orch.close()
         log.close()
@@ -817,7 +817,7 @@ def test_acp_reader_stream_failure_is_a_warning_and_still_fails_pending_requests
 def test_cancel_watcher_logs_a_failing_cancel_lookup_and_keeps_watching(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capture_concile_log: _ListHandler
 ) -> None:
-    import concile.orchestrator_cancel as cancel_mod
+    import concile.services.rooms as cancel_mod
 
     monkeypatch.setattr(cancel_mod, "_LOG_LIMITER", _FirstPerKeyLimiter())
     log = EventLog(tmp_path / "concile.db")
@@ -827,21 +827,21 @@ def test_cancel_watcher_logs_a_failing_cancel_lookup_and_keeps_watching(
     def _failing_lookup(run_ids: Any) -> Any:
         calls.append(len(run_ids))
         if len(calls) >= 3:
-            with orch._run_lock:
-                orch._inflight_runs.clear()  # let the watcher exit after a few failing rounds
+            with orch.runs.lock:
+                orch.runs.inflight_runs.clear()  # let the watcher exit after a few failing rounds
         raise RuntimeError("injected cancel lookup failure")
 
     try:
         monkeypatch.setattr(orch.log, "cancel_requested_runs", _failing_lookup)
         monkeypatch.setattr(cancel_mod.time, "sleep", lambda _s: None)
-        with orch._run_lock:
-            orch._inflight_runs["run_watch_test"] = InflightRun(
+        with orch.runs.lock:
+            orch.runs.inflight_runs["run_watch_test"] = InflightRun(
                 room_id="room_watch_test", cancel_ev=threading.Event(), seat_cancel_evs={}, locale="en")
-        orch._cancel_watch_loop()
+        orch.rooms._cancel_watch_loop()
         assert len(calls) == 3, "a failing lookup must not stop the watcher"
         records = [r for r in capture_concile_log.records if "cancel watcher could not read cancel requests" in r.getMessage()]
         assert len(records) == 1 and records[0].levelno == logging.WARNING and records[0].exc_info is not None
-        assert orch._cancel_watcher is None
+        assert orch.rooms._cancel_watcher is None
     finally:
         orch.close()
         log.close()
@@ -856,7 +856,7 @@ def test_autopilot_anchor_capture_failure_is_a_warning_and_the_round_still_settl
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     def _done(prompt: str, **kw: Any) -> Dict[str, Any]:
         return {"response": 'Done.\n[CONCILE_STATUS status=done reason="verified"]', "thread_id": "t1",

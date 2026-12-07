@@ -133,14 +133,14 @@ def test_parallel_seat_exception_is_reported_as_error_not_completed(tmp_path, mo
             ],
         )
         rid = room["room_id"]
-        real_get_seat_lock = orch._get_seat_lock
+        real_get_seat_lock = orch.seat_locks.get
 
         def _boom(room_id: str, handle: str):
             if handle == "argon":
                 raise RuntimeError("synthetic seat crash")
             return real_get_seat_lock(room_id, handle)
 
-        monkeypatch.setattr(orch, "_get_seat_lock", _boom)
+        monkeypatch.setattr(orch.seat_locks, "get", _boom)
         out = orch.send_message(room_id=rid, prompt="hello both", wait_seconds=10)
         run = out.get("run") or log.get_run(out["run_id"]) or {}
         assert run.get("status") != "completed"

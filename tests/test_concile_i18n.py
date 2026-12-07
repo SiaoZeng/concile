@@ -74,7 +74,7 @@ def test_locale_persisted_in_db_and_server_dispatch(tmp_path: Path, monkeypatch)
     try:
         assert log.get_locale() == ""
         orch = ConcileOrchestrator(event_log=log)
-        monkeypatch.setattr(orch, "_get_providers", lambda force_refresh: {"codex": {}})
+        monkeypatch.setattr(orch.catalog, "_get_providers", lambda force_refresh: {"codex": {}})
         monkeypatch.setattr(orch.codex, "list_skills", lambda *args: [])
         monkeypatch.setattr(orch.codex, "supports_structured_interview", lambda: False)
         monkeypatch.setattr(orch.agy, "list_agents", lambda: [])
@@ -189,7 +189,7 @@ def test_mcp_dispatch_receipts_follow_stored_locale(tmp_path, monkeypatch, local
                     "commit", "-q", "--allow-empty", "-m", "Fixture"], cwd=workspace, check=True)
     log = EventLog(tmp_path / "state" / "concile.db")
     orch = ConcileOrchestrator(event_log=log)
-    monkeypatch.setattr(orch, "_get_providers", lambda force_refresh: {})
+    monkeypatch.setattr(orch.catalog, "_get_providers", lambda force_refresh: {})
     server = ConcileServer(orch)
     room = log.create_room(title="Locale", workspace_path=str(workspace),
                            seat_configs=[{"handle": "reviewer", "provider": "hermes", "enabled": True}])

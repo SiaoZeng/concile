@@ -360,7 +360,7 @@ def test_send_message_autopilot_rolling_wave_two_seats(harness_factory):
     which completions share a batch.
     """
     h = harness_factory(gates=["pi:hold"], auto_mode="complete", auto_max_rounds=5)
-    h.orch._autopilot_rolling_grace_s = 0.0
+    h.orch.autopilot.rolling_grace_s = 0.0
     codex, pi = h.providers["codex"], h.providers["pi"]
     done = '[CONCILE_STATUS status=done reason="{}"]'
     codex.default_text = "Synced.\n" + done.format("late result integrated")
@@ -517,7 +517,7 @@ def test_autopilot_consensus_rolling_three_rounds(harness_factory):
     batch holds exactly one seat. Round 2 @pi raises `discuss`, which clears the quorum for round 3.
     """
     h = harness_factory(gates=["pi:r1", "pi:r2", "pi:r3"], auto_mode="consensus", auto_max_rounds=5)
-    h.orch._autopilot_rolling_grace_s = 0.0
+    h.orch.autopilot.rolling_grace_s = 0.0
     codex, pi = h.providers["codex"], h.providers["pi"]
     codex.script("reply", text=_reply("Option A: SQLite.", "done", "sqlite fits the single-writer model"))
     codex.script("reply", text=_reply("Still option A.", "done", "sqlite still fits after review"))
@@ -539,7 +539,7 @@ def test_autopilot_rolling_detach_four_waves(harness_factory):
     """Complete, two seats: @codex rolls through waves 2 and 3 (`_rolling_detach`) while @pi is in flight,
     then a late-result sync wave 4 integrates @pi before `quorum_done`."""
     h = harness_factory(gates=["pi:hold"], auto_mode="complete", auto_max_rounds=6)
-    h.orch._autopilot_rolling_grace_s = 0.0
+    h.orch.autopilot.rolling_grace_s = 0.0
     codex, pi = h.providers["codex"], h.providers["pi"]
     codex.default_text = _reply("Synced.", "done", "late result integrated")
     codex.script("reply", text=_reply("Module skeleton.", "continue", "draft the parser module first"))
@@ -642,7 +642,7 @@ def test_autopilot_user_stop_mid_rolling_wave(harness_factory):
     """Stop while wave 2 (@codex, streaming) runs and wave 1 @pi is still in flight: the coordinator drains
     both waves, then ends with `user_stop`."""
     h = harness_factory(gates=["pi:hold"], auto_mode="complete", auto_max_rounds=5)
-    h.orch._autopilot_rolling_grace_s = 0.0
+    h.orch.autopilot.rolling_grace_s = 0.0
     codex, pi = h.providers["codex"], h.providers["pi"]
     codex.script("reply", text=_reply("Module skeleton.", "continue", "draft the parser module first"))
     codex.script("stream_until_cancel")
@@ -721,7 +721,7 @@ def test_autopilot_serial_toggle_runs_next_wave_inline(harness_factory):
     A long coalescing grace window makes the coordinator wait for @pi, so wave 1 is evaluated as one batch.
     """
     h = harness_factory(gates=["codex:r1", "pi:r1"], auto_mode="complete", auto_max_rounds=5)
-    h.orch._autopilot_rolling_grace_s = 60.0
+    h.orch.autopilot.rolling_grace_s = 60.0
     codex, pi = h.providers["codex"], h.providers["pi"]
     codex.script("reply", text=_reply("Parser drafted.", "continue", "write unit tests for the parser next"),
                  gate="codex:r1")
@@ -752,7 +752,7 @@ def test_autopilot_serial_drain_while_seats_run(harness_factory):
     from concile.turns.coordinator import Transition
 
     h = harness_factory(gates=["codex:r1", "pi:r1"], auto_mode="complete", auto_max_rounds=5)
-    h.orch._autopilot_rolling_grace_s = 0.0
+    h.orch.autopilot.rolling_grace_s = 0.0
     transitions: List[Any] = []
 
     def _hook(_coord: Any, transition: Any, info: Dict[str, Any]) -> None:
@@ -760,7 +760,7 @@ def test_autopilot_serial_drain_while_seats_run(harness_factory):
         if transition is Transition.SERIAL_DRAIN:
             h.gates.mark("coord:serial_drain")
 
-    h.orch._autopilot_transition_hook = _hook
+    h.orch.autopilot.transition_hook = _hook
     codex, pi = h.providers["codex"], h.providers["pi"]
     codex.script("reply", text=_reply("Parser drafted.", "continue", "write unit tests for the parser next"),
                  gate="codex:r1")
@@ -810,7 +810,7 @@ def test_send_message_unresolvable_seat_scope_marks_request_failed(harness_facto
     def _no_scope(_room: Any, _seat: Any) -> Any:
         raise WorktreeError("worktree for @codex is broken")
 
-    monkeypatch.setattr(h.orch, "_seat_execution_scope", _no_scope)
+    monkeypatch.setattr(h.orch.scopes, "seat_execution_scope", _no_scope)
     with pytest.raises(WorktreeError):
         h.orch.send_message(room_id=h.room_id, prompt="@codex hello", client_request_id="req-4cd-scope")
     rec = h.orch.ledger.get_request("req-4cd-scope", scope_room_id=h.room_id)

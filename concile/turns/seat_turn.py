@@ -1,7 +1,7 @@
 """One seat turn as an object with explicit phases (plan task 4C, part c).
 
 `SeatTurn` runs one seat of a wave (`turns/waves.WaveRunner`) or one workflow step
-(`OrchestratorTurnMixin._execute_workflow_turn`). Its shared per-turn state is a typed `SeatTurnState`
+(`TurnService.execute_workflow_turn`, `concile/services/turns.py`). Its shared per-turn state is a typed `SeatTurnState`
 (leases and fences in `SeatLeases`), never closures or boxes. Phases, in order:
 
 * **prepare** (`prepare_seat` outside the turn's `try`, `prepare_turn` inside it): access policy and the
@@ -46,7 +46,9 @@ from concile.ledger_common import (
     LeaseError,
     LeaseExpiredNeedsRecoveryError,
     StaleInteractionError,
+    check_goal_budget_exhausted,
     goal_objective_matches,
+    map_codex_goal_status,
     seat_lease_key,
     session_lease_key,
 )
@@ -292,7 +294,7 @@ def usage_to_persist(prev_usage: Any, usage: TurnUsage, *, native_compact: bool,
 
 def dispatch_policy_current(host: Any, w: Any, handle: str) -> bool:
     """The seat's access policy (wave `w`: a `turns.waves.WaveContext`) still has its dispatch fingerprint."""
-    current = host._compute_seat_policy_hash(w.room_id, handle)
+    current = host.scopes.compute_seat_policy_hash(w.room_id, handle)
     return bool(current) and current == w.dispatch_policy_hashes.get(handle)
 
 
@@ -364,7 +366,7 @@ def seat_turn_facts(
 
 class SeatTurn:
     """One seat turn of wave `w` (a `turns.waves.WaveContext`, untyped here: `waves` imports this module) on seat
-    `cfg`; `host` is the orchestrator (log, ledger, effects, registries).
+    `cfg`; `host` is the `TurnService` (log, ledger, effects, run registry and its service ports).
 
     `run()` executes every phase and returns the seat's result, which is also appended to `w.results`.
     """
@@ -463,7 +465,7 @@ class SeatTurn:
                 "effective_access_mode": st.effective_access_mode, "duration_ms": 0})
             self._record({"handle": st.handle, "ok": False, "status": "error", "error": block_msg, "text": ""})
             return False
-        st.seat_lock = self.host._get_seat_lock(w.room_id, st.handle)
+        st.seat_lock = self.host.seat_locks.get(w.room_id, st.handle)
         return self._acquire_seat_lock()
 
     def _resolve(self) -> SeatTurnState:
@@ -471,18 +473,18 @@ class SeatTurn:
         handle = cfg["handle"]
         effort = cfg.get("effort") or None
         seat_ws, access_mode = w.seat_scopes[handle]
-        policy = w.target_policies.get(handle) or host._seat_access_policy(cfg, access_mode, locale=w.run_locale)
+        policy = w.target_policies.get(handle) or host.instances.seat_access_policy(cfg, access_mode, locale=w.run_locale)
         effective = str(policy.get("effective_access_mode") or access_mode)
         if req.verifier:
             access_mode = "read-only"
-            policy = host._seat_access_policy(cfg, access_mode, locale=w.run_locale)
+            policy = host.instances.seat_access_policy(cfg, access_mode, locale=w.run_locale)
             effective = policy["effective_access_mode"]
         elif w.is_btw_slash:
             # Cap `/btw` thinking effort to `medium` (fast side answers without mutating room config)
             # and enforce read-only on every provider where read-only is supported.
             effort, wants_read_only = plan_btw_access(effort, access_mode)
             if wants_read_only:
-                ro_pol = host._seat_access_policy(cfg, "read-only", locale=w.run_locale)
+                ro_pol = host.instances.seat_access_policy(cfg, "read-only", locale=w.run_locale)
                 if not ro_pol.get("blocked"):
                     access_mode, policy = "read-only", ro_pol
                     effective = str(ro_pol.get("effective_access_mode") or "read-only")
@@ -543,10 +545,10 @@ class SeatTurn:
         """Register the running seat and create its lane claim (before the turn's `try`)."""
         st, w, host = self.st, self.w, self.host
         st.started = time.monotonic()
-        with host._run_lock:
-            host._active_seats[st.run_key] = {
+        with host.runs.lock:
+            host.runs.active_seats[st.run_key] = {
                 "provider": st.provider,
-                "instance": host._seat_instance_id(self.cfg),
+                "instance": host.instances.seat_instance_id(self.cfg),
                 "run_id": w.run_id,
                 "room_id": w.room_id,
                 "seat_handle": st.handle,
@@ -562,7 +564,7 @@ class SeatTurn:
         if not self.st.sidecar:
             self._take_writer_fence()
         self.st.leases.hb_slot_id = f"{self.w.run_id}:{self.st.handle}:{uuid.uuid4().hex[:6]}"
-        self.host._register_hb_slot(self.st.leases.hb_slot_id, self._heartbeat_fences)
+        self.host.heartbeat.register(self.st.leases.hb_slot_id, self._heartbeat_fences)
         self._project_prompt()
         if self.cancelled():
             raise TurnCancelledError(t("error.cancelled_stop", self.w.run_locale))
@@ -573,7 +575,7 @@ class SeatTurn:
         return True
 
     def _heartbeat_fences(self) -> List[Any]:
-        return self.st.leases.heartbeat_fences(self.host._owner_id)
+        return self.st.leases.heartbeat_fences(self.host.owner_id)
 
     def _claim_lease(self) -> bool:
         st, w, host = self.st, self.w, self.host
@@ -585,10 +587,10 @@ class SeatTurn:
             # I6: Never blindly reclaim an expired lease; require verified dead PID + no open attempt!
             s_key = seat_lease_key(w.room_id, st.handle)
             can_reclaim_seat = (
-                (lambda _cur, k=s_key: host._can_safely_reclaim_expired_lease(k)) if not st.goal_id else False)
+                (lambda _cur, k=s_key: host.goals.can_safely_reclaim_expired_lease(k)) if not st.goal_id else False)
             try:
                 st.leases.seat_lease = st.claim.claim(None if st.sidecar else lambda guard: host.ledger.acquire_seat_lease(
-                    room_id=w.room_id, seat_handle=st.handle, owner_id=host._owner_id, owner_pid=os.getpid(),
+                    room_id=w.room_id, seat_handle=st.handle, owner_id=host.owner_id, owner_pid=os.getpid(),
                     ttl_seconds=45.0, run_id=w.run_id, attempt_id=st.attempt_id,
                     reclaim_expired=can_reclaim_seat, guard=guard))
             except RoomDeletionRejected as refused:
@@ -605,7 +607,7 @@ class SeatTurn:
                                                    "duration_ms": 0})
             return False
         if not st.sidecar:
-            st.leases.seat_fence = SeatLeases.fence_of(st.leases.seat_lease, host._owner_id)
+            st.leases.seat_fence = SeatLeases.fence_of(st.leases.seat_lease, host.owner_id)
         return True
 
     def _take_writer_fence(self) -> None:
@@ -617,10 +619,10 @@ class SeatTurn:
         cwd = st.workspace or os.getcwd()
         root = str(detect_git_root(cwd) or Path(cwd).resolve())
         writer_key = "workspace:" + hashlib.sha256(os.fsencode(root)).hexdigest()
-        with host._run_lock:
+        with host.runs.lock:
             sibling_peer_active = any(
                 info.get("room_id") == w.room_id and info.get("seat_handle") != st.handle and bool(info.get("is_writer"))
-                for info in host._active_seats.values()
+                for info in host.runs.active_seats.values()
             )
         rolling_multi_seat_ap = bool(w.ap_session is not None and w.ap_session.rolling_multi_writer)
         share_workspace_with_room_peers = w.parallel_shared_writers or (
@@ -640,14 +642,14 @@ class SeatTurn:
             return
         try:
             writer_lease = host.ledger.acquire_workspace_lease(
-                writer_key, room_id=w.room_id, seat_handle=st.handle, owner_id=host._owner_id,
+                writer_key, room_id=w.room_id, seat_handle=st.handle, owner_id=host.owner_id,
                 owner_pid=os.getpid(), run_id=w.run_id, attempt_id=st.attempt_id,
-                reclaim_expired=(lambda _cur, k=writer_key: host._can_safely_reclaim_expired_lease(k)),
+                reclaim_expired=(lambda _cur, k=writer_key: host.goals.can_safely_reclaim_expired_lease(k)),
             )
         except (LeaseConflictError, LeaseExpiredNeedsRecoveryError):
             self._finish_unstarted(False)
             raise
-        st.leases.writer_fence = (writer_key, host._owner_id, writer_lease["generation"])
+        st.leases.writer_fence = (writer_key, host.owner_id, writer_lease["generation"])
 
     def _check_shared_workspace(self, writer_key: str, root: str) -> None:
         host = self.host
@@ -662,7 +664,7 @@ class SeatTurn:
         if float(active_ws_lease.get("expires_at") or 0) > time.time():
             self._finish_unstarted(False)
             raise LeaseConflictError(f"Workspace {root!r} is currently locked by another active run.")
-        if not host._can_safely_reclaim_expired_lease(writer_key):
+        if not host.goals.can_safely_reclaim_expired_lease(writer_key):
             self._finish_unstarted(False)
             raise LeaseExpiredNeedsRecoveryError(host.ledger.describe_expired_lease_recovery(writer_key, active_ws_lease))
 
@@ -684,7 +686,7 @@ class SeatTurn:
             w.room_id, target_seat=st.handle, mode=w.mode, current_round_id=w.round_id,
             prompt_override=w.ap_prompt_override, extra_instruction=st.ap_instruction,
             parallel_writers=w.effective_parallel, room=w.room)
-        st.caps = host._seat_caps(self.cfg)
+        st.caps = host.instances.seat_caps(self.cfg)
         slash = req.parsed_slash
         st.native_slash = bool(slash is not None and expands_natively(slash.name, st.provider, st.caps)
                                and slash.action in ("run", "start") and not slash.escaped)
@@ -727,7 +729,7 @@ class SeatTurn:
             late_result_handles=[
                 *(h for h in w.ap_late_results if h != handle),
                 # Post-settle continuations of peers delivered during this session.
-                *self.host._take_autopilot_late_continuations(w.ap_session, handle),
+                *self.host.autopilot.take_late_continuations(w.ap_session, handle),
             ],
         )
 
@@ -832,7 +834,7 @@ class SeatTurn:
         with use_locale(w.run_locale):
             if (st.thread_id and not st.sidecar and not st.btw_fork and not st.goal_id and req.workflow_prompt is None
                     and not (req.parsed_slash and req.parsed_slash.name in _NO_AUTO_COMPACT_SLASH)):
-                self.host._maybe_auto_compact_seat(
+                self.host.maybe_auto_compact_seat(
                     room=w.room, cfg=self.cfg, sess=st.session, ext_tid=st.thread_id, run_id=w.run_id,
                     run_key=st.run_key, seat_ws=st.workspace, access_mode=st.access_mode, timeout_s=st.timeout_s,
                     run_locale=w.run_locale, guard=self._assert_fences, on_status=self._on_status,
@@ -878,7 +880,7 @@ class SeatTurn:
             raise ValueError(t("scheduler.policy", w.run_locale))
         if not dispatch_policy_current(host, w, st.handle):
             raise ValueError(t("policy.dispatch_changed", w.run_locale, seat=st.handle))
-        inst = st.instance = host._seat_instance(self.cfg)
+        inst = st.instance = host.instances.seat_instance(self.cfg)
         if not isinstance(inst, Instance):
             raise ValueError(t("instance.unavailable", w.run_locale, instance=inst.instance_id,
                                reason=redact_text(inst.reason)[:300]))
@@ -903,8 +905,8 @@ class SeatTurn:
             attachments=tuple(w.attachment_inputs), timeout_s=st.timeout_s, idle_timeout_s=st.idle_s,
             max_timeout_s=st.max_timeout_s if st.progress_timeout else None,
             mcp_profile=str(w.room.get("mcp_profile") or "lean"),
-            interactive_requests=host._interactive_approvals_enabled,
-            interaction_ttl_s=host._interaction_ttl_seconds,
+            interactive_requests=host.instances.approvals_enabled,
+            interaction_ttl_s=host.interactions.ttl_seconds,
             extras=registry.turn_extras(inst, session.caps, facts),
             cancellation_requested=self.cancelled,
         )
@@ -970,16 +972,16 @@ class SeatTurn:
         self._assert_fences()
         if st.leases.session_lease is not None and st.leases.session_lease["external_thread_id"] != clean_tid:
             raise LeaseConflictError("Adapter returned a different session from the fenced run.")
-        sess_key = session_lease_key(st.provider, host._session_instance(self.cfg), clean_tid)
+        sess_key = session_lease_key(st.provider, host.goals.session_instance(self.cfg), clean_tid)
         can_reclaim_sess = (
-            (lambda _cur, k=sess_key: host._can_safely_reclaim_expired_lease(k)) if not st.goal_id else False)
+            (lambda _cur, k=sess_key: host.goals.can_safely_reclaim_expired_lease(k)) if not st.goal_id else False)
         st.leases.session_lease = host.ledger.bind_session_lease(
             room_id=w.room_id, seat_handle=st.handle, provider=st.provider,
-            profile_or_instance=host._session_instance(self.cfg), external_thread_id=clean_tid,
-            owner_id=host._owner_id, owner_pid=os.getpid(), ttl_seconds=45.0, run_id=w.run_id,
+            profile_or_instance=host.goals.session_instance(self.cfg), external_thread_id=clean_tid,
+            owner_id=host.owner_id, owner_pid=os.getpid(), ttl_seconds=45.0, run_id=w.run_id,
             attempt_id=st.attempt_id, reclaim_expired=can_reclaim_sess,
         )
-        st.leases.session_fence = SeatLeases.fence_of(st.leases.session_lease, host._owner_id)
+        st.leases.session_fence = SeatLeases.fence_of(st.leases.session_lease, host.owner_id)
 
     def _on_session_bound(self, bound_tid: str, bound_transport: str) -> None:
         st, w, host = self.st, self.w, self.host
@@ -1050,7 +1052,7 @@ class SeatTurn:
 
     def _on_provider_interaction(self, req_info: Dict[str, Any]) -> Dict[str, Any]:
         w, st = self.w, self.st
-        return self.host._request_provider_interaction(
+        return self.host.interactions.request_provider_interaction(
             room_id=w.room_id, run_id=w.run_id, goal_id=st.goal_id, seat_handle=st.handle, req_info=req_info,
             dispatch_policy_hash=w.dispatch_policy_hashes[st.handle], cancel_ev=w.cancel_ev,
             seat_cancel_ev=st.cancel_ev,
@@ -1220,7 +1222,7 @@ class SeatTurn:
         st, w, host = self.st, self.w, self.host
         tok_delta = st.total_tokens
         state = out.get("goal_state") if isinstance(out.get("goal_state"), dict) else {}
-        final_g_status = "cancelled" if out.get("goal_cleared") else host._map_codex_goal_status(str(state.get("status") or ""))
+        final_g_status = "cancelled" if out.get("goal_cleared") else map_codex_goal_status(str(state.get("status") or ""))
         if not final_g_status or final_g_status == "active":
             if w.multi_seat_goal and resp_text.strip():
                 final_g_status = "completed"
@@ -1239,7 +1241,7 @@ class SeatTurn:
             used_usd_delta=st.cost_usd, used_seconds_delta=max(0, int(round(elapsed_ms / 1000.0))),
             fence=st.leases.seat_fence,
         )
-        exhausted, _ = host._check_goal_budget_exhausted(updated_g)
+        exhausted, _ = check_goal_budget_exhausted(updated_g)
         if exhausted and updated_g["status"] not in TERMINAL_GOAL_STATUSES:
             host.ledger.transition_goal(st.goal_id, status="budget_limited", fence=st.leases.seat_fence)
 
@@ -1301,7 +1303,7 @@ class SeatTurn:
         (`err.usage_limit`) marks the goal `usage_limited` and releases the leases instead of trapping peers;
         an uncertain outcome holds the leases for recovery. Hardens `err` (outcome, message) in place."""
         st, w, host = self.st, self.w, self.host
-        seat_fence = SeatLeases.fence_of(st.leases.seat_lease, host._owner_id)
+        seat_fence = SeatLeases.fence_of(st.leases.seat_lease, host.owner_id)
         try:
             cur_g = host.ledger.get_goal(st.goal_id)
             after_anchor = capture_workspace_anchor(st.workspace, prior_anchor=st.before_anchor)
@@ -1338,7 +1340,7 @@ class SeatTurn:
                     fence=seat_fence,
                 )
                 if next_g_stat == "needs_reconcile":
-                    host._ensure_reconcile_interaction(room_id=w.room_id, goal=updated_g, attempt=updated_att,
+                    host.goals.ensure_reconcile_interaction(room_id=w.room_id, goal=updated_g, attempt=updated_att,
                                                        diff=diff_info, reason=err.message)
         except Exception as recovery_error:
             logger.warning("recovery journal update failed for a failed seat; holding it for recovery", exc_info=True)
@@ -1359,8 +1361,8 @@ class SeatTurn:
                 try:
                     st.leases.heartbeat_stop.set()
                     if st.leases.hb_slot_id:
-                        host._unregister_hb_slot(st.leases.hb_slot_id)
-                    to_release = st.leases.to_release(host._owner_id)
+                        host.heartbeat.unregister(st.leases.hb_slot_id)
+                    to_release = st.leases.to_release(host.owner_id)
                     try:  # lease release and the seat effect's outcome in one transaction (Anhang C.6)
                         st.claim.settle(w.results, lambda g: host.ledger.release_leases(to_release, guard=g))
                     except Exception:
@@ -1373,6 +1375,6 @@ class SeatTurn:
                 st.seat_lock.release()
 
     def _unregister_active_seat(self) -> None:
-        with self.host._run_lock:
-            if self.host._active_seats.get(self.st.run_key, {}).get("run_id") == self.w.run_id:
-                self.host._active_seats.pop(self.st.run_key, None)
+        with self.host.runs.lock:
+            if self.host.runs.active_seats.get(self.st.run_key, {}).get("run_id") == self.w.run_id:
+                self.host.runs.active_seats.pop(self.st.run_key, None)

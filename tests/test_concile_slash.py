@@ -141,7 +141,7 @@ def test_orchestrator_goal_single_owner_guard_and_control_rejection_before_mutat
         assert calls == {"agy": 0, "codex": 0}
 
         # 2. Control commands without P0-B lifecycle ready -> blocked without provider mutation!
-        orch._goal_lifecycle_enabled = False
+        orch.goals.lifecycle_enabled = False
         for ctrl in ("@codex /goal", "@codex /goal status", "@codex /goal pause", "@codex /goal resume", "@codex /goal clear", "@codex /goal budget tokens=50k"):
             with pytest.raises(ValueError, match="blocked|gesperrt|封鎖"):
                 orch.send_message(room_id=room["room_id"], prompt=ctrl)
@@ -153,7 +153,7 @@ def test_orchestrator_goal_single_owner_guard_and_control_rejection_before_mutat
         assert calls == {"agy": 0, "codex": 0}
 
         # 4. Multi-seat consensus `/goal` without @mention runs across ALL enabled seats cleanly!
-        orch._goal_lifecycle_enabled = True
+        orch.goals.lifecycle_enabled = True
         seats_w = [dict(s, access_mode=("turbo" if s["handle"] == "antigravity" else "full-access"), enabled=(s["handle"] in ("antigravity", "codex"))) for s in room["seat_configs"]]
         log.ensure_room(room_id=room["room_id"], seat_configs=seats_w)
         multi_res = orch.send_message(room_id=room["room_id"], prompt="/goal Verifiziere alle Tests", wait_seconds=5)
@@ -613,7 +613,7 @@ def test_slash_catalog_resolves_compact_per_seat_instance(tmp_path, monkeypatch)
         room = log.ensure_room(title="Cat", workspace_path=str(tmp_path), default_access_mode="full-access",
                                seat_configs=[{"handle": p, "provider": p, "access_mode": "full-access", "enabled": True}
                                              for p in ("antigravity", "codex")])
-        entries = orch._slash_catalog(room, str(tmp_path), "en", discover=False)
+        entries = orch.catalog.slash_catalog(room, str(tmp_path), "en", discover=False)
         caps = next(e for e in entries if e["name"] == "compact")["seat_capabilities"]
         assert caps["antigravity"]["execution_kind"] == "prompt_template" and caps["antigravity"]["available"]
         assert caps["codex"]["execution_kind"] == "native"

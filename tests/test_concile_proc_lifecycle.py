@@ -634,13 +634,13 @@ def test_close_rejects_new_work_and_is_idempotent(close_harness, monkeypatch):
 def test_close_interrupts_running_seat_and_queued_seat_never_starts(close_harness, monkeypatch):
     h = close_harness
     # One seat worker: @codex streams, @pi waits in the executor queue behind it.
-    h.orch._pool.shutdown(wait=True)
-    h.orch._pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="concile-chat-test")
+    h.orch.executors.seat.shutdown(wait=True)
+    h.orch.executors.seat = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="concile-chat-test")
     h.providers["codex"].script("stream_until_cancel")
     h.record(monkeypatch, h.orch.scheduler, "stop", "scheduler.stop")
     h.record(monkeypatch, h.providers["codex"], "cancel", "interrupt:codex")
-    h.record(monkeypatch, h.orch._pool, "shutdown", "pool.shutdown")
-    h.record(monkeypatch, h.orch._coord_pool, "shutdown", "coord_pool.shutdown")
+    h.record(monkeypatch, h.orch.executors.seat, "shutdown", "pool.shutdown")
+    h.record(monkeypatch, h.orch.executors.coord, "shutdown", "coord_pool.shutdown")
     h.record(monkeypatch, h.log.coalescer, "flush_all", "flush")
     h.record(monkeypatch, h.providers["codex"], "close", "adapter.close:codex")
     h.record(monkeypatch, h.orch.ledger, "release_owner_leases", "release_leases")
@@ -756,10 +756,10 @@ def test_close_during_autopilot_rolling_wave_starts_no_wave_after_adapter_close(
 
     log = EventLog(db_path=db_path)
     orch = ConcileOrchestrator(event_log=log, **providers)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
     # One coordinator worker: a blocker job occupies it, the second room's run queues behind it.
-    orch._coord_pool.shutdown(wait=True)
-    orch._coord_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="concile-coord-test")
+    orch.executors.coord.shutdown(wait=True)
+    orch.executors.coord = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="concile-coord-test")
     try:
         room_a = log.create_room(
             title="Rolling close", workspace_path=normalize_workspace_path(str(ws)),
@@ -773,8 +773,8 @@ def test_close_during_autopilot_rolling_wave_starts_no_wave_after_adapter_close(
         orch.send_message(room_id=room_a, prompt="Build it in parallel", wait_seconds=0)
         gates.wait_passed("pi:entered#1")
         gates.wait_passed("codex:entered#2")  # rolling wave 2 started while @pi still runs wave 1
-        assert orch._autopilot_sessions.get(room_a)
-        orch._coord_pool.submit(wait_event, release_blocker, "release of the coordinator-pool blocker")
+        assert orch.autopilot._sessions.get(room_a)
+        orch.executors.coord.submit(wait_event, release_blocker, "release of the coordinator-pool blocker")
         queued = orch.send_message(room_id=room_b, prompt="@claude hello", wait_seconds=0)
         assert not gates.passed("claude:entered#1")
 
@@ -788,9 +788,9 @@ def test_close_during_autopilot_rolling_wave_starts_no_wave_after_adapter_close(
         # The unresponsive turn returns only now; the coordinator wakes up and must stop, not roll on.
         release_pi.set()
         deadline = time.monotonic() + 10
-        while orch._autopilot_sessions.get(room_a) and time.monotonic() < deadline:
+        while orch.autopilot._sessions.get(room_a) and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert not orch._autopilot_sessions.get(room_a), "Autopilot coordinator did not stop after close()"
+        assert not orch.autopilot._sessions.get(room_a), "Autopilot coordinator did not stop after close()"
         assert not [step for step in order[close_at:] if step.startswith("turn:")], order
         assert len(providers["codex"].calls) == 2 and len(providers["pi"].calls) == 1
         assert providers["claude"].calls == [], "a run queued at close() must never reach its provider"
@@ -870,10 +870,10 @@ class _QueuedWaveScenario:
         self.providers["pi"] = _FnProvider("pi", self.gates, self.order, _pi)
         self.log = EventLog(db_path=tmp_path / "concile.db")
         self.orch = ConcileOrchestrator(event_log=self.log, **self.providers)
-        self.orch._autopilot_rolling_grace_s = 0.05
-        self.orch._pool.shutdown(wait=True)
+        self.orch.autopilot.rolling_grace_s = 0.05
+        self.orch.executors.seat.shutdown(wait=True)
         self.pool = _SubmitTrackingPool(max_workers=1)
-        self.orch._pool = self.pool
+        self.orch.executors.seat = self.pool
         self.room_id = self.log.create_room(
             title="Queued rolling wave", workspace_path=normalize_workspace_path(str(ws)),
             seat_configs=[_seat("codex", "codex", "gpt-6.2-sol"), _seat("pi", "pi", "anthropic/claude-sonnet-4-5")],
@@ -887,7 +887,7 @@ class _QueuedWaveScenario:
         out = self.orch.send_message(room_id=self.room_id, prompt="Build it in parallel", wait_seconds=0)
         self.root_run_id = out["run_id"]
         # Set only when the coordinator loop returns (the root run is not a detached wave).
-        self.coordinator_done = self.orch._run_events[self.root_run_id]
+        self.coordinator_done = self.orch.runs.run_events[self.root_run_id]
         self.gates.wait_passed("pi:entered#1")  # @pi now holds the only seat worker
         self.pool.wait_submitted(3)  # wave 1 (@codex, @pi) + rolling wave 2 (@codex)
         wave2 = self.pool.futures[2]
@@ -918,12 +918,12 @@ def test_close_completes_dropped_rolling_wave_and_coordinator_stops_with_shutdow
         sc.release_pi.set()  # the unresponsive wave-1 turn returns only after close()
         assert sc.coordinator_done is not None
         wait_event(sc.coordinator_done, "Autopilot coordinator exit after close()")
-        stopper = threading.Thread(target=sc.orch._coord_pool.shutdown, kwargs={"wait": True})
+        stopper = threading.Thread(target=sc.orch.executors.coord.shutdown, kwargs={"wait": True})
         stopper.start()
         join_thread(stopper, "coordinator pool threads")
 
         assert len(sc.providers["codex"].calls) == 1, "the dropped wave must never reach its provider"
-        assert not sc.orch._autopilot_sessions.get(sc.room_id)
+        assert not sc.orch.autopilot._sessions.get(sc.room_id)
         assert sc.log.list_active_runs(room_id=sc.room_id) == []
         runs = {r["run_id"]: r for r in sc.log.list_runs(sc.room_id)}
         waves = [r for rid, r in runs.items() if rid != sc.root_run_id]

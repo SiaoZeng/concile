@@ -106,7 +106,7 @@ def test_auto_live_steer_in_active_2seat_autopilot_prevents_interrupt_and_contin
     monkeypatch.setattr(orch.agy, "run_warm_turn", fake_agy)
     monkeypatch.setattr(orch.agy, "run_turn", fake_agy)
     monkeypatch.setattr(orch.codex, "run_turn", fake_codex)
-    monkeypatch.setattr(orch, "steer_codex", fake_steer_codex)
+    monkeypatch.setattr(orch.rooms, "steer_codex", fake_steer_codex)
 
     try:
         room = log.create_room(
@@ -195,7 +195,7 @@ def test_fallback_single_seat_message_never_kills_codex_steals_lease_or_emits_fa
         }
 
     # Force live-steer to raise RuntimeError (simulating pre-turn_id window) so fallback path runs!
-    monkeypatch.setattr(orch, "steer_codex", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("not ready")))
+    monkeypatch.setattr(orch.rooms, "steer_codex", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("not ready")))
     monkeypatch.setattr(orch.agy, "run_warm_turn", fake_agy)
     monkeypatch.setattr(orch.agy, "run_turn", fake_agy)
     monkeypatch.setattr(orch.codex, "run_turn", fake_codex)
@@ -366,7 +366,7 @@ def test_agy_acp_compact_baseline_resets_precompact_used_and_enforces_strict_res
         log.upsert_seat_session(rid, "antigravity", external_thread_id="agy-live-1", transport="agy_acp_stdio")
         log.update_seat_session_meta(rid, "antigravity", last_usage=prev)
         sess = log.get_seat_session(rid, "antigravity")
-        orch._maybe_auto_compact_seat(
+        orch.turns.maybe_auto_compact_seat(
             room=room,
             cfg=_two_seats()[0],
             sess=sess,

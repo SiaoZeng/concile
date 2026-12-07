@@ -850,7 +850,7 @@ def test_queued_schedule_rechecks_seat_policy_before_provider_call(tmp_path):
         rid = log.ensure_room(workspace_path=str(tmp_path), seat_configs=[cfg])["room_id"]
         orch.scheduler.create_schedule(room_id=rid, seat_handle="claude", kind="once", expr="1s",
                                       prompt="Report", now=100)
-        with orch._get_seat_lock(rid, "claude"):
+        with orch.seat_locks.get(rid, "claude"):
             started, = orch.scheduler.tick(now=101)
             log.ensure_room(room_id=rid, seat_configs=[{**cfg, "enabled": False}])
         deadline = time.monotonic() + 3

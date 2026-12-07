@@ -1,4 +1,5 @@
-"""Concile-managed slash command dispatch, worktree isolation activation, and workflow resume."""
+"""Concile-managed slash commands answered without a provider turn, and workflow resume (`SlashService`, plan
+task 4D). A resumed workflow dispatches through the `TurnDispatcher` port, never through the turn service."""
 
 from __future__ import annotations
 
@@ -15,61 +16,33 @@ from concile.providers import registry
 from concile.providers.drivers import ROOM_FORK_PENDING_TRANSPORT
 from concile.providers.slash_modes import HOOK_LOCATIONS, NATIVE_AGENTS_RESULT_KEY
 from concile.redaction import normalize_seat_handle, redact_text
+from concile.services.ports import Instances, SeatScopes, Steering, TurnDispatcher
+from concile.services.runtime import safe_call
 from concile.slash_commands import discover_workspace_skills
 from concile.workflows import WorkflowError
 from concile.workspace_evidence import rewind_patch
-from concile.worktree_manager import WorktreeError
 from concile.log import get_logger
 
 logger = get_logger(__name__)
 
-class OrchestratorSlashMixin:
-    """Concile-managed slash command dispatch, worktree isolation activation, and workflow resume."""
 
-    def activate_isolation(self, room: Dict[str, Any], seats: Sequence[str], *,
-                           provision: bool, primary_writer: Optional[str] = None) -> Dict[str, Any]:
-        rid = room["room_id"]
-        if not room.get("workspace_path"):
-            raise ValueError(t("worktree.reconfigure", self._effective_locale()))
-        with self.log.worktree_change(rid) as conn:
-            plan = self.worktrees.plan_writer_isolation(room["workspace_path"], seats, room_id=rid,
-                                                        provision=provision, primary_writer=primary_writer)
-            if plan["mode"] == "non_git_single_writer" and not primary_writer and len(seats) != 1:
-                raise ValueError(t("worktree.choose_writer", self._effective_locale()))
-            self.log.set_room_worktree_enabled(
-                rid, True, primary_writer=plan["primary_writer"] or "", connection=conn,
-                bindings={h: info["worktree_path"] for h, info in plan["worktrees"].items()},
-            )
-            return plan
+class SlashService:
+    """Concile-native control, inspection and discovery slash commands, and workflow resume."""
 
-    def _seat_execution_scope(self, room: Dict[str, Any], seat: Dict[str, Any]):
-        workspace = str(room.get("workspace_path") or "")
-        mode = "read-only" if seat.get("plan_mode") else (seat.get("access_mode") or room.get("default_access_mode") or "read-only")
-        if not room.get("worktree_enabled"):
-            return workspace, mode
-        primary = room.get("primary_writer")
-        if primary:
-            if not Path(workspace).is_dir() or self.worktrees.has_commits(workspace):
-                raise ValueError(t("worktree.reconfigure", self._effective_locale()))
-            return workspace, mode if seat["handle"] == primary else "read-only"
-        binding = self.log.worktree_binding(room["room_id"], seat["handle"])
-        cwd = self.worktrees.dispatch_workspace(room["room_id"], seat["handle"], workspace, binding)
-        return cwd, "read-only" if mode == "read-only" else "workspace-edit"
+    def __init__(self, log: Any, *, ledger: Any, worktrees: Any, workflows: Any, scheduler: Any, attachments: Any,
+                 instances: Instances, scopes: SeatScopes, steering: Steering, dispatcher: TurnDispatcher) -> None:
+        self.log = log
+        self.ledger = ledger
+        self.worktrees = worktrees
+        self.workflows = workflows
+        self.scheduler = scheduler
+        self.attachments = attachments
+        self._instances = instances
+        self._scopes = scopes
+        self._steering = steering
+        self._dispatcher = dispatcher
 
-    def _room_seat_policy(self, room: Dict[str, Any], seat: Dict[str, Any], locale: str) -> Dict[str, Any]:
-        configured = seat.get("access_mode") or room.get("default_access_mode") or "read-only"
-        try:
-            _, mode = self._seat_execution_scope(room, seat)
-        except (ValueError, WorktreeError, OSError):
-            return {"configured_access_mode": configured, "effective_access_mode": "unavailable",
-                    "enforceable": False, "blocked": True, "enforcement": "none",
-                    "blocks_file_writes": False, "blocks_shell": False, "blocks_mcp_mutations": False,
-                    "reason": t("worktree.reconfigure", locale)}
-        policy = self._seat_access_policy(seat, mode, locale=locale)
-        policy["configured_access_mode"] = configured
-        return policy
-
-    def _handle_concile_slash(
+    def handle_concile_slash(
         self,
         *,
         room: Dict[str, Any],
@@ -109,7 +82,7 @@ class OrchestratorSlashMixin:
             clean_steer = _MENTION_RE.sub("", arg).strip()
             if not clean_steer:
                 raise ValueError(t("dispatch.syntax", run_locale, command='/steer <guidance>'))
-            res = self.steer_seat(room_id, clean_steer, seat_handle=targets[0]["handle"])
+            res = self._steering.steer_seat(room_id, clean_steer, seat_handle=targets[0]["handle"])
             return {
                 "run_id": str(res.get("run_id") or ""),
                 "round_id": "",
@@ -123,8 +96,8 @@ class OrchestratorSlashMixin:
         if name == "fork":
             selected_sessions = [(cfg, self.log.get_seat_session(room_id, cfg["handle"]) or {}) for cfg in targets]
             for cfg, session in selected_sessions:
-                if (self._seat_room_fork(cfg) == "immediate" and session.get("external_thread_id")
-                        and not registry.can_fork_session(self._seat_instance(cfg))):
+                if (self._instances.seat_room_fork(cfg) == "immediate" and session.get("external_thread_id")
+                        and not registry.can_fork_session(self._instances.seat_instance(cfg))):
                     raise ValueError(t("slash.fork_unavailable", run_locale, seat=cfg["handle"]))
             clean_fork_title = _MENTION_RE.sub("", arg).strip() or None
             forked = self.log.fork_room(room_id, title=clean_fork_title)
@@ -135,14 +108,14 @@ class OrchestratorSlashMixin:
                 fork_status[handle] = "history_only"
                 if not parent_tid:
                     continue
-                room_fork = self._seat_room_fork(cfg)
+                room_fork = self._instances.seat_room_fork(cfg)
                 if room_fork == "on_next_turn":
                     self.log.upsert_seat_session(forked["room_id"], handle, transport=ROOM_FORK_PENDING_TRANSPORT)
                     self.log.update_seat_session_meta(forked["room_id"], handle, parent_thread_id=parent_tid)
                     fork_status[handle] = "pending_first_turn"
                 elif room_fork == "immediate":
                     try:
-                        new_tid = registry.fork_session(self._seat_instance(cfg), parent_tid)
+                        new_tid = registry.fork_session(self._instances.seat_instance(cfg), parent_tid)
                         self.log.upsert_seat_session(forked["room_id"], handle, external_thread_id=new_tid,
                                                      transport=session.get("transport") or provider)
                         self.log.update_seat_session_meta(forked["room_id"], handle, parent_thread_id=parent_tid)
@@ -457,7 +430,7 @@ class OrchestratorSlashMixin:
             if sub == "enable":
                 repo_info = self.worktrees.inspect_repo(workspace) if workspace else {}
                 can_provision = bool(self.worktrees.is_enabled() and repo_info.get("is_git") and repo_info.get("has_commits"))
-                self.activate_isolation(room, target_handles, provision=can_provision)
+                self._scopes.activate_isolation(room, target_handles, provision=can_provision)
                 return _note_reply(t("dispatch.wt_enabled", run_locale), extra={"worktree_enabled": True})
             if sub == "disable":
                 self.log.set_room_worktree_enabled(room_id, False)
@@ -472,7 +445,7 @@ class OrchestratorSlashMixin:
             if sub == "create":
                 if not workspace:
                     raise ValueError(t("dispatch.wt_need_ws", run_locale))
-                plan = self.activate_isolation(room, target_handles, provision=True)
+                plan = self._scopes.activate_isolation(room, target_handles, provision=True)
                 return _note_reply(
                     t("dispatch.wt_create", run_locale, mode=plan["mode"], seats=", ".join("@"+h for h in target_handles)),
                     extra={"plan": plan},
@@ -570,7 +543,7 @@ class OrchestratorSlashMixin:
             extra_notes = []
             if name == "mode":
                 for c in targets:
-                    pol = self._seat_access_policy(c, val, locale=run_locale)
+                    pol = self._instances.seat_access_policy(c, val, locale=run_locale)
                     if pol.get("blocked"):
                         extra_notes.append(t("dispatch.seat_unavailable", run_locale, seat=c["handle"], reason=pol.get("reason")))
             suffix = (" — " + "; ".join(extra_notes)) if extra_notes else ""
@@ -588,7 +561,7 @@ class OrchestratorSlashMixin:
             return _note_reply("\n".join(lines), extra={"skills": ws_skills})
 
         if name == "agents":
-            native_agents = self._safe_call(getattr(self._default_adapter_with(lambda c: c.agent_discovery), "list_agents", None), [])
+            native_agents = safe_call(getattr(self._instances.default_adapter_with(lambda c: c.agent_discovery), "list_agents", None), [])
             seats_desc = [f"- @{c['handle']} ({c.get('provider')}, model={c.get('model')}, enabled={c.get('enabled')})" for c in room.get("seat_configs") or []]
             ag_desc = [f"- agy agent `{a['name']}`: {a.get('description', '')}" for a in (native_agents or [])[:20]]
             lines = [t("dispatch.agents", run_locale)] + seats_desc + ([t("dispatch.native_agents", run_locale)] + ag_desc if ag_desc else [])
@@ -598,7 +571,7 @@ class OrchestratorSlashMixin:
             lines = [t("dispatch.mcp", run_locale)]
             mcp_map: Dict[str, Any] = {}
             for cfg in room.get("seat_configs") or []:
-                pol = self._seat_access_policy(
+                pol = self._instances.seat_access_policy(
                     cfg,
                     cfg.get("access_mode") or room.get("default_access_mode") or "read-only",
                     locale=run_locale,
@@ -624,7 +597,7 @@ class OrchestratorSlashMixin:
                     if cand.exists():
                         hooks_found.append(str(cand))
             lines = [
-                t("dispatch.hooks", run_locale, bridge=t("value.yes" if self._interactive_approvals_enabled else "value.no", run_locale), worktrees=t("value.yes" if self.worktrees.is_enabled() else "value.no", run_locale), paths=", ".join(hooks_found) or "—")
+                t("dispatch.hooks", run_locale, bridge=t("value.yes" if self._instances.approvals_enabled else "value.no", run_locale), worktrees=t("value.yes" if self.worktrees.is_enabled() else "value.no", run_locale), paths=", ".join(hooks_found) or "—")
             ]
             return _note_reply("\n".join(lines), extra={"hooks": hooks_found})
 
@@ -653,6 +626,6 @@ class OrchestratorSlashMixin:
         room = self.log.get_room(room_id)
         if not handles or not handles.issubset({cfg["handle"] for cfg in room["seat_configs"] if cfg["enabled"]}):
             raise WorkflowError("Workflow requires enabled seats for its remaining roles.")
-        return self.send_message(room_id=room_id, prompt="", explicit_targets=sorted(handles),
+        return self._dispatcher.send_message(room_id=room_id, prompt="", explicit_targets=sorted(handles),
                                  workflow_id=workflow_id, workflow_verifier=verifier, workflow_verify_only=verify_only,
                                  wait_seconds=wait_seconds, reserved_request=reserved_request)

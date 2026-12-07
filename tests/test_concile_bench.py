@@ -381,9 +381,9 @@ def test_production_code_commit_refuses_a_working_tree_that_differs(monkeypatch)
     assert bench.production_code_commit("REF") == "a" * 40
     meta = bench.metadata("a" * 40)
     assert meta["git_commit"] == "a" * 40 and meta["production_code_dirty"] is False and "harness_commit" in meta
-    outputs["diff"] = "concile/orchestrator_turns.py"
+    outputs["diff"] = "concile/services/turns.py"
     outputs["ls-files"] = "concile/new_module.py"
-    with pytest.raises(RuntimeError, match="new_module.py, concile/orchestrator_turns.py"):
+    with pytest.raises(RuntimeError, match="new_module.py, concile/services/turns.py"):
         bench.production_code_commit("REF")
 
 
@@ -467,7 +467,7 @@ def test_gate_detects_injected_twenty_percent_slowdown():
     # The injection is fully reverted.
     from concile.orchestrator import ConcileOrchestrator
 
-    assert "get_catalog" not in ConcileOrchestrator.__dict__
+    assert ConcileOrchestrator.get_catalog.__qualname__ == "ConcileOrchestrator.get_catalog"
 
 
 @pytest.mark.parametrize("path", [bench.BASELINE_PATH])

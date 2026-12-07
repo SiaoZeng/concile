@@ -183,18 +183,18 @@ def test_shared_heartbeat_cannot_resurrect_after_close(tmp_path: Path) -> None:
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
     try:
-        orch._register_hb_slot("slot-1", lambda: [])
-        hb_thread = orch._hb_thread
+        orch.heartbeat.register("slot-1", lambda: [])
+        hb_thread = orch.heartbeat.thread
         assert hb_thread is not None and hb_thread.is_alive()
 
         orch.close()
-        assert orch._hb_thread is None
+        assert orch.heartbeat.thread is None
         assert not hb_thread.is_alive()
 
         # Late registration after close() must be ignored and never spawn a new thread
-        orch._register_hb_slot("slot-after-close", lambda: [])
-        assert orch._hb_thread is None
-        assert orch._hb_slots == {}
+        orch.heartbeat.register("slot-after-close", lambda: [])
+        assert orch.heartbeat.thread is None
+        assert orch.heartbeat.slots == {}
     finally:
         log.close()
 
@@ -250,7 +250,7 @@ def test_bind_run_session_aborts_on_lost_writer_fence(tmp_path: Path, monkeypatc
         assert run is not None
         assert run["seat_states"]["codex"]["status"] == "error"
         # Session lease MUST NOT have been bound/bumped after losing writer_fence
-        sess_key = session_lease_key("codex", orch._session_instance(room["seat_configs"][0]), new_tid)
+        sess_key = session_lease_key("codex", orch.goals.session_instance(room["seat_configs"][0]), new_tid)
         assert orch.ledger.get_lease(sess_key) is None
     finally:
         orch.close()

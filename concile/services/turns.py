@@ -1,4 +1,12 @@
-"""Multi-seat turn dispatch, streaming execution, dissent checks, and workflow step handoffs."""
+"""Multi-seat turn dispatch, streaming execution, dissent checks, and workflow step handoffs (`TurnService`,
+plan task 4D).
+
+`TurnService.send_message` is the turn engine: resolve -> plan (`turns/plan.py`) -> `open_wave` ->
+`_dispatch_wave`. The service is the host of its `WaveRunner`s and `SeatTurn`s: they reach its collaborators
+through its public attributes (`runs`, `executors`, `instances`, `scopes`, `goals`, `interactions`, `autopilot`,
+`heartbeat`, `seat_locks`, `log`, `ledger`, `effects`, `workflows`, `worktrees`, `owner_id`), each typed by its
+port. Slash commands, `/goal` control, Stop and steering are other services' behavior behind ports.
+"""
 
 from __future__ import annotations
 
@@ -12,7 +20,6 @@ from operator import attrgetter
 from typing import Any, Callable, Dict, List, NoReturn, Optional, Sequence, Tuple
 
 from concile.autopilot import (
-    DEFAULT_ROLLING_GRACE_S,
     should_auto_compact,
     with_compact_baseline,
     with_compact_failure_cooldown,
@@ -27,13 +34,34 @@ from concile.execution_ledger import (
     session_lease_key,
 )
 from concile.i18n import t, use_locale
-from concile.orchestrator_cancel import RoomDeletionRejected, _strip_leading_target_mentions, room_admitted
+from concile.ledger_common import check_goal_budget_exhausted
+from concile.orchestrator_common import strip_leading_target_mentions
 from concile.providers import registry
 from concile.providers.base import SeatRef, TurnCallbacks, TurnInput
 from concile.providers.registry import Instance
 from concile.redaction import TurnCancelledError, redact_text
-from concile.turns.coordinator import AutopilotCoordinator, WaveLaunch
-from concile.turns.effects import autopilot_outcome
+from concile.services.ports import (
+    Autopilot,
+    Goals,
+    Instances,
+    Interactions,
+    RoomControl,
+    RoomWork,
+    SeatScopes,
+    SlashCatalog,
+    SlashCommands,
+)
+from concile.services.runtime import (
+    Executors,
+    LeaseHeartbeat,
+    RunRegistry,
+    SeatLocks,
+    ShutdownGate,
+    effective_locale,
+    settle_effect,
+)
+from concile.turns.coordinator import AutopilotCoordinator
+from concile.turns.effects import RoomDeletionRejected
 from concile.turns.plan import (
     ROUTE_STOP,
     SESSION_CONTINUE,
@@ -72,15 +100,43 @@ from concile.log import get_logger
 
 logger = get_logger(__name__)
 
-# Capability predicates for `_seat_has`.
+# Capability predicates for `Instances.seat_has`.
 _USD_BUDGET = attrgetter("usd_budget")
 _EXPANDS_SLASH = attrgetter("native_slash_expansion")
 
 
-class OrchestratorTurnMixin:
+class TurnService:
     """Multi-seat turn dispatch, streaming execution, dissent checks, and workflow step handoffs."""
 
-    def _maybe_auto_compact_seat(
+    def __init__(self, log: Any, *, ledger: Any, effects: Any, workflows: Any, worktrees: Any, attachments: Any,
+                 owner_id: str, runs: RunRegistry, gate: ShutdownGate, executors: Executors, heartbeat: LeaseHeartbeat,
+                 seat_locks: SeatLocks, instances: Instances, scopes: SeatScopes, room_work: RoomWork,
+                 rooms: RoomControl, autopilot: Autopilot, goals: Goals, interactions: Interactions,
+                 slash: SlashCommands, catalog: SlashCatalog) -> None:
+        # Turn-engine host contract (`WaveRunner`, `SeatTurn`): public collaborators.
+        self.log = log
+        self.ledger = ledger
+        self.effects = effects
+        self.workflows = workflows
+        self.worktrees = worktrees
+        self.attachments = attachments
+        self.owner_id = owner_id
+        self.runs = runs
+        self.executors = executors
+        self.heartbeat = heartbeat
+        self.seat_locks = seat_locks
+        self.instances = instances
+        self.scopes = scopes
+        self.autopilot = autopilot
+        self.goals = goals
+        self.interactions = interactions
+        self._gate = gate
+        self._room_work = room_work
+        self._rooms = rooms
+        self._slash = slash
+        self._catalog = catalog
+
+    def maybe_auto_compact_seat(
         self,
         *,
         room: Dict[str, Any],
@@ -102,7 +158,7 @@ class OrchestratorTurnMixin:
             return
         if cancellation_requested():
             return
-        inst = self._seat_instance(cfg)
+        inst = self.instances.seat_instance(cfg)
         if not isinstance(inst, Instance) or not inst.capabilities.native_compact:
             return
         handle = str(cfg.get("handle") or "")
@@ -174,41 +230,6 @@ class OrchestratorTurnMixin:
             except Exception:
                 logger.debug("auto-compact: could not clear the seat activity", exc_info=True)
 
-    def _resolve_rolling_grace_s(self) -> float:
-        """Return coalesce grace window (seconds) before rolling idle Autopilot peers past a slow seat."""
-        override = getattr(self, "_autopilot_rolling_grace_s", None)
-        if override is not None:
-            try:
-                return max(0.0, float(override))
-            except (TypeError, ValueError):
-                return DEFAULT_ROLLING_GRACE_S
-        raw = str(os.environ.get("CONCILE_AUTOPILOT_ROLLING_GRACE_S") or "").strip()
-        if raw:
-            try:
-                return max(0.0, float(raw))
-            except ValueError:
-                return DEFAULT_ROLLING_GRACE_S
-        return DEFAULT_ROLLING_GRACE_S
-
-    def _sibling_multi_autopilot(self, room_id: str, targets: Sequence[Dict[str, Any]]) -> bool:
-        """Whether a live multi-seat Autopilot session runs seats of the room outside `targets`.
-
-        A 1-seat session must not start beside it (split-brain `quorum_done`); `plan_round` decides.
-        """
-        tgt_set = {c["handle"] for c in targets}
-        with self._run_lock:
-            return any(
-                len(prev.participants) > 1
-                and not prev.cancel_ev.is_set()
-                and not prev.superseded_ev.is_set()
-                and any(
-                    info.get("room_id") == room_id and info.get("seat_handle") not in tgt_set
-                    for info in self._active_seats.values()
-                )
-                for prev in self._autopilot_sessions.get(room_id, ())
-            )
-
-    @room_admitted
     def send_message(
         self,
         *,
@@ -232,14 +253,35 @@ class OrchestratorTurnMixin:
 
         An Autopilot session continues on its own (`turns/coordinator.AutopilotCoordinator`); its further waves
         never pass through here. `wait_seconds` waits for the run (for an Autopilot session: for the session).
+
+        Refused once `close()` started (`OrchestratorClosedError`), then admitted as room work: refused with
+        `RoomDeletionRejected` before its first write while the room is being deleted, and a deletion waits
+        until every call admitted before its barrier rose has returned.
         """
+        self._gate.raise_if_closed()  # `close()` admits no new message (Autopilot waves check it in the service)
+        with self._room_work.room_work_admission(str(room_id or "")):
+            return self._send(
+                room_id=room_id, prompt=prompt, mode=mode, explicit_targets=explicit_targets,
+                attachment_ids=attachment_ids, timeout=timeout, wait_seconds=wait_seconds,
+                client_request_id=client_request_id, scheduled_limits=scheduled_limits,
+                confirmed_resume_revision=confirmed_resume_revision, reserved_request=reserved_request,
+                workflow_id=workflow_id, workflow_verifier=workflow_verifier,
+                workflow_verify_only=workflow_verify_only, auto_mode=auto_mode,
+            )
+
+    def _send(self, *, room_id: str, prompt: str, mode: str, explicit_targets: Optional[Sequence[str]],
+              attachment_ids: Optional[Sequence[str]], timeout: Optional[int], wait_seconds: int,
+              client_request_id: Optional[str], scheduled_limits: Optional[Dict[str, float]],
+              confirmed_resume_revision: Optional[int], reserved_request: Optional[Tuple[str, str]],
+              workflow_id: str, workflow_verifier: str, workflow_verify_only: bool,
+              auto_mode: Optional[str]) -> Dict[str, Any]:
         room = self.log.get_room(room_id)
         if room is None:
-            raise RoomNotFoundError(t("room.not_found", self._effective_locale(), room=room_id))
+            raise RoomNotFoundError(t("room.not_found", effective_locale(self.log), room=room_id))
         if attachment_ids is not None and (
             not isinstance(attachment_ids, (list, tuple)) or any(not isinstance(aid, str) for aid in attachment_ids)
         ):
-            raise ValueError(t("attachment.invalid_ids", self._effective_locale()))
+            raise ValueError(t("attachment.invalid_ids", effective_locale(self.log)))
         dedup_req_id = str(client_request_id or "").strip()
         if dedup_req_id:
             cached = self._reserve_send_request(dedup_req_id, room_id, {
@@ -263,13 +305,13 @@ class OrchestratorTurnMixin:
             self._validate_send_inputs(room["seat_configs"], parsed_slash, mode, explicit_targets, scheduled_limits,
                                        attachment_ids)
             # Concile-native meta slash commands (`/stop [@seat]`, `/discuss`) and the target seats.
-            route = route_send(cmd, parsed_slash, room["seat_configs"], locale=self._effective_locale())
+            route = route_send(cmd, parsed_slash, room["seat_configs"], locale=effective_locale(self.log))
         except ValueError as refused:  # an invalid input or an unresolvable `@mention`: nothing was dispatched
             self._reject_send(request, refused)
         if route.kind == ROUTE_STOP:
             return self._send_stop(room_id, route, request)
         spec = WaveSpec(
-            room=room, room_id=room_id, locale=self._effective_locale(), cmd=cmd, route=route,
+            room=room, room_id=room_id, locale=effective_locale(self.log), cmd=cmd, route=route,
             targets=list(route.targets), request=request, dedup_req_id=dedup_req_id, raw_prompt=prompt,
             attachment_ids=attachment_ids, scheduled_limits=scheduled_limits,
             confirmed_resume_revision=confirmed_resume_revision, workflow_verify_only=workflow_verify_only,
@@ -279,14 +321,12 @@ class OrchestratorTurnMixin:
             early = self._prepare_turn(spec, explicit_targets)
         if early is not None:
             return early
-        wave = self._open_wave(spec)
+        wave = self.open_wave(spec)
         coordinator = self._dispatch_wave(wave, timeout=timeout, explicit_auto_mode=auto_mode is not None)
         wait = max(0, min(int(wait_seconds), wave.ctx.timeout_clamped + 10))
         if wait > 0:
             wave.ctx.done_ev.wait(timeout=float(wait))
         return self._send_response(wave, coordinator)
-
-    # ------------------------------------------------------------------ send_message: before the wave
 
     def _reserve_send_request(self, dedup_req_id: str, room_id: str,
                               payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -312,16 +352,16 @@ class OrchestratorTurnMixin:
                               attachment_ids: Optional[Sequence[str]]) -> None:
         if scheduled_limits is not None:
             if parsed_slash or len(explicit_targets or []) != 1:
-                raise ValueError(t("scheduler.commands", self._effective_locale()))
+                raise ValueError(t("scheduler.commands", effective_locale(self.log)))
             cfg = next((c for c in seat_configs if c["handle"] == list(explicit_targets or [])[0]), {})
-            if not cfg.get("enabled") or ("usd" in scheduled_limits and not self._seat_has(cfg, _USD_BUDGET)):
-                raise ValueError(t("scheduler.policy", self._effective_locale()))
+            if not cfg.get("enabled") or ("usd" in scheduled_limits and not self.instances.seat_has(cfg, _USD_BUDGET)):
+                raise ValueError(t("scheduler.policy", effective_locale(self.log)))
         if attachment_ids and (parsed_slash is not None or mode != "chat"):
-            raise ValueError(t("attachment.chat_only", self._effective_locale()))
+            raise ValueError(t("attachment.chat_only", effective_locale(self.log)))
 
     def _send_stop(self, room_id: str, route: CommandRoute, request: Tuple[str, str]) -> Dict[str, Any]:
         stop_seat_handles = list(route.stop_handles) if route.stop_handles is not None else None
-        stopped = self.stop_room_run(room_id, seat_handles=stop_seat_handles)
+        stopped = self._rooms.stop_room_run(room_id, seat_handles=stop_seat_handles)
         stop_req, stop_scope = request
         if stop_req:
             self.ledger.update_request(
@@ -359,8 +399,8 @@ class OrchestratorTurnMixin:
             self._reject_send(spec.request, ValueError(t("error.no_active_seats", spec.locale)))
         # Queued guidance and the auto-live-steer below write into the room and return before run
         # registration, so the deletion fence is checked here too; the admission of this call
-        # (`room_admitted`) makes the deletion wait for whatever passed this check before the fence.
-        if self.is_room_deleting(spec.room_id):
+        # (`RoomWorkService.room_work_admission` in `send_message`) makes the deletion wait for whatever passed this check before the fence.
+        if self._room_work.is_room_deleting(spec.room_id):
             self._reject_send(spec.request, RoomDeletionRejected(
                 t("dispatch.app.room_deleting", spec.locale, room=spec.room_id)))
         if not spec.route.queued_guidance:
@@ -374,7 +414,7 @@ class OrchestratorTurnMixin:
         room_id, clean_prompt = spec.room_id, spec.route.prompt
         queued_res: Optional[Dict[str, Any]] = None
         try:
-            queued_res = self._attach_queued_seat_guidance(
+            queued_res = self._rooms.attach_queued_seat_guidance(
                 room_id,
                 [c["handle"] for c in spec.targets],
                 clean_prompt,
@@ -417,16 +457,16 @@ class OrchestratorTurnMixin:
         if not tgt_h:
             return None
         room_id = spec.room_id
-        with self._run_lock:
-            active_info = dict(self._active_seats.get(f"{room_id}:{tgt_h}") or {})
+        with self.runs.lock:
+            active_info = dict(self.runs.active_seats.get(f"{room_id}:{tgt_h}") or {})
         if not active_info.get("run_id"):
             return None
-        tgt_inst = self._seat_instance(spec.targets[0])
+        tgt_inst = self.instances.seat_instance(spec.targets[0])
         if not (isinstance(tgt_inst, Instance) and registry.native_steering(tgt_inst)):
             return None
-        steer_text = _strip_leading_target_mentions(spec.route.prompt, [tgt_h]) or spec.route.prompt
+        steer_text = strip_leading_target_mentions(spec.route.prompt, [tgt_h]) or spec.route.prompt
         try:
-            steer_res = self.steer_seat(room_id, steer_text, seat_handle=tgt_h,
+            steer_res = self._rooms.steer_seat(room_id, steer_text, seat_handle=tgt_h,
                                         run_id=str(active_info.get("run_id") or ""))
             steered_run = str(steer_res.get("run_id") or active_info.get("run_id") or "")
             s_req, s_scope = spec.request
@@ -473,7 +513,7 @@ class OrchestratorTurnMixin:
 
     def _resolve_attachments(self, spec: WaveSpec) -> None:
         targets = spec.targets
-        if any(not self._seat_has(cfg, lambda c: c.attachments) or not cfg.get("enabled") for cfg in targets):
+        if any(not self.instances.seat_has(cfg, lambda c: c.attachments) or not cfg.get("enabled") for cfg in targets):
             self._reject_send(spec.request, ValueError(t("attachment.target", spec.locale)))
         try:
             with use_locale(spec.locale):
@@ -484,7 +524,7 @@ class OrchestratorTurnMixin:
 
     def _prepare_slash(self, spec: WaveSpec, explicit_targets: Optional[Sequence[str]]) -> Optional[Dict[str, Any]]:
         room, slash, locale = spec.room, spec.parsed_slash, spec.locale
-        catalog = self._slash_catalog(room, room.get("workspace_path") or "", locale,
+        catalog = self._catalog.slash_catalog(room, room.get("workspace_path") or "", locale,
                                       discover=slash.name not in COMMAND_SPECS_BY_NAME,
                                       probe_interview=slash.name == "grill-me")
         try:
@@ -495,7 +535,7 @@ class OrchestratorTurnMixin:
         entry = spec.command_entry
         if entry and entry.get("path") and entry["execution_kind"] == "prompt_template":
             spec.skill_text = redact_text(read_workspace_skill(entry, room.get("workspace_path") or ""))
-        concile_slash_out = self._handle_concile_slash(
+        concile_slash_out = self._slash.handle_concile_slash(
             room=room,
             targets=spec.targets,
             parsed_slash=slash,
@@ -511,18 +551,16 @@ class OrchestratorTurnMixin:
             )
         return concile_slash_out
 
-    # ------------------------------------------------------------------ send_message: `/goal`
-
     def _prepare_goal(self, spec: WaveSpec) -> Optional[Dict[str, Any]]:
         """P0-A1, P0-B3 & multi-seat consensus: `/goal` syntax, control actions and the durable goal lifecycle."""
         slash, locale = spec.parsed_slash, spec.locale
         if slash.action == "invalid":
             self._reject_send(spec.request, ValueError(t("goal.invalid_syntax", locale, detail=slash.error)))
-        goal_entries = self._slash_catalog(spec.room, spec.room.get("workspace_path") or "", locale, discover=False)
+        goal_entries = self._catalog.slash_catalog(spec.room, spec.room.get("workspace_path") or "", locale, discover=False)
         if slash.action not in ("status", "pause", "resume", "clear", "budget"):
             self._goal_start(spec, goal_entries)
             return None
-        if not getattr(self, "_goal_lifecycle_enabled", False):
+        if not self.goals.lifecycle_enabled:
             self._reject_send(spec.request, ValueError(t(
                 "goal.control_unavailable",
                 locale,
@@ -563,7 +601,7 @@ class OrchestratorTurnMixin:
                 return self._goal_status_multi(spec)
             return self._goal_control_multi(spec, goal_entries)
         try:
-            ctrl_out = self._handle_goal_control(
+            ctrl_out = self.goals.handle_goal_control(
                 room_id=spec.room_id,
                 target_seat=spec.targets[0],
                 parsed_slash=spec.parsed_slash,
@@ -594,8 +632,8 @@ class OrchestratorTurnMixin:
                 og = all_g[0] if all_g else None
             if og is None:
                 continue
-            if self._seat_thread_goal_api(cfg) is not None:
-                og = self._observe_codex_goal_status(og)
+            if self.goals.seat_thread_goal_api(cfg) is not None:
+                og = self.goals.observe_codex_goal_status(og)
             observed = og.get("native_observation") or og
             goals_by_seat[h] = og
             status_lines.append(
@@ -653,7 +691,7 @@ class OrchestratorTurnMixin:
             h = cfg["handle"]
             try:
                 validate_slash_dispatch(spec.parsed_slash, [cfg], catalog=goal_entries)
-                c_out = self._handle_goal_control(
+                c_out = self.goals.handle_goal_control(
                     room_id=room_id,
                     target_seat=cfg,
                     parsed_slash=spec.parsed_slash,
@@ -753,14 +791,14 @@ class OrchestratorTurnMixin:
                 f"Goal `{cand['goal_id']}` has an unconfirmed control request (`{cand['status']}`); "
                 f"reconcile or finish `/goal clear` / `/goal pause` before resuming."
             ))
-        exhausted, detail = self._check_goal_budget_exhausted(cand)
+        exhausted, detail = check_goal_budget_exhausted(cand)
         if exhausted:
             if cand["status"] != "budget_limited":
                 self.ledger.transition_goal(cand["goal_id"], status="budget_limited")
             self._reject_send(request, ValueError(
                 t("goal.budget_exhausted", locale, goal_id=cand["goal_id"], detail=detail)))
         if cand.get("external_thread_id"):
-            key = session_lease_key(t_provider, self._session_instance(cfg), cand["external_thread_id"])
+            key = session_lease_key(t_provider, self.goals.session_instance(cfg), cand["external_thread_id"])
             if self.ledger.get_lease(key):
                 self._reject_send(request, LeaseConflictError("Cannot resume while the provider session is leased."))
 
@@ -775,16 +813,16 @@ class OrchestratorTurnMixin:
         for cfg in spec.targets:
             t_handle = cfg["handle"]
             t_provider = str(cfg.get("provider") or "")
-            if not isinstance(self._seat_instance(cfg), Instance):
+            if not isinstance(self.instances.seat_instance(cfg), Instance):
                 self._reject_send(spec.request, ValueError(t(
                     "goal.unsupported_provider", locale, seat=f"@{t_handle}", provider=t_provider or "unknown",
                     subcommand="start",
                 )))
-            if self._seat_has(cfg, lambda c: c.native_slash_expansion) and slash.escaped:
+            if self.instances.seat_has(cfg, lambda c: c.native_slash_expansion) and slash.escaped:
                 self._reject_send(spec.request, ValueError(t(
                     "goal.unsupported_provider", locale, seat=f"@{t_handle}", provider=t_provider, subcommand="--",
                 )))
-            if self._seat_has(cfg, lambda c: c.durable_goal) and getattr(self, "_goal_lifecycle_enabled", False):
+            if self.instances.seat_has(cfg, lambda c: c.durable_goal) and self.goals.lifecycle_enabled:
                 existing_open = self.ledger.get_active_seat_goal(spec.room_id, t_handle)
                 if existing_open is not None:
                     self._reject_send(spec.request, ValueError(t(
@@ -802,7 +840,7 @@ class OrchestratorTurnMixin:
         if not spec.seat_goals and spec.parsed_slash is not None:
             # D4: Objective is strictly the user's explicit `/goal` argument (never peer history).
             for cfg in targets:
-                if self._seat_has(cfg, lambda c: c.durable_goal) and getattr(self, "_goal_lifecycle_enabled", False):
+                if self.instances.seat_has(cfg, lambda c: c.durable_goal) and self.goals.lifecycle_enabled:
                     spec.seat_goals[cfg["handle"]] = self.ledger.create_goal(
                         room_id=spec.room_id,
                         seat_handle=cfg["handle"],
@@ -822,26 +860,24 @@ class OrchestratorTurnMixin:
                 )
             spec.active_goal = spec.seat_goals.get(targets[0]["handle"]) or next(iter(spec.seat_goals.values()))
 
-    # ------------------------------------------------------------------ opening a wave
-
-    def _open_wave(self, spec: WaveSpec) -> WaveRunner:
+    def open_wave(self, spec: WaveSpec) -> WaveRunner:
         """Plan the round (`turns/plan.plan_round`) and open its run: goals, workflow, opening event, run record,
         goal attempts, request journal and the run's registration. Returns the wave, not yet started."""
         room, room_id, locale, targets = spec.room, spec.room_id, spec.locale, spec.targets
         slash = spec.parsed_slash
         # I8 / D4: Reject embedded AGY slash command tokens inside native AGY slash arguments pre-event!
-        native_reject = embedded_native_slash_rejection(slash, [(c["provider"], self._seat_caps(c)) for c in targets])
+        native_reject = embedded_native_slash_rejection(slash, [(c["provider"], self.instances.seat_caps(c)) for c in targets])
         if native_reject is not None:
             self._reject_send(spec.request, ValueError(native_reject.message))
         # P0-A3 & D3: Fail-closed dispatch guard when EVERY targeted seat has an unavailable/blocked access policy.
         try:
-            seat_scopes = {cfg["handle"]: self._seat_execution_scope(room, cfg) for cfg in targets}
+            seat_scopes = {cfg["handle"]: self.scopes.seat_execution_scope(room, cfg) for cfg in targets}
         except (ValueError, WorktreeError, OSError) as no_scope:  # e.g. a broken worktree: nothing dispatched yet
             self._reject_send(spec.request, no_scope)
         dispatch_policy_hashes = {
-            cfg["handle"]: self._compute_seat_policy_hash(room_id, cfg["handle"], room=room) for cfg in targets}
+            cfg["handle"]: self.scopes.compute_seat_policy_hash(room_id, cfg["handle"], room=room) for cfg in targets}
         target_policies = {
-            cfg["handle"]: self._seat_access_policy(cfg, seat_scopes[cfg["handle"]][1], locale=locale)
+            cfg["handle"]: self.instances.seat_access_policy(cfg, seat_scopes[cfg["handle"]][1], locale=locale)
             for cfg in targets}
         plan = self._plan_wave(spec, seat_scopes, target_policies)
         self._start_goals(spec)
@@ -924,10 +960,10 @@ class OrchestratorTurnMixin:
         plan = plan_round(RoundState(
             route=route,
             seats=tuple(SeatFacts(
-                handle=c["handle"], provider=str(c.get("provider") or ""), caps=self._seat_caps(c),
+                handle=c["handle"], provider=str(c.get("provider") or ""), caps=self.instances.seat_caps(c),
                 workspace=seat_scopes[c["handle"]][0], access_mode=seat_scopes[c["handle"]][1],
                 policy=target_policies[c["handle"]],
-                read_only_blocked=bool(probe_ro and self._seat_access_policy(
+                read_only_blocked=bool(probe_ro and self.instances.seat_access_policy(
                     c, "read-only", locale=locale).get("blocked")),
             ) for c in targets),
             room_serial_writers=bool(room.get("serial_writers", False)),
@@ -935,7 +971,7 @@ class OrchestratorTurnMixin:
             room_auto_mode=room.get("auto_mode", "off"),
             room_auto_max_rounds=room.get("auto_max_rounds", 12),
             durable_goal_run=spec.durable_goal_run,
-            sibling_multi_autopilot=self._sibling_multi_autopilot(spec.room_id, targets),
+            sibling_multi_autopilot=self.autopilot.sibling_multi_autopilot(spec.room_id, targets),
         ), spec.cmd)
         if plan.reject is not None:
             self._reject_send(spec.request, ValueError(t(plan.reject.key, locale, **plan.reject.params)))
@@ -1031,7 +1067,7 @@ class OrchestratorTurnMixin:
                 b_anchor = ws_anchor_cache[scope_ws]
             seat_before_anchors[h] = b_anchor
             seat_mode_init = str(cfg.get("access_mode") or room.get("default_access_mode") or "read-only")
-            seat_pol_init = target_policies.get(h) or self._seat_access_policy(cfg, seat_mode_init, locale=spec.locale)
+            seat_pol_init = target_policies.get(h) or self.instances.seat_access_policy(cfg, seat_mode_init, locale=spec.locale)
             seat_attempts[h] = self.ledger.create_attempt(
                 goal_id=g_rec["goal_id"],
                 run_id=run_id,
@@ -1076,23 +1112,17 @@ class OrchestratorTurnMixin:
         superseded_wakers: List[Callable[[], None]] = []
         # A barrier raised after `create_run` refuses the run before registration. One raised later still holds:
         # every seat claims its `seat.turn.start` effect, which a room under its barrier refuses (Anhang C.2).
-        room_deleting = self.is_room_deleting(room_id)
-        with self._run_lock:
+        room_deleting = self._room_work.is_room_deleting(room_id)
+        with self.runs.lock:
             if not room_deleting:
-                self._run_events[run_id] = ctx.done_ev
-                self._room_cancel_events.setdefault(room_id, []).append(ctx.cancel_ev)
+                self.runs.run_events[run_id] = ctx.done_ev
+                self.runs.room_cancel_events.setdefault(room_id, []).append(ctx.cancel_ev)
                 if ap_session is not None:
                     if wave.session_root:
-                        # Mark prior autopilot sessions as superseded (never `cancel_ev`!) so active
-                        # turns finish cleanly without spurious `turn/interrupt` or false `user_stop`.
-                        for prev_ap in self._autopilot_sessions.get(room_id, ()):
-                            prev_ap.superseded_ev.set()
-                            if prev_ap.wakeup_cb is not None:
-                                superseded_wakers.append(prev_ap.wakeup_cb)
-                        self._autopilot_sessions.setdefault(room_id, []).append(ap_session)
+                        superseded_wakers = self.autopilot.supersede_and_list_locked(room_id, ap_session)
                     ap_session.run_id = run_id
                     ap_session.run_ids.add(run_id)
-                self._inflight_runs[run_id] = ctx.inflight
+                self.runs.inflight_runs[run_id] = ctx.inflight
         if room_deleting:
             # Nothing was started: close the persisted run and its reserved attempts so the deletion
             # does not wait for a writer that never existed.
@@ -1112,15 +1142,13 @@ class OrchestratorTurnMixin:
                 logger.debug("superseded autopilot waker failed", exc_info=True)
         if ctx.serial_chat and len(ctx.targets) > 1:
             wave.mark_serial_peers_waiting(ctx.targets[1:], ctx.targets[0]["handle"])
-        self._ensure_cancel_watcher()
+        self._rooms.ensure_cancel_watcher()
         if ctx.scheduled_limits and "seconds" in ctx.scheduled_limits:
-            timer = threading.Timer(ctx.scheduled_limits["seconds"], self.stop_room_run, args=(room_id,),
+            timer = threading.Timer(ctx.scheduled_limits["seconds"], self._rooms.stop_room_run, args=(room_id,),
                                     kwargs={"run_id": run_id})
             timer.daemon = True
             timer.start()
             ctx.deadline_timer = timer
-
-    # ------------------------------------------------------------------ dispatch
 
     def _dispatch_wave(self, wave: WaveRunner, *, timeout: Optional[int],
                        explicit_auto_mode: bool) -> Optional[AutopilotCoordinator]:
@@ -1132,14 +1160,14 @@ class OrchestratorTurnMixin:
         """
         coordinator: Optional[AutopilotCoordinator] = None
         if wave.session_root:
-            coordinator = AutopilotCoordinator(self, wave, timeout=timeout, explicit_auto_mode=explicit_auto_mode)
+            coordinator = self.autopilot.coordinator_for(wave, timeout=timeout, explicit_auto_mode=explicit_auto_mode)
             job: Callable[[], None] = coordinator.start
         else:
             wave.on_settled = self._release_wave_executor
             job = functools.partial(self._start_wave, wave)
-        self._track_room_executor(wave.ctx.room_id)
+        self._room_work.track_room_executor(wave.ctx.room_id)
         try:
-            self._coord_pool.submit(job)
+            self.executors.coord.submit(job)
         except Exception:
             self._abort_dispatch(wave)
             raise
@@ -1152,77 +1180,27 @@ class OrchestratorTurnMixin:
             logger.warning("run %s: %d of %d seats were submitted", wave.run_id, exc.submitted, len(wave.handles),
                            exc_info=exc.cause)
             if exc.submitted == 0:  # finalized without a settle callback
-                self._release_room_executor(wave.ctx.room_id)
+                self._room_work.release_room_executor(wave.ctx.room_id)
 
     def _release_wave_executor(self, wave: WaveRunner) -> None:
-        self._release_room_executor(wave.ctx.room_id)
-
-    def _unlist_session_locked(self, room_id: str, session: AutopilotSession) -> None:
-        ap_list = self._autopilot_sessions.get(room_id)
-        if ap_list and session in ap_list:
-            ap_list.remove(session)
-        if ap_list is not None and not ap_list:
-            self._autopilot_sessions.pop(room_id, None)
+        self._room_work.release_room_executor(wave.ctx.room_id)
 
     def _abort_dispatch(self, wave: WaveRunner) -> None:
         """The dispatch job could not be submitted: unregister the run that never started."""
         ctx = wave.ctx
-        self._release_room_executor(ctx.room_id)
-        with self._run_lock:
+        self._room_work.release_room_executor(ctx.room_id)
+        with self.runs.lock:
             if wave.session_root and ctx.ap_session is not None:
-                self._unlist_session_locked(ctx.room_id, ctx.ap_session)
-            evs = self._room_cancel_events.get(ctx.room_id)
+                self.autopilot.unlist_locked(ctx.room_id, ctx.ap_session)
+            evs = self.runs.room_cancel_events.get(ctx.room_id)
             if evs and ctx.cancel_ev in evs:
                 evs.remove(ctx.cancel_ev)
             if evs is not None and not evs:
-                self._room_cancel_events.pop(ctx.room_id, None)
-            self._inflight_runs.pop(ctx.run_id, None)
-            self._run_events.pop(ctx.run_id, None)
-        self._settle_effect(ctx.admission_effect_id, "failed")
+                self.runs.room_cancel_events.pop(ctx.room_id, None)
+            self.runs.inflight_runs.pop(ctx.run_id, None)
+            self.runs.run_events.pop(ctx.run_id, None)
+        settle_effect(self.effects, ctx.admission_effect_id, "failed")
         ctx.done_ev.set()
-
-    def _launch_autopilot_wave(self, coordinator: AutopilotCoordinator, launch: WaveLaunch) -> WaveRunner:
-        """Open and start the next wave of an Autopilot session (the coordinator's decision; no user message)."""
-        self._raise_if_closed()  # `close()` admits no further wave
-        room_id = coordinator.room_id
-        with self.room_work_admission(room_id):
-            room = self.log.get_room(room_id)
-            if room is None:
-                raise RoomNotFoundError(t("room.not_found", self._effective_locale(), room=room_id))
-            cmd = SendCommand(
-                prompt="", mode=launch.mode, explicit_targets=launch.targets, timeout=coordinator.timeout,
-                auto_mode=coordinator.auto_mode, autopilot_round=launch.round_num,
-                autopilot_max_rounds=coordinator.max_rounds, continues_autopilot=True,
-                serial_writers_override=launch.serial_writers,
-            )
-            route = route_send(cmd, None, room["seat_configs"], locale=self._effective_locale())
-            locale = self._effective_locale()
-            if not route.targets:
-                raise ValueError(t("error.no_active_seats", locale))
-            if self.is_room_deleting(room_id):
-                raise RoomDeletionRejected(t("dispatch.app.room_deleting", locale, room=room_id))
-            wave = self._open_wave(WaveSpec(
-                room=room, room_id=room_id, locale=locale, cmd=cmd, route=route, targets=list(route.targets),
-                request=("", room_id), ap_session=coordinator.session, round_id=launch.round_id,
-                prompt_override=launch.prompt_override, in_flight=launch.in_flight,
-                late_results=launch.late_results, stream=launch.stream,
-            ))
-            coordinator.start_wave(wave)
-        return wave
-
-    def _end_autopilot_session(self, coordinator: AutopilotCoordinator) -> None:
-        """The coordinator reached DONE: unlist the session, settle its effect, release the root run."""
-        ctx = coordinator.root.ctx
-        try:
-            with self._run_lock:
-                self._unlist_session_locked(ctx.room_id, coordinator.session)
-            status, error = autopilot_outcome(coordinator.summary.stop_reason,
-                                              stopped=coordinator.session.cancel_ev.is_set(),
-                                              aborted=coordinator.aborted)
-            self._settle_effect(ctx.admission_effect_id, status, error)
-            ctx.done_ev.set()
-        finally:
-            self._release_room_executor(ctx.room_id)
 
     def _send_response(self, wave: WaveRunner, coordinator: Optional[AutopilotCoordinator]) -> Dict[str, Any]:
         ctx = wave.ctx
@@ -1240,9 +1218,7 @@ class OrchestratorTurnMixin:
             "run": self.log.get_run(final_rid),
         }
 
-    # ------------------------------------------------------------------ seat turns
-
-    def _execute_workflow_turn(self, w: WaveContext, wf: Dict[str, Any], seat: str, packet: Dict[str, Any],
+    def execute_workflow_turn(self, w: WaveContext, wf: Dict[str, Any], seat: str, packet: Dict[str, Any],
                                verifier: bool, step: Dict[str, Any]) -> Dict[str, Any]:
         """One workflow step on `seat` (the `workflows.drive` callback of a WORKFLOW wave)."""
         live_room = self.log.get_room(w.room_id)
@@ -1270,7 +1246,7 @@ class OrchestratorTurnMixin:
         budget = wf["verifier_budget"] if verifier else wf["artifacts"]["budget"]
         # Native token caps for non-goal turns are unavailable. Do not dispatch
         # an unbounded turn when the caller explicitly requires one.
-        if budget.get("max_tokens") is not None or (budget.get("max_usd") is not None and not self._seat_has(cfg, _USD_BUDGET)):
+        if budget.get("max_tokens") is not None or (budget.get("max_usd") is not None and not self.instances.seat_has(cfg, _USD_BUDGET)):
             raise WorkflowError("This transport cannot enforce the requested workflow budget.")
         usd = None if budget.get("max_usd") is None else budget["max_usd"] - budget["used_usd"]
         seconds = w.timeout_clamped if budget.get("max_seconds") is None else min(w.timeout_clamped, int(budget["max_seconds"] - budget["used_seconds"]))
@@ -1279,8 +1255,8 @@ class OrchestratorTurnMixin:
         if seconds < 1 or (usd is not None and usd < 0.0001):
             raise WorkflowError("Workflow budget exhausted.")
         if not verifier and seat == wf["builder_seat"] and wf["artifacts"].get("confirmed_handover_id"):
-            policy = self._seat_access_policy(cfg, self._seat_execution_scope(live_room, cfg)[1])
-            policy["policy_hash"] = self._compute_seat_policy_hash(w.room_id, seat)
+            policy = self.instances.seat_access_policy(cfg, self.scopes.seat_execution_scope(live_room, cfg)[1])
+            policy["policy_hash"] = self.scopes.compute_seat_policy_hash(w.room_id, seat)
             bundle = self.workflows.get_authorized_handover_bundle(
                 wf["artifacts"]["confirmed_handover_id"], live_target_policy=policy)
             packet["confirmed_handover"] = bundle["workspace_payload"]
@@ -1288,20 +1264,20 @@ class OrchestratorTurnMixin:
                        "Perform the current step for the user's objective. Cite workspace evidence as file:relative/path.")
         prompt = instruction + "\nReturn JSON matching " + json.dumps(schema) + "\n" + json.dumps(packet, ensure_ascii=False)
         native = None
-        if wf["kind"] == "review" and step.get("name") == "review" and self._seat_has(cfg, lambda c: c.slash_payload):
+        if wf["kind"] == "review" and step.get("name") == "review" and self.instances.seat_has(cfg, lambda c: c.slash_payload):
             proposed = parse_slash_command(step["title"])
             if proposed and proposed.name == "review" and proposed.action != "invalid":
                 native = proposed
-        elif (not verifier and self._seat_has(cfg, _EXPANDS_SLASH)
+        elif (not verifier and self.instances.seat_has(cfg, _EXPANDS_SLASH)
               and wf["kind"] in ("teamwork", "swarm", "learn") and step.get("name") == wf["kind"]):
             proposed = parse_slash_command(step["title"])
             if proposed and proposed.name == wf["kind"] and proposed.action != "invalid":
                 native = proposed
         request = SeatTurnRequest(
             parsed_slash=native, slash_payload=native.to_dict() if native else None, timeout_clamped=seconds,
-            workflow_prompt=None if (native and self._seat_has(cfg, _EXPANDS_SLASH)) else prompt,
+            workflow_prompt=None if (native and self.instances.seat_has(cfg, _EXPANDS_SLASH)) else prompt,
             workflow_schema=None if native else schema, verifier=verifier, workflow_usd=usd)
-        deadline = threading.Timer(seconds, self.stop_room_run, args=(w.room_id,), kwargs={"run_id": w.run_id})
+        deadline = threading.Timer(seconds, self._rooms.stop_room_run, args=(w.room_id,), kwargs={"run_id": w.run_id})
         deadline.daemon = True
         deadline.start()
         try:
@@ -1327,7 +1303,7 @@ class OrchestratorTurnMixin:
             non_schema_single = (
                 not verifier
                 and not wf.get("verifier_seat")
-                and not self._seat_has(cfg, lambda c: c.structured_output)
+                and not self.instances.seat_has(cfg, lambda c: c.structured_output)
                 and bool(raw_reply)
             )
             if not native and not non_schema_single:

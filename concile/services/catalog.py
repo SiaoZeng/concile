@@ -1,101 +1,35 @@
-"""Provider instances, catalog discovery, seat access policy resolution, and snapshot assembly.
+"""Provider catalog discovery, the room's slash-command catalog, and snapshot assembly (`CatalogService`, plan
+task 4D).
 
-Every provider-specific decision comes from the provider registry (`concile.providers`): a seat resolves its
-`instance` (missing -> its provider's default instance), and the instance's capabilities, labels, access-mode
-picker and bound adapter answer the rest.
+Every provider-specific decision comes from the provider registry (`concile.providers`) through the
+`Instances` port; the instances' own catalog part (`providerInstances`, model listings, their revision) comes
+from the same service through its `InstanceCatalog` port.
 """
 
 from __future__ import annotations
 
 import concurrent.futures
-import contextlib
 import hashlib
 import json
 import threading
 import time
-from pathlib import Path
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional
 
-from concile.catalog_service import discover_workspaces
+from concile.catalog_service import CatalogDiscoveryCache, discover_workspaces
 from concile.event_log_rooms import RoomNotFoundError
 from concile.i18n import resolve_locale, t
+from concile.log import get_logger
 from concile.orchestrator_common import CATALOG_TTL_SECONDS, _CATALOG_PROVIDER_TIMEOUT
 from concile.providers import registry
-from concile.providers.drivers import (
-    DEFAULT_INSTANCE_BY_ID,
-    DRIVER_SPECS,
-    LEGACY_ADAPTER_ATTRS,
-    driver_catalog,
-    resolve_instance_id,
-)
-from concile.providers.instances import (
-    REASON_DRIVER_MISMATCH,
-    REASON_MODELS_UNAVAILABLE,
-    REASON_UNKNOWN_INSTANCE,
-    InstanceReason,
-    InstanceStore,
-    default_instance_spec,
-    is_builtin_default,
-    public_instance,
-    validate_instance,
-)
-from concile.providers.registry import Instance, Unavailable, create_adapter
+from concile.providers.registry import Instance
 from concile.providers.slash_modes import SESSION_COMMANDS_REVISION_KEY
 from concile.redaction import normalize_workspace_path
+from concile.services.ports import CatalogInstances, SeatScopes
+from concile.services.runtime import Executors, ShutdownGate, effective_locale, safe_call
 from concile.slash_commands import build_capability_catalog
 from concile.workspace_evidence import detect_git_root
-from concile.log import get_logger
 
 logger = get_logger(__name__)
-
-# Optional adapter hooks that sign a cheap file/runtime catalog state (first one an adapter has wins).
-_CATALOG_SIGNATURE_HOOKS = ("catalog_signature", "config_signature", "models_revision")
-_BLOCKED_POLICY = {
-    "effective_access_mode": "unavailable",
-    "enforceable": False,
-    "blocked": True,
-    "enforcement": "none",
-    "blocks_file_writes": False,
-    "blocks_shell": False,
-    "blocks_mcp_mutations": False,
-    "reason_key": "",
-}
-
-
-@contextlib.contextmanager
-def _rejections() -> Iterator[None]:
-    """Store refusals (driver change, default or used instance) are known outcomes: `InstanceRejected`."""
-    try:
-        yield
-    except InstanceRejected:
-        raise
-    except ValueError as exc:
-        raise InstanceRejected(str(exc)) from exc
-
-
-def _row_matches(row: Mapping[str, Any], spec: Any) -> bool:
-    """Whether a stored row still describes the bound spec (then its adapter is kept)."""
-    try:
-        return registry.spec_from_row(row) == spec
-    except ValueError:
-        logger.debug("stored provider instance row is invalid; rebinding it", exc_info=True)
-        return False
-
-
-def _model_entries(infos: Any) -> List[Dict[str, Any]]:
-    """`DriverBase.list_models` results as catalog model entries (`{"id", "displayName", ...details}`)."""
-    out: List[Dict[str, Any]] = []
-    for info in infos or []:
-        entry = dict(info.details)
-        entry["id"] = info.id
-        entry.setdefault("displayName", info.label)
-        out.append(entry)
-    return out
-
-
-def _revision(payload: Any) -> str:
-    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 def _revision_token(providers_version: str, fast_sigs: Mapping[str, str], instances_rev: str) -> str:
@@ -122,326 +56,29 @@ def _list_agents(adapter: Any) -> Any:
     return fn() if callable(fn) else []
 
 
-class InstanceRejected(ValueError):
-    """An instance change refused before any write (busy, unknown, locked default, still used by a seat)."""
+class CatalogService:
+    """Provider catalog (parallel load, stale-while-revalidate, background warm-up), slash catalog, snapshots."""
 
-
-class InstanceBusyError(InstanceRejected):
-    """A provider instance cannot change while one of its seats runs a turn."""
-
-
-class OrchestratorCatalogMixin:
-    """Provider instances, catalog discovery, seat access policy resolution, and snapshot assembly."""
-
-    # ------------------------------------------------------------------ provider instances
-
-    def _init_provider_instances(self, injected: Mapping[str, Any], data_dir: Path) -> None:
-        """Default-instance adapters (injected or built), stored instances bound to their adapters."""
-        self._data_dir = data_dir
-        self._instances_lock = threading.RLock()
-        self._instances: Dict[str, Any] = {}
-        self._instance_adapters: Dict[str, Any] = {}  # adapters this orchestrator created for other instances
-        # Display state of the stored instances (catalog `providerInstances`), rebuilt with every (re)bind: the
-        # public rows (with the reason code of the unavailable ones), the model listings of the non-default
-        # instances (`{"models": [...]}` or `{"error": InstanceReason}`) and a revision token mixed into
-        # `catalog_revision`.
-        self._instance_views: List[Dict[str, Any]] = []
-        self._instance_models: Dict[str, Dict[str, Any]] = {}
-        self._instance_models_pending: set = set()
-        self._instances_rev = ""
-        for iid, attr in LEGACY_ADAPTER_ATTRS.items():
-            adapter = injected.get(attr) or self._create_instance_adapter(default_instance_spec(iid))
-            setattr(self, attr, adapter)
-        self._instance_store = InstanceStore(self.log)
-        self._instance_store.ensure_defaults()
-        self.reload_provider_instances()
-
-    def _create_instance_adapter(self, spec: Any, overlay: Optional[Mapping[str, str]] = None) -> Any:
-        return create_adapter(DRIVER_SPECS[spec.driver], spec, data_dir=self._data_dir,
-                              approval_bridge_enabled=self._interactive_approvals_enabled,
-                              on_change=lambda: self.log._notify_change(), overlay=overlay)
-
-    def _register_adapter_hooks(self, adapter: Any) -> None:
-        # Post-settle ACP replies -> seat (P1-8); AgyAdapter forwards to its internal ACP client.
-        register = getattr(adapter, "set_continuation_handler", None)  # duck-typed stand-ins may lack it
-        if register is not None:
-            register(self.handle_provider_continuation)
-
-    def reload_provider_instances(self) -> None:
-        """(Re)bind every stored instance; adapters of changed or removed instances are retired through the
-        session pool (`OrchestratorLifecycleMixin._register_adapter_hooks` adopts, `_close_adapter` retires)."""
-        defaults = {iid: getattr(self, attr) for iid, attr in LEGACY_ADAPTER_ATTRS.items()}
-        rows = self._instance_store.rows()
-        with self._instances_lock:
-            first = not self._instances
-            previous, old_adapters = dict(self._instances), dict(self._instance_adapters)
-            built: Dict[str, Any] = {}
-            created: Dict[str, Any] = {}
-            views: List[Dict[str, Any]] = []
-            for row in rows:
-                iid = str(row.get("instance_id") or "")
-                old = previous.get(iid)
-                if (isinstance(old, Instance) and iid in old_adapters
-                        and _row_matches(row, old.spec)):
-                    built[iid], created[iid] = old, old_adapters[iid]
-                    views.append({**public_instance(row), "available": True})
-                    continue
-                result, adapter = registry.bind_instance(
-                    row, default_adapters=defaults, data_dir=self._data_dir,
-                    approval_bridge_enabled=self._interactive_approvals_enabled,
-                    on_change=lambda: self.log._notify_change(), create_adapter=create_adapter)
-                built[result.instance_id if isinstance(result, Unavailable) else result.spec.instance_id] = result
-                if adapter is not None:
-                    created[iid] = adapter
-                    self._register_adapter_hooks(adapter)
-                view = {**public_instance(row), "available": isinstance(result, Instance)}
-                if isinstance(result, Unavailable):
-                    reason = result.explanation
-                    view.update(reason_code=reason.code, reason=reason.detail)
-                views.append(view)
-            for iid in DEFAULT_INSTANCE_BY_ID:  # never without a default instance (rows are ensured at start)
-                if iid not in built:
-                    built[iid] = registry.build_instance(default_instance_spec(iid), adapter=defaults[iid])
-            self._instances, self._instance_adapters = built, created
-            self._instance_views = views
-            # A rebound or removed instance lists its models again (`_load_instance_models`).
-            for iid in [i for i in self._instance_models if built.get(i) is not previous.get(i)]:
-                del self._instance_models[iid]
-            self._catalog_signature_fns = self._signature_hooks(built)
-            self._refresh_instances_revision()
-        if first:
-            for adapter in defaults.values():
-                self._register_adapter_hooks(adapter)
-        for iid, adapter in old_adapters.items():
-            if created.get(iid) is not adapter:
-                self._close_adapter(adapter)
-
-    @staticmethod
-    def _signature_hooks(built: Mapping[str, Any]) -> List[Any]:
-        """(default instance id, first catalog signature hook of its adapter), in catalog order."""
-        hooks = []
-        for iid in registry.DEFAULT_INSTANCE_IDS:
-            inst = built.get(iid)
-            adapter = inst.adapter if isinstance(inst, Instance) else None
-            fn = next((getattr(adapter, h) for h in _CATALOG_SIGNATURE_HOOKS if callable(getattr(adapter, h, None))), None)
-            if fn is not None:
-                hooks.append((iid, fn))
-        return hooks
-
-    def _all_adapters(self) -> List[Any]:
-        """Default-instance adapters in construction order, then the adapters of the other instances."""
-        with self._instances_lock:
-            extra = list(self._instance_adapters.values())
-        return [getattr(self, attr) for attr in LEGACY_ADAPTER_ATTRS.values()] + extra
-
-    def _instance(self, name: str) -> Any:
-        """The built instance `name` (alias-aware): `Instance`, or `Unavailable` for unknown/unusable ids."""
-        iid = resolve_instance_id(name)
-        result = self._instances.get(iid)  # replaced as a whole under `_instances_lock`: lock-free reads
-        return result if result is not None else Unavailable(iid, REASON_UNKNOWN_INSTANCE, "unknown provider instance")
-
-    @staticmethod
-    def _seat_instance_id(cfg: Mapping[str, Any]) -> str:
-        """Seat config `instance`, falling back to its provider (the provider's default instance)."""
-        return str(cfg.get("instance") or cfg.get("provider") or "").strip().lower()
-
-    def _seat_instance(self, cfg: Mapping[str, Any]) -> Any:
-        """The instance a seat runs on; an instance of another driver than the seat's provider is unavailable.
-
-        `provider` is a default instance id (its driver must match) or a driver without default instance.
-        """
-        result = self._instance(self._seat_instance_id(cfg))
-        provider = str(cfg.get("provider") or "").strip().lower()
-        if isinstance(result, Instance):
-            default = DEFAULT_INSTANCE_BY_ID.get(provider)
-            if (default.driver if default is not None else provider) != result.spec.driver:
-                return Unavailable(result.spec.instance_id, REASON_DRIVER_MISMATCH,
-                                   f"instance does not run provider `{provider}`", result.spec.driver)
-        return result
-
-    def _seat_caps(self, cfg: Mapping[str, Any]) -> Any:
-        """Capabilities of the seat's instance (None when it is unavailable)."""
-        inst = self._seat_instance(cfg)
-        return inst.capabilities if isinstance(inst, Instance) else None
-
-    def _seat_room_fork(self, cfg: Mapping[str, Any]) -> str:
-        """How `/fork` carries the seat's session (`Capabilities.room_fork`; `none` when unavailable)."""
-        caps = self._seat_caps(cfg)
-        return caps.room_fork if caps is not None else "none"
-
-    def _default_adapter_with(self, predicate: Any) -> Any:
-        """Adapter of the first bound default instance whose capabilities satisfy `predicate`, else None."""
-        inst = next(iter(self._default_instances_with(predicate)), None)
-        return inst.adapter if inst is not None else None
-
-    def _seat_has(self, cfg: Mapping[str, Any], predicate: Any) -> bool:
-        """Whether the seat's instance is available and its capabilities satisfy `predicate`."""
-        caps = self._seat_caps(cfg)
-        return caps is not None and bool(predicate(caps))
-
-    def _adapter_for(self, name: str) -> Any:
-        """Bound adapter of the instance `name` (a provider id names its default instance), else None."""
-        inst = self._instance(name)
-        return inst.adapter if isinstance(inst, Instance) else None
-
-    def _instances_with(self, predicate: Any) -> List[Any]:
-        with self._instances_lock:
-            items = list(self._instances.values())
-        return [i for i in items if isinstance(i, Instance) and predicate(i.capabilities)]
-
-    def _default_instances_with(self, predicate: Any) -> List[Any]:
-        """Bound default instances (catalog order) whose capabilities satisfy `predicate`."""
-        out = []
-        for iid in registry.DEFAULT_INSTANCE_IDS:
-            inst = self._instance(iid)
-            if isinstance(inst, Instance) and predicate(inst.capabilities):
-                out.append(inst)
-        return out
-
-    def _instance_is_busy(self, iid: str) -> bool:
-        with self._run_lock:
-            return any(info.get("instance") == iid for info in self._active_seats.values())
-
-    def list_provider_instances(self) -> List[Dict[str, Any]]:
-        """Stored instances in every state, as of the last (re)bind: status, reason code + English detail,
-        config and env (references, and literals that are never secret-looking), and the model listing of
-        non-default instances. Served by the catalog (`providerInstances`) and `instance_action`; no I/O."""
-        return self._instances_snapshot()[0]
-
-    def _instances_snapshot(self) -> Tuple[List[Dict[str, Any]], str]:
-        """`list_provider_instances()` with its revision, read together (the revision is refreshed under the
-        same lock whenever the views or model listings change, so the pair is always consistent)."""
-        with self._instances_lock:
-            views, models, rev = self._instance_views, dict(self._instance_models), self._instances_rev
-        out: List[Dict[str, Any]] = []
-        for view in views:
-            item = dict(view)
-            listing = models.get(item["instance_id"])
-            if listing is not None and "error" in listing:
-                item.update(models=[], models_reason_code=listing["error"].code, models_reason=listing["error"].detail)
-            elif listing is not None:
-                item["models"] = listing["models"]
-            out.append(item)
-        return out, rev
-
-    def instance_catalog(self) -> Dict[str, Any]:
-        """Catalog part of the provider instances: every instance (`providerInstances`) and the drivers' config
-        schemas (`providerDrivers`, the UI renders the instance editor from them). `catalog_revision` changes with
-        the instances, so snapshots stay unchanged otherwise. Starts (never waits for) the model listing of newly
-        bound non-default instances; their results arrive with a later revision."""
-        return self._instance_catalog_snapshot()[0]
-
-    def _instance_catalog_snapshot(self) -> Tuple[Dict[str, Any], str]:
-        """`instance_catalog()` with the instances' revision it was read at."""
-        self._load_instance_models(False, missing_only=True)
-        instances, rev = self._instances_snapshot()
-        return {"providerInstances": instances, "providerDrivers": driver_catalog()}, rev
-
-    def _refresh_instances_revision(self) -> None:
-        """Revision of `list_provider_instances()`; it changes `catalog_revision` (call under `_instances_lock`)."""
-        self._instances_rev = _revision(self._instances_snapshot()[0])
-
-    # ------------------------------------------------------------------ model listings of non-default instances
-
-    def _load_instance_models(self, force_refresh: bool, *, missing_only: bool) -> None:
-        """Start the model listing of every bound non-default instance (one thread each, not waited for).
-
-        Results land in `_instance_models` through `_store_instance_models` whenever they arrive (a new
-        `catalog_revision` and a change notification), so a slow or failing endpoint never blocks the catalog:
-        a failure becomes the instance's `models_reason_code`. `missing_only` skips instances already listed.
-        """
-        with self._instances_lock:
-            todo = [inst for iid, inst in self._instances.items()
-                    if iid not in DEFAULT_INSTANCE_BY_ID and isinstance(inst, Instance)
-                    and iid not in self._instance_models_pending
-                    and not (missing_only and iid in self._instance_models)]
-            self._instance_models_pending.update(inst.instance_id for inst in todo)
-        if not todo:
-            return
-        ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(todo), thread_name_prefix="concile-instance-models")
-        try:
-            for inst in todo:
-                fut = ex.submit(lambda inst=inst: _model_entries(inst.driver.list_models(inst, refresh=force_refresh)))
-                fut.add_done_callback(lambda f, inst=inst: self._store_instance_models(inst, f))
-        finally:
-            ex.shutdown(wait=False)
-
-    def _store_instance_models(self, inst: Any, fut: Any) -> None:
-        iid = inst.instance_id
-        try:
-            entry: Dict[str, Any] = {"models": fut.result()}
-        except Exception as exc:
-            logger.debug("model listing of provider instance %r failed", iid, exc_info=True)
-            entry = {"error": InstanceReason.of(REASON_MODELS_UNAVAILABLE, f"{type(exc).__name__}: {exc}")}
-        with self._instances_lock:
-            self._instance_models_pending.discard(iid)
-            stale = self._instances.get(iid) is not inst
-            if stale or self._instance_models.get(iid) == entry:
-                changed = False
-            else:
-                self._instance_models[iid] = entry
-                self._refresh_instances_revision()
-                changed = True
-        if self._closed:
-            return
-        if stale:  # rebound while listing: list the new binding (its own start was skipped as pending)
-            self._load_instance_models(False, missing_only=True)
-        elif changed:
-            self.log._notify_change()
-
-    def save_provider_instance(self, *, instance_id: str, driver: str, label: str = "",
-                               config: Optional[Mapping[str, Any]] = None, env: Optional[List[Any]] = None,
-                               enabled: bool = True) -> Dict[str, Any]:
-        """Create or update an instance (validated before any write; default instances: label/enabled only)."""
-        spec = validate_instance(instance_id=instance_id, driver=driver, label=label, config=config, env=env,
-                                 enabled=enabled)
-        if spec.instance_id in DEFAULT_INSTANCE_BY_ID and not is_builtin_default(spec):
-            raise InstanceRejected(t("instance.default_locked", self._effective_locale(), instance=spec.instance_id))
-        self._reject_busy_instance(spec.instance_id)
-        with _rejections():
-            saved = self._instance_store.save(instance_id=spec.instance_id, driver=spec.driver, label=spec.label,
-                                              config=dict(spec.config), env=[e.to_json() for e in spec.env],
-                                              enabled=spec.enabled)
-        self.reload_provider_instances()
-        return self._instance_summary(saved.instance_id)
-
-    def set_provider_instance_enabled(self, instance_id: str, enabled: bool) -> Dict[str, Any]:
-        """Toggle only `enabled`: an invalid stored row can still be disabled (its config is not rewritten)."""
-        iid = resolve_instance_id(instance_id)
-        self._reject_busy_instance(iid)
-        if not self._instance_store.set_enabled(iid, bool(enabled)):
-            raise InstanceRejected(t("instance.not_found", self._effective_locale(), instance=iid))
-        self.reload_provider_instances()
-        return self._instance_summary(iid)
-
-    def delete_provider_instance(self, instance_id: str) -> bool:
-        iid = str(instance_id or "").strip().lower()
-        self._reject_busy_instance(iid)
-        with _rejections():
-            deleted = self._instance_store.delete(iid)
-        if not deleted:
-            raise InstanceRejected(t("instance.not_found", self._effective_locale(), instance=iid))
-        self.reload_provider_instances()
-        return True
-
-    def _reject_busy_instance(self, iid: str) -> None:
-        if self._instance_is_busy(iid):
-            raise InstanceBusyError(t("instance.busy", self._effective_locale(), instance=iid))
-
-    def _instance_summary(self, iid: str) -> Dict[str, Any]:
-        return next((i for i in self.list_provider_instances() if i["instance_id"] == iid), {"instance_id": iid})
-
-    # ------------------------------------------------------------------ catalog
-
-    @staticmethod
-    def _safe_call(fn: Any, default: Any, *args: Any, **kwargs: Any) -> Any:
-        if fn is None:
-            return default
-        try:
-            return fn(*args, **kwargs)
-        except Exception:
-            logger.debug("catalog provider call failed; using the default", exc_info=True)
-            return default
+    def __init__(self, log: Any, *, ledger: Any, workflows: Any, worktrees: Any, attachments: Any, scheduler: Any,
+                 gate: ShutdownGate, executors: Executors, instances: CatalogInstances, scopes: SeatScopes) -> None:
+        self.log = log
+        self.ledger = ledger
+        self.workflows = workflows
+        self.worktrees = worktrees
+        self.attachments = attachments
+        self.scheduler = scheduler
+        self._gate = gate
+        self._executors = executors
+        self._instances = instances
+        self._scopes = scopes
+        self._catalog_lock = threading.Lock()
+        self._catalog_load_lock = threading.Lock()
+        self._catalog_providers: Optional[Dict[str, Any]] = None
+        self._catalog_ts = 0.0
+        self._catalog_version = ""
+        self._catalog_fast_sigs: Dict[str, str] = {}
+        self._catalog_refreshing = False
+        self._discovery_cache = CatalogDiscoveryCache(ttl_seconds=60.0)
 
     @staticmethod
     def _call_list_models(adapter: Any, force_refresh: bool) -> List[Dict[str, Any]]:
@@ -464,8 +101,8 @@ class OrchestratorCatalogMixin:
     def _fast_catalog_signatures(self) -> Dict[str, str]:
         """Collect lightweight (< 1 ms, no subprocess) change signatures for local-file / runtime providers."""
         sigs: Dict[str, str] = {}
-        for iid, fn in self._catalog_signature_fns:
-            val = self._safe_call(fn, "")
+        for iid, fn in self._instances.catalog_signature_fns():
+            val = safe_call(fn, "")
             if val and val != "0":
                 sigs[iid] = str(val)
         return sigs
@@ -476,21 +113,20 @@ class OrchestratorCatalogMixin:
         token and the UI refetches the catalog only when something moved. Empty until a catalog was loaded."""
         with self._catalog_lock:
             base = self._catalog_version
-        with self._instances_lock:
-            instances_rev = self._instances_rev
+        instances_rev = self._instances.instances_revision()
         return _revision_token(base, self._fast_catalog_signatures(), instances_rev)
 
     def _load_provider_entry(self, provider: str, force_refresh: bool) -> Dict[str, Any]:
-        adapter = self._adapter_for(provider)
+        adapter = self._instances.adapter_for(provider)
         caps = registry.capabilities_for(provider)
         # A profile CLI without availability probe (or a failing one) is listed as available, as before 3B;
         # a disabled or broken instance never is.
-        available = adapter is not None and bool(self._safe_call(getattr(adapter, "is_available", None),
+        available = adapter is not None and bool(safe_call(getattr(adapter, "is_available", None),
                                                                  caps.seat_profiles))
         models = self._call_list_models(adapter, force_refresh)
         entry: Dict[str, Any] = {"label": registry.label_for(provider), "available": available, "models": models or []}
         if caps.seat_profiles:
-            seats = self._safe_call(getattr(adapter, "list_seats", None), [])
+            seats = safe_call(getattr(adapter, "list_seats", None), [])
             entry["profiles"] = [s["target"] for s in (seats or []) if isinstance(s, dict) and s.get("target")]
         entry["accessModes"] = registry.access_mode_options_for(provider)
         return entry
@@ -500,7 +136,7 @@ class OrchestratorCatalogMixin:
         order = registry.DEFAULT_INSTANCE_IDS
         out: Dict[str, Any] = {}
         # Model listings of the non-default instances run alongside, never waited for (`_store_instance_models`).
-        self._load_instance_models(force_refresh, missing_only=False)
+        self._instances.load_instance_models(force_refresh, missing_only=False)
         ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(order), thread_name_prefix="concile-catalog")
         try:
             futs = {p: ex.submit(self._load_provider_entry, p, force_refresh) for p in order}
@@ -603,7 +239,7 @@ class OrchestratorCatalogMixin:
                         cached = base
             with self._catalog_lock:
                 age = time.monotonic() - self._catalog_ts
-                if age > CATALOG_TTL_SECONDS and not self._catalog_refreshing and not self._closed:
+                if age > CATALOG_TTL_SECONDS and not self._catalog_refreshing and not self._gate.closed:
                     # Stale-while-revalidate: answer instantly, refresh in the background.
                     self._catalog_refreshing = True
                     threading.Thread(target=self._background_refresh, daemon=True, name="concile-catalog-refresh").start()
@@ -622,7 +258,7 @@ class OrchestratorCatalogMixin:
     def warm_catalog_async(self) -> threading.Thread:
         """Pre-load providers + slow discovery caches (`agy agents`, `codex skills`, workspaces) in parallel."""
         def _warm() -> None:
-            if self._closed:
+            if self._gate.closed:
                 return
             try:
                 rooms = self.log.list_rooms(limit=20)
@@ -631,11 +267,11 @@ class OrchestratorCatalogMixin:
                 logger.debug("could not list recent room workspaces for catalog warm-up", exc_info=True)
                 extra_ws = ()
             futs = []
-            warmers = [lambda: self._safe_call(self._get_providers, None, False)]
-            for inst in self._default_instances_with(lambda caps: caps.agent_discovery):
+            warmers = [lambda: safe_call(self._get_providers, None, False)]
+            for inst in self._instances.default_instances_with(lambda caps: caps.agent_discovery):
                 warmers.append(lambda inst=inst: self._discovery_cache.get_or_load(
                     ("agents", id(inst.adapter)), inst.adapter.list_agents, fallback=[], has_fallback=True))
-            for inst in self._default_instances_with(lambda caps: caps.structured_interview != "never"):
+            for inst in self._instances.default_instances_with(lambda caps: caps.structured_interview != "never"):
                 warmers.append(lambda inst=inst: self._discovery_cache.get_or_load(
                     ("interview", id(inst.adapter)), lambda: registry.structured_interview_available(inst),
                     fallback=False, has_fallback=True))
@@ -646,10 +282,10 @@ class OrchestratorCatalogMixin:
                 has_fallback=True,
             ))
             for fn in warmers:
-                if self._closed:
+                if self._gate.closed:
                     return
                 try:
-                    futs.append(self._coord_pool.submit(fn))
+                    futs.append(self._executors.coord.submit(fn))
                 except RuntimeError:
                     logger.debug("catalog warm-up pool already shut down", exc_info=True)
                     return
@@ -663,43 +299,14 @@ class OrchestratorCatalogMixin:
         t.start()
         return t
 
-    def resolve_seat_access_policy(
-        self,
-        provider: str,
-        access_mode: str,
-        *,
-        locale: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Resolve configured vs. effective access policy of an instance (a provider id names its default)."""
-        return self._instance_access_policy(self._instance(str(provider or "")), access_mode, locale)
-
-    def _seat_access_policy(self, cfg: Mapping[str, Any], access_mode: str, *,
-                            locale: Optional[str] = None) -> Dict[str, Any]:
-        """`resolve_seat_access_policy` for the instance the seat `cfg` runs on."""
-        return self._instance_access_policy(self._seat_instance(cfg), access_mode, locale)
-
-    def _instance_access_policy(self, inst: Any, access_mode: str, locale: Optional[str]) -> Dict[str, Any]:
-        mode = str(access_mode or "read-only").strip().lower()
-        if isinstance(inst, Instance):
-            raw = registry.access_policy(inst, mode, approval_bridge_enabled=self._interactive_approvals_enabled)
-        else:
-            # Fail closed: an unknown or unavailable instance runs nothing.
-            raw = {"configured_access_mode": mode, **_BLOCKED_POLICY}
-            if inst.code != REASON_UNKNOWN_INSTANCE:
-                raw["reason"] = t("instance.unavailable", locale, instance=inst.instance_id,
-                                  reason=t(inst.explanation.key, locale))
-        reason_key = str(raw.get("reason_key") or "")
-        raw["reason"] = t(reason_key, locale) if reason_key else str(raw.get("reason") or "")
-        return raw
-
     def _localized_access_modes(self, provider: str, locale: str) -> List[Dict[str, Any]]:
-        inst = self._instance(provider)
+        inst = self._instances.instance(provider)
         options = (inst.capabilities.access_mode_options if isinstance(inst, Instance)
                    else registry.access_mode_label_keys_for(provider))
         raw_modes = [{"id": _opt(o, "id"), "label": t(_opt(o, "label_key"), locale)} for o in options]
         out: List[Dict[str, Any]] = []
         for entry in raw_modes:
-            pol = self.resolve_seat_access_policy(provider, entry["id"], locale=locale)
+            pol = self._instances.resolve_seat_access_policy(provider, entry["id"], locale=locale)
             out.append(
                 {
                     **entry,
@@ -715,35 +322,30 @@ class OrchestratorCatalogMixin:
             )
         return out
 
-    def _effective_locale(self, explicit: Optional[str] = None) -> str:
-        get_loc = getattr(self.log, "get_locale", None)
-        stored = get_loc() if callable(get_loc) else ""
-        return resolve_locale(explicit=explicit, stored=stored)
-
     def _acp_commands(self, room_id, seats, sessions):
         dynamic = {}
         for cfg in seats:
             provider, handle = cfg["provider"], cfg["handle"]
             sid = (sessions.get(handle) or {}).get("external_thread_id")
-            if not isinstance(inst := self._seat_instance(cfg) if cfg["enabled"] and sid else None, Instance) or not inst.capabilities.session_commands:
+            if not isinstance(inst := self._instances.seat_instance(cfg) if cfg["enabled"] and sid else None, Instance) or not inst.capabilities.session_commands:
                 continue
             adapter = inst.adapter
             if hasattr(adapter, "seat_commands"):
                 commands = adapter.seat_commands(f"{room_id}:{handle}", sid)
             else:
-                commands = self._safe_call(getattr(adapter, "available_commands", None), [], sid)
+                commands = safe_call(getattr(adapter, "available_commands", None), [], sid)
             for command in commands:
                 key = (provider, command["name"])
                 item = dynamic.setdefault(key, {**command, "provider": provider, "seat_sessions": {}})
                 item["seat_sessions"][handle] = sid
         return [dynamic[key] for key in sorted(dynamic)]
 
-    def _slash_catalog(self, room, workspace, locale, *, discover=True, probe_interview=False, force_refresh=False):
+    def slash_catalog(self, room, workspace, locale, *, discover=True, probe_interview=False, force_refresh=False):
         seats = (room or {}).get("seat_configs") or []
         sessions = self.log.list_seat_sessions(room["room_id"]) if discover and room else {}
         dynamic = self._acp_commands((room or {}).get("room_id", ""), seats, sessions)
-        policies = {c["handle"]: self._room_seat_policy(room, c, locale) for c in seats}
-        seat_insts = [(cfg, self._seat_instance(cfg)) for cfg in seats]
+        policies = {c["handle"]: self._scopes.room_seat_policy(room, c, locale) for c in seats}
+        seat_insts = [(cfg, self._instances.seat_instance(cfg)) for cfg in seats]
 
         def _first(predicate: Any) -> Any:
             return next((inst for cfg, inst in seat_insts if cfg.get("enabled") and isinstance(inst, Instance)
@@ -761,7 +363,7 @@ class OrchestratorCatalogMixin:
         if discover and agent_inst is not None:
             loads["agents"] = (("agents", id(agent_inst.adapter)), lambda: _list_agents(agent_inst.adapter),
                                force_refresh, [])
-        if interview_inst is not None and (discover or probe_interview) and self._interactive_approvals_enabled:
+        if interview_inst is not None and (discover or probe_interview) and self._instances.approvals_enabled:
             loads["interview"] = (("interview", id(interview_inst.adapter)),
                                   lambda: registry.structured_interview_available(interview_inst),
                                   force_refresh or probe_interview, False)
@@ -788,7 +390,7 @@ class OrchestratorCatalogMixin:
                                                      has_fallback=True)
 
         if len(loads) > 1:
-            futs = {name: self._coord_pool.submit(_load, spec) for name, spec in loads.items()}
+            futs = {name: self._executors.coord.submit(_load, spec) for name, spec in loads.items()}
             return {name: fut.result() for name, fut in futs.items()}
         return {name: _load(spec) for name, spec in loads.items()}
 
@@ -796,7 +398,7 @@ class OrchestratorCatalogMixin:
         """Per-seat availability that depends on live capabilities (interview, read-only, native steering)."""
         plan_on = next(entry for entry in entries if entry["name"] == "plan on")
         steer_entry = next((entry for entry in entries if entry["name"] == "steer"), None)
-        if interview_inst is not None and probed and not (self._interactive_approvals_enabled and interview_supported):
+        if interview_inst is not None and probed and not (self._instances.approvals_enabled and interview_supported):
             grill = next(entry for entry in entries if entry["name"] == "grill-me")
             for cfg, inst in seat_insts:
                 if isinstance(inst, Instance) and inst.capabilities.structured_interview != "never":
@@ -805,7 +407,7 @@ class OrchestratorCatalogMixin:
                         reason=t("slash.interview_unavailable", locale),
                     )
         for cfg, inst in seat_insts:
-            restricted = self._instance_access_policy(inst, "read-only", locale)
+            restricted = self._instances.instance_access_policy(inst, "read-only", locale)
             if restricted["blocked"]:
                 plan_on["seat_capabilities"][cfg["handle"]].update(available=False, reason=restricted["reason"])
             if steer_entry is not None and not (isinstance(inst, Instance) and registry.native_steering(inst)):
@@ -823,7 +425,7 @@ class OrchestratorCatalogMixin:
         room_id: Optional[str] = None,
         workspace_path: Optional[str] = None,
     ) -> Dict[str, Any]:
-        eff_loc = self._effective_locale(locale)
+        eff_loc = effective_locale(self.log, locale)
         if force_refresh:
             self._discovery_cache.invalidate()
         # The revision of this payload is derived from exactly what it carries, never read afterwards: a change
@@ -850,7 +452,7 @@ class OrchestratorCatalogMixin:
             entry["label"] = t(f"provider.{k}", eff_loc)
             entry["accessModes"] = self._localized_access_modes(k, eff_loc)
             localized_providers[k] = entry
-        slash_catalog = self._slash_catalog(active_room, ws_for_skills, eff_loc, force_refresh=bool(force_refresh))
+        slash_catalog = self.slash_catalog(active_room, ws_for_skills, eff_loc, force_refresh=bool(force_refresh))
         ws_list = self._discovery_cache.get_or_load(
             ("workspaces", tuple(sorted(set(extra_ws)))),
             lambda: discover_workspaces(extra_ws),
@@ -860,7 +462,7 @@ class OrchestratorCatalogMixin:
             providers_version = self._catalog_version if self._catalog_providers is providers else None
         if providers_version is None:
             providers_version = self._providers_fingerprint(providers)
-        instances, instances_rev = self._instance_catalog_snapshot()
+        instances, instances_rev = self._instances.instance_catalog_snapshot()
         revision = _revision_token(providers_version, fast_sigs, instances_rev)
         return {
             "locale": eff_loc,
@@ -882,12 +484,12 @@ class OrchestratorCatalogMixin:
         """
         room = self.log.get_room(room_id) if room_id else self.log.latest_room()
         if room_id and room is None:
-            raise RoomNotFoundError(t("room.not_found", self._effective_locale(), room=room_id))
+            raise RoomNotFoundError(t("room.not_found", effective_locale(self.log), room=room_id))
         if room and (workspace is None or normalize_workspace_path(workspace) == room["workspace_path"]):
             return room
         with self.scheduler.admission.admit() as allowed:
             if not allowed:
-                raise RuntimeError(t("dispatch.app.draining", self._effective_locale()))
+                raise RuntimeError(t("dispatch.app.draining", effective_locale(self.log)))
             return self.log.ensure_room(room_id=room_id, workspace_path=workspace, must_exist=bool(room_id))
 
     def _workspace_recovery_interactions(
@@ -949,7 +551,7 @@ class OrchestratorCatalogMixin:
         if room_id:
             room = next((r for r in rooms if r["room_id"] == room_id), None) or self.log.get_room(room_id)
             if room is None:
-                raise RoomNotFoundError(t("room.not_found", self._effective_locale(), room=room_id))
+                raise RoomNotFoundError(t("room.not_found", effective_locale(self.log), room=room_id))
         elif rooms:
             active_rooms = [r for r in rooms if not r.get("archived")]
             room = active_rooms[0] if active_rooms else rooms[0]
@@ -966,7 +568,7 @@ class OrchestratorCatalogMixin:
         get_loc = getattr(self.log, "get_locale", None)
         stored_locale = get_loc() if callable(get_loc) else ""
         eff_loc = resolve_locale(stored=stored_locale)
-        effective_policies = {cfg["handle"]: self._room_seat_policy(room, cfg, eff_loc)
+        effective_policies = {cfg["handle"]: self._scopes.room_seat_policy(room, cfg, eff_loc)
                               for cfg in room.get("seat_configs") or []}
         return {
             "incremental": after > 0,

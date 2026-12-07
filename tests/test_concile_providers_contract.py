@@ -208,7 +208,7 @@ def test_resolve_negotiable_matches_the_orchestrator_checks():
         assert resolve_negotiable("always", advertised, _STEER) is True
         assert resolve_negotiable("never", advertised, _STEER) is False
         assert resolve_negotiable("if_advertised", advertised, _STEER) is bool(isinstance(advertised, dict) and advertised.get(_STEER))
-        # orchestrator_turns.py:479 (opencode): no dict, no key, or a truthy key.
+        # services/turns.py (opencode): no dict, no key, or a truthy key.
         expected = not isinstance(advertised, dict) or _STEER not in advertised or bool(advertised.get(_STEER))
         assert resolve_negotiable("unless_declined", advertised, _STEER) is expected
     with pytest.raises(ValueError):
@@ -228,7 +228,7 @@ class _CapsAdapter:
 
 
 def _orchestrator_can_live_steer(prov: str, adapter: Any) -> bool:
-    """orchestrator_turns.py:470-487 (targeted follow-up -> live steer), verbatim."""
+    """services/turns.py (targeted follow-up -> live steer), verbatim."""
     oc_caps = (
         adapter.capabilities()
         if prov == "opencode" and adapter is not None and callable(getattr(adapter, "capabilities", None))
@@ -248,7 +248,7 @@ def _orchestrator_can_live_steer(prov: str, adapter: Any) -> bool:
 
 
 def _catalog_steer_available(prov: str, caps: Any) -> bool:
-    """orchestrator_catalog.py:550-557 plus the `/steer` provider modes of slash_commands."""
+    """services/catalog.py plus the `/steer` provider modes of slash_commands."""
     modes = next(spec for spec in _COMMAND_SPECS if spec["name"] == "steer")["provider_modes"]
     if prov not in modes:
         return False
@@ -301,16 +301,16 @@ def test_capabilities_match_what_the_orchestrator_derives_today(orch_factory, ag
     assert resolve_agy_transport({"transport": "auto"}) == ("acp" if agy_acp else "stream-json")
     for prov in sorted(VALID_PROVIDERS):
         caps = registry.capabilities_for(prov)
-        adapter = orch._adapter_for(prov)
+        adapter = orch.instances.adapter_for(prov)
         run_turn = orch.agy.run_acp_turn if prov == "antigravity" and agy_acp else adapter.run_turn
         params = _params(run_turn)
         # Access policies: every enforced (not blocked) configured mode, per approval-bridge state.
         for bridge, o in orchestrators.items():
             for mode in sorted(VALID_ACCESS_MODES):
-                pol = o.resolve_seat_access_policy(prov, mode)
+                pol = o.instances.resolve_seat_access_policy(prov, mode)
                 assert (not pol["blocked"]) is (mode in caps.enforced_access_modes(approval_bridge_enabled=bridge)), \
                     (prov, mode, bridge)
-        ro = orch.resolve_seat_access_policy(prov, "read-only")
+        ro = orch.instances.resolve_seat_access_policy(prov, "read-only")
         assert caps.read_only_enforced is (not ro["blocked"] and bool(ro["blocks_file_writes"])), prov
         assert caps.timeout_policy.idle_timeout is ("idle_timeout" in params), prov
         assert (caps.transport == "acp") is ((prov == "antigravity" and agy_acp) or prov in _LEGACY_ACP_PROVIDERS), prov
@@ -320,7 +320,7 @@ def test_capabilities_match_what_the_orchestrator_derives_today(orch_factory, ag
         assert caps.attachments is ("attachment_inputs" in params), prov
         assert caps.interrupt is callable(getattr(adapter, "cancel", None)), prov
         assert (caps.structured_interview != "never") is callable(getattr(adapter, "supports_structured_interview", None))
-        # `/btw` fork (orchestrator_turns.py:1757-1764) and `/fork` (orchestrator_slash.py:120-150).
+        # `/btw` fork (services/turns.py) and `/fork` (services/slash.py).
         assert caps.fork_session is (prov == "antigravity" and agy_acp), prov
         expected_fork = ("immediate" if prov == "codex" and callable(getattr(adapter, "fork_thread", None))
                          else "on_next_turn" if prov == "claude" else "none")
@@ -334,7 +334,7 @@ def test_capabilities_match_what_the_orchestrator_derives_today(orch_factory, ag
                          if prov in _LEGACY_ACP_PROVIDERS else prov == "antigravity" and agy_acp)
         assert caps.post_settle_continuation is expected_post, prov
         assert caps.background_activity is (prov == "antigravity" and not agy_acp), prov
-    # Live steering of antigravity follows its transport (orchestrator_cancel.py:304-307, catalog caps map).
+    # Live steering of antigravity follows its transport (services/rooms.py, catalog caps map).
     caps = registry.capabilities_for("antigravity")
     assert resolve_negotiable(caps.mid_turn_steering, orch.agy.capabilities(), _STEER) is agy_acp
     assert _orchestrator_can_live_steer("antigravity", orch.agy) is agy_acp

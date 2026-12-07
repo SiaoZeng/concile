@@ -11,12 +11,11 @@ from concile.event_log import VALID_ACCESS_MODES
 from concile.event_log_rooms import RoomNotFoundError
 from concile.i18n import normalize_locale, t
 from concile.log import get_logger
-from concile.orchestrator_cancel import ROOM_DELETE_IDLE_TIMEOUT_S, RoomDeletionRejected
-from concile.orchestrator_catalog import InstanceRejected
 from concile.providers.drivers import ROOM_STEER_DISPATCH_ACTION, is_valid_instance_id
 from concile.providers.instances import validate_instance
 from concile.providers.registry import full_access_mode_for
 from concile.redaction import normalize_seat_handle, redact_text
+from concile.services.runtime import ROOM_DELETE_IDLE_TIMEOUT_S, InstanceRejected, RoomDeletionRejected
 from concile.slash_commands import parse_slash_command
 
 logger = get_logger(__name__)
@@ -191,9 +190,9 @@ class ServerDispatchMixin:
         if status != "completed" and run is None:
             detail = result.get("error") or status
             if status == "failed" and result.get("reason") == "legacy_writer_rejection":
-                detail = t("request.chat_not_sent", self.orch._effective_locale())
+                detail = t("request.chat_not_sent", self.orch.effective_locale())
             message = detail if status == "failed" else t(
-                "request.unconfirmed", self.orch._effective_locale(), request_id=record["client_request_id"], detail=detail)
+                "request.unconfirmed", self.orch.effective_locale(), request_id=record["client_request_id"], detail=detail)
             return {
                 "text": message, "is_error": True,
                 "structured": {"error": message, "client_request_id": record["client_request_id"],
@@ -215,7 +214,7 @@ class ServerDispatchMixin:
                 extra_copy["copied_text"] = self.orch.log.export_room_markdown(room_id, last_round_only=False)
         return {
             "text": t("request.accepted" if run else "request.completed",
-                      self.orch._effective_locale(), request_id=record["client_request_id"]),
+                      self.orch.effective_locale(), request_id=record["client_request_id"]),
             "structured": {
                 **result, **snapshot, **extra_copy, "action": record["action"], "deduplicated": True,
                 "client_request_id": record["client_request_id"], "request_status": status,
@@ -266,7 +265,7 @@ class ServerDispatchMixin:
         """The room `room_id`, or `RoomNotFoundError` (localized) when no such room exists."""
         room = self.orch.log.get_room(room_id)
         if room is None:
-            raise RoomNotFoundError(t("room.not_found", self.orch._effective_locale(), room=room_id))
+            raise RoomNotFoundError(t("room.not_found", self.orch.effective_locale(), room=room_id))
         return room
 
     def _execute_app_dispatch(self, args: Dict[str, Any], reserved_request: tuple[str, str]) -> Dict[str, Any]:
@@ -686,13 +685,13 @@ class ServerDispatchMixin:
                 if not tgt_cfg or not tgt_cfg.get("enabled"):
                     raise PermissionError(t("dispatch.app.handover_seat"))
                 tgt_prov = tgt_cfg["provider"]
-                if (tgt_caps := self.orch._seat_caps(tgt_cfg)) is None or tgt_caps.native_goal == "none":  # resumes the goal natively
+                if (tgt_caps := self.orch.instances.seat_caps(tgt_cfg)) is None or tgt_caps.native_goal == "none":  # resumes the goal natively
                     raise ValueError(t("dispatch.app.handover_provider"))
                 if pl.get("target_provider") and str(pl["target_provider"]).strip().lower() != tgt_prov:
                     raise PermissionError(t("dispatch.app.handover_mismatch"))
-                tgt_mode = self.orch._seat_execution_scope(room, tgt_cfg)[1]
-                tgt_pol = self.orch._seat_access_policy(tgt_cfg, tgt_mode)
-                tgt_pol["policy_hash"] = self.orch._compute_seat_policy_hash(rid, tgt_cfg["handle"])
+                tgt_mode = self.orch.scopes.seat_execution_scope(room, tgt_cfg)[1]
+                tgt_pol = self.orch.instances.seat_access_policy(tgt_cfg, tgt_mode)
+                tgt_pol["policy_hash"] = self.orch.scopes.compute_seat_policy_hash(rid, tgt_cfg["handle"])
                 res = self.orch.workflows.create_handover_interaction(
                     str(pl.get("workflow_id") or ""),
                     goal_id=str(pl.get("goal_id") or ""),

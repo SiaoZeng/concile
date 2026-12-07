@@ -442,7 +442,7 @@ def test_auto_compact_triggers_for_codex_and_agy_and_respects_baseline_and_toggl
 
         monkeypatch.setattr(orch.codex, "run_turn", fake_codex)
         monkeypatch.setattr(orch.agy, "run_acp_turn", fake_agy_acp)
-        assert orch._seat_instance(_two_seat_configs()[0]).capabilities.native_compact is True
+        assert orch.instances.seat_instance(_two_seat_configs()[0]).capabilities.native_compact is True
 
         # Turn 1: BOTH seats must auto-compact before answering!
         orch.send_message(room_id=rid, prompt="Continue H-Net", wait_seconds=10)
@@ -733,7 +733,7 @@ def test_auto_compact_skips_stream_json_agy_seats(tmp_path: Path, monkeypatch: p
             auto_compact=True,
         )
         rid = room["room_id"]
-        assert orch._seat_instance(_two_seat_configs()[0]).capabilities.native_compact is False
+        assert orch.instances.seat_instance(_two_seat_configs()[0]).capabilities.native_compact is False
         log.upsert_seat_session(rid, "antigravity", external_thread_id="agy-sj-1", transport="agy_warm_stream_json")
         log.update_seat_session_meta(rid, "antigravity", last_usage=dict(agy_debt))
         prompts: List[str] = []
@@ -918,8 +918,8 @@ def test_autopilot_per_seat_stop_and_unrelated_run_id_stop(
         assert codex_entered.wait(timeout=5.0)
         # Unrelated run_id must NOT stop our active autopilot session.
         orch.stop_room_run(rid, run_id="run_unrelated_999")
-        with orch._run_lock:
-            sessions = orch._autopilot_sessions.get(rid, [])
+        with orch.runs.lock:
+            sessions = orch.autopilot._sessions.get(rid, [])
             assert len(sessions) == 1 and not sessions[0].cancel_ev.is_set()
 
         # Per-seat stop on @codex must halt autopilot with user_stop instead of waking @codex in Round 2!
@@ -1013,7 +1013,7 @@ def test_autopilot_worktree_edits_count_as_progress(
             auto_max_rounds=6,
         )
         rid = room["room_id"]
-        monkeypatch.setattr(orch, "_seat_execution_scope", lambda _room, _cfg: (str(ws_codex), "full-access"))
+        monkeypatch.setattr(orch.scopes, "seat_execution_scope", lambda _room, _cfg: (str(ws_codex), "full-access"))
         step = [0]
 
         def fake_codex(prompt: str, **kw: Any) -> Dict[str, Any]:
@@ -1486,7 +1486,7 @@ def test_btw_skips_workspace_write_lease_and_enforces_readonly_where_supported(
         )
         try:
             # 1. `@codex /btw Stand?` must NOT start an unfenced writer while another run holds the lease.
-            ro_policy = orch.resolve_seat_access_policy("codex", "read-only")
+            ro_policy = orch.instances.resolve_seat_access_policy("codex", "read-only")
             assert bool(ro_policy["blocked"]) is (not codex_read_only_enforceable)
             res_codex = orch.send_message(room_id=rid, prompt="@codex /btw Stand?", wait_seconds=10)
             assert res_codex["targets"] == ["codex"]

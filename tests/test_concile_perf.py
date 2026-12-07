@@ -306,15 +306,15 @@ def test_catalog_loads_providers_in_parallel_and_serves_stale_while_revalidating
         assert time.monotonic() - t0 < 0.3  # cached
 
         # Expire the cache: answer immediately from stale data, refresh in the background.
-        orch._catalog_ts -= 10_000
+        orch.catalog._catalog_ts -= 10_000
         t0 = time.monotonic()
         stale = orch.get_catalog()
         assert time.monotonic() - t0 < 0.3
         assert stale["refreshing"] is True
         deadline = time.monotonic() + 3.0
-        while orch._catalog_refreshing and time.monotonic() < deadline:
+        while orch.catalog._catalog_refreshing and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert orch._catalog_refreshing is False
+        assert orch.catalog._catalog_refreshing is False
         assert agy.calls[-1] is True  # background refresh bypasses adapter caches
     finally:
         orch.close()
@@ -799,11 +799,11 @@ def test_orchestrator_coord_pool_stale_lease_import_and_batch_fences(tmp_path):
     log = EventLog(db_path=tmp_path / "concile.db")
     orch = ConcileOrchestrator(event_log=log, agy=_QuietAdapter(), codex=_QuietAdapter())
     try:
-        assert orch._coord_pool is not orch._pool
-        lock = orch._get_seat_lock("room_evict", "codex")
-        assert "room_evict:codex" in orch._seat_locks
-        orch.evict_room_locks("room_evict")
-        assert "room_evict:codex" not in orch._seat_locks
+        assert orch.executors.coord is not orch.executors.seat
+        lock = orch.seat_locks.get("room_evict", "codex")
+        assert "room_evict:codex" in orch.seat_locks.locks
+        orch.seat_locks.evict_room("room_evict")
+        assert "room_evict:codex" not in orch.seat_locks.locks
         assert lock is not None
 
         ledger = ExecutionLedger(log)

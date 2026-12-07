@@ -20,12 +20,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import concile_server
-from concile import orchestrator_catalog
+from concile.services import instances as instances_service
 from concile.event_log import EventLog
 from concile.i18n import t
 from concile.mcp_protocol import TOOLS
 from concile.orchestrator import ConcileOrchestrator
-from concile.orchestrator_catalog import InstanceBusyError
+from concile.services.runtime import InstanceBusyError
 from concile.pi_adapter import PiAdapter
 from concile.providers.drivers import CONFIG_FIELD_KINDS, DEFAULT_INSTANCES, DRIVER_SPECS, driver_catalog
 from concile.providers.instances import REASON_CODES, SecretLiteralError, validate_instance
@@ -98,7 +98,7 @@ def rig(tmp_path, monkeypatch):
         created[inst.instance_id] = adapter
         return adapter
 
-    monkeypatch.setattr(orchestrator_catalog, "create_adapter", fake_create_adapter)
+    monkeypatch.setattr(instances_service, "create_adapter", fake_create_adapter)
     monkeypatch.setenv("TEST_INSTANCE_OR_SECRET", _SECRET)
     log = EventLog(tmp_path / "data" / "concile.db")
     default_pi = _FakePi("pi")
@@ -190,21 +190,21 @@ def test_instance_of_another_driver_or_disabled_instance_fails_closed(rig):
         _pi_seat("fast", "pi-fast"),
     ])
     wrong, fast = room["seat_configs"]
-    assert isinstance(orch._seat_instance(wrong), Unavailable)
-    pol = orch._seat_access_policy(wrong, "full-access")
+    assert isinstance(orch.instances.seat_instance(wrong), Unavailable)
+    pol = orch.instances.seat_access_policy(wrong, "full-access")
     assert pol["blocked"] and "pi-fast" in pol["reason"]
-    assert not orch._seat_access_policy(fast, "full-access")["blocked"]
+    assert not orch.instances.seat_access_policy(fast, "full-access")["blocked"]
 
     orch.set_provider_instance_enabled("pi-fast", False)
-    assert isinstance(orch._seat_instance(fast), Unavailable)
-    pol = orch._seat_access_policy(fast, "full-access", locale="de")
+    assert isinstance(orch.instances.seat_instance(fast), Unavailable)
+    pol = orch.instances.seat_access_policy(fast, "full-access", locale="de")
     assert pol["blocked"] and pol["reason"].startswith("Provider-Instanz `pi-fast` ist nicht verfügbar")
     with pytest.raises(ValueError):
         orch.send_message(room_id=room["room_id"], prompt="@fast hi", wait_seconds=5)
     assert rig["created"]["pi-fast"].closed  # disabling released the adapter
 
     orch.set_provider_instance_enabled("pi-fast", True)
-    assert isinstance(orch._seat_instance(fast), Instance)
+    assert isinstance(orch.instances.seat_instance(fast), Instance)
     res = orch.send_message(room_id=room["room_id"], prompt="@fast hi", wait_seconds=10)
     assert _wait_done(log, res["run_id"])["status"] == "completed"
     assert len(rig["created"]["pi-fast"].calls) == 1
@@ -213,8 +213,8 @@ def test_instance_of_another_driver_or_disabled_instance_fails_closed(rig):
 def test_instances_with_running_turns_cannot_change(rig):
     orch = rig["orch"]
     _save_two_pi_instances(orch)
-    with orch._run_lock:
-        orch._active_seats["r:fast"] = {"provider": "pi", "instance": "pi-fast", "run_id": "run1"}
+    with orch.runs.lock:
+        orch.runs.active_seats["r:fast"] = {"provider": "pi", "instance": "pi-fast", "run_id": "run1"}
     try:
         with pytest.raises(InstanceBusyError):
             orch.save_provider_instance(instance_id="pi-fast", driver="pi", label="renamed")
@@ -222,8 +222,8 @@ def test_instances_with_running_turns_cannot_change(rig):
             orch.delete_provider_instance("pi-fast")
         orch.save_provider_instance(instance_id="pi-deep", driver="pi", label="Deep 2")  # other instances can
     finally:
-        with orch._run_lock:
-            orch._active_seats.pop("r:fast", None)
+        with orch.runs.lock:
+            orch.runs.active_seats.pop("r:fast", None)
     assert rig["created"]["pi-deep"].name == "pi-deep"
 
 
@@ -233,7 +233,7 @@ def test_default_instances_keep_their_builtin_config_and_adapter(rig):
         orch.save_provider_instance(instance_id="pi", driver="pi", env=[{"name": "PI_TIER", "value": "x"}])
     saved = orch.save_provider_instance(instance_id="pi", driver="pi", label="My Pi")
     assert saved["label"] == "My Pi" and saved["default"] is True
-    assert orch._instance("pi").adapter is rig["default_pi"]
+    assert orch.instances.instance("pi").adapter is rig["default_pi"]
     with pytest.raises(ValueError):
         orch.delete_provider_instance("pi")
 
@@ -266,7 +266,7 @@ def test_instance_action_crud_through_the_dispatch(rig):
     assert result["instance_id"] == "oc-work" and result["available"] is True
     assert result["env"] == [{"name": "OPENROUTER_API_KEY", "ref": "env:TEST_INSTANCE_OR_SECRET"}]
     assert _SECRET not in repr(saved)
-    assert isinstance(orch._instance("oc-work"), Instance)
+    assert isinstance(orch.instances.instance("oc-work"), Instance)
     # Journaled: the same request id replays its receipt instead of saving twice.
     again = _dispatch(srv, action="instance_action", subaction="save", instance_id="oc-work", driver="acp",
                       label="OpenCode work", config={"flavor": "opencode"},
@@ -276,12 +276,12 @@ def test_instance_action_crud_through_the_dispatch(rig):
 
     disabled = _dispatch(srv, action="instance_action", subaction="enable", instance_id="oc-work", enabled=False)
     assert disabled["structuredContent"]["result"]["enabled"] is False
-    assert isinstance(orch._instance("oc-work"), Unavailable)
+    assert isinstance(orch.instances.instance("oc-work"), Unavailable)
 
     deleted = _dispatch(srv, action="instance_action", subaction="delete", instance_id="oc-work")
     assert deleted["structuredContent"]["result"] == {"instance_id": "oc-work", "deleted": True}
     assert "oc-work" not in [i["instance_id"] for i in deleted["structuredContent"]["instances"]]
-    assert isinstance(orch._instance("oc-work"), Unavailable)
+    assert isinstance(orch.instances.instance("oc-work"), Unavailable)
 
 
 def test_instance_action_rejections_are_journaled_and_never_echo_secrets(rig):
@@ -402,7 +402,7 @@ def test_unavailable_reasons_are_codes_with_localized_messages(rig, monkeypatch)
     with log._write() as conn:  # a hand-edited default instance
         conn.execute("UPDATE provider_instances SET config_json = ? WHERE instance_id = 'antigravity'",
                      (json.dumps({"transport": "acp"}),))
-    orch.reload_provider_instances()
+    orch.instances.reload_provider_instances()
     by_id = {i["instance_id"]: i for i in orch.list_provider_instances()}
     assert {iid: by_id[iid].get("reason_code") for iid in ("pi-ref", "pi-off", "pi-bad", "antigravity", "codex")} == {
         "pi-ref": "secret_unresolved", "pi-off": "disabled", "pi-bad": "invalid_config",
@@ -410,19 +410,19 @@ def test_unavailable_reasons_are_codes_with_localized_messages(rig, monkeypatch)
     assert "TEST_INSTANCE_ABSENT" in by_id["pi-ref"]["reason"]  # English detail for logs and diagnosis
     assert by_id["pi-bad"]["config"] == {}  # unknown keys of an invalid row are not shown (nor saved back)
     # The registry sets the code where it decides; the catalog shows it unchanged (no message parsing).
-    assert {iid: orch._instance(iid).code for iid in ("pi-ref", "pi-off", "pi-bad", "antigravity")} == {
+    assert {iid: orch.instances.instance(iid).code for iid in ("pi-ref", "pi-off", "pi-bad", "antigravity")} == {
         "pi-ref": "secret_unresolved", "pi-off": "disabled", "pi-bad": "invalid_config",
         "antigravity": "default_modified"}
-    assert orch._instance("nope").code == "unknown_instance"
-    assert orch._seat_instance({"provider": "codex", "instance": "pi-ref"}).code == "secret_unresolved"
+    assert orch.instances.instance("nope").code == "unknown_instance"
+    assert orch.instances.seat_instance({"provider": "codex", "instance": "pi-ref"}).code == "secret_unresolved"
 
     # Seat policies render the code's message in the user's locale.
     seat = _pi_seat("r", "pi-ref")
     for loc, fragment in (("en", "cannot be resolved"), ("de", "lässt sich nicht auflösen"), ("zh-TW", "無法解析機密參照")):
-        assert fragment in orch._seat_access_policy(seat, "full-access", locale=loc)["reason"]
+        assert fragment in orch.instances.seat_access_policy(seat, "full-access", locale=loc)["reason"]
     wrong = {"handle": "w", "provider": "codex", "instance": "pi-off", "enabled": True}
     orch.set_provider_instance_enabled("pi-off", True)
-    assert "another provider" in orch._seat_access_policy(wrong, "full-access", locale="en")["reason"]
+    assert "another provider" in orch.instances.seat_access_policy(wrong, "full-access", locale="en")["reason"]
 
 
 def test_reason_codes_and_new_messages_exist_in_every_locale():
@@ -457,16 +457,16 @@ def test_secret_looking_literals_are_rejected_at_save_and_never_corrupted(rig):
     # A plain literal round-trips verbatim: list -> save the listed payload -> identical stored row.
     orch.save_provider_instance(instance_id="pi-plain", driver="pi", env=[{"name": "PI_HOME", "value": "/opt/pi home"}])
     listed = next(i for i in orch.list_provider_instances() if i["instance_id"] == "pi-plain")
-    row_before = next(r for r in orch._instance_store.rows() if r["instance_id"] == "pi-plain")
+    row_before = next(r for r in orch.instances._instance_store.rows() if r["instance_id"] == "pi-plain")
     orch.save_provider_instance(instance_id="pi-plain", driver="pi", label=listed["label"], config=listed["config"],
                                 env=listed["env"])
-    row_after = next(r for r in orch._instance_store.rows() if r["instance_id"] == "pi-plain")
+    row_after = next(r for r in orch.instances._instance_store.rows() if r["instance_id"] == "pi-plain")
     assert (row_after["config_json"], row_after["env_json"]) == (row_before["config_json"], row_before["env_json"])
 
     # Migration-free check of an existing row: unavailable with a clear reason, the value withheld.
     _insert_row(log, "pi-old", "pi", {}, [{"name": "PI_HOME", "value": "/opt/pi"},
                                           {"name": "PI_PROXY", "value": _LEGACY_SECRET}])
-    orch.reload_provider_instances()
+    orch.instances.reload_provider_instances()
     old = next(i for i in orch.list_provider_instances() if i["instance_id"] == "pi-old")
     assert old["available"] is False and old["reason_code"] == "secret_literal" and "PI_PROXY" in old["reason"]
     assert old["env"] == [{"name": "PI_HOME", "value": "/opt/pi"}, {"name": "PI_PROXY", "redacted": True}]
@@ -476,12 +476,12 @@ def test_secret_looking_literals_are_rejected_at_save_and_never_corrupted(rig):
         orch.save_provider_instance(instance_id="pi-old", driver="pi", env=old["env"])
     # Toggling `enabled` works on the invalid row and leaves its env untouched.
     orch.set_provider_instance_enabled("pi-old", False)
-    stored = next(r for r in orch._instance_store.rows() if r["instance_id"] == "pi-old")
+    stored = next(r for r in orch.instances._instance_store.rows() if r["instance_id"] == "pi-old")
     assert stored["enabled"] == 0 and _LEGACY_SECRET in stored["env_json"]
     orch.save_provider_instance(instance_id="pi-old", driver="pi", enabled=True,
                                 env=[{"name": "PI_HOME", "value": "/opt/pi"}, {"name": "PI_PROXY", "ref": "env:PI_PROXY_URL"}])
-    stored = next(r for r in orch._instance_store.rows() if r["instance_id"] == "pi-old")
-    assert _LEGACY_SECRET not in stored["env_json"] and "<REDACTED>" not in json.dumps(orch._instance_store.rows())
+    stored = next(r for r in orch.instances._instance_store.rows() if r["instance_id"] == "pi-old")
+    assert _LEGACY_SECRET not in stored["env_json"] and "<REDACTED>" not in json.dumps(orch.instances._instance_store.rows())
 
 
 # Sample values per kind: a valid one and one of the wrong type.

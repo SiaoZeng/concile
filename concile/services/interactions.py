@@ -1,4 +1,6 @@
-"""Interactive approval/user-input bridge, rewind confirmation, and workflow handover resolution."""
+"""Interactive approval/user-input bridge, provider continuations, rewind confirmation, and workflow handover
+resolution (`InteractionService`, plan task 4D). Resuming a goal after an interaction dispatches its turn through
+the `TurnDispatcher` port, never through the turn service itself."""
 
 from __future__ import annotations
 
@@ -10,21 +12,21 @@ import re
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from concile.execution_ledger import LeaseConflictError, StaleInteractionError
 from concile.autopilot import strip_control_footer
+from concile.execution_ledger import LeaseConflictError, StaleInteractionError
 from concile.i18n import t
 from concile.log import get_logger
 from concile.redaction import normalize_seat_handle, redact_text
-from concile.turns.waves import AutopilotSession
+from concile.services.ports import AutopilotSessions, Goals, Instances, RoomStopper, SeatScopes, TurnDispatcher
+from concile.services.runtime import ShutdownGate, effective_locale
 from concile.workspace_evidence import (
     apply_rewind_patch,
     capture_workspace_anchor,
     compare_anchors,
     rewind_patch,
 )
-from concile.worktree_manager import WorktreeError
 
 logger = get_logger(__name__)
 
@@ -145,62 +147,53 @@ def elicitation_form_content(
     return {key: _elicitation_field_value(props[key], value) for key, value in answers.items()}
 
 
-class OrchestratorInteractionMixin:
-    """Interactive approval/user-input bridge, rewind confirmation, and workflow handover resolution."""
+class InteractionService:
+    """Interactive approval/user-input bridge, provider continuations, rewind and handover resolution."""
+
+    def __init__(self, log: Any, *, ledger: Any, workflows: Any, gate: ShutdownGate, instances: Instances,
+                 scopes: SeatScopes, goals: Goals, rooms: RoomStopper, autopilot: AutopilotSessions,
+                 dispatcher: TurnDispatcher, ttl_seconds: float) -> None:
+        self.log = log
+        self.ledger = ledger
+        self.workflows = workflows
+        self._gate = gate
+        self._instances = instances
+        self._scopes = scopes
+        self._goals = goals
+        self._rooms = rooms
+        self._autopilot = autopilot
+        self._dispatcher = dispatcher
+        self.ttl_seconds = max(0.05, float(ttl_seconds))
+        # Seat turns blocked on a pending interaction: interaction_id -> (wake event, response box).
+        self._waiters_lock = threading.Lock()
+        self._waiters: Dict[str, Tuple[threading.Event, Dict[str, Any]]] = {}
+
+    def deny_pending(self) -> None:
+        """Shutdown: cancel every pending interaction a local seat turn waits for and wake it with a denial."""
+        with self._waiters_lock:
+            waiters = list(self._waiters.items())
+        for iid, (ev, box) in waiters:
+            try:
+                self.ledger.cancel_pending_interactions(interaction_id=iid)
+            except Exception:
+                logger.warning("Interaction cancel failed during orchestrator close", exc_info=True)
+            box.setdefault("response", {"decision": "deny", "cancelled": True})
+            ev.set()
 
     def set_interactive_approvals_enabled(self, enabled: bool) -> Dict[str, Any]:
         """Enable or fail-closed roll back interactive approval/input bridges across adapters (C.1)."""
         flag = bool(enabled)
-        self._interactive_approvals_enabled = flag
-        for adapter in self._all_adapters():
-            setter = getattr(adapter, "set_approval_bridge_enabled", None)
-            if callable(setter):
-                try:
-                    setter(flag)
-                except Exception:
-                    logger.debug("adapter approval-mode setter failed", exc_info=True)
+        self._instances.set_approval_bridge(flag)
         cancelled_ids: List[str] = []
         if not flag:
             cancelled_ids = self.ledger.cancel_interactive_interactions()
-            with self._interaction_waiters_lock:
-                for ev, box in list(self._interaction_waiters.values()):
+            with self._waiters_lock:
+                for ev, box in list(self._waiters.values()):
                     box["response"] = {"decision": "deny", "cancelled": True, "reason": "Interactive bridge disabled"}
                     ev.set()
         return {"enabled": flag, "cancelled_interactions": cancelled_ids}
 
-    def _compute_seat_policy_hash(self, room_id: str, seat_handle: str, *, room=None) -> str:
-        """Stable SHA-256 fingerprint of a seat's effective access policy + workspace (detects policy drift)."""
-        room = self.log.get_room(room_id) if room is None else room
-        if room is None:
-            return ""
-        handle_norm = normalize_seat_handle(seat_handle)
-        cfg = next((c for c in (room.get("seat_configs") or []) if c.get("handle") == handle_norm), None)
-        if cfg is None or not cfg.get("enabled"):
-            return ""
-        cfg_mode = str(cfg.get("access_mode") or room.get("default_access_mode") or "read-only")
-        try:
-            cwd, effective_mode = self._seat_execution_scope(room, cfg)
-        except (ValueError, WorktreeError, OSError):
-            logger.debug("could not resolve the seat execution scope for the policy hash", exc_info=True)
-            return ""
-        pol = self._seat_access_policy(cfg, effective_mode)
-        material = {
-            "provider": str(cfg.get("provider") or ""),
-            "profile": str(cfg.get("profile") or ""),
-            "configured": cfg_mode,
-            "plan_mode": bool(cfg.get("plan_mode")),
-            "extra_dirs": sorted(room.get("extra_dirs") or []),
-            "worktree_enabled": bool(room.get("worktree_enabled")),
-            "policy": {key: value for key, value in pol.items() if key != "reason"},
-            "effective": str(pol.get("effective_access_mode") or ""),
-            "enforceable": bool(pol.get("enforceable")),
-            "blocked": bool(pol.get("blocked")),
-            "workspace": cwd,
-            "primary_writer": room.get("primary_writer") or "",
-        }
-        return hashlib.sha256(json.dumps(material, sort_keys=True).encode("utf-8")).hexdigest()[:24]
-
-    def _request_provider_interaction(
+    def request_provider_interaction(
         self,
         *,
         room_id: str,
@@ -215,16 +208,16 @@ class OrchestratorInteractionMixin:
         journal_guard=None,
     ) -> Dict[str, Any]:
         """Persist a provider approval/user-input request and block until resolved, cancelled, or expired (P1-C1)."""
-        if not self._interactive_approvals_enabled:
+        if not self._instances.approvals_enabled:
             return {"decision": "deny", "reason": "Interactive approval bridge is disabled."}
         kind = str(req_info.get("kind") or "approval").strip().lower()
         if kind not in ("approval", "user_input"):
             kind = "approval"
         allowed = list(req_info.get("allowed_decisions") or (["submit", "cancel"] if kind == "user_input" else ["approve", "deny", "cancel"]))
-        policy_hash = self._compute_seat_policy_hash(room_id, seat_handle)
+        policy_hash = self._scopes.compute_seat_policy_hash(room_id, seat_handle)
         if not policy_hash or (dispatch_policy_hash is not None and dispatch_policy_hash != policy_hash):
             return {"decision": "deny", "policy_drift": True}
-        eff_ttl = max(0.05, float(ttl_seconds if ttl_seconds is not None else self._interaction_ttl_seconds))
+        eff_ttl = max(0.05, float(ttl_seconds if ttl_seconds is not None else self.ttl_seconds))
         prov_req_id = str(req_info.get("provider_request_id") or "")
         ext_turn = str(req_info.get("turn_id") or "")
         params = req_info.get("params") if isinstance(req_info.get("params"), dict) else {}
@@ -248,7 +241,7 @@ class OrchestratorInteractionMixin:
         }
         wait_ev = threading.Event()
         wait_box: Dict[str, Any] = {}
-        with self._interaction_waiters_lock:
+        with self._waiters_lock:
             inter = self.ledger.create_interaction(
                 room_id=room_id,
                 seat_handle=seat_handle,
@@ -263,7 +256,7 @@ class OrchestratorInteractionMixin:
                 apply_in_transaction=journal_guard,
             )
             iid = inter["interaction_id"]
-            self._interaction_waiters[iid] = (wait_ev, wait_box)
+            self._waiters[iid] = (wait_ev, wait_box)
 
         prev_goal_status = ""
         if goal_id:
@@ -285,7 +278,7 @@ class OrchestratorInteractionMixin:
         deadline = time.monotonic() + eff_ttl
         try:
             while not wait_ev.is_set():
-                if not self._interactive_approvals_enabled or self._closed:
+                if not self._instances.approvals_enabled or self._gate.closed:
                     self.ledger.cancel_interactive_interactions(room_id=room_id)
                     return {"decision": "deny", "cancelled": True, "reason": "Interactive bridge closed"}
                 if (cancel_ev is not None and cancel_ev.is_set()) or (seat_cancel_ev is not None and seat_cancel_ev.is_set()):
@@ -299,13 +292,13 @@ class OrchestratorInteractionMixin:
             resp = dict(wait_box.get("response") or {"decision": "deny"})
             # Re-verify policy hash before forwarding approval to the provider (prevents TOCTOU drift!)
             if str(resp.get("decision") or "").lower() in ("approve", "allow", "accept", "submit"):
-                live_hash = self._compute_seat_policy_hash(room_id, seat_handle)
+                live_hash = self._scopes.compute_seat_policy_hash(room_id, seat_handle)
                 if not live_hash or live_hash != policy_hash:
                     return {"decision": "deny", "policy_drift": True, "reason": "Seat policy changed before delivery"}
             return resp
         finally:
-            with self._interaction_waiters_lock:
-                self._interaction_waiters.pop(iid, None)
+            with self._waiters_lock:
+                self._waiters.pop(iid, None)
             if goal_id and prev_goal_status == "active":
                 try:
                     cur_g = self.ledger.get_goal(goal_id)
@@ -313,26 +306,6 @@ class OrchestratorInteractionMixin:
                         self.ledger.transition_goal(goal_id, status="active")
                 except Exception:
                     logger.debug("could not reactivate the goal after the provider interaction", exc_info=True)
-
-    def _running_autopilot_session(self, room_id: str) -> Optional[AutopilotSession]:
-        """The room's live Autopilot session (neither stopped nor superseded), if any (caller holds `_run_lock`)."""
-        for entry in reversed(self._autopilot_sessions.get(room_id) or ()):
-            if entry.cancel_ev.is_set() or entry.superseded_ev.is_set():
-                continue
-            return entry
-        return None
-
-    def _take_autopilot_late_continuations(self, ap_session: Optional[AutopilotSession], handle: str) -> List[str]:
-        """Pop the seats whose continuation reached the room since `handle`'s last Autopilot turn.
-
-        Consumed once per receiving seat when its next Autopilot turn builds its instruction, where
-        they join the wave's `late_result_handles` (see `handle_provider_continuation`).
-        """
-        if ap_session is None:
-            return []
-        with self._run_lock:
-            sources = ap_session.late_continuations.pop(handle, [])
-        return [h for h in sources if h != handle]
 
     def handle_provider_continuation(self, event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Persist a provider's post-settle continuation turn as a follow-up reply of its seat (P1-8).
@@ -376,9 +349,7 @@ class OrchestratorInteractionMixin:
             if row is None or str(row["external_thread_id"] or "") != sid or str(row["transport"] or "") != transport:
                 raise StaleInteractionError("Seat is no longer bound to the continuing provider session.")
 
-        with self._run_lock:
-            ap_session = self._running_autopilot_session(room_id)
-            ap_run_id = ap_session.run_id if ap_session is not None else ""
+        ap_session, ap_run_id = self._autopilot.running_session(room_id)
         thinking = str(event.get("thinking") or "")
         usage = event.get("usage") if isinstance(event.get("usage"), dict) else {}
         try:
@@ -409,13 +380,7 @@ class OrchestratorInteractionMixin:
         except StaleInteractionError:
             logger.info("Provider continuation %s left unacknowledged: seat %s was rebound", ev["event_id"], handle)
         if ap_session is not None:
-            with self._run_lock:
-                pending = ap_session.late_continuations
-                for peer in ap_session.participants:
-                    if peer != handle:
-                        sources = pending.setdefault(peer, [])
-                        if handle not in sources:
-                            sources.append(handle)
+            self._autopilot.note_late_continuation(ap_session, handle)
             logger.info("Provider continuation of @%s in %s fed into Autopilot run %s as a late result",
                       handle, room_id, ap_run_id or "?")
         return ev
@@ -454,19 +419,19 @@ class OrchestratorInteractionMixin:
         if resume_now and (kind != "reconcile_confirm" or clean_decision != "resume_from_checkpoint"):
             raise ValueError("Only a confirmed checkpoint can start a recovery run.")
         scope = inter.get("scope") or {}
-        run_locale = self._effective_locale()
+        run_locale = effective_locale(self.log)
 
         # P1-C1: Interactive approvals and structured user input requests
         if kind in ("approval", "user_input"):
-            if not self._interactive_approvals_enabled:
+            if not self._instances.approvals_enabled:
                 self.ledger.cancel_interactive_interactions(room_id=room_id)
                 raise RuntimeError("Interactive approval/input bridge is disabled (fail-closed).")
             bound_policy_hash = str(scope.get("policy_hash") or "")
-            live_policy_hash = self._compute_seat_policy_hash(room_id, str(inter.get("seat_handle") or ""))
+            live_policy_hash = self._scopes.compute_seat_policy_hash(room_id, str(inter.get("seat_handle") or ""))
             if not bound_policy_hash or live_policy_hash != bound_policy_hash:
                 # Policy changed after pause/resume or room edit -> fail-closed cancel & force re-check!
-                with self._interaction_waiters_lock:
-                    waiter = self._interaction_waiters.get(interaction_id)
+                with self._waiters_lock:
+                    waiter = self._waiters.get(interaction_id)
                     if waiter is not None:
                         waiter[1]["response"] = {"decision": "deny", "policy_drift": True}
                         waiter[0].set()
@@ -527,8 +492,8 @@ class OrchestratorInteractionMixin:
                 resp_payload["text"] = redact_text(str(text))
                 if "answers" not in resp_payload:
                     resp_payload["answers"] = {"text": redact_text(str(text))}
-            with self._interaction_waiters_lock:
-                waiter = self._interaction_waiters.get(interaction_id)
+            with self._waiters_lock:
+                waiter = self._waiters.get(interaction_id)
                 if waiter is None:
                     self.ledger.cancel_pending_interactions(interaction_id=interaction_id)
                     raise StaleInteractionError("Provider request is no longer connected")
@@ -615,7 +580,7 @@ class OrchestratorInteractionMixin:
             fresh_diff = compare_anchors(before_anchor, live_anchor, external_effects=(att or {}).get("external_effects") or {})
             if att is not None:
                 att = self.ledger.update_attempt(att["attempt_id"], workspace_anchor_after=live_anchor)
-            self._ensure_reconcile_interaction(
+            self._goals.ensure_reconcile_interaction(
                 room_id=room_id,
                 goal=goal,
                 attempt=att,
@@ -628,11 +593,11 @@ class OrchestratorInteractionMixin:
 
         tid = str(goal.get("external_thread_id") or (att or {}).get("external_thread_id") or "")
         provider_stopped = not tid and not (att or {}).get("external_effects", {}).get("mutating_sent")
-        if tid and (goal_api := self._thread_goal_api(goal["provider"])) is not None:
-            provider_stopped = self._prior_turn_stopped(self._probe_codex_readonly(tid, att, goal_api=goal_api), att)
+        if tid and (goal_api := self._goals.thread_goal_api(goal["provider"])) is not None:
+            provider_stopped = self._goals.prior_turn_stopped(self._goals.probe_codex_readonly(tid, att, goal_api=goal_api), att)
         if clean_decision == "resume_from_checkpoint" and not provider_stopped:
             raise LeaseConflictError(t("goal.prior_turn_unconfirmed", run_locale))
-        effective_resume_now = bool(resume_now and self._goal_resumes_natively(str(goal.get("provider") or "")))
+        effective_resume_now = bool(resume_now and self._goals.goal_resumes_natively(str(goal.get("provider") or "")))
         resume_request_id = "recovery/" + interaction_id if effective_resume_now else ""
         if effective_resume_now:
             current_seat = next((seat for seat in room["seat_configs"] if seat["handle"] == goal["seat_handle"]), None)
@@ -656,7 +621,7 @@ class OrchestratorInteractionMixin:
             expected_workspace_anchor_hash=expected_workspace_anchor_hash or bound_hash or None,
         )
 
-        run_locale = self._effective_locale()
+        run_locale = effective_locale(self.log)
         if clean_decision == "resume_from_checkpoint":
             updated_goal = self.ledger.get_goal(gid)
             ev = self.log.append_event(
@@ -670,7 +635,7 @@ class OrchestratorInteractionMixin:
             )
             reply = {"interaction": resolved_inter, "goal": updated_goal, "event": ev}
             if effective_resume_now:
-                dispatched = self.send_message(
+                dispatched = self._dispatcher.send_message(
                     room_id=room_id, prompt=f"/goal resume {gid}", explicit_targets=[goal["seat_handle"]],
                     client_request_id=resume_request_id, confirmed_resume_revision=goal["revision"] + 1,
                 )
@@ -681,8 +646,8 @@ class OrchestratorInteractionMixin:
         # provider clear + stopped execution (I10)!
         tid = str(goal.get("external_thread_id") or "")
         handle = str(goal["seat_handle"])
-        self.stop_room_run(room_id, seat_handles=[handle])
-        stopped_ok = self._wait_for_seat_idle(room_id, handle, timeout=1.5)
+        self._rooms.stop_room_run(room_id, seat_handles=[handle])
+        stopped_ok = self._goals.wait_for_seat_idle(room_id, handle, timeout=1.5)
         if not stopped_ok or not provider_stopped:
             req_goal = self.ledger.transition_goal(
                 gid,
@@ -705,7 +670,7 @@ class OrchestratorInteractionMixin:
 
         clear_confirmed = True
         clear_err = ""
-        if (clear_api := self._thread_goal_api(str(goal.get("provider") or ""))) is not None and tid:
+        if (clear_api := self._goals.thread_goal_api(str(goal.get("provider") or ""))) is not None and tid:
             # Record clear intent atomically before calling provider RPC.
             clear_goal_fn = getattr(clear_api, "clear_goal", None)
             if not callable(clear_goal_fn):
@@ -714,7 +679,7 @@ class OrchestratorInteractionMixin:
             else:
                 try:
                     seat = next(c for c in room["seat_configs"] if c["handle"] == handle and c["enabled"])
-                    with self._goal_control_fences(goal, seat, tid):
+                    with self._goals.goal_control_fences(goal, seat, tid):
                         clear_goal_fn(tid)
                 except Exception as exc:
                     logger.debug("interaction resolution failed; surfacing the error", exc_info=True)
@@ -795,7 +760,7 @@ class OrchestratorInteractionMixin:
         rw_res = {}
         files_restored = decision == "confirm_chat_and_files"
         if files_restored and (not payload.get("git_verified") or not bound_hash or "latest_seq" not in scope):
-            raise ValueError(t("rewind.base", self._effective_locale()))
+            raise ValueError(t("rewind.base", effective_locale(self.log)))
 
         def apply_rewind(conn):
             if decision == "cancel":
@@ -804,18 +769,18 @@ class OrchestratorInteractionMixin:
             # after the preview must be its own notice, including on retry.
             latest = scope.get("latest_seq")
             if latest is None or self.log._has_running(conn, room_id):
-                raise StaleInteractionError(t("rewind.busy", self._effective_locale()))
+                raise StaleInteractionError(t("rewind.busy", effective_locale(self.log)))
             extra = conn.execute("SELECT metadata_json FROM events WHERE room_id=? AND seq>?",
                                  (room_id, latest)).fetchall()
             if any(json.loads(row[0]).get("interaction_id") != inter["interaction_id"] for row in extra):
-                raise StaleInteractionError(t("rewind.history", self._effective_locale()))
+                raise StaleInteractionError(t("rewind.history", effective_locale(self.log)))
             if files_restored:
                 base = conn.execute("SELECT base_head FROM rewind_bases WHERE seq=? AND workspace_path=?",
                                     (target_seq, workspace)).fetchone()
                 patch = rewind_patch(workspace, base[0]) if base else None
                 if (patch is None or base[0] != payload.get("base_head")
                         or hashlib.sha256(patch[2]).hexdigest() != bound_hash):
-                    raise StaleInteractionError(t("rewind.workspace", self._effective_locale()))
+                    raise StaleInteractionError(t("rewind.workspace", effective_locale(self.log)))
                 apply_fn = getattr(sys.modules.get("concile.orchestrator"), "apply_rewind_patch", apply_rewind_patch)
                 apply_fn(patch[0], patch[2])
             rw_res.update(self.log.rewind_room_events_in_transaction(conn, room_id, target_seq))
@@ -827,7 +792,7 @@ class OrchestratorInteractionMixin:
             expected_workspace_anchor_hash=expected_workspace_anchor_hash or bound_hash or None,
             apply_in_transaction=apply_rewind,
         )
-        run_locale = self._effective_locale()
+        run_locale = effective_locale(self.log)
         if decision == "cancel":
             ev = self.log.append_event(
                 room_id,
@@ -868,12 +833,12 @@ class OrchestratorInteractionMixin:
             if not cfg:
                 return {"blocked": True, "reason": "Target seat unavailable."}
             try:
-                mode = self._seat_execution_scope(room, cfg)[1]
+                mode = self._scopes.seat_execution_scope(room, cfg)[1]
             except Exception as exc:
                 logger.debug("could not resolve the seat execution scope; blocking the target", exc_info=True)
                 return {"blocked": True, "reason": redact_text(str(exc))}
-            policy = self._seat_access_policy(cfg, mode)
-            policy["policy_hash"] = self._compute_seat_policy_hash(room_id, target_seat)
+            policy = self._instances.seat_access_policy(cfg, mode)
+            policy["policy_hash"] = self._scopes.compute_seat_policy_hash(room_id, target_seat)
             return policy
 
         res = self.workflows.confirm_handover(
@@ -889,7 +854,7 @@ class OrchestratorInteractionMixin:
             room_id,
             author_seat="user",
             kind="system_note",
-            content=t("dispatch.handover", self._effective_locale(), seat=target_seat, decision=decision),
+            content=t("dispatch.handover", effective_locale(self.log), seat=target_seat, decision=decision),
             target_seats=[target_seat] if target_seat else None,
             metadata={"handover": True, "interaction_id": inter["interaction_id"], "decision": decision},
         )

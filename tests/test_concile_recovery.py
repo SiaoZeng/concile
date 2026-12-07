@@ -811,7 +811,7 @@ def test_stop_before_lease_closes_reserved_attempt_and_releases_goal_owner(tmp_p
     room = _codex_only_room(log, workspace, access_mode="full-access")
     rid = room["room_id"]
     orch = ConcileOrchestrator(event_log=log)
-    lock = orch._get_seat_lock(rid, "codex")
+    lock = orch.seat_locks.get(rid, "codex")
     lock.acquire()
     try:
         queued = orch.send_message(room_id=rid, prompt="@codex /goal finish queued work")
@@ -867,7 +867,7 @@ def test_owner_does_not_open_http_or_scheduler_when_startup_reconciliation_fails
     def unavailable():
         raise sqlite3.OperationalError("cannot read recovery ledger")
 
-    monkeypatch.setattr(orch, "reconcile_goals", unavailable)
+    monkeypatch.setattr(orch.goals, "reconcile_goals", unavailable)
     try:
         with pytest.raises(sqlite3.OperationalError, match="recovery ledger"):
             worker.start()
@@ -914,13 +914,13 @@ def test_codex_recovery_probes_complete_bounded_turn_history(tmp_path, case):
     log = EventLog(tmp_path / "probe.db")
     orch = ConcileOrchestrator(event_log=log, codex=History())
     try:
-        probe = orch._probe_codex_readonly("thread", {"external_turn_id": "root"})
+        probe = orch.goals.probe_codex_readonly("thread", {"external_turn_id": "root"})
         if case in ("v2", "legacy"):
             assert probe["turns_observed"] and not probe["error"]
             assert probe["turns"] == [root, child] and probe["active_turn_id"] == "child"
         else:
             assert probe["error"] and not probe["turns_observed"] and not probe["active_turn_id"]
-            assert not orch._prior_turn_stopped(probe, {})
+            assert not orch.goals.prior_turn_stopped(probe, {})
         assert 1 <= len(calls) <= 32
     finally:
         orch.close()

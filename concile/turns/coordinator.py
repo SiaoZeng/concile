@@ -22,7 +22,7 @@ executor is released.
 session) and a synchronous one (single-seat and serial sessions, batch waves) that are part of their behavior
 (`ROLLING`, `ROUND`); every other step is the same for both (plan task 4C-d unified the rest).
 
-Tests observe the transitions through `orchestrator._autopilot_transition_hook(coordinator, Transition, info)`.
+Tests observe the transitions through `AutopilotService.transition_hook(coordinator, Transition, info)`.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ from concile.autopilot import evaluate_autopilot_round, explicit_stop_decision, 
 from concile.i18n import t
 from concile.log import get_logger
 from concile.orchestrator_common import detect_dissent
-from concile.orchestrator_lifecycle import OrchestratorClosedError
+from concile.services.runtime import OrchestratorClosedError
 from concile.redaction import redact_text
 from concile.turns.waves import AutopilotSession, WaveKind, WaveRunner, WaveSubmitError
 from concile.workspace_evidence import (
@@ -129,7 +129,7 @@ class SeatCompletion(NamedTuple):
 
 @dataclass(frozen=True)
 class WaveLaunch:
-    """The next wave as the coordinator decided it (`OrchestratorTurnMixin._launch_autopilot_wave`)."""
+    """The next wave as the coordinator decided it (`AutopilotService.launch_autopilot_wave`)."""
 
     mode: str
     targets: Tuple[str, ...]
@@ -213,7 +213,7 @@ CLOCK = DeadlineClock()
 class AutopilotCoordinator:
     """Drives one Autopilot session from its root wave to its end (see the module docstring).
 
-    `host` is the orchestrator. Every mutable field is changed by the one thread that steps the coordinator
+    `host` is the `AutopilotService` (`concile/services/autopilot.py`). Every mutable field is changed by the one thread that steps the coordinator
     (`_stepping`); the mailbox (`_completed`, `_active`, `_to_finalize`, `_waves`) is shared under `_lock`.
     """
 
@@ -236,7 +236,7 @@ class AutopilotCoordinator:
         self.state = CoordinatorState(participants=root.handles, room_enabled=list(ctx.all_enabled_handles),
                                       final_run_id=ctx.run_id, phase_mode=ctx.mode)
         self.phase = Phase.COLLECTING
-        self.grace_s = host._resolve_rolling_grace_s() if self.policy.stream_seats else 0.0
+        self.grace_s = host.resolve_rolling_grace_s() if self.policy.stream_seats else 0.0
         self._grace_deadline = 0.0
         self._aborting = False
         self._lock = threading.Lock()
@@ -269,7 +269,7 @@ class AutopilotCoordinator:
                 except Exception:
                     logger.warning("autopilot: initial workspace anchor capture failed", exc_info=True)
         if self.policy.stream_seats:
-            with self.host._run_lock:
+            with self.host.run_lock:
                 self.session.wakeup_cb = self.wake
                 self.session.rolling_multi_writer = bool(len(ctx.writers) > 1 and not ctx.strict_serial)
         try:
@@ -341,7 +341,7 @@ class AutopilotCoordinator:
     def wake(self) -> None:
         """Re-enter from a foreign thread (Stop, supersession, `close()`, the grace clock) without stepping on it."""
         try:
-            self.host._coord_pool.submit(self.kick)
+            self.host.coord_pool.submit(self.kick)
         except RuntimeError:
             logger.debug("autopilot: coordinator pool is shut down; stepping on the waking thread", exc_info=True)
             self.kick()
@@ -429,7 +429,7 @@ class AutopilotCoordinator:
             or self.root.ctx.cancel_ev.is_set()
             or self.session.cancel_ev.is_set()
             or self.session.superseded_ev.is_set()
-            or self.host._closed
+            or self.host.closed
         )
 
     def _take_batch(self) -> Tuple[List[SeatCompletion], Dict[str, str]]:
@@ -460,7 +460,7 @@ class AutopilotCoordinator:
             self._finish("superseded")
             return
         if user_stopped:
-            term = explicit_stop_decision(shutting_down=self.host._shutting_down(), locale=self.locale)
+            term = explicit_stop_decision(shutting_down=self.host.shutting_down(), locale=self.locale)
             ws_cap = False
         else:
             assert st.pending_terminal is not None
@@ -519,7 +519,7 @@ class AutopilotCoordinator:
             enabled_handles=st.participants, room_enabled_handles=st.room_enabled, done_seats=st.done_seats,
             dissent=cur_dissent, workspace_changed=progress.ws_changed, no_progress_streak=st.no_progress_streak,
             prev_stance_key=st.stance_key, phase=st.phase_mode, user_cancelled=user_stopped,
-            shutting_down=self.host._shutting_down(), locale=self.locale, workspace_scan_capped=progress.scan_capped,
+            shutting_down=self.host.shutting_down(), locale=self.locale, workspace_scan_capped=progress.scan_capped,
             artifact_changed=progress.artifact_changed, prev_progress_sig=st.progress_sig,
             seen_progress_sigs=st.seen_progress_sigs,
         )
@@ -577,7 +577,7 @@ class AutopilotCoordinator:
         # `serial_writers` switched on mid-session: no more shared rolling writers; drain the running seats first.
         live_serial_now = bool(live_room.get("serial_writers", False))
         if live_serial_now:
-            with self.host._run_lock:
+            with self.host.run_lock:
                 self.session.rolling_multi_writer = False
         if live_serial_now and live_inflight:
             self._defer(prev_streak, prev_stance, progress)
@@ -608,7 +608,7 @@ class AutopilotCoordinator:
                 cfg_h = live_seat_map.get(h)
                 if cfg_h is not None:
                     try:
-                        p_ws = str(self.host._seat_execution_scope(live_room, cfg_h)[0] or self.workspace)
+                        p_ws = str(self.host.seat_execution_scope(live_room, cfg_h)[0] or self.workspace)
                         if p_ws and p_ws not in st.prev_anchors:
                             st.prev_anchors[p_ws] = capture_workspace_anchor(p_ws)
                     except Exception:
@@ -647,7 +647,7 @@ class AutopilotCoordinator:
             stream=pol.stream_seats and not serial_inline,
         )
         try:
-            wave = self.host._launch_autopilot_wave(self, launch)
+            wave = self.host.launch_autopilot_wave(self, launch)
         except Exception as exc:
             logger.warning("autopilot: launching the next wave failed", exc_info=True)
             return self._launch_failed(exc, next_targets)
@@ -726,7 +726,7 @@ class AutopilotCoordinator:
             cfg_h = live_seat_map.get(h)
             if cfg_h is not None and live_rm is not None:
                 try:
-                    p_ws = str(self.host._seat_execution_scope(live_rm, cfg_h)[0] or self.workspace)
+                    p_ws = str(self.host.seat_execution_scope(live_rm, cfg_h)[0] or self.workspace)
                     if p_ws:
                         active_ws_paths.add(p_ws)
                 except Exception:
@@ -806,7 +806,7 @@ class AutopilotCoordinator:
         return bool(
             self.root.ctx.cancel_ev.is_set()
             or self.session.cancel_ev.is_set()
-            or self.host._closed
+            or self.host.closed
             or (admission is not None and admission.is_draining())
         )
 
@@ -818,7 +818,7 @@ class AutopilotCoordinator:
         return explicit, auto_off
 
     def _flag_stop(self, auto_off: bool) -> Dict[str, Any]:
-        code = "auto_off" if auto_off else explicit_stop_decision(shutting_down=self.host._shutting_down())["reason_code"]
+        code = "auto_off" if auto_off else explicit_stop_decision(shutting_down=self.host.shutting_down())["reason_code"]
         return {"action": "stop_done" if auto_off else "stop_andon", "reason_code": code, "reason_text": ""}
 
     def _running(self) -> bool:
@@ -898,10 +898,10 @@ class AutopilotCoordinator:
                 except Exception:
                     logger.warning("rolling wave finalization failed at coordinator exit", exc_info=True)
         finally:
-            self.host._end_autopilot_session(self)
+            self.host.end_autopilot_session(self)
             self._hook(Transition.DONE, stop_reason=self.summary.stop_reason, rounds=self.summary.rounds)
 
     def _hook(self, transition: Transition, **info: Any) -> None:
-        hook = getattr(self.host, "_autopilot_transition_hook", None)
+        hook = self.host.transition_hook
         if hook is not None:
             hook(self, transition, info)
