@@ -157,7 +157,7 @@ Parallel, disjunkt (*Reihenfolge 2026-12-07, Koordinator:* 5A, 5B, 5D parallel �
 
 - [x] **6.0 [K]** Version 1.1.0 an allen Stellen (eine Quelle nach 5C), `CHANGELOG.md`, READMEs (EN/DE/zh-TW), `docs/ARCHITECTURE.md` neu, `docs/PROVIDERS_AND_SLASH.md` (Instanzen, eigene ACP-Agents, OpenAI-HTTP-Treiber). *Erledigt 2026-12-07: released as 1.3.0 per E-3b (`scripts/bump_version.py 1.3.0`); CHANGELOG `[1.3.0]`, READMEs EN/DE/zh-TW, `docs/ARCHITECTURE.md` neu geschrieben, `docs/PROVIDERS_AND_SLASH.md` ergänzt (eigene ACP-Agents, AGY-Native-Slash mit offenem Live-Test für stream-json).*
 - [x] **6.1 [K]** Unabhängiger Review des Gesamtdiffs (Security + Korrektheit), Live-Restart-Skripte gegen echte CLIs, Upgrade-Test mit Kopie der echten `~/.concile/concile.db` (nur Kopie, nie das Original). *Erledigt 2026-12-07:* vier unabhängige Reviews (Security, Turn-Engine, Provider/Migrationen, UI) über `0b255ee..4b63554`; alle Befunde behoben (Branches 61ui, 61engine, 61sec, 61acp, 61cli, 61follow). Live: alle Provider bestehen die Restart-Skripte; AGY-Native-Slash auf stream-json verifiziert (docs/PROVIDERS_AND_SLASH.md §3.1); Upgrade 0→7 auf zwei Read-only-Kopien der echten DB (SQLite 3.54/3.50) sauber, Kopien gelöscht; Befunde daraus in 61final behoben.
-- [ ] **6.2** Merge nach `main` und Push nur nach Freigabe.
+- [x] **6.2** Merge nach `main` und Push nur nach Freigabe. *Freigegeben und umgesetzt 2026-12-08: `main` per Fast-Forward auf 1.3.0, Tag `v1.3.0`.*
 
 ---
 
