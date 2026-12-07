@@ -714,10 +714,11 @@ def test_close_during_autopilot_rolling_wave_starts_no_wave_after_adapter_close(
     """close() while an Autopilot session runs a rolling wave (delta sota-1.2 T-1).
 
     @codex rolls into wave 2 while @pi (unresponsive to interrupts) still runs wave 1. A second
-    room's run is queued behind the busy coordinator pool. close() must cancel the session, drop the
-    queued run (`cancel_futures`), close the adapters, and no provider turn may start afterwards,
-    not even when @pi finally returns and the coordinator wakes up. The dropped run stays `running`
-    until startup reaping after a restart turns its seat into `interrupted`.
+    room's run is queued behind a busy coordinator pool (an Autopilot session no longer occupies a
+    coordinator worker, T-6: a blocker job does). close() must cancel the session, drop the queued run
+    (`cancel_futures`), close the adapters, and no provider turn may start afterwards, not even when
+    @pi finally returns and the coordinator wakes up. The dropped run stays `running` until startup
+    reaping after a restart turns its seat into `interrupted`.
     """
     monkeypatch.setenv("CONCILE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("CONCILE_LANG", "en")
@@ -727,6 +728,7 @@ def test_close_during_autopilot_rolling_wave_starts_no_wave_after_adapter_close(
     gates = ReplayGates()
     order: List[str] = []
     release_pi = threading.Event()
+    release_blocker = threading.Event()
 
     def _codex(provider: ScriptedProvider, turn_no: int, tid: str) -> str:
         if turn_no == 1:
@@ -755,7 +757,7 @@ def test_close_during_autopilot_rolling_wave_starts_no_wave_after_adapter_close(
     log = EventLog(db_path=db_path)
     orch = ConcileOrchestrator(event_log=log, **providers)
     orch._autopilot_rolling_grace_s = 0.05
-    # One coordinator worker: the Autopilot coordinator occupies it, the second room's run queues.
+    # One coordinator worker: a blocker job occupies it, the second room's run queues behind it.
     orch._coord_pool.shutdown(wait=True)
     orch._coord_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="concile-coord-test")
     try:
@@ -772,6 +774,7 @@ def test_close_during_autopilot_rolling_wave_starts_no_wave_after_adapter_close(
         gates.wait_passed("pi:entered#1")
         gates.wait_passed("codex:entered#2")  # rolling wave 2 started while @pi still runs wave 1
         assert orch._autopilot_sessions.get(room_a)
+        orch._coord_pool.submit(wait_event, release_blocker, "release of the coordinator-pool blocker")
         queued = orch.send_message(room_id=room_b, prompt="@claude hello", wait_seconds=0)
         assert not gates.passed("claude:entered#1")
 
@@ -796,6 +799,7 @@ def test_close_during_autopilot_rolling_wave_starts_no_wave_after_adapter_close(
         assert dropped is not None and dropped["status"] == "running"
     finally:
         release_pi.set()
+        release_blocker.set()
         gates.abort()
         orch.close()
         log.close()

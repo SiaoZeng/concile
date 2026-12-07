@@ -850,7 +850,7 @@ def test_cancel_watcher_logs_a_failing_cancel_lookup_and_keeps_watching(
 def test_autopilot_anchor_capture_failure_is_a_warning_and_the_round_still_settles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capture_concile_log: _ListHandler
 ) -> None:
-    from concile import orchestrator_turns as turns_mod
+    from concile.turns import coordinator as coordinator_mod
 
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -869,7 +869,7 @@ def test_autopilot_anchor_capture_failure_is_a_warning_and_the_round_still_settl
     monkeypatch.setattr(orch.agy, "run_turn", _done)
     monkeypatch.setattr(orch.agy, "run_acp_turn", _done)
     monkeypatch.setattr(orch.codex, "run_turn", _done)
-    monkeypatch.setattr(turns_mod, "capture_workspace_anchor", _failing_anchor)
+    monkeypatch.setattr(coordinator_mod, "capture_workspace_anchor", _failing_anchor)
     seats = [
         {"handle": "antigravity", "label": "Antigravity", "provider": "antigravity", "model": "gemini-4-neon",
          "effort": "medium", "access_mode": "turbo", "enabled": True},
@@ -882,7 +882,7 @@ def test_autopilot_anchor_capture_failure_is_a_warning_and_the_round_still_settl
         out = orch.send_message(room_id=room["room_id"], prompt="do it", wait_seconds=20)
 
         warnings = [r for r in capture_concile_log.records
-                    if r.name == "concile.orchestrator_turns" and r.levelno == logging.WARNING]
+                    if r.name == "concile.turns.coordinator" and r.levelno == logging.WARNING]
         messages = {r.getMessage() for r in warnings}
         assert "autopilot: initial workspace anchor capture failed" in messages
         assert "autopilot: workspace progress measurement failed" in messages

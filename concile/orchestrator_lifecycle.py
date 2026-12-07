@@ -12,21 +12,22 @@ afterwards, C.4 step 5):
 
 Order (extended for Autopilot rolling waves, delta sota-1.2 §3 1D / T-1):
 
-1. Admission closed: `send_message` / `steer_seat` raise `OrchestratorClosedError`. Autopilot
-   coordinators start their next wave through `send_message`, so no new wave is admitted either.
+1. Admission closed: `send_message` / `steer_seat` raise `OrchestratorClosedError`. An Autopilot
+   coordinator's next wave (`_launch_autopilot_wave`) checks the same flag, so no new wave is admitted either.
 2. Scheduler stopped.
 3. Pending interactions denied; every local run (`_inflight_runs`, incl. its seat events) and every
-   Autopilot session (`_autopilot_sessions`, incl. its `wakeup_cb`) is cancelled; each live provider
-   turn is interrupted once.
-4. Bounded wait (`timeout`) until coordinator loops (`_coord_pool`) and seat turns / rolling waves
-   (`_pool`) have finished.
-5. Both pools `shutdown(cancel_futures=True)`: work still queued never starts. A dropped rolling-wave
-   seat completes through its future's done callback as `interrupted` (`error.interrupted_shutdown`),
-   so its Autopilot coordinator sees the wave finish and stops with reason `shutdown` instead of
-   waiting forever (which would block interpreter exit). A dropped coordinator job leaves its run
-   `running` in the database; startup reaping (`EventLog.reap_orphaned_runs`) turns its seats into
-   `interrupted` once this process is gone. A second bounded wait (`pool_timeout`) covers jobs that
-   were already running.
+   Autopilot session (`_autopilot_sessions`, incl. its `wakeup_cb`, which re-enters its coordinator)
+   is cancelled; each live provider turn is interrupted once.
+4. Bounded wait (`timeout`) until runs and Autopilot sessions have ended: their seats (`_pool`) finish,
+   settle their waves and step the coordinators, which end their sessions once no seat runs any more
+   (no thread waits for a session; the dispatch jobs on `_coord_pool` are short).
+5. Both pools `shutdown(cancel_futures=True)`: work still queued never starts. A dropped seat completes
+   through its future's done callback (`interrupted` / `error.interrupted_shutdown` in a streaming wave,
+   `error` in a parallel one, `interrupted` for a serial wave's seats), so its wave settles and its
+   Autopilot coordinator stops with reason `shutdown` instead of waiting forever. A dropped dispatch
+   job leaves its run `running` in the database; startup reaping (`EventLog.reap_orphaned_runs`) turns
+   its seats into `interrupted` once this process is gone. A second bounded wait (`pool_timeout`)
+   covers jobs that were already running.
 5a. Effect worker stopped (bounded join) and this owner's open effects settled deterministically
    (`EffectStore.settle_owner_shutdown`): process-bound ones (seat turns, Autopilot sessions still open
    after the waits) `cancelled` with error `shutdown`, non-process-bound ones (a room deletion) released
@@ -74,7 +75,7 @@ class OrchestratorLifecycleMixin:
         return bool(self._closed or (admission is not None and admission.is_draining()))
 
     def send_message(self, **kwargs: Any) -> Dict[str, Any]:
-        self._raise_if_closed()  # step 1: also stops Autopilot coordinators from launching new waves
+        self._raise_if_closed()  # step 1 (Autopilot waves: `_launch_autopilot_wave` checks it too)
         return super().send_message(**kwargs)  # type: ignore[misc]
 
     def steer_seat(self, room_id: str, text: str, **kwargs: Any) -> Dict[str, Any]:
@@ -158,7 +159,7 @@ class OrchestratorLifecycleMixin:
             self._shutdown_step(f"Interrupt of {key}", functools.partial(self._adapter_cancel, key, info))
 
     def _pending_local_work(self) -> int:
-        """Runs (incl. rolling waves) and Autopilot coordinator loops of this process still alive."""
+        """Runs (every wave) and Autopilot sessions of this process still alive."""
         with self._run_lock:
             runs = set(self._inflight_runs)
             runs.update(rid for rid, ev in self._run_events.items() if not ev.is_set())

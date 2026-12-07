@@ -56,9 +56,10 @@ class _RoomWork:
     The cross-process part lives in the database: the deletion barrier and every seat turn and Autopilot
     session are effects (`turns/effects.py`), and runs carry their owner. What only this process knows is
     counted here: `admitted` calls inside `room_work_admission` (UI dispatches and every `send_message`,
-    which may still write before their run exists) and `executors`, launched run executors (`_execute`,
-    which for Autopilot includes the coordinator loop between waves and writes after its run record was
-    finalized). `cond` shares the orchestrator's `_run_lock` and is notified when a count shrinks.
+    which may still write before their run exists) and `executors`, dispatched waves until they settled
+    (for Autopilot: the session until its coordinator ended, which writes between waves and after its run
+    records were finalized). `cond` shares the orchestrator's `_run_lock` and is notified when a count
+    shrinks.
     """
 
     def __init__(self, lock: threading.Lock) -> None:
@@ -86,9 +87,9 @@ def room_admitted(method: _F) -> _F:
     """Run an orchestrator method that starts room work (keyword `room_id`) under room admission.
 
     Every caller of the decorated method (UI dispatch, scheduler jobs, slash resumption, interaction
-    resumption, autopilot coordinator rounds and rolling waves) is refused with `RoomDeletionRejected`
-    before its first write while the room is being deleted, and a deletion waits until every call
-    admitted before the fence has returned.
+    resumption) is refused with `RoomDeletionRejected` before its first write while the room is being
+    deleted, and a deletion waits until every call admitted before the fence has returned. The Autopilot
+    coordinator opens its further waves under the same admission (`_launch_autopilot_wave`).
     """
 
     @functools.wraps(method)

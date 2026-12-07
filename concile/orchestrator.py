@@ -26,9 +26,8 @@ from concile.pi_adapter import PiAdapter
 from concile.redaction import normalize_seat_handle
 from concile.scheduler import ConcileScheduler
 from concile.slash_commands import parse_slash_command
-from concile.turns.coordinator import AutopilotSession
 from concile.turns.effects import ROOM_DELETE, EffectStore, EffectWorker
-from concile.turns.waves import InflightRun
+from concile.turns.waves import AutopilotSession, InflightRun
 from concile.workflows import WorkflowEngine
 from concile.worktree_manager import WorktreeManager
 from concile.execution_ledger import StaleLeaseOwnerError

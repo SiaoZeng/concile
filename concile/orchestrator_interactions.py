@@ -17,7 +17,7 @@ from concile.autopilot import strip_control_footer
 from concile.i18n import t
 from concile.log import get_logger
 from concile.redaction import normalize_seat_handle, redact_text
-from concile.turns.coordinator import AutopilotSession
+from concile.turns.waves import AutopilotSession
 from concile.workspace_evidence import (
     apply_rewind_patch,
     capture_workspace_anchor,
