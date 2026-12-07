@@ -305,12 +305,12 @@ def test_n6_open_room_and_create_room_default_turbo_and_agy_read_only_unlocked(t
 
 def test_p0_usage_limit_regex_no_false_positives_and_paused_goal_survives_workspace_contention(tmp_path):
     """P0-1 & P0-2 & P1-1 regressions from independent Drift/Break Audit:
-    1. `is_usage_limit_error` does NOT false-positive on line/port numbers (`1429`, `5429`, `_429`) or recursion limits.
+    1. The text classification (`providers.failure.reads_as_usage_limit`) does NOT false-positive on line/port numbers (`1429`, `5429`, `_429`) or recursion limits.
     2. Resuming a `paused` goal in Room 2 while Room 1 holds the workspace lease preserves Room 2's goal as `paused`
        (never permanently killing it to terminal `failed`).
     3. Multi-seat workflow in a `read-only` room does NOT promote the only unblocked seat to `verifier_seat`
        and starve all workers."""
-    from concile.autopilot import is_usage_limit_error
+    from concile.providers.failure import reads_as_usage_limit
 
     # P0-1: No false positives, real provider usage limits still match.
     for false_pos in (
@@ -319,7 +319,7 @@ def test_p0_usage_limit_regex_no_false_positives_and_paused_goal_survives_worksp
         "Connection refused on 127.0.0.1:5429",
         "You hit your recursion limit",
     ):
-        assert is_usage_limit_error(false_pos) is False, false_pos
+        assert reads_as_usage_limit(false_pos) is False, false_pos
     for real_limit in (
         "You've hit your usage limit. Upgrade to Plus to continue using Codex, or try again at 3:44 PM.",
         "HTTP 429 Too Many Requests",
@@ -327,7 +327,7 @@ def test_p0_usage_limit_regex_no_false_positives_and_paused_goal_survives_worksp
         "Your credit balance is too low",
         "You hit your weekly limit",
     ):
-        assert is_usage_limit_error(real_limit) is True, real_limit
+        assert reads_as_usage_limit(real_limit) is True, real_limit
 
     ws = tmp_path / "repo_p0"
     _init_git_repo(ws)

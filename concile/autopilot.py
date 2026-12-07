@@ -75,14 +75,6 @@ _STATUS_ALIASES = {
     "escalate": "need_human",
 }
 
-_USAGE_LIMIT_RE = re.compile(
-    r"(?:usage\s+limit|rate\s+limit|quota\s+exceeded|too\s+many\s+requests|"
-    r"try\s+again\s+at|credit\s+balance\s+is\s+too\s+low|"
-    r"hit\s+your\s+(?:usage|rate|quota|plan|weekly|daily|token|message|spend)\s+limit|"
-    r"\b(?:http|status|code|error)\s*[:=]?\s*429\b|\b429\s+too\s+many)",
-    re.IGNORECASE,
-)
-
 _TIMEOUT_ERR_RE = re.compile(
     r"(?:timed?\s*out|exceeded\s+(?:its\s+deadline|the\s+total\s+time\s+limit|total\s+timeout|idle\s+timeout)|"
     r"zeitlimit|gesamtlimit|ohne\s+aktivit[äa]t|超過總時間上限|已無活動達)",
@@ -137,8 +129,9 @@ def clamp_auto_max_rounds(raw: Any, default: int = DEFAULT_AUTO_MAX_ROUNDS) -> i
     return max(MIN_AUTO_MAX_ROUNDS, min(MAX_AUTO_MAX_ROUNDS, num))
 
 
-def is_usage_limit_error(text: str) -> bool:
-    return bool(_USAGE_LIMIT_RE.search(str(text or "")))
+def format_reset_time(reset_at: float) -> str:
+    """A usage-limit reset time (epoch seconds) in the worker's local time, for the Autopilot stop note."""
+    return time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(reset_at)).strip()
 
 
 def build_autopilot_instruction(
@@ -232,16 +225,23 @@ def parse_seat_signal(
     seat_status: str = "",
     timed_out: bool = False,
     user_stopped: bool = False,
+    failure_class: str = "",
+    reset_at: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Parse structured `[CONCILE_STATUS ...]` marker or derive a deterministic fallback signal."""
+    """Parse structured `[CONCILE_STATUS ...]` marker or derive a deterministic fallback signal.
+
+    A failed seat is a usage limit exactly when its driver classified it so (`failure_class`, the
+    `ProviderFailure.cls` of the seat result; plan 5D): the error text is never matched for it.
+    """
     if not ok:
         low_status = str(seat_status or "").strip().lower()
         if user_stopped or low_status == "cancelled":
             return {"status": "cancelled", "to": [], "reason": error[:200], "explicit": False}
         if timed_out or _TIMEOUT_ERR_RE.search(str(error or "")):
             return {"status": "timeout", "to": [], "reason": error[:200], "explicit": False}
-        if is_usage_limit_error(error):
-            return {"status": "usage_limit", "to": [], "reason": error[:200], "explicit": False}
+        if failure_class == "usage_limit":
+            return {"status": "usage_limit", "to": [], "reason": error[:200], "explicit": False,
+                    **({"reset_at": float(reset_at)} if reset_at is not None else {})}
         return {"status": "error", "to": [], "reason": error[:200], "explicit": False}
 
     raw_text = str(text or "")
@@ -358,6 +358,19 @@ def _build_progress_signature(
     return "|".join(parts), has_substantive_reason
 
 
+def _usage_limit_stop(signals: Dict[str, Dict[str, Any]], usage_limited: Sequence[str],
+                      locale: Optional[str]) -> Dict[str, Any]:
+    """`reason_code` / `reason_text` (and `reset_at` when known) of a usage-limit stop. The session can go on
+    once every limited seat has reset: the latest reset time, known only if every limited seat reported one."""
+    seats = ", ".join(f"@{h}" for h in usage_limited)
+    resets = [signals[h].get("reset_at") for h in usage_limited]
+    if any(r is None for r in resets):
+        return {"reason_code": "usage_limit", "reason_text": t("autopilot.stop.usage_limit", locale, seats=seats)}
+    reset_at = max(resets)
+    return {"reason_code": "usage_limit", "reset_at": reset_at,
+            "reason_text": t("autopilot.stop.usage_limit_reset", locale, seats=seats, reset=format_reset_time(reset_at))}
+
+
 def explicit_stop_decision(*, shutting_down: bool, locale: Optional[str] = None) -> Dict[str, str]:
     """Terminal `stop_andon` for an explicit stop.
 
@@ -442,6 +455,8 @@ def evaluate_autopilot_round(
                 seat_status=str(item.get("status") or ""),
                 timed_out=bool(item.get("timed_out", False)),
                 user_stopped=bool(item.get("user_stopped", False)),
+                failure_class=str(item.get("failure_class") or ""),
+                reset_at=item.get("reset_at"),
             )
         signals[h] = sig
 
@@ -468,13 +483,11 @@ def evaluate_autopilot_round(
 
     usage_limited = [h for h, s in signals.items() if s["status"] == "usage_limit"]
     if usage_limited:
-        seats_str = ", ".join(f"@{h}" for h in usage_limited)
         return {
             "action": "stop_andon",
             "next_targets": [],
             "next_mode": "chat",
-            "reason_code": "usage_limit",
-            "reason_text": t("autopilot.stop.usage_limit", locale, seats=seats_str),
+            **_usage_limit_stop(signals, usage_limited, locale),
             "done_seats": set(done_seats) - inflight_set,
             "no_progress_streak": no_progress_streak,
             "stance_key": prev_stance_key,

@@ -450,6 +450,12 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "room_io.field_value": "The room document has an invalid value at {path}.",
         "room_io.duplicate_id": "The room document repeats an identifier at {path}.",
         "room_io.reference": "The room document refers to a missing record at {path}.",
+        "retry.waiting": "Retrying in {seconds}s ({reason}), attempt {attempt}/{max_attempts}…",
+        "retry.reason.usage_limit": "rate limit",
+        "retry.reason.provider_error": "provider error",
+        "retry.reason.timeout": "timeout",
+        "retry.cancelled": "Stopped while waiting to retry.",
+        "autopilot.stop.usage_limit_reset": "[Autopilot] Paused — provider usage limit reached on {seats}; it resets at {reset}.",
     },
     "zh-TW": {
         "instance.unavailable": "供應商執行個體 `{instance}` 無法使用：{reason}",
@@ -830,6 +836,12 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "room_io.field_value": "聊天室文件在 {path} 的值無效。",
         "room_io.duplicate_id": "聊天室文件在 {path} 重複使用了識別碼。",
         "room_io.reference": "聊天室文件在 {path} 參照了不存在的紀錄。",
+        "retry.waiting": "{seconds} 秒後重試（{reason}），第 {attempt}/{max_attempts} 次嘗試…",
+        "retry.reason.usage_limit": "速率限制",
+        "retry.reason.provider_error": "供應商錯誤",
+        "retry.reason.timeout": "逾時",
+        "retry.cancelled": "等待重試時已停止。",
+        "autopilot.stop.usage_limit_reset": "[自動駕駛] 已暫停 — {seats} 達到供應商額度上限；將於 {reset} 重設。",
     },
     "de": {
         "instance.unavailable": "Provider-Instanz `{instance}` ist nicht verfügbar: {reason}",
@@ -1212,6 +1224,12 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "room_io.field_value": "Das Raumdokument hat einen ungültigen Wert bei {path}.",
         "room_io.duplicate_id": "Das Raumdokument wiederholt eine Kennung bei {path}.",
         "room_io.reference": "Das Raumdokument verweist bei {path} auf einen fehlenden Eintrag.",
+        "retry.waiting": "Neuer Versuch in {seconds} s ({reason}), Versuch {attempt}/{max_attempts}…",
+        "retry.reason.usage_limit": "Ratenlimit",
+        "retry.reason.provider_error": "Provider-Fehler",
+        "retry.reason.timeout": "Zeitüberschreitung",
+        "retry.cancelled": "Beim Warten auf den neuen Versuch gestoppt.",
+        "autopilot.stop.usage_limit_reset": "[Autopilot] Pausiert — Provider-Nutzungslimit bei {seats} erreicht; es wird um {reset} zurückgesetzt.",
     },
 }
 

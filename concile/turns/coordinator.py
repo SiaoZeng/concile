@@ -898,6 +898,8 @@ class AutopilotCoordinator:
             "auto_mode": self.auto_mode, "round": self.state.round, "workspace_scan_capped": ws_cap,
             "resumable": decision["action"] == "stop_andon" and decision["reason_code"] not in ("auto_off", "need_human"),
             **({"stop_report": decision["stop_report"]} if decision.get("stop_report") else {}),
+            # A usage-limit stop with a known reset time (`ProviderFailure.reset_at`, plan 5D).
+            **({"reset_at": decision["reset_at"]} if decision.get("reset_at") is not None else {}),
         }, what="terminal note")
 
     def _note(self, content: str, metadata: Dict[str, Any], *, what: str, **kwargs: Any) -> None:

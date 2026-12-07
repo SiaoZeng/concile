@@ -488,6 +488,8 @@ def test_secret_looking_literals_are_rejected_at_save_and_never_corrupted(rig):
 # Sample values per kind: a valid one and one of the wrong type.
 _GOOD = {"text": "x", "url": "http://127.0.0.1:8013/v1", "ref": "env:SOME_REF", "lines": ["a"],
          "headers": {"X-Org": "acme"}, "bool": True, "int": 5}
+# Fields whose valid values are narrower than their kind (the generic `retry` override: `key=value` lines).
+_GOOD_FIELD = {"retry": ["max_attempts=2"]}
 _WRONG = {"text": 1, "url": 1, "ref": 1, "select": 1, "lines": "a", "headers": ["a"], "bool": "yes", "int": "5"}
 # A minimal valid config per driver (conditional rules such as the generic ACP flavor's command).
 _MINIMAL = {"acp": {"flavor": "generic", "command": "/usr/local/bin/agent"},
@@ -501,8 +503,8 @@ def test_driver_config_schema_and_validator_do_not_drift(kind):
     assert spec.config_keys == tuple(names) and len(set(names)) == len(names)
     assert all(f.kind in CONFIG_FIELD_KINDS for f in spec.config_schema)
     base = dict(_MINIMAL.get(kind, {}))
-    # The normalized config has exactly the schema keys, and the catalog defaults validate.
-    assert set(spec.validate_config(base)) == set(names)
+    # The normalized config has exactly the non-optional schema keys, and the catalog defaults validate.
+    assert set(spec.validate_config(base)) == {f.name for f in spec.config_schema if not f.optional}
     described = next(d for d in driver_catalog() if d["driver"] == kind)
     assert [f["name"] for f in described["fields"]] == names
     assert described["multi_instance"] is spec.multi_instance and described["env_overlay"] is spec.env_overlay
@@ -511,7 +513,7 @@ def test_driver_config_schema_and_validator_do_not_drift(kind):
         spec.validate_config({**base, "not_in_schema": "x"})
     for field in spec.config_schema:
         # Every declared option / kind is accepted, everything else refused: the validator enforces the schema.
-        for value in field.enum or (_GOOD[field.kind],):
+        for value in field.enum or (_GOOD_FIELD.get(field.name, _GOOD[field.kind]),):
             spec.validate_config({**base, field.name: value})
         if field.enum:
             with pytest.raises(ValueError):

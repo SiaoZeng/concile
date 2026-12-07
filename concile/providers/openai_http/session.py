@@ -6,7 +6,7 @@ full answer / thinking text so far, at most one `UsageReport`, then exactly one 
 * completed  -> `details` is the runtime's turn result (`response`, `thinking`, `usage`, `model`, ...)
 * cancelled  -> Stop, `interrupt()`, `close()` or `cancellation_requested` closed the connection
 * interrupted -> a turn deadline closed the connection (`ProviderFailure` class `timeout`)
-* failed     -> HTTP / network / protocol failure: `classify_failure` (429 -> `usage_limit` with `reset_at`),
+* failed     -> HTTP / network / protocol failure: `_failure` (status 429 -> `usage_limit`, `Retry-After` -> `reset_at`),
                 with the code (`auth`, `http_<status>`, `network`, `protocol`, `no_model`) and retryability
 
 The disposition is always `reusable`: there is no provider session that a failure could break. No steering,
@@ -44,9 +44,11 @@ logger = get_logger(__name__)
 
 
 def _failure(exc: BaseException) -> ProviderFailure:
+    """Classify from the HTTP status (429 is a usage limit whatever the localized message says), else generic."""
     failure = classify_failure(exc, reset_at=getattr(exc, "reset_at", None))
     if isinstance(exc, HttpTurnError):
-        return dataclasses.replace(failure, code=exc.code, retryable=exc.retryable or failure.retryable)
+        cls = "usage_limit" if exc.status == 429 else failure.cls
+        return dataclasses.replace(failure, cls=cls, code=exc.code, retryable=exc.retryable or failure.retryable)
     return failure
 
 

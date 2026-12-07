@@ -128,7 +128,7 @@ const KEY_REF = 'keychain:llm:local';  // a reference, never a key
 const oh = ui.newInstanceDraft(form('openai_http'));
 assert.deepEqual(form('openai_http').fields.map((f) => [f.name, f.kind]), [
   ['base_url', 'url'], ['api_key_ref', 'ref'], ['default_model', 'text'], ['headers', 'headers'],
-  ['allow_insecure_http', 'bool'], ['connect_timeout_s', 'int']]);
+  ['allow_insecure_http', 'bool'], ['connect_timeout_s', 'int'], ['retry', 'lines']]);
 assert.deepEqual([oh.fields.allow_insecure_http, oh.fields.connect_timeout_s], ['false', '10'], 'schema defaults');
 assert.equal(ui.fieldLabel(form('openai_http').fields[1]), 'API key (reference)');
 oh.instance_id = 'local-llm';
@@ -155,13 +155,17 @@ oh.fields.connect_timeout_s = '';
 args = ok(ui.buildInstanceSave(oh, []));
 assert.equal(args.config.allow_insecure_http, true);
 assert.ok(!('connect_timeout_s' in args.config), 'an empty optional field is left to the server default');
+assert.ok(!('retry' in args.config), 'no retry override: the driver default applies');
+// The generic per-instance retry override (plan 5D): one `key=value` per line, validated by the server.
+oh.fields.retry = 'max_attempts=5\n\nmax_delay_s=120 ';
+assert.deepEqual(ok(ui.buildInstanceSave(oh, [])).config.retry, ['max_attempts=5', 'max_delay_s=120']);
 // Editing a stored instance shows every schema field with its stored value.
 const ohStored = ui.draftFromInstance({ instance_id: 'local-llm', driver: 'openai_http', label: 'L', enabled: false,
   default: false, available: false, reason_code: 'disabled',
   config: { base_url: 'http://127.0.0.1:8013/v1', api_key_ref: KEY_REF, default_model: '', headers: { 'X-Org': 'a' },
             allow_insecure_http: false, connect_timeout_s: 10 } }, form('openai_http'));
 assert.deepEqual(ohStored.fields, { base_url: 'http://127.0.0.1:8013/v1', api_key_ref: KEY_REF, default_model: '',
-  headers: 'X-Org: a', allow_insecure_http: 'false', connect_timeout_s: '10' });
+  headers: 'X-Org: a', allow_insecure_http: 'false', connect_timeout_s: '10', retry: '' });
 
 // Default instances: label / enabled only (built-in config, no env).
 const codex = { instance_id: 'codex', driver: 'codex', label: 'ChatGPT / Codex', enabled: true, default: true, available: true, config: {}, env: [] };
