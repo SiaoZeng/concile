@@ -44,6 +44,7 @@ py-modules = ["concile_server"]
 include = ["concile", "concile.*"]
 
 [tool.setuptools.package-data]
+"concile" = ["i18n_shared.json"]
 "concile.providers" = ["compat.json"]
 
 [tool.setuptools.dynamic]

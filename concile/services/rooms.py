@@ -14,7 +14,7 @@ import threading
 import time
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set
 
-from concile.i18n import t
+from concile.i18n import keyed_error, t
 from concile.log import RateLimiter, get_logger
 from concile.orchestrator_common import strip_leading_target_mentions
 from concile.providers import registry
@@ -400,7 +400,7 @@ class RoomControlService:
         run_key = f"{room_id}:{norm_h}" if norm_h else ""
         # Negotiated steering is answered by the agent itself; a provider that never steers fails here.
         if not isinstance(inst, Instance) or inst.capabilities.mid_turn_steering == "never":
-            raise ValueError(f"Provider `{provider}` does not support native mid-turn steering.")
+            raise keyed_error(ValueError, "steer.err.unsupported", provider=provider)
         res = registry.steer(inst, clean, room_id=room_id, seat=norm_h, run_id=run_id, run_key=run_key,
                              session_id=ext_tid)
         ev = self.log.append_event(
@@ -430,7 +430,7 @@ class RoomControlService:
         norm_seat = normalize_seat_handle(seat_handle) if str(seat_handle or "").strip() else ""
         inst = instance if instance is not None else self._room_steer_instance()
         if not isinstance(inst, Instance):
-            raise ValueError("No provider instance supports room-level live steering.")
+            raise keyed_error(ValueError, "steer.err.no_instance")
         res = registry.steer(inst, clean, room_id=room_id, seat=norm_seat, run_id=run_id, run_key="", session_id="",
                              expected_turn_id=expected_turn_id)
         resolved_seat = str(res.get("seat_handle") or norm_seat or inst.instance_id)

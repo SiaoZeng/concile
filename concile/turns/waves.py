@@ -29,7 +29,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from concile.i18n import t
+from concile.i18n import error_text, t, use_locale
 from concile.log import get_logger
 from concile.orchestrator_common import detect_dissent
 from concile.redaction import redact_text
@@ -432,8 +432,8 @@ class WaveRunner:
             logger.warning("rolling-wave seat crashed outside its provider handler", exc_info=True)
             seat_res = self._record_seat_crash(handle, exc)
         if seat_res is None:
-            seat_res = {"handle": handle, "ok": False, "status": "error", "error": "Seat finished without result.",
-                        "text": "", "outcome_unknown": True}
+            seat_res = {"handle": handle, "ok": False, "status": "error",
+                        "error": t("error.seat_no_result", self.ctx.run_locale), "text": "", "outcome_unknown": True}
             with self.ctx.res_lock:
                 self.ctx.results.append(seat_res)
         self._book(handle, seat_res)
@@ -455,15 +455,16 @@ class WaveRunner:
         workflow_status = ""
         workflow_error: Optional[str] = None
         try:
-            wf = host.workflows.drive(ctx.active_workflow_id, ctx.run_id,
-                                      functools.partial(host.execute_workflow_turn, ctx),
-                                      verifier_seat=ctx.workflow_verifier, verify_only=ctx.workflow_verify_only)
+            with use_locale(ctx.run_locale):  # step errors (`i18n.error_text`) in the run's language
+                wf = host.workflows.drive(ctx.active_workflow_id, ctx.run_id,
+                                          functools.partial(host.execute_workflow_turn, ctx),
+                                          verifier_seat=ctx.workflow_verifier, verify_only=ctx.workflow_verify_only)
             workflow_status = wf["status"]
         except Exception as exc:
             logger.debug("workflow drive failed", exc_info=True)
             persisted = host.workflows.get_workflow(ctx.active_workflow_id)
             workflow_status = persisted["status"] if persisted else "failed"
-            workflow_error = redact_text(str(exc))[:600]
+            workflow_error = redact_text(error_text(exc, ctx.run_locale))[:600]
             if workflow_error and workflow_status != "cancelled":
                 try:
                     host.log.append_event(
@@ -483,7 +484,7 @@ class WaveRunner:
 
     def _record_seat_crash(self, handle: str, exc: BaseException) -> Dict[str, Any]:
         """Record a seat that failed outside its provider handler as `error` + `outcome_unknown` (caller logs)."""
-        message = redact_text(str(exc))
+        message = redact_text(error_text(exc, self.ctx.run_locale))
         try:
             self.host.log.coalescer.update_seat(
                 self.ctx.run_id, handle, {"status": "error", "error": message, "activity": "", "outcome_unknown": True})
@@ -524,7 +525,7 @@ class WaveRunner:
         return seat_res
 
     def _record_unsubmitted(self, cfgs: Sequence[Dict[str, Any]], exc: BaseException) -> None:
-        err_msg = redact_text(str(exc))
+        err_msg = redact_text(error_text(exc, self.ctx.run_locale))
         for cfg in cfgs:
             handle = cfg["handle"]
             try:

@@ -24,7 +24,7 @@ from concile.execution_ledger import (
     seat_lease_key,
     session_lease_key,
 )
-from concile.i18n import t
+from concile.i18n import keyed_error, t
 from concile.ledger_common import check_goal_budget_exhausted, map_codex_goal_status
 from concile.log import get_logger
 from concile.providers import registry
@@ -130,7 +130,7 @@ class GoalService:
                         session = self.ledger.get_lease(session_key) if session_key else None
                         if (not attempt or attempt["goal_id"] != goal["goal_id"] or not session
                                 or session["run_id"] != active["run_id"] or session["owner_id"] != self._owner_id):
-                            raise LeaseConflictError("The active turn does not own both goal control leases.")
+                            raise keyed_error(LeaseConflictError, "goal.lease_not_owned")
                         fence = (seat_key, self._owner_id, seat_lease["generation"])
                         self.ledger.assert_fence(fence)
                         self.ledger.assert_fence((session_key, self._owner_id, session["generation"]))
@@ -274,7 +274,7 @@ class GoalService:
         if tid:
             bound = self.ledger.get_lease(session_lease_key(str(target_seat.get("provider") or ""), self.session_instance(target_seat), tid))
             if bound and (bound["room_id"], bound["seat_handle"]) != (room_id, handle):
-                raise LeaseConflictError("Goal control conflicts with another seat's session lease.")
+                raise keyed_error(LeaseConflictError, "goal.lease_conflict")
 
         if action == "budget":
             if self._goal_budget_locked(target_seat) and open_goal["status"] == "active":
@@ -288,7 +288,7 @@ class GoalService:
             with self.goal_control_fences(open_goal, target_seat, tid, allow_active=goal_api is not None) as fence:
                 if goal_api is not None and tid and bt is not None:
                     if not callable(set_goal_fn):
-                        raise ValueError("Provider does not support token budget updates.")
+                        raise keyed_error(ValueError, "goal.budget_unsupported")
                     set_goal_fn(tid, token_budget=int(bt), origin="user")
                 updated = self.ledger.transition_goal(
                     gid, budget_tokens=bt, budget_usd=bu, budget_seconds=bs, fence=fence,
@@ -322,14 +322,12 @@ class GoalService:
             self._rooms.stop_room_run(room_id, seat_handles=[handle])
             stopped_ok = self.wait_for_seat_idle(room_id, handle, timeout=1.5)
             if not stopped_ok:
-                raise RuntimeError(
-                    f"Goal `{gid}` pause requested, but active turn for @{handle} has not stopped yet (status remains `pause_requested`)."
-                )
+                raise keyed_error(RuntimeError, "goal.pause_turn_running", goal=gid, seat=handle)
             with self.goal_control_fences(open_goal, target_seat, tid) as fence:
                 if goal_api is not None and tid:
                     set_goal_fn = getattr(goal_api, "set_goal", None)
                     if not callable(set_goal_fn):
-                        raise RuntimeError(f"Provider lacks `set_goal` capability for @{handle}; goal remains `pause_requested`.")
+                        raise keyed_error(RuntimeError, "goal.pause_unsupported", seat=handle)
                     set_goal_fn(tid, status="paused", origin="user")
                 paused = self.ledger.transition_goal(gid, status="paused", fence=fence)
             ev = self.log.append_event(
@@ -357,21 +355,17 @@ class GoalService:
             stopped_ok = self.wait_for_seat_idle(room_id, handle, timeout=1.5)
             if not stopped_ok:
                 # I10: Never mark `cancelled` while active turn termination is unconfirmed!
-                raise RuntimeError(
-                    f"Goal `{gid}` clear requested, but active turn for @{handle} is still running (status remains `clear_requested`)."
-                )
+                raise keyed_error(RuntimeError, "goal.clear_turn_running", goal=gid, seat=handle)
             with self.goal_control_fences(open_goal, target_seat, tid) as fence:
                 if goal_api is not None and tid:
                     clear_goal_fn = getattr(goal_api, "clear_goal", None)
                     if not callable(clear_goal_fn):
                         # I10: Missing provider `clear_goal` capability keeps goal visibly `clear_requested`!
-                        raise RuntimeError(
-                            f"Provider lacks `clear_goal` capability for @{handle}; goal `{gid}` remains `clear_requested`."
-                        )
+                        raise keyed_error(RuntimeError, "goal.clear_unsupported", goal=gid, seat=handle)
                     prior = self.ledger.latest_attempt(gid)
                     if (prior and prior["status"] == "outcome_unknown"
                             and not self.prior_turn_stopped(self.probe_codex_readonly(tid, prior, goal_api=goal_api), prior)):
-                        raise LeaseConflictError("Cannot clear before the previous provider turn has stopped.")
+                        raise keyed_error(LeaseConflictError, "goal.clear_prior_turn_running")
                     # If clear RPC fails or loses ACK, goal stays visibly `clear_requested` (P0-A1 / I10)!
                     clear_goal_fn(tid)
                 self.ledger.cancel_pending_interactions(goal_id=gid)

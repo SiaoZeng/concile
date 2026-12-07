@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Sequence
 
 from concile.dispatch_models import SendRequest
+from concile.i18n import keyed_error
 from concile.redaction import normalize_seat_handle
 from concile.services.ports import Instances, SeatScopes, Steering, TurnDispatcher
 from concile.slash import registry as slash_registry
@@ -54,13 +55,13 @@ class SlashService:
     def resume_workflow(self, room_id, workflow_id, *, verifier_seat="", wait_seconds=0, verify_only=False, reserved_request=None):
         wf = self.workflows.get_workflow(workflow_id)
         if not wf or wf["room_id"] != room_id:
-            raise ValueError("Unknown workflow in room.")
+            raise keyed_error(ValueError, "workflow.err.unknown")
         verifier = normalize_seat_handle(verifier_seat) if str(verifier_seat or "").strip() else wf["verifier_seat"]
         builders = {step["seat"] or wf["builder_seat"] for step in wf["steps"]}
         if verifier and verifier in builders:
-            raise WorkflowError("Verification requires an independent seat.")
+            raise keyed_error(WorkflowError, "workflow.err.verifier_independent")
         if verify_only and not verifier:
-            raise WorkflowError("Verification requires an independent seat.")
+            raise keyed_error(WorkflowError, "workflow.err.verifier_independent")
         remaining = {step["seat"] or wf["builder_seat"] for step in wf["steps"] if step["status"] != "completed"}
         if not verify_only and wf["status"] == "rejected":
             failed_indices = (wf.get("verifier_result") or {}).get("evidence_audit", {}).get("failed_step_indices") or []
@@ -73,7 +74,7 @@ class SlashService:
         handles = remaining | ({verifier} if verifier else set())
         room = self.log.get_room(room_id)
         if not handles or not handles.issubset({cfg["handle"] for cfg in room["seat_configs"] if cfg["enabled"]}):
-            raise WorkflowError("Workflow requires enabled seats for its remaining roles.")
+            raise keyed_error(WorkflowError, "workflow.err.roles_unfilled")
         return self._dispatcher.send_message(SendRequest(
             room_id=room_id, prompt="", explicit_targets=sorted(handles), workflow_id=workflow_id,
             workflow_verifier=verifier, workflow_verify_only=verify_only, wait_seconds=wait_seconds,

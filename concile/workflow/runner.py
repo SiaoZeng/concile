@@ -12,6 +12,7 @@ import json
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from concile.i18n import error_text
 from concile.ledger_common import TERMINAL_WORKFLOW_STATUSES, WorkflowStatus
 from concile.redaction import normalize_seat_handle, redact_nested, redact_text
 from concile.workflow import kinds
@@ -179,7 +180,7 @@ class WorkflowRunner(WorkflowVerifier):
             raw_output = execute_step_fn(running_wf, dict(step))
         except INTERRUPTIONS as exc:
             step["status"] = "interrupted"
-            step["error"] = redact_text(str(exc))[:800]
+            step["error"] = redact_text(error_text(exc))[:800]
             partial = getattr(exc, "partial_text", None)
             if partial:
                 step["partial_output"] = redact_text(str(partial))[:4000]
@@ -187,7 +188,7 @@ class WorkflowRunner(WorkflowVerifier):
             return self._write_step(running_wf, WorkflowStatus.PAUSED, idx, steps)
         except Exception as exc:
             step["status"] = "failed"
-            step["error"] = redact_text(str(exc))[:800]
+            step["error"] = redact_text(error_text(exc))[:800]
             steps[idx] = step
             self._write_step(running_wf, WorkflowStatus.FAILED, idx, steps)
             raise

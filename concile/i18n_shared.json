@@ -1,0 +1,152 @@
+{
+  "instance.field.flavor": {
+    "en": "ACP flavor",
+    "de": "ACP-Variante",
+    "zh-TW": "ACP 類型"
+  },
+  "instance.field.command": {
+    "en": "Command",
+    "de": "Befehl",
+    "zh-TW": "指令"
+  },
+  "instance.field.args": {
+    "en": "Arguments (one per line)",
+    "de": "Argumente (eines pro Zeile)",
+    "zh-TW": "參數（每行一個）"
+  },
+  "instance.field.base_url": {
+    "en": "Base URL",
+    "de": "Basis-URL",
+    "zh-TW": "基礎 URL"
+  },
+  "instance.field.api_key": {
+    "en": "API key (reference)",
+    "de": "API-Schlüssel (Referenz)",
+    "zh-TW": "API 金鑰（參照）"
+  },
+  "instance.field.default_model": {
+    "en": "Default model",
+    "de": "Standardmodell",
+    "zh-TW": "預設模型"
+  },
+  "instance.field.headers": {
+    "en": "Headers (Name: value per line)",
+    "de": "Header (Name: Wert pro Zeile)",
+    "zh-TW": "標頭（每行 Name: value）"
+  },
+  "instance.field.transport": {
+    "en": "Transport",
+    "de": "Transport",
+    "zh-TW": "傳輸方式"
+  },
+  "instance.field.allow_insecure_http": {
+    "en": "Allow plain http to non-loopback hosts",
+    "de": "Unverschlüsseltes http zu Nicht-Loopback-Hosts erlauben",
+    "zh-TW": "允許對非本機主機使用未加密的 http"
+  },
+  "instance.field.connect_timeout_s": {
+    "en": "Connect timeout (seconds)",
+    "de": "Verbindungs-Timeout (Sekunden)",
+    "zh-TW": "連線逾時（秒）"
+  },
+  "instance.field.retry": {
+    "en": "Retry policy (key=value per line)",
+    "de": "Wiederholungsrichtlinie (key=value pro Zeile)",
+    "zh-TW": "重試策略（每行一個 key=value）"
+  },
+  "instance.help.transport": {
+    "en": "auto picks the native ACP transport; stream-json is the one-shot fallback.",
+    "de": "auto wählt den nativen ACP-Transport; stream-json ist der One-Shot-Fallback.",
+    "zh-TW": "auto 會選用原生 ACP 傳輸；stream-json 是單次執行的備援方式。"
+  },
+  "instance.help.flavor": {
+    "en": "Preset of a known ACP agent; generic runs your own command.",
+    "de": "Voreinstellung eines bekannten ACP-Agenten; generic startet deinen eigenen Befehl.",
+    "zh-TW": "已知 ACP 代理程式的預設組合；generic 會執行你自己的指令。"
+  },
+  "instance.help.command": {
+    "en": "Executable of the ACP agent (required for the generic flavor).",
+    "de": "Programm des ACP-Agenten (Pflicht für die Variante generic).",
+    "zh-TW": "ACP 代理程式的執行檔（generic 類型必填）。"
+  },
+  "instance.help.base_url": {
+    "en": "API root of the OpenAI-compatible server, e.g. http://127.0.0.1:8013/v1.",
+    "de": "API-Wurzel des OpenAI-kompatiblen Servers, z. B. http://127.0.0.1:8013/v1.",
+    "zh-TW": "OpenAI 相容伺服器的 API 根網址，例如 http://127.0.0.1:8013/v1。"
+  },
+  "instance.help.api_key_ref": {
+    "en": "Optional: env:NAME or keychain:SERVICE:ACCOUNT, sent as Bearer token. Never a literal key.",
+    "de": "Optional: env:NAME oder keychain:SERVICE:ACCOUNT, wird als Bearer-Token gesendet. Nie ein Klartext-Schlüssel.",
+    "zh-TW": "選填：env:NAME 或 keychain:SERVICE:ACCOUNT，會以 Bearer 權杖送出。絕不填入金鑰本身。"
+  },
+  "instance.help.default_model": {
+    "en": "Used when the seat names no model (else the first listed model).",
+    "de": "Gilt, wenn der Seat kein Modell nennt (sonst das erste gelistete Modell).",
+    "zh-TW": "席位未指定模型時使用（否則使用清單中的第一個模型）。"
+  },
+  "instance.help.headers": {
+    "en": "Extra non-secret request headers; credentials go into the API key reference.",
+    "de": "Zusätzliche nicht geheime Request-Header; Zugangsdaten gehören in die API-Key-Referenz.",
+    "zh-TW": "額外的非機密請求標頭；憑證請放在 API 金鑰參照中。"
+  },
+  "instance.help.allow_insecure_http": {
+    "en": "Sends prompts and the key unencrypted over the network; only for trusted LANs.",
+    "de": "Sendet Prompts und Schlüssel unverschlüsselt über das Netz; nur für vertrauenswürdige LANs.",
+    "zh-TW": "提示內容與金鑰會以未加密方式在網路上傳送；僅適用於可信任的區域網路。"
+  },
+  "instance.help.connect_timeout_s": {
+    "en": "Between 1 and 120 seconds.",
+    "de": "Zwischen 1 und 120 Sekunden.",
+    "zh-TW": "介於 1 到 120 秒之間。"
+  },
+  "instance.help.retry": {
+    "en": "Optional override of the driver default: max_attempts 1–5, base_delay_s 0–60, max_delay_s 0–300, jitter 0–1, classes (comma-separated: usage_limit, provider_error, timeout).",
+    "de": "Optionale Abweichung vom Treiber-Standard: max_attempts 1–5, base_delay_s 0–60, max_delay_s 0–300, jitter 0–1, classes (kommagetrennt: usage_limit, provider_error, timeout).",
+    "zh-TW": "選填，覆寫驅動程式預設值：max_attempts 1–5、base_delay_s 0–60、max_delay_s 0–300、jitter 0–1、classes（以逗號分隔：usage_limit、provider_error、timeout）。"
+  },
+  "instance.reason.disabled": {
+    "en": "the instance is disabled",
+    "de": "die Instanz ist deaktiviert",
+    "zh-TW": "此執行個體已停用"
+  },
+  "instance.reason.invalid_config": {
+    "en": "its stored configuration is invalid; edit and save it again",
+    "de": "ihre gespeicherte Konfiguration ist ungültig; bearbeite und speichere sie neu",
+    "zh-TW": "已儲存的設定無效；請編輯後重新儲存"
+  },
+  "instance.reason.secret_literal": {
+    "en": "a stored value looks like a secret; replace it with an env: or keychain: reference",
+    "de": "ein gespeicherter Wert sieht wie ein Geheimnis aus; ersetze ihn durch eine env:- oder keychain:-Referenz",
+    "zh-TW": "某個已儲存的值看起來像機密；請改用 env: 或 keychain: 參照"
+  },
+  "instance.reason.default_modified": {
+    "en": "a default instance keeps its built-in configuration and takes no env overlay",
+    "de": "eine Standardinstanz behält ihre eingebaute Konfiguration und nimmt kein Env-Overlay an",
+    "zh-TW": "預設執行個體保留內建設定，且不接受環境變數覆寫"
+  },
+  "instance.reason.secret_unresolved": {
+    "en": "a secret reference (env: or keychain:) cannot be resolved",
+    "de": "eine Geheimnis-Referenz (env: oder keychain:) lässt sich nicht auflösen",
+    "zh-TW": "無法解析機密參照（env: 或 keychain:）"
+  },
+  "instance.reason.driver_mismatch": {
+    "en": "the instance runs another provider than the seat",
+    "de": "die Instanz betreibt einen anderen Provider als der Seat",
+    "zh-TW": "此執行個體執行的供應商與席位不同"
+  },
+  "instance.reason.unknown_instance": {
+    "en": "no such provider instance exists",
+    "de": "diese Provider-Instanz existiert nicht",
+    "zh-TW": "沒有這個供應商執行個體"
+  },
+  "instance.reason.bind_failed": {
+    "en": "the driver could not start the instance",
+    "de": "der Treiber konnte die Instanz nicht starten",
+    "zh-TW": "驅動程式無法啟動此執行個體"
+  },
+  "instance.reason.models_unavailable": {
+    "en": "the model list could not be loaded",
+    "de": "die Modellliste konnte nicht geladen werden",
+    "zh-TW": "無法載入模型清單"
+  }
+}

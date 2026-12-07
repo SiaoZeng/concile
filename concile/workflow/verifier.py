@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from concile.i18n import error_text
 from concile.ledger_common import TERMINAL_WORKFLOW_STATUSES, WorkflowStatus
 from concile.log import get_logger
 from concile.redaction import TurnCancelledError, TurnTimeoutError, normalize_seat_handle, redact_nested, redact_text
@@ -294,7 +295,7 @@ class WorkflowVerifier(WorkflowStore):
         except Exception as exc:
             interrupted = isinstance(exc, INTERRUPTIONS)
             v_budget["used_seconds"] += max(0.0, time.monotonic() - t0)
-            result = {"verdict": "interrupted" if interrupted else "failed", "summary": redact_text(str(exc))[:800]}
+            result = {"verdict": "interrupted" if interrupted else "failed", "summary": redact_text(error_text(exc))[:800]}
             settled = next_status(verifying_wf, WorkflowStatus.PAUSED if interrupted else WorkflowStatus.FAILED)
             with self._write_revision(verifying_wf) as conn:
                 update_workflow(conn, verifying_wf["workflow_id"], {

@@ -2,14 +2,26 @@
 
 Pure Python 3.9+ standard library. Default locale is `en`, with first-class `zh-TW` (Traditional
 Chinese / Taiwan) and `de` (German) support.
+
+Three catalogs, every key in all three locales with the same `{placeholders}`:
+
+* `_MESSAGES` below: text the server renders itself (notes, errors, labels it localizes).
+* `concile/i18n_shared.json` (`SHARED_CATALOG`): the single source of every key the server *names* for the UI
+  to render (driver config `label_key`/`help_key`, `instance.reason.<code>`). The server merges it into its
+  catalog here; `ui/build.mjs` bundles it into the UI catalog, and the UI renders only these server-named
+  keys (`isSharedKey`). A key lives in exactly one catalog.
+* `ui/src/i18n.ts`: UI-only text.
 """
 
 from __future__ import annotations
 
 import contextlib
 import contextvars
+import json
 import os
-from typing import Any, Dict, Iterator, Optional, Tuple
+import re
+from pathlib import Path
+from typing import Any, Dict, Iterator, Optional, Tuple, Type, TypeVar
 
 from concile.log import get_logger
 
@@ -77,15 +89,6 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "instance.busy": "Provider instance `{instance}` is running a turn; stop it before changing the instance.",
         "instance.default_locked": "Default instance `{instance}` keeps its built-in config and takes no env overlay; only label and enabled can change. Create another instance instead.",
         "instance.invalid": "Invalid provider instance: {detail}",
-        "instance.reason.disabled": "the instance is disabled",
-        "instance.reason.invalid_config": "its stored configuration is invalid; edit and save it again",
-        "instance.reason.secret_literal": "a stored value looks like a secret; replace it with an env: or keychain: reference",
-        "instance.reason.default_modified": "a default instance keeps its built-in configuration and takes no env overlay",
-        "instance.reason.secret_unresolved": "a secret reference (env: or keychain:) cannot be resolved",
-        "instance.reason.driver_mismatch": "the instance runs another provider than the seat",
-        "instance.reason.unknown_instance": "no such provider instance exists",
-        "instance.reason.bind_failed": "the driver could not start the instance",
-        "instance.reason.models_unavailable": "the model list could not be loaded",
         "http_provider.read_only_only": "This OpenAI-compatible endpoint gets no tools, so the seat always runs read-only.",
         "http_provider.no_model": "No model for instance `{instance}`: set the seat's model or the instance's default model (the endpoint lists none).",
         "http_provider.rate_limited": "{provider} hit a rate limit (HTTP 429 Too Many Requests){retry}: {detail}",
@@ -456,6 +459,35 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "retry.reason.timeout": "timeout",
         "retry.cancelled": "Stopped while waiting to retry.",
         "autopilot.stop.usage_limit_reset": "[Autopilot] Paused — provider usage limit reached on {seats}; it resets at {reset}.",
+        "effect.seat_busy": "Seat {seat} of room {room} is busy in effect {effect} (owner {owner}).",
+        "lease.held": "Lease {lease} is currently held by owner {owner} (room={room}, run={run}, pid={pid}, gen={gen}).",
+        "lease.previous_run_active": "Previous run is still active.",
+        "lease.workspace_locked": "Workspace {workspace} is currently locked by another active run.",
+        "lease.session_mismatch": "Adapter returned a different session from the fenced run.",
+        "lease.goal_recovery_required": "Goal {goal} requires recovery before acquiring lease {lease}.",
+        "goal.already_open": "An open goal already exists for @{seat}.",
+        "goal.lease_not_owned": "The active turn does not own both goal control leases.",
+        "goal.lease_conflict": "Goal control conflicts with another seat's session lease.",
+        "goal.budget_unsupported": "Provider does not support token budget updates.",
+        "goal.pause_turn_running": "Goal `{goal}` pause requested, but active turn for @{seat} has not stopped yet (status remains `pause_requested`).",
+        "goal.pause_unsupported": "Provider lacks `set_goal` capability for @{seat}; goal remains `pause_requested`.",
+        "goal.clear_turn_running": "Goal `{goal}` clear requested, but active turn for @{seat} is still running (status remains `clear_requested`).",
+        "goal.clear_unsupported": "Provider lacks `clear_goal` capability for @{seat}; goal `{goal}` remains `clear_requested`.",
+        "goal.clear_prior_turn_running": "Cannot clear before the previous provider turn has stopped.",
+        "goal.resume_session_leased": "Cannot resume while the provider session is leased.",
+        "workflow.err.seat_missing": "Workflow seat is missing or disabled.",
+        "workflow.err.stopped": "Workflow run stopped.",
+        "workflow.err.policy_changed": "Workflow seat policy changed; resume with the current policy.",
+        "workflow.err.budget_unenforceable": "This transport cannot enforce the requested workflow budget.",
+        "workflow.err.budget_exhausted": "Workflow budget exhausted.",
+        "workflow.err.no_structured_result": "Provider did not return a structured workflow result.",
+        "workflow.err.incomplete_result": "Provider returned an incomplete workflow result.",
+        "workflow.err.unknown": "Unknown workflow in room.",
+        "workflow.err.verifier_independent": "Verification requires an independent seat.",
+        "workflow.err.roles_unfilled": "Workflow requires enabled seats for its remaining roles.",
+        "steer.err.unsupported": "Provider `{provider}` does not support native mid-turn steering.",
+        "steer.err.no_instance": "No provider instance supports room-level live steering.",
+        "error.seat_no_result": "Seat finished without result.",
     },
     "zh-TW": {
         "instance.unavailable": "供應商執行個體 `{instance}` 無法使用：{reason}",
@@ -463,15 +495,6 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "instance.busy": "供應商執行個體 `{instance}` 正在執行回合；請先停止再變更此執行個體。",
         "instance.default_locked": "預設執行個體 `{instance}` 保留內建設定，且不接受環境變數覆寫；只能變更標籤與啟用狀態。請改為建立另一個執行個體。",
         "instance.invalid": "供應商執行個體無效：{detail}",
-        "instance.reason.disabled": "此執行個體已停用",
-        "instance.reason.invalid_config": "已儲存的設定無效；請編輯後重新儲存",
-        "instance.reason.secret_literal": "某個已儲存的值看起來像機密；請改用 env: 或 keychain: 參照",
-        "instance.reason.default_modified": "預設執行個體保留內建設定，且不接受環境變數覆寫",
-        "instance.reason.secret_unresolved": "無法解析機密參照（env: 或 keychain:）",
-        "instance.reason.driver_mismatch": "此執行個體執行的供應商與席位不同",
-        "instance.reason.unknown_instance": "沒有這個供應商執行個體",
-        "instance.reason.bind_failed": "驅動程式無法啟動此執行個體",
-        "instance.reason.models_unavailable": "無法載入模型清單",
         "http_provider.read_only_only": "此 OpenAI 相容端點不提供任何工具，因此該席位一律以唯讀方式執行。",
         "http_provider.no_model": "執行個體 `{instance}` 沒有可用的模型：請設定席位的模型或執行個體的預設模型（端點未列出任何模型）。",
         "http_provider.rate_limited": "{provider} 已達速率限制（HTTP 429 Too Many Requests）{retry}：{detail}",
@@ -842,6 +865,35 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "retry.reason.timeout": "逾時",
         "retry.cancelled": "等待重試時已停止。",
         "autopilot.stop.usage_limit_reset": "[自動駕駛] 已暫停 — {seats} 達到供應商額度上限；將於 {reset} 重設。",
+        "effect.seat_busy": "聊天室 {room} 的席位 {seat} 正由效果 {effect} 佔用（擁有者 {owner}）。",
+        "lease.held": "租約 {lease} 目前由擁有者 {owner} 持有（room={room}、run={run}、pid={pid}、gen={gen}）。",
+        "lease.previous_run_active": "前一次執行仍在進行中。",
+        "lease.workspace_locked": "工作區 {workspace} 目前已被另一個進行中的執行鎖定。",
+        "lease.session_mismatch": "介接器回傳的工作階段與受防護的執行不同。",
+        "lease.goal_recovery_required": "取得租約 {lease} 前，目標 {goal} 需要先復原。",
+        "goal.already_open": "@{seat} 已有一個未結束的目標。",
+        "goal.lease_not_owned": "進行中的回合並未同時持有兩個目標控制租約。",
+        "goal.lease_conflict": "目標控制與另一個席位的工作階段租約衝突。",
+        "goal.budget_unsupported": "此供應商不支援更新 token 預算。",
+        "goal.pause_turn_running": "已要求暫停目標 `{goal}`，但 @{seat} 的進行中回合尚未停止（狀態維持 `pause_requested`）。",
+        "goal.pause_unsupported": "@{seat} 的供應商不具備 `set_goal` 能力；目標維持 `pause_requested`。",
+        "goal.clear_turn_running": "已要求清除目標 `{goal}`，但 @{seat} 的進行中回合仍在執行（狀態維持 `clear_requested`）。",
+        "goal.clear_unsupported": "@{seat} 的供應商不具備 `clear_goal` 能力；目標 `{goal}` 維持 `clear_requested`。",
+        "goal.clear_prior_turn_running": "前一個供應商回合停止前無法清除。",
+        "goal.resume_session_leased": "供應商工作階段被租用期間無法繼續。",
+        "workflow.err.seat_missing": "工作流程席位不存在或已停用。",
+        "workflow.err.stopped": "工作流程執行已停止。",
+        "workflow.err.policy_changed": "工作流程席位的權限策略已變更；請以目前策略繼續。",
+        "workflow.err.budget_unenforceable": "此傳輸方式無法強制執行所要求的工作流程預算。",
+        "workflow.err.budget_exhausted": "工作流程預算已用盡。",
+        "workflow.err.no_structured_result": "供應商未回傳結構化的工作流程結果。",
+        "workflow.err.incomplete_result": "供應商回傳的工作流程結果不完整。",
+        "workflow.err.unknown": "此聊天室中沒有這個工作流程。",
+        "workflow.err.verifier_independent": "驗證需要一個獨立的席位。",
+        "workflow.err.roles_unfilled": "工作流程剩餘的角色需要已啟用的席位。",
+        "steer.err.unsupported": "供應商 `{provider}` 不支援原生的回合中即時引導。",
+        "steer.err.no_instance": "沒有任何供應商執行個體支援聊天室層級的即時引導。",
+        "error.seat_no_result": "席位已結束但沒有結果。",
     },
     "de": {
         "instance.unavailable": "Provider-Instanz `{instance}` ist nicht verfügbar: {reason}",
@@ -849,15 +901,6 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "instance.busy": "Provider-Instanz `{instance}` führt gerade einen Turn aus; stoppe ihn, bevor du die Instanz änderst.",
         "instance.default_locked": "Die Standardinstanz `{instance}` behält ihre eingebaute Konfiguration und nimmt kein Env-Overlay an; nur Label und Aktivierung sind änderbar. Lege stattdessen eine weitere Instanz an.",
         "instance.invalid": "Ungültige Provider-Instanz: {detail}",
-        "instance.reason.disabled": "die Instanz ist deaktiviert",
-        "instance.reason.invalid_config": "ihre gespeicherte Konfiguration ist ungültig; bearbeite und speichere sie neu",
-        "instance.reason.secret_literal": "ein gespeicherter Wert sieht wie ein Geheimnis aus; ersetze ihn durch eine env:- oder keychain:-Referenz",
-        "instance.reason.default_modified": "eine Standardinstanz behält ihre eingebaute Konfiguration und nimmt kein Env-Overlay an",
-        "instance.reason.secret_unresolved": "eine Geheimnis-Referenz (env: oder keychain:) lässt sich nicht auflösen",
-        "instance.reason.driver_mismatch": "die Instanz betreibt einen anderen Provider als der Seat",
-        "instance.reason.unknown_instance": "diese Provider-Instanz existiert nicht",
-        "instance.reason.bind_failed": "der Treiber konnte die Instanz nicht starten",
-        "instance.reason.models_unavailable": "die Modellliste konnte nicht geladen werden",
         "http_provider.read_only_only": "Dieser OpenAI-kompatible Endpunkt erhält keine Werkzeuge; der Seat läuft daher immer schreibgeschützt (Read-Only).",
         "http_provider.no_model": "Kein Modell für Instanz `{instance}`: Modell des Seats oder Standardmodell der Instanz setzen (der Endpunkt listet keines).",
         "http_provider.rate_limited": "{provider} hat ein Ratenlimit erreicht (HTTP 429 Too Many Requests){retry}: {detail}",
@@ -1230,8 +1273,80 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         "retry.reason.timeout": "Zeitüberschreitung",
         "retry.cancelled": "Beim Warten auf den neuen Versuch gestoppt.",
         "autopilot.stop.usage_limit_reset": "[Autopilot] Pausiert — Provider-Nutzungslimit bei {seats} erreicht; es wird um {reset} zurückgesetzt.",
+        "effect.seat_busy": "Seat {seat} in Raum {room} ist durch den Effekt {effect} belegt (Besitzer {owner}).",
+        "lease.held": "Die Lease {lease} hält derzeit der Besitzer {owner} (room={room}, run={run}, pid={pid}, gen={gen}).",
+        "lease.previous_run_active": "Der vorherige Lauf ist noch aktiv.",
+        "lease.workspace_locked": "Der Workspace {workspace} ist derzeit durch einen anderen aktiven Lauf gesperrt.",
+        "lease.session_mismatch": "Der Adapter hat eine andere Sitzung als die des abgesicherten Laufs zurückgegeben.",
+        "lease.goal_recovery_required": "Das Ziel {goal} muss wiederhergestellt werden, bevor die Lease {lease} erworben werden kann.",
+        "goal.already_open": "Für @{seat} gibt es bereits ein offenes Ziel.",
+        "goal.lease_not_owned": "Der aktive Turn hält nicht beide Leases der Zielsteuerung.",
+        "goal.lease_conflict": "Die Zielsteuerung kollidiert mit der Sitzungs-Lease eines anderen Seats.",
+        "goal.budget_unsupported": "Der Provider unterstützt keine Änderung des Token-Budgets.",
+        "goal.pause_turn_running": "Pause für Ziel `{goal}` angefordert, aber der aktive Turn von @{seat} ist noch nicht beendet (Status bleibt `pause_requested`).",
+        "goal.pause_unsupported": "Dem Provider von @{seat} fehlt die Fähigkeit `set_goal`; das Ziel bleibt `pause_requested`.",
+        "goal.clear_turn_running": "Löschen von Ziel `{goal}` angefordert, aber der aktive Turn von @{seat} läuft noch (Status bleibt `clear_requested`).",
+        "goal.clear_unsupported": "Dem Provider von @{seat} fehlt die Fähigkeit `clear_goal`; das Ziel `{goal}` bleibt `clear_requested`.",
+        "goal.clear_prior_turn_running": "Löschen ist erst möglich, wenn der vorherige Provider-Turn beendet ist.",
+        "goal.resume_session_leased": "Fortsetzen ist nicht möglich, solange die Provider-Sitzung belegt ist.",
+        "workflow.err.seat_missing": "Der Workflow-Seat fehlt oder ist deaktiviert.",
+        "workflow.err.stopped": "Workflow-Lauf gestoppt.",
+        "workflow.err.policy_changed": "Die Richtlinie des Workflow-Seats hat sich geändert; mit der aktuellen Richtlinie fortsetzen.",
+        "workflow.err.budget_unenforceable": "Dieser Transport kann das angeforderte Workflow-Budget nicht durchsetzen.",
+        "workflow.err.budget_exhausted": "Workflow-Budget aufgebraucht.",
+        "workflow.err.no_structured_result": "Der Provider hat kein strukturiertes Workflow-Ergebnis geliefert.",
+        "workflow.err.incomplete_result": "Der Provider hat ein unvollständiges Workflow-Ergebnis geliefert.",
+        "workflow.err.unknown": "Unbekannter Workflow in diesem Raum.",
+        "workflow.err.verifier_independent": "Die Verifikation braucht einen unabhängigen Seat.",
+        "workflow.err.roles_unfilled": "Der Workflow braucht aktivierte Seats für seine verbleibenden Rollen.",
+        "steer.err.unsupported": "Der Provider `{provider}` unterstützt kein natives Steering während eines Turns.",
+        "steer.err.no_instance": "Keine Provider-Instanz unterstützt Live-Steering auf Raumebene.",
+        "error.seat_no_result": "Der Seat wurde ohne Ergebnis beendet.",
     },
 }
+
+SHARED_CATALOG = Path(__file__).with_name("i18n_shared.json")
+_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def placeholders(text: str) -> Tuple[str, ...]:
+    """The sorted `{name}` placeholders of a catalog text (the same set in every locale of a key)."""
+    return tuple(sorted(set(_PLACEHOLDER.findall(text))))
+
+
+def load_shared_catalog(path: Path = SHARED_CATALOG) -> Dict[str, Dict[str, str]]:
+    """Read the shared catalog (`{key: {locale: text}}`) as `{locale: {key: text}}`; raises ValueError if malformed.
+
+    Every key needs a non-empty text in each of `SUPPORTED_LOCALES` with the same placeholders, and no text may
+    contain `{{`/`}}` (the UI does not unescape them), so both renderers produce the same string.
+    """
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path.name}: expected an object of message keys")
+    out: Dict[str, Dict[str, str]] = {loc: {} for loc in SUPPORTED_LOCALES}
+    for key, texts in raw.items():
+        if not isinstance(texts, dict) or sorted(texts) != sorted(SUPPORTED_LOCALES):
+            raise ValueError(f"{path.name}: {key} needs exactly the locales {list(SUPPORTED_LOCALES)}")
+        for loc, text in texts.items():
+            if not isinstance(text, str) or not text.strip() or "{{" in text or "}}" in text:
+                raise ValueError(f"{path.name}: {key} has an empty or escaped text in {loc}")
+            if placeholders(text) != placeholders(texts[DEFAULT_LOCALE]):
+                raise ValueError(f"{path.name}: {key} has other placeholders in {loc} than in {DEFAULT_LOCALE}")
+            out[loc][key] = text
+    return out
+
+
+def _merge_shared(messages: Dict[str, Dict[str, str]], shared: Dict[str, Dict[str, str]]) -> None:
+    for loc in SUPPORTED_LOCALES:
+        twice = sorted(set(messages[loc]) & set(shared[loc]))
+        if twice:
+            raise ValueError(f"i18n keys defined both in concile/i18n.py and {SHARED_CATALOG.name}: {twice}")
+        messages[loc].update(shared[loc])
+
+
+_SHARED = load_shared_catalog()
+SHARED_KEYS: Tuple[str, ...] = tuple(_SHARED[DEFAULT_LOCALE])
+_merge_shared(_MESSAGES, _SHARED)
 
 
 def current_locale() -> str:
@@ -1251,3 +1366,23 @@ def t(key: str, locale: Optional[str] = None, **kwargs: Any) -> str:
             logger.debug("i18n template formatting failed; returning the raw template", exc_info=True)
             return template
     return template
+
+
+_E = TypeVar("_E", bound=BaseException)
+
+
+def keyed_error(exc_type: Type[_E], key: str, **params: Any) -> _E:
+    """An `exc_type` whose message is the catalog text `key`: English as `str(exc)` (logs, journals of a
+    locale-less caller), any locale through `error_text`, rendered where the reader's locale is known."""
+    exc = exc_type(t(key, DEFAULT_LOCALE, **params))
+    exc.i18n_key = key  # type: ignore[attr-defined]
+    exc.i18n_params = dict(params)  # type: ignore[attr-defined]
+    return exc
+
+
+def error_text(exc: BaseException, locale: Optional[str] = None) -> str:
+    """User-facing text of `exc`: its catalog message (`keyed_error`) in `locale`, else `str(exc)`."""
+    key = getattr(exc, "i18n_key", "")
+    if isinstance(key, str) and key:
+        return t(key, locale, **dict(getattr(exc, "i18n_params", None) or {}))
+    return str(exc)
