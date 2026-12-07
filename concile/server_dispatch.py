@@ -48,7 +48,7 @@ from concile.dispatch_models import (
 )
 from concile.db_schema import VALID_ACCESS_MODES
 from concile.event_log_rooms import RoomNotFoundError
-from concile.i18n import normalize_locale, t
+from concile.i18n import error_text, normalize_locale, t
 from concile.log import get_logger
 from concile.providers.registry import full_access_mode_for
 from concile.redaction import normalize_seat_handle, redact_text
@@ -165,7 +165,7 @@ class ServerDispatchMixin:
         except Exception as exc:
             record = self.orch.ledger.update_request(
                 request_id, scope_room_id=scope, status="outcome_unknown",
-                result={"error": redact_text(str(exc))[:400]},
+                result={"error": redact_text(error_text(exc))[:400]},
             )
             if record["status"] == "failed":
                 return self._dispatch_receipt(record)
@@ -194,8 +194,9 @@ class ServerDispatchMixin:
         return reply
 
     def _fail_request(self, request_id: str, scope: str, exc: Optional[Exception]) -> Reply:
+        error = error_text(exc) if exc is not None else str(exc)
         record = self.orch.ledger.update_request(
-            request_id, scope_room_id=scope, status="failed", result={"error": redact_text(str(exc))[:400]},
+            request_id, scope_room_id=scope, status="failed", result={"error": redact_text(error)[:400]},
         )
         return self._dispatch_receipt(record)
 
@@ -417,7 +418,7 @@ class ServerDispatchMixin:
                                        expected_turn_id=request.expected_turn_id)
         except (ValueError, RuntimeError) as exc:
             self.orch.ledger.update_request(reserved[0], scope_room_id=reserved[1], status="failed",
-                                            result={"error": redact_text(str(exc))[:400]})
+                                            result={"error": redact_text(error_text(exc))[:400]})
             raise
         return self._snapshot_reply(t("dispatch.app.steer", room=rid), request.action, rid, steer=res)
 

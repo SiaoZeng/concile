@@ -226,7 +226,8 @@ def check_config_schema(kind: str, schema: Tuple[ConfigField, ...], config: Mapp
 
 # Generic per-instance retry override of every driver (plan 5D, `providers.retry`): `key=value` lines over the
 # driver's `retry_default`; stored only when set, so configs without an override keep their exact shape.
-RETRY_FIELD = ConfigField(RETRY_CONFIG_KEY, "lines", optional=True)
+RETRY_FIELD = ConfigField(RETRY_CONFIG_KEY, "lines", optional=True, label_key="instance.field.retry",
+                          help_key="instance.help.retry")
 
 # Driver defaults. A CLI retries its own transport errors and its usage limits reset in hours, so the turn
 # engine does not retry it again unless an instance enables it (`max_attempts`); an HTTP endpoint gets the

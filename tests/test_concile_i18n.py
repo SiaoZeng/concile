@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -11,7 +13,20 @@ import pytest
 
 from concile.dispatch_models import SendRequest
 from concile.event_log import EventLog
-from concile.i18n import _MESSAGES, SUPPORTED_LOCALES, normalize_locale, resolve_locale, t, use_locale
+from concile.i18n import (
+    _MESSAGES,
+    SHARED_CATALOG,
+    SHARED_KEYS,
+    SUPPORTED_LOCALES,
+    error_text,
+    keyed_error,
+    load_shared_catalog,
+    normalize_locale,
+    placeholders,
+    resolve_locale,
+    t,
+    use_locale,
+)
 from concile.orchestrator import ConcileOrchestrator, detect_dissent, parse_mentions
 from concile.slash_commands import get_slash_commands
 from concile_server import ConcileServer
@@ -418,3 +433,207 @@ def test_hermes_bootstrap_only_goes_to_browser_stdin(tmp_path, monkeypatch):
     session.handshake = lambda **kw: {"http_url": "different", "boot_id": "boot"}
     assert not json.loads(tools["concile_open"]({}))["ok"]
     assert len(launches) == 3
+
+
+# --------------------------------------------------------------------------- one source (plan 5C)
+
+def _ui_node(script: str) -> subprocess.CompletedProcess:
+    ui_dir = REPO_ROOT / "ui"
+    if not (ui_dir / "node_modules").is_dir():
+        pytest.skip("ui/node_modules not installed")
+    return subprocess.run(["node", "--input-type=module", "-e", script], cwd=str(ui_dir), capture_output=True,
+                          text=True, timeout=60)
+
+
+def test_every_server_and_shared_key_has_all_locales_with_the_same_placeholders() -> None:
+    raw = json.loads(SHARED_CATALOG.read_text(encoding="utf-8"))
+    assert set(raw) == set(SHARED_KEYS) and len(SHARED_KEYS) >= 30
+    for key, texts in raw.items():
+        assert sorted(texts) == sorted(SUPPORTED_LOCALES), key
+        assert len({placeholders(text) for text in texts.values()}) == 1, key
+    for key, text in _MESSAGES["en"].items():
+        for loc in SUPPORTED_LOCALES:
+            assert placeholders(_MESSAGES[loc][key]) == placeholders(text), (loc, key)
+            assert "{{" not in _MESSAGES[loc][key] or key not in SHARED_KEYS, (loc, key)
+    for key in SHARED_KEYS:  # the server serves the shared texts unchanged
+        assert all(t(key, loc) == raw[key][loc] for loc in SUPPORTED_LOCALES), key
+
+
+def test_shared_catalog_loader_refuses_drift(tmp_path: Path) -> None:
+    good = {"k.one": {"en": "Seat {seat}", "de": "Seat {seat}", "zh-TW": "席位 {seat}"}}
+    path = tmp_path / "shared.json"
+    path.write_text(json.dumps(good), encoding="utf-8")
+    assert load_shared_catalog(path)["zh-TW"] == {"k.one": "席位 {seat}"}
+    for bad in ({"k.one": {"en": "a", "de": "b"}},                                   # missing locale
+                {"k.one": {"en": "Seat {seat}", "de": "Seat", "zh-TW": "席位 {seat}"}},  # placeholder drift
+                {"k.one": {"en": "{{x}}", "de": "{{x}}", "zh-TW": "{{x}}"}},          # Python-only escape
+                {"k.one": {"en": " ", "de": "b", "zh-TW": "c"}}):                     # empty text
+        path.write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_shared_catalog(path)
+
+
+def test_server_named_keys_are_exactly_the_shared_catalog() -> None:
+    """Every key the server names for the UI (driver config labels/help, instance reason codes) is shared, every
+    config field has a label, and the shared catalog holds nothing the server does not name."""
+    from concile.providers.drivers import DRIVER_SPECS
+    from concile.providers.instances import REASON_CODES
+
+    named = {f"instance.reason.{code}" for code in REASON_CODES}
+    for spec in DRIVER_SPECS.values():
+        for field in spec.config_schema:
+            assert field.label_key, f"{spec.kind}.{field.name} has no label_key (the editor would show its raw name)"
+            named.update(filter(None, (field.label_key, field.help_key)))
+    assert named == set(SHARED_KEYS)
+
+
+def test_ui_bundle_resolves_every_shared_key_in_every_locale() -> None:
+    script = r"""
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import esbuild from 'esbuild';
+import { createCompactI18nPlugin, SHARED_CATALOG_FILE } from './build.mjs';
+
+const built = await esbuild.build({ entryPoints: ['./src/i18n.ts'], bundle: true, format: 'esm', platform: 'node',
+  write: false, plugins: [createCompactI18nPlugin()] });
+const js = built.outputFiles[0].text;
+assert.ok(!js.includes('"zh-TW":{') && !js.includes('i18n_shared'), 'the shared JSON is bundled as compact tables');
+const i18n = await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'));
+const shared = JSON.parse(fs.readFileSync(SHARED_CATALOG_FILE, 'utf8'));
+for (const loc of ['en', 'zh-TW', 'de']) {
+  i18n.setLocale(loc, false);
+  for (const [key, texts] of Object.entries(shared)) {
+    assert.ok(i18n.isSharedKey(key), key);
+    assert.equal(i18n.t(key), texts[loc], `${loc} ${key}`);
+  }
+}
+assert.equal(i18n.isSharedKey('composer.send'), false);
+assert.equal(i18n.isSharedKey('instance.field.id'), false);
+i18n.setLocale('de', false);
+assert.equal(i18n.t('composer.send'), 'Senden');
+assert.equal(i18n.localizedProviderLabel('hermes_acp'), 'Hermes (ACP)');
+console.log('SHARED_OK');
+"""
+    proc = _ui_node(script)
+    assert proc.returncode == 0 and "SHARED_OK" in proc.stdout, proc.stderr
+
+
+def test_ui_text_sinks_take_no_literals() -> None:
+    """Labels only by key: `ui/build.mjs` refuses a literal word rendered through a UI text sink (the build fails)."""
+    script = r"""
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { untranslatedUiLiterals } from './build.mjs';
+
+assert.deepEqual(untranslatedUiLiterals(), []);
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'concile-5c-lint-'));
+try {
+  fs.writeFileSync(path.join(dir, 'x.ts'), [
+    "el.textContent = 'Hello world';",
+    "el.title = ok ? t('a.b') : `Max ${n}R`;",
+    "el.setAttribute('aria-label', 'Close');",
+    "showToast(t('x.y', { n }));",
+    "el.textContent = '/btw';",
+    "el.placeholder = prov === 'codex' ? t('k') : t('k2');",
+  ].join('\n'));
+  assert.deepEqual(untranslatedUiLiterals(dir).map((hit) => hit.split(': ')[0]),
+                   ['ui/src/x.ts:1', 'ui/src/x.ts:2', 'ui/src/x.ts:3']);
+} finally {
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+console.log('LINT_OK');
+"""
+    proc = _ui_node(script)
+    assert proc.returncode == 0 and "LINT_OK" in proc.stdout, proc.stderr
+
+
+# User-facing text of the turn engine, services, slash commands, workflows, dispatch and ledgers goes through the
+# catalogs. Scope: the modules whose exception and note texts reach the UI (seat errors, request journals, slash
+# notes). A raw English sentence there is a `raise X("...")`, an `invalid("...")`/`.note("...")`, or a literal in
+# an `error`/`reason`/`activity`/`summary`/`message`/`detail` dict entry. The remaining ones are protocol and
+# invariant errors that the UI does not cause in normal use; this table MAY ONLY SHRINK (convert a message to a
+# `keyed_error`/`t()` key and lower its entry).
+USER_TEXT_MODULES = ("concile/turns/*.py", "concile/services/*.py", "concile/slash/*.py", "concile/workflow/*.py",
+                     "concile/server_dispatch.py", "concile/ledger_*.py")
+RAW_TEXT_ALLOWLIST = {
+    "concile/turns/effects.py": 2,
+    "concile/turns/seat_turn.py": 6,
+    "concile/services/goals.py": 7,
+    "concile/services/interactions.py": 34,
+    "concile/services/rooms.py": 4,
+    "concile/slash/goal.py": 4,
+    "concile/slash/registry.py": 3,
+    "concile/slash/skills.py": 4,
+    "concile/slash/turn.py": 2,
+    "concile/slash/worktree.py": 1,
+    "concile/workflow/handover.py": 26,
+    "concile/workflow/kinds.py": 3,
+    "concile/workflow/runner.py": 11,
+    "concile/workflow/store.py": 15,
+    "concile/workflow/verifier.py": 9,
+    "concile/ledger_common.py": 3,
+    "concile/ledger_goals.py": 16,
+    "concile/ledger_interactions.py": 29,
+    "concile/ledger_leases.py": 6,
+}
+_SENTENCE = re.compile(r"[A-Za-z]{2,}[ ,;:'-]+[A-Za-z]{2,}")
+_TEXT_FIELDS = {"error", "reason", "activity", "summary", "message", "detail"}
+
+
+def _literal_text(node: ast.AST) -> str:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(v.value for v in node.values if isinstance(v, ast.Constant) and isinstance(v.value, str))
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        return _literal_text(node.left)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+        return _literal_text(node.func.value)
+    return ""
+
+
+def _raw_user_texts(path: Path) -> list:
+    hits = []
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        candidates = []
+        if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call) and node.exc.args:
+            candidates.append(node.exc.args[0])
+        elif isinstance(node, ast.Call) and node.args:
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+            if name in ("invalid", "note"):
+                candidates.append(node.args[0])
+        elif isinstance(node, ast.Dict):
+            candidates.extend(v for k, v in zip(node.keys, node.values)
+                              if isinstance(k, ast.Constant) and k.value in _TEXT_FIELDS)
+        hits.extend(f"{c.lineno}: {_literal_text(c)[:80]}" for c in candidates if _SENTENCE.search(_literal_text(c)))
+    return hits
+
+
+def test_user_facing_server_text_goes_through_the_catalogs() -> None:
+    counts = {}
+    for pattern in USER_TEXT_MODULES:
+        for path in sorted(REPO_ROOT.glob(pattern)):
+            hits = _raw_user_texts(path)
+            if hits:
+                counts[path.relative_to(REPO_ROOT).as_posix()] = hits
+    new = {rel: hits for rel, hits in counts.items() if rel not in RAW_TEXT_ALLOWLIST}
+    assert not new, f"user-facing literals bypass i18n (use i18n.keyed_error / t() with EN/DE/zh-TW keys): {new}"
+    for rel, allowed in RAW_TEXT_ALLOWLIST.items():
+        actual = len(counts.get(rel, []))
+        assert actual <= allowed, f"{rel}: {actual} raw user texts > allowlist {allowed}: {counts.get(rel)}"
+        assert actual == allowed, f"{rel}: {actual} < {allowed}; lower its allowlist entry (it may only shrink)"
+
+
+def test_keyed_errors_keep_english_and_render_in_the_reader_locale() -> None:
+    from concile.ledger_common import LeaseConflictError
+    from concile.turns.seat_turn import classify_seat_error
+
+    exc = keyed_error(LeaseConflictError, "lease.workspace_locked", workspace=repr("/repo"))
+    assert str(exc) == "Workspace '/repo' is currently locked by another active run."
+    assert error_text(exc, "de") == "Der Workspace '/repo' ist derzeit durch einen anderen aktiven Lauf gesperrt."
+    assert error_text(ValueError("plain"), "de") == "plain"
+    err = classify_seat_error(exc, confirmed_resume=False, stop_requested=lambda: False, locale="zh-TW")
+    assert err.message == "工作區 '/repo' 目前已被另一個進行中的執行鎖定。"

@@ -1,12 +1,13 @@
 import { getLocale, normalizeLocale, readStoredLocale, setLocale, t } from './i18n';
 import { escapeHtml } from './markdown';
 import { ScrollController } from './scroll';
-import { app, D, H, jumpToBottom, S } from './state';
+import { app, CONCILE_VERSION, D, H, jumpToBottom, S } from './state';
 import { copyTextToClipboard } from './utils';
 
 export function updateShellLocale(): void {
   if (!S.shellMounted) return;
   D.elBrand.textContent = t('sidebar.projects');
+  D.elVersion.textContent = t('sidebar.version', { version: CONCILE_VERSION });
   D.elNewChatBtn.title = t('sidebar.newChatTitle');
   D.elEmptyZone.innerHTML = `<h2>${escapeHtml(t('empty.title'))}</h2><p>${t('empty.bodyHtml')}</p>`;
   D.elJumpBtn.textContent = t('canvas.jumpBottom');
@@ -55,6 +56,10 @@ export function mountShell(): void {
   D.elBrand = document.createElement('span');
   D.elBrand.className = 'brand';
   D.elBrand.textContent = t('sidebar.projects');
+  // The release version, injected by ui/build.mjs from concile/__init__.py (`__CONCILE_VERSION__`).
+  D.elVersion = document.createElement('span');
+  D.elVersion.className = 'app-version';
+  D.elVersion.textContent = t('sidebar.version', { version: CONCILE_VERSION });
   D.elNewChatBtn = document.createElement('button');
   D.elNewChatBtn.className = 'sidebar-plus-btn';
   D.elNewChatBtn.textContent = '+';
@@ -62,7 +67,7 @@ export function mountShell(): void {
   D.elNewChatBtn.onclick = () => {
     void H.createConversationInProject(S.currentRoom?.workspace_path || S.catalog?.workspaces?.[0] || '');
   };
-  sHead.append(D.elBrand, D.elNewChatBtn);
+  sHead.append(D.elBrand, D.elVersion, D.elNewChatBtn);
 
   D.elRoomList = document.createElement('div');
   D.elRoomList.className = 'room-list';

@@ -46,7 +46,7 @@ export async function handleAttachmentFileSelected(file: File): Promise<void> {
       S.draftAttachments.set(roomId, selected);
       updateAttachmentBar();
     }
-    showToast(t('attachment.uploadedToast', { name: file.name || uploaded?.attachment?.filename || 'attachment' }));
+    showToast(t('attachment.uploadedToast', { name: file.name || uploaded?.attachment?.filename || t('attachment.defaultName') }));
   } catch (err: any) {
     H.handleActionError(err);
   }
@@ -78,7 +78,7 @@ export function updateAttachmentBar(): void {
     const nameEl = document.createElement('span');
     nameEl.className = 'attachment-name';
     nameEl.textContent = att.filename;
-    nameEl.title = `${att.filename} (${att.mime_type || 'file'})`;
+    nameEl.title = `${att.filename} (${att.mime_type || t('attachment.unknownType')})`;
 
     const sizeEl = document.createElement('span');
     sizeEl.className = 'attachment-size';
@@ -401,7 +401,7 @@ export function updateMentionBar(): void {
     if (!commonEffort) {
       const mixedOpt = document.createElement('option');
       mixedOpt.value = '';
-      mixedOpt.textContent = '⚡ mixed';
+      mixedOpt.textContent = `⚡ ${t('composer.effortMixed')}`;
       mixedOpt.selected = true;
       effSel.appendChild(mixedOpt);
     }

@@ -34,7 +34,7 @@ from concile.execution_ledger import (
     TERMINAL_GOAL_STATUSES,
     session_lease_key,
 )
-from concile.i18n import t, use_locale
+from concile.i18n import error_text, keyed_error, t, use_locale
 from concile.ledger_common import check_goal_budget_exhausted
 from concile.orchestrator_common import strip_leading_target_mentions
 from concile.providers import registry
@@ -359,7 +359,7 @@ class TurnService:
                     req_id,
                     scope_room_id=req_scope,
                     status="failed",
-                    result={"error": redact_text(str(exc))[:400]},
+                    result={"error": redact_text(error_text(exc))[:400]},
                 )
             except Exception:
                 logger.debug("pre-dispatch rejection: could not mark the request failed", exc_info=True)
@@ -563,7 +563,7 @@ class TurnService:
             ctrl_req,
             scope_room_id=ctrl_scope,
             status=("failed" if is_known_reject else "outcome_unknown"),
-            result={"error": redact_text(str(exc))[:400]},
+            result={"error": redact_text(error_text(exc))[:400]},
         )
 
     def _goal_control(self, spec: WaveSpec, goal_entries: Any) -> Dict[str, Any]:
@@ -772,7 +772,7 @@ class TurnService:
         if cand.get("external_thread_id"):
             key = session_lease_key(t_provider, self.goals.session_instance(cfg), cand["external_thread_id"])
             if self.ledger.get_lease(key):
-                self._reject_send(request, LeaseConflictError("Cannot resume while the provider session is leased."))
+                self._reject_send(request, keyed_error(LeaseConflictError, "goal.resume_session_leased"))
 
     def _goal_start(self, spec: WaveSpec, goal_entries: Any) -> None:
         """`/goal <objective>`: validate every target; durable goals are created once the round is planned."""
@@ -1196,11 +1196,11 @@ class TurnService:
         live_room = self.log.get_room(w.room_id)
         cfg = next((c for c in live_room["seat_configs"] if c["handle"] == seat and c["enabled"]), None)
         if not cfg or seat not in w.seat_scopes:
-            raise WorkflowError("Workflow seat is missing or disabled.")
+            raise keyed_error(WorkflowError, "workflow.err.seat_missing")
         if w.seat_cancelled(seat):
-            raise InterruptedError("Workflow run stopped.")
+            raise keyed_error(InterruptedError, "workflow.err.stopped")
         if not dispatch_policy_current(self, w, seat):
-            raise WorkflowError("Workflow seat policy changed; resume with the current policy.")
+            raise keyed_error(WorkflowError, "workflow.err.policy_changed")
         props = {"summary": {"type": "string"}}
         if verifier:
             props.update({"verdict": {"type": "string", "enum": ["approved", "rejected"]},
@@ -1219,13 +1219,13 @@ class TurnService:
         # Native token caps for non-goal turns are unavailable. Do not dispatch
         # an unbounded turn when the caller explicitly requires one.
         if budget.get("max_tokens") is not None or (budget.get("max_usd") is not None and not self.instances.seat_has(cfg, _USD_BUDGET)):
-            raise WorkflowError("This transport cannot enforce the requested workflow budget.")
+            raise keyed_error(WorkflowError, "workflow.err.budget_unenforceable")
         usd = None if budget.get("max_usd") is None else budget["max_usd"] - budget["used_usd"]
         seconds = w.timeout_clamped if budget.get("max_seconds") is None else min(w.timeout_clamped, int(budget["max_seconds"] - budget["used_seconds"]))
         if usd is not None:
             usd = int(usd * 10000) / 10000
         if seconds < 1 or (usd is not None and usd < 0.0001):
-            raise WorkflowError("Workflow budget exhausted.")
+            raise keyed_error(WorkflowError, "workflow.err.budget_exhausted")
         if not verifier and seat == wf["builder_seat"] and wf["artifacts"].get("confirmed_handover_id"):
             policy = self.instances.seat_access_policy(cfg, self.scopes.seat_execution_scope(live_room, cfg)[1])
             policy["policy_hash"] = self.scopes.compute_seat_policy_hash(w.room_id, seat)
@@ -1279,13 +1279,13 @@ class TurnService:
                 and bool(raw_reply)
             )
             if not native and not non_schema_single:
-                raise WorkflowError("Provider did not return a structured workflow result.")
+                raise keyed_error(WorkflowError, "workflow.err.no_structured_result")
             obj = {"summary": raw_reply, "claims": [], "evidence": []}
         if (not isinstance(obj, dict) or not isinstance(obj.get("summary"), str) or not obj["summary"].strip()
                 or (verifier and not isinstance(obj.get("counter_findings"), list))
                 or (verifier and obj.get("verdict") not in ("approved", "rejected"))
                 or (not verifier and any(not isinstance(obj.get(k), list) for k in ("claims", "evidence")))):
-            raise WorkflowError("Provider returned an incomplete workflow result.")
+            raise keyed_error(WorkflowError, "workflow.err.incomplete_result")
         metadata = latest["event"]["metadata"]
         telemetry = metadata.get("usage") or {}
         obj["usage"] = {"tokens": telemetry.get("total_tokens", 0), "usd": telemetry.get("cost_usd", 0),

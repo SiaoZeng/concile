@@ -29,7 +29,7 @@ from concile.db_schema import DatabaseNewerError, MigrationError, migrate_databa
 from concile.event_log import EventLog
 from concile.execution_ledger import DedupConflictError, DedupScopeError, GLOBAL_REQUEST_SCOPE
 from concile.hermes_adapter import HermesAdapter
-from concile.i18n import t, use_locale
+from concile.i18n import error_text, t, use_locale
 from concile.orchestrator import ConcileOrchestrator
 from concile.redaction import redact_nested, redact_text, validate_id, validate_request_id
 from concile.worker import (
@@ -450,6 +450,17 @@ class ConcileServer(ServerDispatchMixin):
             return self._handle_tool_call(msg_id, params)
         return jsonrpc.err(msg_id, jsonrpc.METHOD_NOT_FOUND, f"Method not found: {method}")
 
+    def _error_message(self, exc: Exception) -> str:
+        """User-facing text of a failed tool call: a catalog error (`i18n.keyed_error`) in the stored locale."""
+        if not getattr(exc, "i18n_key", ""):
+            return str(exc)
+        try:
+            locale = self.orch.effective_locale()
+        except Exception:
+            logger.debug("could not read the locale for a tool error; using the environment's", exc_info=True)
+            locale = None
+        return error_text(exc, locale)
+
     def _handle_tool_call(self, msg_id: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         name = str(params.get("name") or "")
         arguments = params.get("arguments") or {}
@@ -462,8 +473,8 @@ class ConcileServer(ServerDispatchMixin):
             out = handler(arguments)
         except Exception as exc:
             # Tool execution failures are reported in-band (`isError`) so the caller can show them.
-            err_msg = redact_text(str(exc))
             logger.debug("tool %s failed", name, exc_info=True)
+            err_msg = redact_text(self._error_message(exc))
             return jsonrpc.ok(msg_id, {
                 "content": [{"type": "text", "text": json.dumps({"error": err_msg})}],
                 "structuredContent": {"error": err_msg},

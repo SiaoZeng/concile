@@ -23,7 +23,7 @@ import concile_server
 from concile.dispatch_models import SendRequest
 from concile.services import instances as instances_service
 from concile.event_log import EventLog
-from concile.i18n import t
+from concile.i18n import SHARED_KEYS, t
 from concile.mcp_protocol import TOOLS
 from concile.orchestrator import ConcileOrchestrator
 from concile.services.runtime import InstanceBusyError
@@ -427,19 +427,18 @@ def test_unavailable_reasons_are_codes_with_localized_messages(rig, monkeypatch)
 
 
 def test_reason_codes_and_new_messages_exist_in_every_locale():
-    ui_i18n = (_REPO / "ui" / "src" / "i18n.ts").read_text(encoding="utf-8")
-    panel = (_REPO / "ui" / "src" / "provider_panel.ts").read_text(encoding="utf-8")
-    vetted = panel[panel.index("const SERVER_TEXT_KEYS"):panel.index("const serverText")]
+    # Server-named keys live in the shared catalog (`concile/i18n_shared.json`), which both the server and the UI
+    # bundle read; the UI renders a server-named key only if it is shared (`isSharedKey`).
     for code in REASON_CODES:
         key = f"instance.reason.{code}"
         texts = {loc: t(key, loc) for loc in ("en", "de", "zh-TW")}
         assert len(set(texts.values())) == 3 and all(key not in text for text in texts.values()), key
-        assert ui_i18n.count(f"'{key}':") == 3, key  # EN / zh-TW / DE catalogs of the UI
-        assert f"'{key}'" in vetted, key  # the UI renders only vetted server-named keys
+        assert key in SHARED_KEYS, key
     for spec in DRIVER_SPECS.values():
         for field in spec.config_schema:
+            assert field.label_key, (spec.kind, field.name)  # no raw field name in the editor
             for key in filter(None, (field.label_key, field.help_key)):
-                assert ui_i18n.count(f"'{key}':") == 3 and f"'{key}'" in vetted, key
+                assert key in SHARED_KEYS, key
 
 
 def test_secret_looking_literals_are_rejected_at_save_and_never_corrupted(rig):

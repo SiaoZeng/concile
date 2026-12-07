@@ -1,5 +1,5 @@
 import { instanceAction } from './actions';
-import { getLocale, localizedAccessModeOption, localizedProviderLabel, t, type MessageKey } from './i18n';
+import { getLocale, isSharedKey, localizedAccessModeOption, localizedProviderLabel, t } from './i18n';
 import { escapeHtml } from './markdown';
 import { D, H, S } from './state';
 import {
@@ -81,23 +81,12 @@ export function driverForm(driver: string, drivers: readonly DriverDescriptor[] 
 }
 
 /**
- * The message keys the server may name (driver schema `label_key` / `help_key`, `instance.reason.<code>` of
- * `concile/providers/instances.py` `REASON_CODES`): only these vetted strings render, anything else falls back
- * to the field name or the server's English detail.
+ * Text of a message key the server names (driver schema `label_key` / `help_key`, `instance.reason.<code>` of
+ * `concile/providers/instances.py` `REASON_CODES`): only keys of the shared catalog (`concile/i18n_shared.json`)
+ * render, anything else falls back to the field name or the server's English detail.
  */
-const SERVER_TEXT_KEYS: ReadonlySet<string> = new Set<MessageKey>([
-  'instance.field.transport', 'instance.field.flavor', 'instance.field.command', 'instance.field.args',
-  'instance.field.base_url', 'instance.field.api_key', 'instance.field.default_model', 'instance.field.headers',
-  'instance.field.allow_insecure_http', 'instance.field.connect_timeout_s',
-  'instance.help.transport', 'instance.help.flavor', 'instance.help.command', 'instance.help.base_url',
-  'instance.help.api_key_ref', 'instance.help.default_model', 'instance.help.headers',
-  'instance.help.allow_insecure_http', 'instance.help.connect_timeout_s',
-  'instance.reason.disabled', 'instance.reason.invalid_config', 'instance.reason.secret_literal',
-  'instance.reason.default_modified', 'instance.reason.secret_unresolved', 'instance.reason.driver_mismatch',
-  'instance.reason.unknown_instance', 'instance.reason.bind_failed', 'instance.reason.models_unavailable',
-]);
 const serverText = (key: string | undefined, fallback: string): string =>
-  key && SERVER_TEXT_KEYS.has(key) ? t(key as MessageKey) : fallback;
+  key && isSharedKey(key) ? t(key) : fallback;
 
 export const fieldLabel = (f: DriverConfigField): string => serverText(f.label_key, f.name);
 
@@ -856,7 +845,7 @@ export function updateProviderPanel(): void {
     for (const n of roundChoices) {
       const opt = document.createElement('option');
       opt.value = String(n);
-      opt.textContent = `Max ${n}R`;
+      opt.textContent = t('provider.autoRoundsOption', { n });
       if (n === curMaxRounds) opt.selected = true;
       rSel.appendChild(opt);
     }

@@ -40,7 +40,7 @@ import time
 import uuid
 from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple, TypeVar
 
-from concile.i18n import t
+from concile.i18n import keyed_error, t
 from concile.ledger_common import EffectStatus, LeaseConflictError, StatusEntity, transition
 from concile.ledger_leases import OWNER_LEASE_TTL_SECONDS, WALL_CLOCK, LedgerLeaseMixin, renew_owner_lease_locked
 from concile.log import get_logger
@@ -272,8 +272,8 @@ class EffectStore:
                                "settled as failed", row["effect_id"], row["kind"], room_id, lane)
                 self._settle_locked(conn, row["effect_id"], EffectStatus.FAILED.value, STALE_CLAIM)
                 continue
-            raise EffectBusy(f"Seat {lane!r} of room {room_id} is busy in effect {row['effect_id']} "
-                             f"(owner {row['owner_id'] or '<none>'}).")
+            raise keyed_error(EffectBusy, "effect.seat_busy", seat=repr(lane), room=room_id,
+                              effect=row["effect_id"], owner=row["owner_id"] or "<none>")
         effect_id = f"eff_{uuid.uuid4().hex[:16]}"
         stamp = time.time()
         conn.execute(

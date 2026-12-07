@@ -36,6 +36,7 @@ from concile.migrations_006_effects import EFFECTS_DDL, migrate_006_effects
 from concile.orchestrator import ConcileOrchestrator
 from concile.redaction import normalize_workspace_path
 from concile.turns import effects as fx
+from concile.i18n import error_text
 from concile.turns.effects import EffectBusy, EffectStore, EffectWorker, RoomDeletionRejected
 
 from replay.fake_provider import scripted_providers
@@ -174,8 +175,12 @@ def test_double_claim_of_a_seat_lane_is_refused_across_owners(log, tmp_path):
     a, b = EffectStore(log, "proc_a_0001"), EffectStore(log, "proc_b_0002")
     first = a.seat_turn(rid, "codex", "run_1")
     first.claim()
-    with pytest.raises(EffectBusy):
+    with pytest.raises(EffectBusy) as busy:
         b.seat_turn(rid, "codex", "run_2").claim()
+    # English for logs; the seat error shows it in the run's language (`i18n.error_text`, plan 5C).
+    assert str(busy.value).startswith("Seat 'codex' of room ") and "(owner proc_a_0001)" in str(busy.value)
+    assert error_text(busy.value, "de").startswith("Seat 'codex' in Raum ")
+    assert "席位 'codex'" in error_text(busy.value, "zh-TW")
     # Another lane of the same room, a `/btw` sidecar lane and an Autopilot coordinator lane are independent.
     b.seat_turn(rid, "pi", "run_2").claim()
     b.seat_turn(rid, "codex", "run_2", sidecar=True).claim()

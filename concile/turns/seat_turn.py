@@ -45,7 +45,7 @@ from concile.autopilot import (
     preserve_compact_baseline,
     with_compact_baseline,
 )
-from concile.i18n import t, use_locale
+from concile.i18n import error_text, keyed_error, t, use_locale
 from concile.ledger_common import (
     TERMINAL_GOAL_STATUSES,
     LeaseConflictError,
@@ -248,14 +248,15 @@ class SeatError:
 
 
 def classify_seat_error(exc: BaseException, *, confirmed_resume: bool, stop_requested: Callable[[], bool],
-                        failure: Optional[ProviderFailure] = None) -> SeatError:
+                        failure: Optional[ProviderFailure] = None, locale: Optional[str] = None) -> SeatError:
     """Classify a failed seat turn. `stop_requested` is consulted only for a confirmed cancellation.
 
     `failure`: the driver's classification of `exc` (its `TurnTerminal`), which may use structured provider data
     (e.g. Codex `codexErrorInfo`, a reset time); without it the failure is derived from `exc`. A usage limit is a
-    clean end only for a provider's own error (`TurnExecutionError`) with a known outcome.
+    clean end only for a provider's own error (`TurnExecutionError`) with a known outcome. `locale` renders a
+    catalog error (`i18n.keyed_error`) in the run's language.
     """
-    message = redact_text(str(exc))
+    message = redact_text(error_text(exc, locale))
     raw_term = str(getattr(exc, "terminal_status", "") or "").strip().lower()
     unknown = bool(getattr(exc, "outcome_unknown", False) or (
         confirmed_resume and isinstance(exc, StaleInteractionError)))
@@ -704,7 +705,7 @@ class SeatTurn:
             raise LeaseExpiredNeedsRecoveryError(host.ledger.describe_expired_lease_recovery(writer_key, active_ws_lease))
         if float(active_ws_lease.get("expires_at") or 0) > time.time():
             self._finish_unstarted(False)
-            raise LeaseConflictError(f"Workspace {root!r} is currently locked by another active run.")
+            raise keyed_error(LeaseConflictError, "lease.workspace_locked", workspace=repr(root))
         if not host.goals.can_safely_reclaim_expired_lease(writer_key):
             self._finish_unstarted(False)
             raise LeaseExpiredNeedsRecoveryError(host.ledger.describe_expired_lease_recovery(writer_key, active_ws_lease))
@@ -1068,7 +1069,7 @@ class SeatTurn:
         st, w, host = self.st, self.w, self.host
         self._assert_fences()
         if st.leases.session_lease is not None and st.leases.session_lease["external_thread_id"] != clean_tid:
-            raise LeaseConflictError("Adapter returned a different session from the fenced run.")
+            raise keyed_error(LeaseConflictError, "lease.session_mismatch")
         sess_key = session_lease_key(st.provider, host.goals.session_instance(self.cfg), clean_tid)
         can_reclaim_sess = (
             (lambda _cur, k=sess_key: host.goals.can_safely_reclaim_expired_lease(k)) if not st.goal_id else False)
@@ -1402,7 +1403,8 @@ class SeatTurn:
         driver = self.st.provider_failure
         return classify_seat_error(exc, confirmed_resume=self.w.confirmed_resume_revision is not None,
                                    stop_requested=self._stop_requested,
-                                   failure=driver[1] if driver is not None and driver[0] is exc else None)
+                                   failure=driver[1] if driver is not None and driver[0] is exc else None,
+                                   locale=self.w.run_locale)
 
     def _journal_goal_failure(self, err: SeatError, elapsed_ms: int) -> None:
         """Journal the failed goal attempt and move its goal on. A deterministic provider usage/rate-limit end

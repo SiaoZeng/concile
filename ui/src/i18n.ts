@@ -3,7 +3,8 @@
  *
  * - Default locale: `en`.
  * - Auto-detection order on boot: URL `?lang=` -> persisted DB locale -> `localStorage` -> host context locale -> `navigator.languages` -> `en`.
- * - Strict TypeScript key parity: `ZH_TW` and `DE` must satisfy `Record<MessageKey, string>`.
+ * - Strict TypeScript key parity: `ZH_TW` and `DE` must satisfy `Record<UiKey, string>`; the shared catalog
+ *   (`concile/i18n_shared.json`) must have every locale (`Record<SharedKey, Record<Locale, string>>`).
  */
 
 export type Locale = 'en' | 'zh-TW' | 'de';
@@ -76,10 +77,23 @@ export function detectBrowserLocale(): Locale {
   return 'en';
 }
 
+// <i18n-catalog> `ui/build.mjs` (`createCompactI18nPlugin`) replaces this region with compact tables.
+import SHARED_CATALOG from '../../concile/i18n_shared.json';
+
+/**
+ * Keys the server names for the UI to render (driver config `label_key` / `help_key`, `instance.reason.<code>`).
+ * Single source: `concile/i18n_shared.json`, which `concile/i18n.py` merges into the server catalog. A key lives
+ * either there or in the UI-only tables below, never in both (the build fails on a duplicate).
+ */
+export type SharedKey = keyof typeof SHARED_CATALOG;
+const SHARED: Record<SharedKey, Record<Locale, string>> = SHARED_CATALOG;
+
+/** UI-only text. */
 const EN = {
   // Sidebar & Shell
   'sidebar.projects': 'Projects',
   'sidebar.newChatTitle': 'New Concile chat',
+  'sidebar.version': 'Concile v{version}',
   'sidebar.pinned': 'Pinned',
   'sidebar.generalNoProject': 'General (No project)',
   'sidebar.noProjectTooltip': 'Chats without a project folder',
@@ -131,6 +145,7 @@ const EN = {
   'provider.autoCompactOn': '🗜 Auto-Compact',
   'provider.autoCompactOff': '🗜 Compact: Manual',
   'provider.autoRoundsTitle': 'Maximum autonomous rounds per Autopilot run',
+  'provider.autoRoundsOption': 'Max {n}R',
   'provider.hermesProfileDefault': 'Profile default ({profile})',
   'provider.hermesGroupProfiles': 'Profiles',
   'provider.renameHandleTitle': 'Click to rename @handle (empty = auto-sync with model)',
@@ -162,13 +177,6 @@ const EN = {
   'instance.field.id': 'Instance ID',
   'instance.field.driver': 'Driver',
   'instance.field.label': 'Label',
-  'instance.field.flavor': 'ACP flavor',
-  'instance.field.command': 'Command',
-  'instance.field.args': 'Arguments (one per line)',
-  'instance.field.base_url': 'Base URL',
-  'instance.field.api_key': 'API key (reference)',
-  'instance.field.default_model': 'Default model',
-  'instance.field.headers': 'Headers (Name: value per line)',
   'instance.driver.openai_http': 'OpenAI-compatible HTTP',
   'instance.env': 'Environment overlay',
   'instance.envName': 'Variable name',
@@ -192,30 +200,9 @@ const EN = {
   'instance.err.envMax': 'At most {max} variables.',
   'instance.seatLabel': 'Instance',
   'instance.seatDefault': '{label} (default)',
-  'instance.field.transport': 'Transport',
-  'instance.field.allow_insecure_http': 'Allow plain http to non-loopback hosts',
-  'instance.field.connect_timeout_s': 'Connect timeout (seconds)',
-  'instance.help.transport': 'auto picks the native ACP transport; stream-json is the one-shot fallback.',
-  'instance.help.flavor': 'Preset of a known ACP agent; generic runs your own command.',
-  'instance.help.command': 'Executable of the ACP agent (required for the generic flavor).',
-  'instance.help.base_url': 'API root of the OpenAI-compatible server, e.g. http://127.0.0.1:8013/v1.',
-  'instance.help.api_key_ref': 'Optional: env:NAME or keychain:SERVICE:ACCOUNT, sent as Bearer token. Never a literal key.',
-  'instance.help.default_model': 'Used when the seat names no model (else the first listed model).',
-  'instance.help.headers': 'Extra non-secret request headers; credentials go into the API key reference.',
-  'instance.help.allow_insecure_http': 'Sends prompts and the key unencrypted over the network; only for trusted LANs.',
-  'instance.help.connect_timeout_s': 'Between 1 and 120 seconds.',
   'instance.err.redacted': '{name}: the stored value looks like a secret and is not shown; enter a reference (env:NAME or keychain:SERVICE:ACCOUNT) or remove the variable.',
   'instance.err.number': '{field} must be a number.',
   'instance.modelsProblem': 'Models: {reason}',
-  'instance.reason.disabled': 'the instance is disabled',
-  'instance.reason.invalid_config': 'its stored configuration is invalid; edit and save it again',
-  'instance.reason.secret_literal': 'a stored value looks like a secret; replace it with an env: or keychain: reference',
-  'instance.reason.default_modified': 'a default instance keeps its built-in configuration and takes no env overlay',
-  'instance.reason.secret_unresolved': 'a secret reference (env: or keychain:) cannot be resolved',
-  'instance.reason.driver_mismatch': 'the instance runs another provider than the seat',
-  'instance.reason.unknown_instance': 'no such provider instance exists',
-  'instance.reason.bind_failed': 'the driver could not start the instance',
-  'instance.reason.models_unavailable': 'the model list could not be loaded',
   'provider.name.antigravity': 'Antigravity (Gemini / Claude)',
   'provider.name.codex': 'ChatGPT / Codex',
   'provider.name.claude': 'Claude Code',
@@ -223,6 +210,7 @@ const EN = {
   'provider.name.opencode': 'OpenCode (ACP)',
   'provider.name.pi': 'Pi Coding Agent (RPC)',
   'provider.name.acp': 'ACP Agent',
+  'provider.name.hermes_acp': 'Hermes (ACP)',
 
   // Access mode labels
   'access.plan': 'Plan',
@@ -287,6 +275,7 @@ const EN = {
   'composer.commandsTitle': 'Slash commands (/goal, /plan, /grill-me, /compact, /review, /boost …)',
   'composer.allChip': '@all',
   'composer.effortTitle': 'Quick thinking effort for all active seats (xhigh can take several minutes)',
+  'composer.effortMixed': 'mixed',
   'composer.autoTitle': 'Autopilot mode: Off (1 round), Consensus (discuss until agreed), Until Done (execute + discuss on blockers)',
   'composer.autoOff': 'Auto: Off',
   'composer.autoConsensus': 'Auto: Consensus',
@@ -419,6 +408,8 @@ const EN = {
   'attachment.uploadedToast': 'Attached {name}',
   'attachment.deletedToast': 'Attachment removed',
   'attachment.deleteTitle': 'Remove attachment',
+  'attachment.defaultName': 'attachment',
+  'attachment.unknownType': 'file',
   'attachment.include': 'Include {name} in this message',
   'attachment.tooLarge': 'File exceeds the 10 MiB attachment limit',
   'attachment.readError': 'Failed to read selected file',
@@ -460,12 +451,14 @@ const EN = {
   'workflow.verdict': 'Verifier: {verdict}',
 } as const;
 
-export type MessageKey = keyof typeof EN;
+type UiKey = keyof typeof EN;
+export type MessageKey = UiKey | SharedKey;
 
-const ZH_TW: Record<MessageKey, string> = {
+const ZH_TW: Record<UiKey, string> = {
   // Sidebar & Shell
   'sidebar.projects': '專案',
   'sidebar.newChatTitle': '新增 Concile 對話',
+  'sidebar.version': 'Concile v{version}',
   'sidebar.pinned': '已釘選',
   'sidebar.generalNoProject': '一般（無專案）',
   'sidebar.noProjectTooltip': '未綁定專案資料夾的對話',
@@ -517,6 +510,7 @@ const ZH_TW: Record<MessageKey, string> = {
   'provider.autoCompactOn': '🗜 自動壓縮',
   'provider.autoCompactOff': '🗜 壓縮：手動',
   'provider.autoRoundsTitle': '每次自動駕駛的最大安全輪數上限',
+  'provider.autoRoundsOption': '最多 {n} 輪',
   'provider.hermesProfileDefault': '設定檔預設（{profile}）',
   'provider.hermesGroupProfiles': '設定檔',
   'provider.renameHandleTitle': '點擊重新命名 @handle（清空即可自動跟隨模型）',
@@ -548,13 +542,6 @@ const ZH_TW: Record<MessageKey, string> = {
   'instance.field.id': '執行個體 ID',
   'instance.field.driver': '驅動程式',
   'instance.field.label': '標籤',
-  'instance.field.flavor': 'ACP 類型',
-  'instance.field.command': '指令',
-  'instance.field.args': '參數（每行一個）',
-  'instance.field.base_url': '基礎 URL',
-  'instance.field.api_key': 'API 金鑰（參照）',
-  'instance.field.default_model': '預設模型',
-  'instance.field.headers': '標頭（每行 Name: value）',
   'instance.driver.openai_http': 'OpenAI 相容 HTTP',
   'instance.env': '環境變數覆寫',
   'instance.envName': '變數名稱',
@@ -578,30 +565,9 @@ const ZH_TW: Record<MessageKey, string> = {
   'instance.err.envMax': '最多 {max} 個變數。',
   'instance.seatLabel': '執行個體',
   'instance.seatDefault': '{label}（預設）',
-  'instance.field.transport': '傳輸方式',
-  'instance.field.allow_insecure_http': '允許對非本機主機使用未加密的 http',
-  'instance.field.connect_timeout_s': '連線逾時（秒）',
-  'instance.help.transport': 'auto 會選用原生 ACP 傳輸；stream-json 是單次執行的備援方式。',
-  'instance.help.flavor': '已知 ACP 代理程式的預設組合；generic 會執行你自己的指令。',
-  'instance.help.command': 'ACP 代理程式的執行檔（generic 類型必填）。',
-  'instance.help.base_url': 'OpenAI 相容伺服器的 API 根網址，例如 http://127.0.0.1:8013/v1。',
-  'instance.help.api_key_ref': '選填：env:NAME 或 keychain:SERVICE:ACCOUNT，會以 Bearer 權杖送出。絕不填入金鑰本身。',
-  'instance.help.default_model': '席位未指定模型時使用（否則使用清單中的第一個模型）。',
-  'instance.help.headers': '額外的非機密請求標頭；憑證請放在 API 金鑰參照中。',
-  'instance.help.allow_insecure_http': '提示內容與金鑰會以未加密方式在網路上傳送；僅適用於可信任的區域網路。',
-  'instance.help.connect_timeout_s': '介於 1 到 120 秒之間。',
   'instance.err.redacted': '{name}：已儲存的值看起來像機密，因此不顯示；請輸入參照（env:NAME 或 keychain:SERVICE:ACCOUNT）或移除此變數。',
   'instance.err.number': '{field} 必須是數字。',
   'instance.modelsProblem': '模型：{reason}',
-  'instance.reason.disabled': '此執行個體已停用',
-  'instance.reason.invalid_config': '已儲存的設定無效；請編輯後重新儲存',
-  'instance.reason.secret_literal': '某個已儲存的值看起來像機密；請改用 env: 或 keychain: 參照',
-  'instance.reason.default_modified': '預設執行個體保留內建設定，且不接受環境變數覆寫',
-  'instance.reason.secret_unresolved': '無法解析機密參照（env: 或 keychain:）',
-  'instance.reason.driver_mismatch': '此執行個體執行的供應商與席位不同',
-  'instance.reason.unknown_instance': '沒有這個供應商執行個體',
-  'instance.reason.bind_failed': '驅動程式無法啟動此執行個體',
-  'instance.reason.models_unavailable': '無法載入模型清單',
   'provider.name.antigravity': 'Antigravity（Gemini / Claude）',
   'provider.name.codex': 'ChatGPT / Codex',
   'provider.name.claude': 'Claude Code',
@@ -609,6 +575,7 @@ const ZH_TW: Record<MessageKey, string> = {
   'provider.name.opencode': 'OpenCode（ACP）',
   'provider.name.pi': 'Pi Coding Agent（RPC）',
   'provider.name.acp': 'ACP 代理',
+  'provider.name.hermes_acp': 'Hermes (ACP)',
 
   // Access mode labels
   'access.plan': '規劃',
@@ -673,6 +640,7 @@ const ZH_TW: Record<MessageKey, string> = {
   'composer.commandsTitle': '斜線指令（/goal、/plan、/grill-me、/compact、/review、/boost …）',
   'composer.allChip': '@全部',
   'composer.effortTitle': '快速切換所有啟用席位的思考強度（xhigh 可能耗時數分鐘）',
+  'composer.effortMixed': '混合',
   'composer.autoTitle': '自動駕駛模式：關閉（單輪）、直到共識（討論至達成共識）、直到完成（持續執行，遇阻礙自動討論）',
   'composer.autoOff': '自動：關',
   'composer.autoConsensus': '自動：達共識',
@@ -805,6 +773,8 @@ const ZH_TW: Record<MessageKey, string> = {
   'attachment.uploadedToast': '已附加 {name}',
   'attachment.deletedToast': '已移除附件',
   'attachment.deleteTitle': '移除附件',
+  'attachment.defaultName': '附件',
+  'attachment.unknownType': '檔案',
   'attachment.include': '在本則訊息中附上 {name}',
   'attachment.tooLarge': '檔案超過 10 MiB 附件大小限制',
   'attachment.readError': '無法讀取所選檔案',
@@ -846,10 +816,11 @@ const ZH_TW: Record<MessageKey, string> = {
   'workflow.verdict': '驗證：{verdict}',
 };
 
-const DE: Record<MessageKey, string> = {
+const DE: Record<UiKey, string> = {
   // Sidebar & Shell
   'sidebar.projects': 'Projekte',
   'sidebar.newChatTitle': 'Neuer Concile-Chat',
+  'sidebar.version': 'Concile v{version}',
   'sidebar.pinned': 'Angepinnt',
   'sidebar.generalNoProject': 'Allgemein (ohne Projekt)',
   'sidebar.noProjectTooltip': 'Chats ohne Projektordner',
@@ -901,6 +872,7 @@ const DE: Record<MessageKey, string> = {
   'provider.autoCompactOn': '🗜 Auto-Compact',
   'provider.autoCompactOff': '🗜 Compact: Manuell',
   'provider.autoRoundsTitle': 'Sicherheitslimit: maximale Runden pro Autopilot-Start',
+  'provider.autoRoundsOption': 'Max. {n} R',
   'provider.hermesProfileDefault': 'Profil-Default ({profile})',
   'provider.hermesGroupProfiles': 'Profile',
   'provider.renameHandleTitle': 'Klicken zum Umbenennen von @handle (leer = automatisch nach Modell)',
@@ -932,13 +904,6 @@ const DE: Record<MessageKey, string> = {
   'instance.field.id': 'Instanz-ID',
   'instance.field.driver': 'Treiber',
   'instance.field.label': 'Label',
-  'instance.field.flavor': 'ACP-Variante',
-  'instance.field.command': 'Befehl',
-  'instance.field.args': 'Argumente (eines pro Zeile)',
-  'instance.field.base_url': 'Basis-URL',
-  'instance.field.api_key': 'API-Schlüssel (Referenz)',
-  'instance.field.default_model': 'Standardmodell',
-  'instance.field.headers': 'Header (Name: Wert pro Zeile)',
   'instance.driver.openai_http': 'OpenAI-kompatibles HTTP',
   'instance.env': 'Umgebungs-Overlay',
   'instance.envName': 'Variablenname',
@@ -962,30 +927,9 @@ const DE: Record<MessageKey, string> = {
   'instance.err.envMax': 'Höchstens {max} Variablen.',
   'instance.seatLabel': 'Instanz',
   'instance.seatDefault': '{label} (Standard)',
-  'instance.field.transport': 'Transport',
-  'instance.field.allow_insecure_http': 'Unverschlüsseltes http zu Nicht-Loopback-Hosts erlauben',
-  'instance.field.connect_timeout_s': 'Verbindungs-Timeout (Sekunden)',
-  'instance.help.transport': 'auto wählt den nativen ACP-Transport; stream-json ist der One-Shot-Fallback.',
-  'instance.help.flavor': 'Voreinstellung eines bekannten ACP-Agenten; generic startet deinen eigenen Befehl.',
-  'instance.help.command': 'Programm des ACP-Agenten (Pflicht für die Variante generic).',
-  'instance.help.base_url': 'API-Wurzel des OpenAI-kompatiblen Servers, z. B. http://127.0.0.1:8013/v1.',
-  'instance.help.api_key_ref': 'Optional: env:NAME oder keychain:SERVICE:ACCOUNT, wird als Bearer-Token gesendet. Nie ein Klartext-Schlüssel.',
-  'instance.help.default_model': 'Gilt, wenn der Seat kein Modell nennt (sonst das erste gelistete Modell).',
-  'instance.help.headers': 'Zusätzliche nicht geheime Request-Header; Zugangsdaten gehören in die API-Key-Referenz.',
-  'instance.help.allow_insecure_http': 'Sendet Prompts und Schlüssel unverschlüsselt über das Netz; nur für vertrauenswürdige LANs.',
-  'instance.help.connect_timeout_s': 'Zwischen 1 und 120 Sekunden.',
   'instance.err.redacted': '{name}: Der gespeicherte Wert sieht wie ein Geheimnis aus und wird nicht angezeigt; gib eine Referenz ein (env:NAME oder keychain:SERVICE:ACCOUNT) oder entferne die Variable.',
   'instance.err.number': '{field} muss eine Zahl sein.',
   'instance.modelsProblem': 'Modelle: {reason}',
-  'instance.reason.disabled': 'die Instanz ist deaktiviert',
-  'instance.reason.invalid_config': 'ihre gespeicherte Konfiguration ist ungültig; bearbeite und speichere sie neu',
-  'instance.reason.secret_literal': 'ein gespeicherter Wert sieht wie ein Geheimnis aus; ersetze ihn durch eine env:- oder keychain:-Referenz',
-  'instance.reason.default_modified': 'eine Standardinstanz behält ihre eingebaute Konfiguration und nimmt kein Env-Overlay an',
-  'instance.reason.secret_unresolved': 'eine Geheimnis-Referenz (env: oder keychain:) lässt sich nicht auflösen',
-  'instance.reason.driver_mismatch': 'die Instanz betreibt einen anderen Provider als der Seat',
-  'instance.reason.unknown_instance': 'diese Provider-Instanz existiert nicht',
-  'instance.reason.bind_failed': 'der Treiber konnte die Instanz nicht starten',
-  'instance.reason.models_unavailable': 'die Modellliste konnte nicht geladen werden',
   'provider.name.antigravity': 'Antigravity (Gemini / Claude)',
   'provider.name.codex': 'ChatGPT / Codex',
   'provider.name.claude': 'Claude Code',
@@ -993,6 +937,7 @@ const DE: Record<MessageKey, string> = {
   'provider.name.opencode': 'OpenCode (ACP)',
   'provider.name.pi': 'Pi Coding Agent (RPC)',
   'provider.name.acp': 'ACP-Agent',
+  'provider.name.hermes_acp': 'Hermes (ACP)',
 
   // Access mode labels
   'access.plan': 'Plan',
@@ -1057,6 +1002,7 @@ const DE: Record<MessageKey, string> = {
   'composer.commandsTitle': 'Slash-Befehle (/goal, /plan, /grill-me, /compact, /review, /boost …)',
   'composer.allChip': '@alle',
   'composer.effortTitle': 'Thinking-Stufe für alle aktiven Seats schnell umschalten (xhigh kann Minuten dauern)',
+  'composer.effortMixed': 'gemischt',
   'composer.autoTitle': 'Autopilot: Aus (1 Runde), Einigkeit (diskutiert bis Einigkeit), Bis Fertig (arbeitet weiter + Zwischen-Diskussion bei Blocker)',
   'composer.autoOff': 'Auto: Aus',
   'composer.autoConsensus': 'Auto: Einigkeit',
@@ -1189,6 +1135,8 @@ const DE: Record<MessageKey, string> = {
   'attachment.uploadedToast': 'Angehängt: {name}',
   'attachment.deletedToast': 'Anhang entfernt',
   'attachment.deleteTitle': 'Anhang entfernen',
+  'attachment.defaultName': 'Anhang',
+  'attachment.unknownType': 'Datei',
   'attachment.include': '{name} mit dieser Nachricht senden',
   'attachment.tooLarge': 'Datei überschreitet das 10-MiB-Anhanglimit',
   'attachment.readError': 'Ausgewählte Datei konnte nicht gelesen werden',
@@ -1230,11 +1178,25 @@ const DE: Record<MessageKey, string> = {
   'workflow.verdict': 'Prüfer: {verdict}',
 };
 
-const CATALOGS: Record<Locale, Record<MessageKey, string>> = {
-  en: EN,
-  'zh-TW': ZH_TW,
-  de: DE,
+const withShared = (locale: Locale, table: Record<UiKey, string>): Record<MessageKey, string> => {
+  const out: Record<string, string> = { ...table };
+  for (const [key, texts] of Object.entries(SHARED)) out[key] = texts[locale];
+  return out as Record<MessageKey, string>;
 };
+
+const CATALOGS: Record<Locale, Record<MessageKey, string>> = {
+  en: withShared('en', EN),
+  'zh-TW': withShared('zh-TW', ZH_TW),
+  de: withShared('de', DE),
+};
+
+const SHARED_KEYS: ReadonlySet<string> = new Set(Object.keys(SHARED));
+// </i18n-catalog>
+
+/** True for a key of the shared catalog: the only message keys the UI renders when the server names them. */
+export function isSharedKey(key: string): key is SharedKey {
+  return SHARED_KEYS.has(key);
+}
 
 let activeLocale: Locale = readUrlLocale() || readStoredLocale() || detectBrowserLocale();
 
@@ -1262,8 +1224,8 @@ export function setLocale(locale: Locale, persistLocal = true): Locale {
 }
 
 export function t(key: MessageKey, vars?: Record<string, string | number>): string {
-  const table = CATALOGS[activeLocale] || EN;
-  let template = table[key] ?? EN[key] ?? key;
+  const table = CATALOGS[activeLocale] || CATALOGS.en;
+  let template = table[key] ?? CATALOGS.en[key] ?? key;
   if (vars) {
     for (const [k, v] of Object.entries(vars)) {
       template = template.replaceAll(`{${k}}`, String(v));
@@ -1276,7 +1238,7 @@ export function localizedProviderLabel(provider: string, fallback?: string): str
   if (provider === 'antigravity') return t('provider.name.antigravity');
   if (provider === 'codex') return t('provider.name.codex');
   if (provider === 'claude') return t('provider.name.claude');
-  if (provider === 'hermes_acp') return 'Hermes (ACP)';
+  if (provider === 'hermes_acp') return t('provider.name.hermes_acp');
   if (provider === 'hermes') return t('provider.name.hermes');
   if (provider === 'opencode') return t('provider.name.opencode');
   if (provider === 'pi') return t('provider.name.pi');

@@ -10,6 +10,7 @@ import time
 from collections import deque
 from typing import Any, Callable, Deque, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
+from concile.i18n import keyed_error
 from concile.ledger_common import (
     Fence,
     LeaseConflictError,
@@ -353,9 +354,8 @@ class LedgerLeaseMixin:
                         continue
                 if previous["goal_id"] == control_goal_id and previous["status"] != "needs_reconcile":
                     continue
-                raise LeaseExpiredNeedsRecoveryError(
-                    f"Goal {previous['goal_id']} requires recovery before acquiring lease {key!r}."
-                )
+                raise keyed_error(LeaseExpiredNeedsRecoveryError, "lease.goal_recovery_required",
+                                  goal=previous["goal_id"], lease=repr(key))
             cur = conn.execute("SELECT * FROM seat_leases WHERE lease_key = ?", (key,)).fetchone()
             if cur is not None:
                 cur_owner = str(cur["owner_id"])
@@ -406,10 +406,8 @@ class LedgerLeaseMixin:
                                     conn, key, cur, attempt_status="outcome_unknown", held_for_recovery=True
                                 )
                             )
-                    raise LeaseConflictError(
-                        f"Lease {key!r} is currently held by owner {cur_owner!r} "
-                        f"(room={cur['room_id']}, run={cur_run}, pid={cur['owner_pid']}, gen={cur_gen})."
-                    )
+                    raise keyed_error(LeaseConflictError, "lease.held", lease=repr(key), owner=repr(cur_owner),
+                                      room=cur["room_id"], run=cur_run, pid=cur["owner_pid"], gen=cur_gen)
                 if cur_owner:
                     allow_reclaim = reclaim_expired(self._row_to_lease(cur)) if callable(reclaim_expired) else bool(reclaim_expired)
                     if not allow_reclaim:
@@ -699,7 +697,7 @@ class LedgerLeaseMixin:
         if latest and conn.execute(
             "SELECT 1 FROM runs WHERE run_id=? AND status='running'", (latest["run_id"],)
         ).fetchone():
-            raise LeaseConflictError("Previous run is still active.")
+            raise keyed_error(LeaseConflictError, "lease.previous_run_active")
         now = time.time()
         checkpoint = {"decision": decision, "attempt_id": attempt_id,
                       "workspace_anchor_hash": anchor_hash, "confirmed_at": now}

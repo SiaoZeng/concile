@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import esbuild from 'esbuild';
+import ts from 'typescript';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const katexPkgDir = path.join(__dirname, 'node_modules', 'katex');
@@ -166,48 +167,151 @@ export function createKatexMathmlOnlyPlugin(katexDir = katexPkgDir) {
   };
 }
 
+/** Single source of the strings shared by server and UI (`concile/i18n.py` merges the same file). */
+export const SHARED_CATALOG_FILE = path.join(__dirname, '..', 'concile', 'i18n_shared.json');
+const UI_LOCALE_TABLES = [['en', 'EN'], ['zh-TW', 'ZH_TW'], ['de', 'DE']];
+
 /**
- * Deduplicates the 3x-repeated i18n message key names (`EN`, `ZH_TW`, `DE`) in the
- * built single-file bundle without altering `ui/src/i18n.ts` readability or runtime behavior.
+ * Reads the shared catalog (`{key: {locale: text}}`) and checks it like `concile/i18n.py` does: every locale
+ * present and non-empty, the same `{placeholders}`, no `{{`/`}}` (Python would unescape them, the UI would not).
  */
-export function createCompactI18nPlugin() {
+export function readSharedCatalog(file = SHARED_CATALOG_FILE) {
+  const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const placeholders = (text) => [...new Set(text.match(/\{[A-Za-z_][A-Za-z0-9_]*\}/g) || [])].sort().join(',');
+  for (const [key, texts] of Object.entries(raw)) {
+    const locales = Object.keys(texts || {}).sort().join(',');
+    if (locales !== UI_LOCALE_TABLES.map(([loc]) => loc).sort().join(',')) {
+      throw new Error(`concile/i18n_shared.json: ${key} needs exactly the locales en, zh-TW, de`);
+    }
+    for (const [loc, text] of Object.entries(texts)) {
+      if (typeof text !== 'string' || !text.trim() || text.includes('{{') || text.includes('}}')) {
+        throw new Error(`concile/i18n_shared.json: ${key} has an empty or escaped text in ${loc}`);
+      }
+      if (placeholders(text) !== placeholders(texts.en)) {
+        throw new Error(`concile/i18n_shared.json: ${key} has other placeholders in ${loc} than in en`);
+      }
+    }
+  }
+  return raw;
+}
+
+/**
+ * Replaces the `// <i18n-catalog>` region of `ui/src/i18n.ts` (UI-only tables `EN`/`ZH_TW`/`DE`, the imported
+ * shared catalog and their merge) with compact tables: every key name once (`_K`, shared keys last), one value
+ * array per locale. Keeps `ui/src/i18n.ts` readable and the bundle free of the JSON's repeated structure; the
+ * runtime names (`CATALOGS`, `SHARED_KEYS`) are the same as in the source.
+ */
+export function createCompactI18nPlugin(sharedFile = SHARED_CATALOG_FILE) {
   return {
     name: 'compact-i18n-keys',
     setup(build) {
       build.onLoad({ filter: /[\\/]src[\\/]i18n\.ts$/ }, async (args) => {
         const src = fs.readFileSync(args.path, 'utf8');
-        const start = src.indexOf('const EN = {');
-        const endMarker = 'const CATALOGS: Record<Locale, Record<MessageKey, string>> = {';
-        const endIdx = src.indexOf(endMarker);
-        if (start === -1 || endIdx === -1) throw new Error('i18n compaction markers not found in src/i18n.ts');
-        const closeIdx = src.indexOf('};', endIdx);
-        if (closeIdx === -1) throw new Error('i18n compaction end marker not found in src/i18n.ts');
-        const blockTs = src.slice(start, closeIdx + 2);
-        const js = (await esbuild.transform(blockTs, { loader: 'ts', target: 'es2022' })).code;
-        const { EN, ZH_TW, DE } = new Function(`${js}; return { EN, ZH_TW, DE };`)();
-        const keys = Object.keys(EN);
-        for (const [name, tbl] of [['ZH_TW', ZH_TW], ['DE', DE]]) {
-          for (const k of keys) {
-            if (!(k in tbl)) throw new Error(`Missing i18n key ${k} in ${name}`);
+        const start = src.indexOf('// <i18n-catalog>');
+        const end = src.indexOf('// </i18n-catalog>');
+        const tablesStart = src.indexOf('const EN = {');
+        const tablesEnd = src.indexOf('const withShared');
+        if (start === -1 || end === -1 || !(start < tablesStart && tablesStart < tablesEnd && tablesEnd < end)) {
+          throw new Error('i18n compaction markers not found in src/i18n.ts');
+        }
+        const js = (await esbuild.transform(src.slice(tablesStart, tablesEnd), { loader: 'ts', target: 'es2022' })).code;
+        const tables = new Function(`${js}; return { EN, ZH_TW, DE };`)();
+        const shared = readSharedCatalog(sharedFile);
+        const uiKeys = Object.keys(tables.EN);
+        const sharedKeys = Object.keys(shared);
+        const twice = sharedKeys.filter((k) => k in tables.EN);
+        if (twice.length) throw new Error(`i18n keys in both src/i18n.ts and concile/i18n_shared.json: ${twice.join(', ')}`);
+        for (const [, name] of UI_LOCALE_TABLES) {
+          for (const k of uiKeys) {
+            if (!(k in tables[name])) throw new Error(`Missing i18n key ${k} in ${name}`);
           }
         }
+        const values = (loc, name) => [...uiKeys.map((k) => tables[name][k]), ...sharedKeys.map((k) => shared[k][loc])];
         const compact = [
-          `const _K = ${JSON.stringify(keys)};`,
+          `const _K = ${JSON.stringify([...uiKeys, ...sharedKeys])};`,
           `const _mk = (v: string[]) => Object.fromEntries(_K.map((k, i) => [k, v[i]])) as Record<string, string>;`,
-          `const EN = _mk(${JSON.stringify(keys.map((k) => EN[k]))});`,
+          `export type SharedKey = string;`,
           `export type MessageKey = string;`,
-          `const ZH_TW = _mk(${JSON.stringify(keys.map((k) => ZH_TW[k]))});`,
-          `const DE = _mk(${JSON.stringify(keys.map((k) => DE[k]))});`,
-          `const CATALOGS: Record<Locale, Record<string, string>> = { en: EN, 'zh-TW': ZH_TW, de: DE };`,
+          `const CATALOGS: Record<Locale, Record<string, string>> = { ${UI_LOCALE_TABLES.map(
+            ([loc, name]) => `${JSON.stringify(loc)}: _mk(${JSON.stringify(values(loc, name))})`,
+          ).join(', ')} };`,
+          `const SHARED_KEYS: ReadonlySet<string> = new Set(_K.slice(${uiKeys.length}));`,
         ].join('\n');
         return {
-          contents: src.slice(0, start) + compact + src.slice(closeIdx + 2),
+          contents: src.slice(0, start) + compact + src.slice(end + '// </i18n-catalog>'.length),
           loader: 'ts',
           resolveDir: path.dirname(args.path),
         };
       });
     },
   };
+}
+
+/** DOM properties and attributes whose value the user reads; a literal assigned to them bypasses i18n. */
+const TEXT_PROPERTIES = new Set(['textContent', 'innerText', 'title', 'placeholder', 'ariaLabel', 'alt']);
+const TEXT_ATTRIBUTES = new Set(['title', 'aria-label', 'placeholder', 'alt']);
+const TEXT_CALLS = new Set(['showToast', 'createTextNode']);
+
+/** Literal text parts that reach the rendered value of `node` (branches, `+`/`||`/`??` operands, template parts). */
+function renderedLiterals(node, out) {
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    out.push(node);
+  } else if (ts.isTemplateExpression(node)) {
+    out.push(node.head, ...node.templateSpans.map((span) => span.literal));
+    for (const span of node.templateSpans) renderedLiterals(span.expression, out);
+  } else if (ts.isConditionalExpression(node)) {
+    renderedLiterals(node.whenTrue, out);
+    renderedLiterals(node.whenFalse, out);
+  } else if (ts.isParenthesizedExpression(node)) {
+    renderedLiterals(node.expression, out);
+  } else if (ts.isBinaryExpression(node) && [ts.SyntaxKind.PlusToken, ts.SyntaxKind.BarBarToken,
+    ts.SyntaxKind.QuestionQuestionToken].includes(node.operatorToken.kind)) {
+    renderedLiterals(node.left, out);
+    renderedLiterals(node.right, out);
+  }
+}
+
+/**
+ * Labels only by key (plan 5C): lists `file:line: text` for every literal with a word of three or more letters
+ * that `ui/src/*.ts` (except the catalog `i18n.ts`) renders through a text sink: an assignment to
+ * `TEXT_PROPERTIES`, `setAttribute` of `TEXT_ATTRIBUTES`, or `showToast`/`createTextNode`. Message keys
+ * (arguments of `t(...)`), conditions and other call arguments are not rendered text; command and mention
+ * tokens (`/btw`, `@seat`) are not words. The build fails on any hit, so new UI text goes through `t()`.
+ */
+export function untranslatedUiLiterals(srcDir = path.join(__dirname, 'src')) {
+  const hits = [];
+  for (const name of fs.readdirSync(srcDir).filter((f) => f.endsWith('.ts') && f !== 'i18n.ts').sort()) {
+    const file = path.join(srcDir, name);
+    const sf = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.ES2022, true);
+    const check = (expr) => {
+      const literals = [];
+      renderedLiterals(expr, literals);
+      for (const lit of literals) {
+        if (/[A-Za-z]{3,}/.test(lit.text.replace(/[/@][\w.-]+/g, ''))) {
+          const { line } = sf.getLineAndCharacterOfPosition(lit.getStart(sf));
+          hits.push(`ui/src/${name}:${line + 1}: ${JSON.stringify(lit.text)}`);
+        }
+      }
+    };
+    const visit = (node) => {
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+        && ts.isPropertyAccessExpression(node.left) && TEXT_PROPERTIES.has(node.left.name.text)) {
+        check(node.right);
+      } else if (ts.isCallExpression(node)) {
+        const callee = node.expression;
+        const fn = ts.isPropertyAccessExpression(callee) ? callee.name.text : ts.isIdentifier(callee) ? callee.text : '';
+        const [first, second] = node.arguments;
+        if (fn === 'setAttribute' && first && second && ts.isStringLiteral(first) && TEXT_ATTRIBUTES.has(first.text)) {
+          check(second);
+        } else if (TEXT_CALLS.has(fn) && first) {
+          check(first);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+  return hits;
 }
 
 /** Single source of truth for the release version: `concile/__init__.py::__version__`. */
@@ -276,6 +380,10 @@ export function bundleBudgetViolations(sizes, budget) {
 }
 
 export async function buildUi({ write = true } = {}) {
+  const untranslated = untranslatedUiLiterals();
+  if (untranslated.length) {
+    throw new Error(`UI text must go through t() (add the string to ui/src/i18n.ts or concile/i18n_shared.json):\n${untranslated.join('\n')}`);
+  }
   const distDir = path.join(__dirname, 'dist');
   if (write) fs.mkdirSync(distDir, { recursive: true });
 

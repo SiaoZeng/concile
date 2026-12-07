@@ -320,8 +320,8 @@ def test_ui_i18n_trilingual_parity_placeholders_and_helpers() -> None:
     """Verify EN/ZH_TW/DE key parity, `{var}` placeholder parity, and all i18n helper functions."""
     i18n_src = (UI_SRC_DIR / "i18n.ts").read_text(encoding="utf-8")
     en_block = i18n_src[i18n_src.index("const EN = {") : i18n_src.index("} as const;")]
-    zh_block = i18n_src[i18n_src.index("const ZH_TW: Record<MessageKey, string> = {") : i18n_src.index("const DE: Record<MessageKey, string> = {")]
-    de_block = i18n_src[i18n_src.index("const DE: Record<MessageKey, string> = {") : i18n_src.index("const CATALOGS: Record<Locale, Record<MessageKey, string>> = {")]
+    zh_block = i18n_src[i18n_src.index("const ZH_TW: Record<UiKey, string> = {") : i18n_src.index("const DE: Record<UiKey, string> = {")]
+    de_block = i18n_src[i18n_src.index("const DE: Record<UiKey, string> = {") : i18n_src.index("const withShared")]
 
     def _extract_entries(block: str) -> Dict[str, str]:
         return dict(re.findall(r"'([^']+)'\s*:\s*\n?\s*'((?:\\'|[^'])*)'", block))

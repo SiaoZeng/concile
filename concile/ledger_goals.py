@@ -9,6 +9,7 @@ import time
 import uuid
 from typing import Any, Dict, FrozenSet, List, Optional
 
+from concile.i18n import keyed_error
 from concile.ledger_common import (
     DRAIN_BLOCKING_GOAL_STATUSES,
     Fence,
@@ -130,7 +131,7 @@ class LedgerGoalMixin:
                 "SELECT 1 FROM goals WHERE room_id=? AND seat_handle=? "
                 "AND status NOT IN ('completed', 'cancelled', 'failed') LIMIT 1", (rid, handle)
             ).fetchone():
-                raise LeaseConflictError(f"An open goal already exists for @{handle}.")
+                raise keyed_error(LeaseConflictError, "goal.already_open", seat=handle)
             conn.execute(
                 """
                 INSERT INTO goals (
@@ -306,7 +307,7 @@ class LedgerGoalMixin:
                     raise StaleInteractionError("Recovery attempt was superseded.")
                 if conn.execute("SELECT 1 FROM runs WHERE run_id=? AND status='running'",
                                 (latest["run_id"],)).fetchone():
-                    raise LeaseConflictError("Previous run is still active.")
+                    raise keyed_error(LeaseConflictError, "lease.previous_run_active")
                 conn.execute(self._RELEASE_LEASE + "WHERE attempt_id=? AND run_id=?",
                              (reconciled_attempt_id, latest["run_id"]))
             new_status = status if status is not None else str(cur["status"])
