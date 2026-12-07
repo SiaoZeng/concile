@@ -2137,3 +2137,32 @@ html, body {
   justify-content: flex-start;
   gap: 8px;
 }
+
+/* Modal dialogs (`utils.openModal`): search, cost dashboard. */
+.modal {
+  width: min(640px, calc(100vw - 32px));
+  max-height: min(80vh, 720px);
+  padding: 0;
+  border: 1px solid var(--color-border-primary);
+  border-radius: 12px;
+  background: var(--color-background-primary);
+  color: var(--color-text-primary);
+  font-family: inherit;
+  box-shadow: 0 12px 40px rgb(0 0 0 / 0.25);
+}
+.modal::backdrop { background: rgb(0 0 0 / 0.35); }
+.modal-head { display: flex; align-items: center; gap: 8px; padding: 12px 16px 8px; border-bottom: 1px solid var(--color-border-secondary); }
+.modal-title { flex: 1; margin: 0; font-size: 15px; font-weight: 600; }
+.modal-body { padding: 12px 16px 16px; overflow: auto; max-height: calc(min(80vh, 720px) - 56px); font-size: 13px; }
+.search-form { display: flex; gap: 10px; align-items: center; }
+.search-input { flex: 1; padding: 6px 10px; border: 1px solid var(--color-border-primary); border-radius: 8px; background: var(--color-background-secondary); color: inherit; font: inherit; }
+.search-scope { display: flex; gap: 4px; align-items: center; white-space: nowrap; color: var(--color-text-secondary); }
+.search-status { min-height: 1.2em; margin: 8px 0; color: var(--color-text-secondary); }
+.search-results { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.search-hit { display: flex; flex-direction: column; gap: 2px; width: 100%; padding: 6px 8px; border: 1px solid transparent; border-radius: 8px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.search-hit:hover, .search-hit:focus-visible { border-color: var(--color-border-info); background: var(--color-background-secondary); }
+.search-hit-meta { font-size: 11px; color: var(--color-text-secondary); }
+.search-snippet { white-space: pre-wrap; overflow-wrap: anywhere; }
+.search-snippet mark { background: var(--color-background-warning); color: inherit; border-radius: 2px; }
+.search-more { margin-top: 8px; }
+.search-flash { outline: 2px solid var(--color-ring-primary); outline-offset: 2px; transition: outline-color 1.5s; }

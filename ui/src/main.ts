@@ -48,6 +48,7 @@ import {
   syncAutopilotPauseCards,
 } from './transcript';
 import { reconcileLiveZone } from './live_zone';
+import { bindSearchShortcut } from './search';
 import {
   applySnapshot,
   copyRoomItem,
@@ -122,6 +123,7 @@ registerUiHooks({
 });
 
 bindBanners();
+bindSearchShortcut();
 
 // Register handlers BEFORE connect()
 app.ontoolinput = () => {

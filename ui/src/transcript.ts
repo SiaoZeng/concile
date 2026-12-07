@@ -416,6 +416,7 @@ export function appendCommittedEvents(newEvents: ConcileEvent[], room: Room): vo
       }
     }
     const node = createCommittedNode(ev, seatByHandle);
+    node.dataset.seq = String(ev.seq); // search jump target (`search.revealEvent`)
 
     if (room.layout === 'split' && ev.round_id && ev.author_seat !== 'user' && ev.kind !== 'system_note') {
       let grid = S.lastSplitRoundId === ev.round_id ? S.splitGridsByRound.get(ev.round_id) : undefined;

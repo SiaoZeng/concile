@@ -3614,6 +3614,31 @@
    },
    "legacy_validated": true,
    "expect": "accept"
+  },
+  {
+   "source": "ui/src/search.ts:124",
+   "action": "search",
+   "args": {
+    "action": "search",
+    "query": "export \"room id\"",
+    "limit": 20,
+    "offset": 20,
+    "room_id": "room_0a1b2c3d"
+   },
+   "legacy_validated": false,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/search.ts:124",
+   "action": "search",
+   "args": {
+    "action": "search",
+    "query": "你好",
+    "limit": 20,
+    "offset": 0
+   },
+   "legacy_validated": false,
+   "expect": "accept"
   }
  ]
 }

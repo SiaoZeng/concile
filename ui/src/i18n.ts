@@ -449,6 +449,17 @@ const EN = {
   'workflow.handoverEvidence': 'Diff {diff} · Tests {tests}',
   'workflow.stepProgress': 'step {current}/{total}',
   'workflow.verdict': 'Verifier: {verdict}',
+  'dialog.close': 'Close',
+  'search.open': 'Search messages (Ctrl/⌘+K)',
+  'search.title': 'Search messages',
+  'search.placeholder': 'Words or "exact phrase"',
+  'search.scopeRoom': 'This chat only',
+  'search.searching': 'Searching…',
+  'search.noHits': 'No matches.',
+  'search.resultsCount': '{count} matches shown.',
+  'search.more': 'Load more',
+  'search.hitMeta': '{room} · @{seat} · {age}',
+  'search.notLoaded': 'This message is older than the loaded history (latest 150 messages).',
 } as const;
 
 type UiKey = keyof typeof EN;
@@ -814,6 +825,17 @@ const ZH_TW: Record<UiKey, string> = {
   'workflow.handoverEvidence': '差異 {diff} · 測試 {tests}',
   'workflow.stepProgress': '步驟 {current}/{total}',
   'workflow.verdict': '驗證：{verdict}',
+  'dialog.close': '關閉',
+  'search.open': '搜尋訊息（Ctrl/⌘+K）',
+  'search.title': '搜尋訊息',
+  'search.placeholder': '關鍵字或「完整片語」（用 " 括住）',
+  'search.scopeRoom': '僅限此聊天',
+  'search.searching': '搜尋中…',
+  'search.noHits': '沒有符合的結果。',
+  'search.resultsCount': '已顯示 {count} 筆結果。',
+  'search.more': '載入更多',
+  'search.hitMeta': '{room} · @{seat} · {age}',
+  'search.notLoaded': '此訊息早於已載入的歷史紀錄（最近 150 則）。',
 };
 
 const DE: Record<UiKey, string> = {
@@ -1176,6 +1198,17 @@ const DE: Record<UiKey, string> = {
   'workflow.handoverEvidence': 'Diff {diff} · Tests {tests}',
   'workflow.stepProgress': 'Schritt {current}/{total}',
   'workflow.verdict': 'Prüfer: {verdict}',
+  'dialog.close': 'Schließen',
+  'search.open': 'Nachrichten suchen (Strg/⌘+K)',
+  'search.title': 'Nachrichten suchen',
+  'search.placeholder': 'Wörter oder "genaue Phrase"',
+  'search.scopeRoom': 'Nur dieser Chat',
+  'search.searching': 'Suche läuft…',
+  'search.noHits': 'Keine Treffer.',
+  'search.resultsCount': '{count} Treffer angezeigt.',
+  'search.more': 'Mehr laden',
+  'search.hitMeta': '{room} · @{seat} · {age}',
+  'search.notLoaded': 'Diese Nachricht ist älter als der geladene Verlauf (letzte 150 Nachrichten).',
 };
 
 const withShared = (locale: Locale, table: Record<UiKey, string>): Record<MessageKey, string> => {

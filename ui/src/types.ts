@@ -385,3 +385,36 @@ export interface LiveCardRefs {
   lastActivity: string;
   thinkingDirty: boolean;
 }
+
+/** One hit of the `search` dispatch action; `snippet` marks matches with `highlight.open`/`highlight.close`. */
+export interface SearchHit {
+  room_id: string;
+  room_title: string;
+  seq: number;
+  event_id: string;
+  round_id: string;
+  author_seat: string;
+  kind: string;
+  created_at: number;
+  snippet: string;
+}
+
+export interface SearchPage {
+  hits: SearchHit[];
+  has_more: boolean;
+  limit: number;
+  offset: number;
+  highlight?: { open: string; close: string };
+}
+
+/** One reply of the `export_room_chunk` dispatch action (a base64 byte range of the export document). */
+export interface ExportChunk {
+  exported_at: number;
+  byte_offset: number;
+  chunk_length: number;
+  total_bytes: number;
+  sha256: string;
+  chunk_base64: string;
+  next_offset: number | null;
+  filename: string;
+}

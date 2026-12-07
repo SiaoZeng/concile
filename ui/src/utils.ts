@@ -38,10 +38,12 @@ export function confirmDialog(opts: { title: string; body?: string; confirmLabel
     ok.value = 'confirm';
     form.append(ok, cancel);
     dlg.appendChild(form);
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     dlg.addEventListener('close', () => {
       const confirmed = dlg.returnValue === 'confirm';
       dlg.returnValue = '';
       dlg.remove();
+      if (opener?.isConnected) opener.focus();
       resolve(confirmed);
     }, { once: true });
     document.body.appendChild(dlg);
@@ -52,6 +54,35 @@ export function confirmDialog(opts: { title: string; body?: string; confirmLabel
       resolve(window.confirm(opts.body ? `${opts.title}\n\n${opts.body}` : opts.title));
     }
   });
+}
+
+/**
+ * Native modal dialog (`<dialog>` + `showModal()`: focus containment, inert page, `Esc`) with a labelled title,
+ * a close button and focus return to the element that opened it. `build` fills the body; returns the dialog.
+ */
+export function openModal(opts: { title: string; className: string; build: (body: HTMLElement, close: () => void) => void }): HTMLDialogElement {
+  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const dlg = mk('dialog', `modal ${opts.className}`);
+  const titleId = `md-${Math.random().toString(36).slice(2)}`;
+  dlg.setAttribute('aria-labelledby', titleId);
+  const head = mk('div', 'modal-head');
+  const h = mk('h1', 'modal-title', opts.title);
+  h.id = titleId;
+  const close = () => dlg.close();
+  const x = mk('button', 'icon-btn modal-close', '×');
+  x.setAttribute('aria-label', t('dialog.close'));
+  x.onclick = close;
+  head.append(h, x);
+  const body = mk('div', 'modal-body');
+  dlg.append(head, body);
+  dlg.addEventListener('close', () => {
+    dlg.remove();
+    if (opener?.isConnected) opener.focus();
+  }, { once: true });
+  opts.build(body, close);
+  document.body.appendChild(dlg);
+  dlg.showModal();
+  return dlg;
 }
 
 export function formatTime(ts: number): string {

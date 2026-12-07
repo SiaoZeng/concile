@@ -2,13 +2,16 @@ import { getLocale, normalizeLocale, readStoredLocale, setLocale, t } from './i1
 import { escapeHtml } from './markdown';
 import { ScrollController } from './scroll';
 import { app, CONCILE_VERSION, D, H, jumpToBottom, S, ST } from './state';
-import { copyTextToClipboard } from './utils';
+import { openSearch } from './search';
+import { copyTextToClipboard, mk } from './utils';
 
 export function updateShellLocale(): void {
   if (!S.shellMounted) return;
   D.elBrand.textContent = t('sidebar.projects');
   D.elVersion.textContent = t('sidebar.version', { version: CONCILE_VERSION });
   D.elNewChatBtn.title = t('sidebar.newChatTitle');
+  D.elSearchBtn.title = t('search.open');
+  D.elSearchBtn.setAttribute('aria-label', t('search.open'));
   D.elEmptyZone.innerHTML = `<h2>${escapeHtml(t('empty.title'))}</h2><p>${t('empty.bodyHtml')}</p>`;
   D.elJumpBtn.textContent = t('canvas.jumpBottom');
   D.elComposerTa.placeholder = t('composer.placeholder');
@@ -65,7 +68,12 @@ export function mountShell(): void {
   D.elNewChatBtn.onclick = () => {
     void H.createConversationInProject(ST.currentRoom?.workspace_path || ST.catalog?.workspaces?.[0] || '');
   };
-  sHead.append(D.elBrand, D.elVersion, D.elNewChatBtn);
+  D.elSearchBtn = mk('button', 'sidebar-plus-btn sidebar-search-btn', '⌕');
+  D.elSearchBtn.title = t('search.open');
+  D.elSearchBtn.setAttribute('aria-label', t('search.open'));
+  D.elSearchBtn.setAttribute('aria-keyshortcuts', 'Control+K Meta+K');
+  D.elSearchBtn.onclick = () => openSearch();
+  sHead.append(D.elBrand, D.elVersion, D.elSearchBtn, D.elNewChatBtn);
 
   D.elRoomList = document.createElement('div');
   D.elRoomList.className = 'room-list';

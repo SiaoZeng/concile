@@ -197,6 +197,7 @@ export const D = {
   elBrand: null as unknown as HTMLSpanElement,
   elVersion: null as unknown as HTMLSpanElement,
   elNewChatBtn: null as unknown as HTMLButtonElement,
+  elSearchBtn: null as unknown as HTMLButtonElement,
   elRoomList: null as unknown as HTMLDivElement,
   elHeader: null as unknown as HTMLElement,
   elProviderSlot: null as unknown as HTMLDivElement,
