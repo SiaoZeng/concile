@@ -23,8 +23,9 @@ sys.path.insert(0, str(REPO))
 import concile_server
 from concile import db_maintenance
 from concile.db_maintenance import BackupVerificationError, MaintenanceRefusedError, backup, maintenance
-from concile.db_schema import latest_schema_version, schema_signature
+from concile.db_schema import DatabaseNewerError, latest_schema_version, schema_signature
 from concile.event_log import EventLog
+from concile.i18n import t
 from concile.migrations_007_search import SEARCH_TRIGGERS, fts5_supported
 from concile.orchestrator import ConcileOrchestrator
 from concile.redaction import redact_nested, redact_text
@@ -317,6 +318,76 @@ def test_maintenance_refused_while_worker_owns_data_dir_but_backup_works(tmp_pat
     # Once the owner is gone, maintenance takes the flock itself and releases it afterwards.
     assert maintenance(tmp_path)["ok"] is True
     os.close(acquire_owner_lock(tmp_path, "after-maintenance"))
+
+
+# --------------------------------------------------------------------------- downgrade guard
+
+
+def _newer_db(data_dir: Path) -> Tuple[Path, int]:
+    """A cleanly closed database whose schema a newer Concile already migrated (user_version = latest + 1)."""
+    db, _content_seq, _metadata_seq = _legacy_events(data_dir)  # legacy rows: re-redaction would rewrite them
+    newer = latest_schema_version() + 1
+    with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+        conn.execute(f"PRAGMA user_version = {newer}")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    for suffix in ("-wal", "-shm"):
+        Path(f"{db}{suffix}").unlink(missing_ok=True)
+    return db, newer
+
+
+def _db_files(db: Path) -> Dict[str, Tuple[int, int, bytes]]:
+    """Bytes, size and mtime of the database, its `-wal`/`-shm` files and every backup."""
+    paths = [db, Path(f"{db}-wal"), Path(f"{db}-shm")]
+    backups = db.parent / "backups"
+    if backups.is_dir():
+        paths += sorted(backups.iterdir())
+    return {str(p): (p.stat().st_size, p.stat().st_mtime_ns, p.read_bytes()) for p in paths if p.exists()}
+
+
+@pytest.mark.parametrize("options", [{}, {"vacuum": True}, {"reredact_events": True},
+                                     {"vacuum": True, "reredact_events": True}])
+def test_maintenance_refuses_a_newer_database_and_changes_nothing(tmp_path, options):
+    data_dir = tmp_path / "data"
+    db, newer = _newer_db(data_dir)
+    state = _db_files(db)
+    with pytest.raises(DatabaseNewerError) as info:
+        maintenance(data_dir, **options)
+    assert (info.value.db_version, info.value.supported_version) == (newer, latest_schema_version())
+    assert _db_files(db) == state  # no write, no -wal/-shm, no backup
+    assert not (data_dir / "backups").exists()
+    os.close(acquire_owner_lock(data_dir, "after-refusal"))  # the owner flock was released
+
+
+def test_cli_maintenance_refuses_a_newer_database_with_the_localized_message(tmp_path, monkeypatch, capsys):
+    db, newer = _newer_db(tmp_path)
+    state = _db_files(db)
+    monkeypatch.setenv("CONCILE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("CONCILE_LANG", "de")
+    assert concile_server.main(["--maintenance", "--reredact-events", "--data-dir", str(tmp_path)]) == 2
+    captured = capsys.readouterr()
+    expected = t("db.newer_than_app", "de", db_path=str(db.resolve()), db_version=newer,
+                 supported_version=latest_schema_version(), backup_dir=str(db.resolve().parent / "backups"))
+    assert captured.out == "" and expected in captured.err
+    assert _db_files(db) == state
+
+    proc = _run_cli("--maintenance", "--vacuum", "--data-dir", str(tmp_path))  # English by default, own process
+    assert proc.returncode == 2 and proc.stdout == ""
+    assert "newer than this Concile version" in proc.stderr and "Nothing was changed" in proc.stderr
+    assert _db_files(db) == state
+
+
+def test_backup_of_a_newer_database_is_allowed_and_leaves_it_unchanged(tmp_path):
+    """`--backup` is a read-only online copy: it writes no row or schema change, and copying a newer database
+    before restoring an older backup is exactly what a downgrade needs."""
+    data_dir = tmp_path / "data"
+    db, newer = _newer_db(data_dir)
+    rows, signature = _rows(db), _signature(db)
+    path = backup(data_dir)
+    assert path.name.endswith(f"-v{newer}.db")
+    assert _rows(db) == rows and _signature(db) == signature
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == newer
+    assert _rows(path) == rows
 
 
 # --------------------------------------------------------------------------- CLI

@@ -612,7 +612,8 @@ def _database_command(parsed: argparse.Namespace, data_dir: Path) -> Optional[in
         return 2
     if not (parsed.backup or parsed.maintenance):
         return None
-    # Exit codes: 0 ok, 1 failed (integrity failure, unverifiable backup), 2 refused (no database, owner busy).
+    # Exit codes: 0 ok, 1 failed (integrity failure, unverifiable backup), 2 refused (no database, owner busy,
+    # database newer than this Concile version).
     command = "backup" if parsed.backup else "maintenance"
     try:
         if parsed.backup:
@@ -622,6 +623,10 @@ def _database_command(parsed: argparse.Namespace, data_dir: Path) -> Optional[in
             result = maintenance(data_dir, vacuum=parsed.vacuum, reredact_events=parsed.reredact_events)
     except MaintenanceRefusedError as exc:
         sys.stderr.write(f"Concile database {command} refused: {exc}\n")
+        return 2
+    except DatabaseNewerError as exc:
+        logger.error("%s", exc)
+        sys.stderr.write(f"Concile database {command} refused: {exc.localized()}\n")
         return 2
     except (BackupVerificationError, MigrationError, WorkerError, OSError, sqlite3.DatabaseError) as exc:
         logger.debug("database %s failed", command, exc_info=True)

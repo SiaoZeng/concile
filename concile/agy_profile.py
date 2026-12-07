@@ -1,9 +1,14 @@
-"""Private Zero-MCP lean `GEMINI_HOME` profile and version/model helpers for Antigravity (`agy`).
+"""Private lean `GEMINI_HOME` profile and version/model helpers for Antigravity (`agy`).
 
 Follows the `t3code` isolation pattern using pure Python 3.9+ standard library:
 - Creates a private `GEMINI_HOME` directory with an empty `config/mcp_config.json` and empty
-  `config/plugins/` (no `hooks.json`), preventing child `agy` processes from booting global
-  MCP servers (e.g. `rea`, `playwright`, `peekaboo`, recursive `concile`) in `lean` mode.
+  `config/plugins/` (no `hooks.json`). `agy acp` is launched with `--gemini-dir <profile>` and then boots
+  none of the user's MCP servers (e.g. `rea`, `playwright`, `peekaboo`, recursive `concile`) in `lean` mode.
+  The stream-json transport only gets `GEMINI_HOME`, which agy <= 1.5.25 ignores in print/stream-json mode
+  (it has no `--gemini-dir` there): such a process starts the user's configured MCP servers (live
+  verification 6.1). There the session deny rule `mcp(*)` keeps every MCP tool call from running and
+  `CONCILE_CHILD_SEAT=1` turns a recursive Concile server into a passive stub; `agy acp` is the transport
+  for lean isolation.
 - Symlinks ONLY user skills/rules (`skills`, `AGENTS.md`, `GEMINI.md`, `config/skills.json`)
   and `antigravity-cli` (so existing conversations resume seamlessly with zero lost history).
 - Preserves native OS Keyring OAuth (never forces `SSH_CONNECTION`), avoiding re-login.
@@ -114,10 +119,11 @@ def prepare_agy_lean_gemini_dir(
     real_gemini_dir: Optional[Path] = None,
     link_cli_sessions: bool = True,
 ) -> Tuple[Path, Dict[str, str]]:
-    """Create/refresh a Zero-MCP lean `GEMINI_HOME` profile for child `agy` processes.
+    """Create/refresh the lean `GEMINI_HOME` profile (no MCP servers) for child `agy` processes.
 
     Returns `(lean_dir, env_overrides)` where `env_overrides` sets `GEMINI_HOME` and disables
-    CLI auto-updates while preserving native OS Keyring OAuth.
+    CLI auto-updates while preserving native OS Keyring OAuth. Only `agy acp --gemini-dir <lean_dir>` honors
+    the profile; agy <= 1.5.25 ignores `GEMINI_HOME` in stream-json mode (see the module docstring).
     """
     override = (os.environ.get("CONCILE_AGY_LEAN_HOME") or "").strip()
     if override:

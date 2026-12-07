@@ -35,7 +35,8 @@ def run_probe() -> dict:
             try:
                 if client.connect() != "codex_app_server_stdio":
                     return dict(result, failure="expected_independent_stdio_process")
-                process = client._proc
+                # The process lives in the client's `JsonRpcConnection` (task 3D); `process` is its Popen.
+                process = client._live_connection().process
                 if index:
                     result["distinct_process"] = previous_process.poll() is not None and process.pid != previous_process.pid
                     if not result["distinct_process"]:

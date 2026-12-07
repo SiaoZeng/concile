@@ -53,6 +53,7 @@ CLIENT_REQUESTS: FrozenSet[str] = frozenset(['account/bedrock/checkGovCloudRequi
  'userVerification/verify', 'windowsSandbox/readiness', 'windowsSandbox/setupStart'])
 
 CLIENT_REQUESTS_PARAMS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {'account/rateLimits/read': ((), ()),
+ 'account/read': ((), ('refreshToken',)),
  'collaborationMode/list': ((), ()),
  'initialize': (('clientInfo',), ('capabilities', 'clientInfo')),
  'model/list': ((), ('cursor', 'includeHidden', 'limit', 'modelProvider')),

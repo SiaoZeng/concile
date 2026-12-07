@@ -131,7 +131,12 @@ def configured_pi_route(name, model, destination):
         client.close()
 
 
-def hermes_sdk_runtime():
+def hermes_sdk_runtime(script=None):
+    """Run under the installed Hermes runtime with its SDK importable.
+
+    Re-executes `script` (default: this file) with the interpreter `hermes --print-runtime-command` names
+    unless it already runs on it, then puts the Hermes installation on `sys.path` and activates it.
+    """
     binary = shutil.which("hermes")
     if not binary:
         raise RuntimeError("Hermes unavailable")
@@ -141,7 +146,7 @@ def hermes_sdk_runtime():
     if not Path(installation, "hermes_bootstrap.py").is_file():
         raise RuntimeError("Hermes SDK unavailable")
     if Path(sys.executable).resolve() != Path(runtime).resolve():
-        os.execv(runtime, [runtime, str(Path(__file__).resolve()), *sys.argv[1:]])
+        os.execv(runtime, [runtime, str(Path(script or __file__).resolve()), *sys.argv[1:]])
     sys.path.insert(0, installation)
     import hermes_bootstrap  # noqa: F401
 

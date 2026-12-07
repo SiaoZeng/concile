@@ -621,3 +621,28 @@ def test_slash_catalog_resolves_compact_per_seat_instance(tmp_path, monkeypatch)
     finally:
         orch.close()
         log.close()
+
+
+def test_browser_is_sent_bare_to_agy_seats_that_expand_it_and_as_a_template_elsewhere():
+    """agy 1.5.25 expands `/browser` itself on stream-json (it answers with a `<SUBAGENT>` browser block) and offers
+    it as an ACP session command (live verification 6.1, 2026-12-07): like `/boost`, the catalog's `native` mode on
+    Antigravity is what the seat gets, the bare command without peer history; every other provider gets the
+    template."""
+    from concile.providers.drivers import DRIVER_SPECS, default_capabilities
+    from concile.slash import registry
+    from concile.slash_commands import AGY_NATIVE_SLASH, expands_natively, seat_execution_kind
+
+    assert "browser" in AGY_NATIVE_SLASH
+    assert registry.get("browser").execution_kind == registry.get("boost").execution_kind == "native"
+    slash = parse_slash_command("@antigravity /browser https://example.org/login")
+    for transport in ("acp", "stream-json"):
+        caps = DRIVER_SPECS["antigravity"].capabilities({"transport": transport})
+        assert seat_execution_kind("browser", "antigravity", caps) == "native"
+        assert expands_natively("browser", "antigravity", caps)
+        assert format_prompt_for_provider("[Concile Group Chat]\n...", provider="antigravity", slash=slash,
+                                          caps=caps) == "/browser https://example.org/login"
+    for provider in ("codex", "claude", "opencode", "pi", "hermes"):
+        caps = default_capabilities(provider)
+        assert seat_execution_kind("browser", provider, caps) == "prompt_template"
+        templated = format_prompt_for_provider("ctx", provider=provider, slash=slash, caps=caps)
+        assert "BROWSER WORKFLOW MODE (`/browser`)" in templated and templated.endswith("ctx")

@@ -42,7 +42,7 @@ def parse_plan(_name: str, arg: str) -> SlashArgs:
 _MANDATE_BROWSER = "BROWSER WORKFLOW MODE (`/browser`): Inspect and verify the requested web page or UI flow carefully."
 
 BROWSER = SlashCommandSpec(
-    name="browser", family="control", execution_kind="prompt_template", insert="/browser ",
+    name="browser", family="control", execution_kind="native", insert="/browser ",
     mandate=_MANDATE_BROWSER,
     help={
         "en": {"usage": "/browser <task or url>", "description": "Web inspection / browser workflow task.", "badges": ["AGY native", "All"]},

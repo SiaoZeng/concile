@@ -219,6 +219,23 @@ def build_agy_mcp_settings(mcp_profile: str = "lean") -> Dict[str, Any]:
     }
 
 
+_STREAM_JSON_LEAN_NOTED = threading.Event()
+
+
+def _note_stream_json_lean_limit(lean_env: Dict[str, str]) -> None:
+    """Log once per process what the lean MCP profile means for a stream-json `agy` (no behavior change).
+
+    agy <= 1.5.25 ignores `GEMINI_HOME` in print/stream-json mode (live verification 6.1): the process starts the
+    user's configured MCP servers. Their tools stay unusable because the session `--settings` deny `mcp(*)` (lean
+    profile and read-only), and a recursive Concile server is a passive stub (`CONCILE_CHILD_SEAT=1`).
+    """
+    if lean_env and not _STREAM_JSON_LEAN_NOTED.is_set():
+        _STREAM_JSON_LEAN_NOTED.set()
+        logger.info("Antigravity stream-json transport: the lean MCP profile (GEMINI_HOME) is not applied by agy "
+                    "<= 1.5.25, which starts the configured MCP servers; their tool calls stay denied (mcp(*)). "
+                    "The acp transport isolates lean seats completely.")
+
+
 def resolve_agy_access_policy(access_mode: str, *, approval_bridge_enabled: bool = False) -> Dict[str, Any]:
     """Only advertise modes whose enforcement is empirically verified across provider tools.
 
@@ -838,11 +855,21 @@ class AgyAdapter:
         *,
         isolated_app_data: bool = False,
     ) -> Tuple[Optional[Path], Dict[str, str]]:
-        """Prepare a private Zero-MCP lean `GEMINI_HOME` when `mcp_profile == 'lean'`."""
+        """Prepare the private lean `GEMINI_HOME` when `mcp_profile == 'lean'`.
+
+        It isolates `agy acp` (launched with `--gemini-dir`); a stream-json process gets only the env overlay,
+        which agy <= 1.5.25 ignores (`_stream_json_lean_env`).
+        """
         norm = "full" if str(mcp_profile or "lean").strip().lower() == "full" else "lean"
         if norm == "lean" and (self._agy_bin is None or self._data_dir is not None):
             return prepare_agy_lean_gemini_dir(self._data_dir, link_cli_sessions=not isolated_app_data)
         return None, {}
+
+    def _stream_json_lean_env(self, mcp_profile: str) -> Dict[str, str]:
+        """Env overlay of a stream-json `agy` process (the lean `GEMINI_HOME`, which agy <= 1.5.25 ignores there)."""
+        _, lean_env = self._lean_gemini_env(mcp_profile)
+        _note_stream_json_lean_limit(lean_env)
+        return lean_env
 
     def set_continuation_handler(self, handler: Optional[ContinuationCallback]) -> None:
         """Register the receiver of post-settle continuation turns of native `agy acp` seat sessions.
@@ -1373,7 +1400,7 @@ class AgyAdapter:
                     cmd.extend(["--effort", effort])
                 if conversation_id:
                     cmd.extend(["--resume", conversation_id])
-                _, lean_env = self._lean_gemini_env(mcp_profile)
+                lean_env = self._stream_json_lean_env(mcp_profile)
                 proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
                                         bufsize=1, env=child_seat_env(_DRIVER, overlay=lean_env or None),
@@ -1914,7 +1941,7 @@ class AgyAdapter:
             on_thinking=on_thinking, on_status=on_status, on_session_bound=on_session_bound,
             on_context_delivered=on_context_delivered,
         )
-        _, lean_env = self._lean_gemini_env(mcp_profile)
+        lean_env = self._stream_json_lean_env(mcp_profile)
         frame = {"event": "user", "message": {"role": "user", "content": clean_prompt}}
         runner = OneShotStreamRunner(
             cmd, popen=subprocess.Popen, driver=_DRIVER, label="agy",

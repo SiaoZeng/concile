@@ -1,4 +1,10 @@
-"""Run with the Hermes SDK runtime to test OpenCode ACP on the already configured custom backend."""
+"""Test OpenCode ACP on the custom backend already configured in Hermes (authenticated cold restart).
+
+The backend route (URL, model, bearer) is resolved by the Hermes SDK, so the script runs under the installed
+Hermes runtime: `python3 scripts/live_restart_opencode_backend.py` re-executes itself with the interpreter
+`hermes --print-runtime-command` names and imports the SDK from the Hermes install directory
+(`live_restart_pi_hermes.hermes_sdk_runtime`). Needs `hermes` and `opencode` on PATH.
+"""
 
 from __future__ import annotations
 
@@ -11,6 +17,7 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from live_restart_acp import run_probe
+from live_restart_pi_hermes import hermes_sdk_runtime
 
 
 def resolve_route():
@@ -97,6 +104,7 @@ def run():
 
 if __name__ == "__main__":
     try:
+        hermes_sdk_runtime(Path(__file__))
         outcome = run()
     except Exception as exc:
         # Explicit allowlisting prevents SDK/HTTP exception text from revealing the endpoint or credentials.

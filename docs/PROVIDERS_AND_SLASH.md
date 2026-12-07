@@ -19,6 +19,10 @@ Concile enforces **fail-closed access policies**: restricted modes (`read-only`,
 | **Hermes ACP** (`hermes_acp`) | `hermes acp` (ACP v1) | Blocked | Blocked | `full-access` | Capability-gated ACP v1 session, runtime `availableModels`/`configOptions` discovery, permission prompts |
 | **Hermes Agent** (`hermes`) | `hermes` CLI (optional) | Blocked *(honestly `unavailable`)* | Blocked *(honestly `unavailable`)* | `full-access` | Compact `<optgroup>` discovery over `profiles/*`, custom `providers:` in `config.yaml`, and `provider_models_cache.json` (`mtime`-reactive), `--provider`, `--model`, `--reasoning` |
 
+> **Antigravity lean MCP isolation:** with the `Lean MCPs` profile, `agy acp` seats run on a private profile (`--gemini-dir`) and start none of your MCP servers (0 measured, agy 1.5.25). The `stream-json` fallback cannot be isolated this way: agy ≤ 1.5.25 ignores `GEMINI_HOME` in print/stream-json mode and has no `--gemini-dir` there, so every stream-json process starts the MCP servers configured for your agy (6 measured on the test machine). Their tools still cannot run: the session deny rule `mcp(*)` (lean profile and `read-only`) blocks every MCP tool call, and a recursive Concile server answers only as a passive stub (`CONCILE_CHILD_SEAT=1`). What remains is the start-up cost of those servers per process. Use `agy acp` (the default) when you want lean isolation. Opt-in live checks: `test_live_agy_acp_lean_profile_spawns_zero_child_mcp_servers` and `test_live_agy_stream_json_lean_profile_keeps_mcp_calls_denied` (`--run-live`).
+
+> **Claude Code model in `read-only`:** Concile runs a `read-only` Claude seat with `--permission-mode plan`. In live verification (Claude Code 2.1.330, 2026-12-07) such a turn was answered by Sonnet although Haiku was requested, while the CLI's `init` event still named Haiku. Concile reports the model of the answer (the assistant message's `model`), so the seat shows the model that actually ran; usage, cost and quota of these turns are those of that model, not of the one you picked.
+
 > **Provider = CLI Harness, `@handle` = Selected Model:** Changing a seat's Provider or Model automatically updates its `@handle` (e.g. `@neon`, `@carbon`, `@gpt-6.2-astra`, `@qwen3.8-flash-next`, collision-safe `-2`/`-3`) while keeping the CLI badge visible across cards, mention chips, and transcript headers. Click any idle `@handle` to rename it manually (clear to re-enable model auto-sync); active runs, goals, workflows, approvals, and worktrees lock the seat cleanly (`🔒`). Model cards auto-sync in the UI whenever CLI background refreshes finish or local Hermes/Claude configs change (`catalog_revision`).
 
 > **Default Fresh Room Behavior:** A newly created room (`create_room` / `open_room`) starts ready-to-run in **`Turbo / Full-Access`** (`antigravity: turbo`, `codex`/`claude`/`hermes`: `full-access`, zero blocked seats; existing rooms preserve their saved modes). Switching a room or seat to `read-only` or `workspace-edit` remains strictly fail-closed: **Antigravity**, **Claude Code**, and **Pi** run in verified `read-only`, while unverified modes stay blocked with a **1-click unlock button** and **provider-switch auto-heal**.
@@ -152,10 +156,20 @@ Concile uses a unified declarative command registry (`concile/slash/`, one `Slas
 
 ### 3.1 Antigravity native slash commands
 
-For Antigravity seats the catalog lists `/goal`, `/plan`, `/grill-me`, `/boost`, `/teamwork`, `/swarm`, `/learn`, `/browser` and `/agents` as `native`. For the commands agy expands itself (`AGY_NATIVE_SLASH` in `concile/slash_commands.py`: `goal`, `plan`, `grill-me`, `compact`, `boost`, `teamwork`, `swarm`, `learn`; capability `native_slash_expansion`), Concile sends the bare command in the prompt instead of a Concile template; when such a seat is a round's only target, `/teamwork`, `/swarm` and `/learn` run as one native step on it instead of a multi-step Concile workflow. `/compact` is native only over `agy acp` (§3, Session & History).
+For Antigravity seats the catalog lists `/goal`, `/plan`, `/grill-me`, `/boost`, `/teamwork`, `/swarm`, `/learn`, `/browser` and `/agents` as `native`. For the commands agy expands itself (`AGY_NATIVE_SLASH` in `concile/slash_commands.py`: `goal`, `plan`, `grill-me`, `compact`, `boost`, `teamwork`, `swarm`, `learn`, `browser`; capability `native_slash_expansion`), Concile sends the bare command in the prompt instead of a Concile template; when such a seat is a round's only target, `/teamwork`, `/swarm` and `/learn` run as one native step on it instead of a multi-step Concile workflow. `/compact` is native only over `agy acp` (§3, Session & History). `/agents` is answered by Concile itself (`concile/slash/info.py`): it lists the room's seats and the subagents `agy agents` discovers. On every other provider `/browser` is the prompt template.
 
-<!-- LIVE-VERIFY: AGY native slash commands on the stream-json transport. Adjust the next sentence after the live test. -->
-> **Transport note (pending live verification):** native expansion of these commands has been verified only where stated above (`/compact`: native over `agy acp`, passed to the model as a normal message on `stream-json`, agy 1.5.25). Whether agy expands `/goal`, `/plan`, `/grill-me`, `/boost`, `/teamwork`, `/swarm`, `/learn`, `/browser` and `/agents` on the `stream-json` fallback transport is not verified yet.
+**Transports (verified with agy 1.5.25, 2026-12-07).** Expansion on `stream-json` was checked with real turns; over `agy acp` the commands agy offers are its `available_commands_update` session commands.
+
+| Command | Expanded by agy on `stream-json` | Offered by agy over ACP |
+|---|---|---|
+| `/goal`, `/plan`, `/grill-me`, `/boost`, `/teamwork`, `/swarm`, `/learn` | yes | yes |
+| `/browser` | yes (agy hands the task to its browser subagent) | yes |
+| `/compact` | no: plain text to the model, the stored context stays | yes (native compaction) |
+| `/agents` | no: CLI-internal (`/agents takes no arguments`); Concile answers it | no |
+
+Over ACP agy also offers `/schedule`, `/run-workflow`, `/agy-customizations` and `/antigravity-guide`; Concile's own `/schedule` keeps its meaning in the composer.
+
+> **Known limitation, `/plan` on a `read-only` seat:** agy writes the plan as an artifact file, which the read-only deny rule `write_file(*)` blocks. Over `agy acp` the turn then ends with an empty answer; on `stream-json` agy reports the blocked artifact and writes the plan into its answer instead. On `agy acp`, run `/plan` on a `turbo` seat, or ask for the plan as a normal message on a `read-only` seat.
 
 ---
 
