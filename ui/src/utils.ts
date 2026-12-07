@@ -38,12 +38,12 @@ export function confirmDialog(opts: { title: string; body?: string; confirmLabel
     ok.value = 'confirm';
     form.append(ok, cancel);
     dlg.appendChild(form);
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const opener = focusReturner(document.activeElement);
     dlg.addEventListener('close', () => {
       const confirmed = dlg.returnValue === 'confirm';
       dlg.returnValue = '';
       dlg.remove();
-      if (opener?.isConnected) opener.focus();
+      opener();
       resolve(confirmed);
     }, { once: true });
     document.body.appendChild(dlg);
@@ -60,8 +60,38 @@ export function confirmDialog(opts: { title: string; body?: string; confirmLabel
  * Native modal dialog (`<dialog>` + `showModal()`: focus containment, inert page, `Esc`) with a labelled title,
  * a close button and focus return to the element that opened it. `build` fills the body; returns the dialog.
  */
+/**
+ * Returns a function that puts the focus back on `el`, or on its replacement when a re-render rebuilt it (rows
+ * of the sidebar and the transcript are rebuilt from state): by id, else by the nearest keyed ancestor
+ * (`data-room-id`, `data-seq`) and the element's first class. The keyed ancestor is focused first, because
+ * controls such as a row's ⋮ trigger are only displayed while their row has the focus.
+ */
+export function focusReturner(el: Element | null): () => void {
+  if (!(el instanceof HTMLElement) || el === document.body) return () => {};
+  const id = el.id;
+  const keyed = el.closest<HTMLElement>('[data-room-id], [data-seq]');
+  const keySel = keyed?.dataset.roomId !== undefined
+    ? `[data-room-id="${CSS.escape(keyed.dataset.roomId)}"]`
+    : keyed?.dataset.seq !== undefined ? `[data-seq="${CSS.escape(keyed.dataset.seq)}"]` : '';
+  const cls = el.classList[0] ? `.${CSS.escape(el.classList[0])}` : '';
+  return () => {
+    if (el.isConnected) {
+      el.focus();
+      return;
+    }
+    if (id) {
+      document.getElementById(id)?.focus();
+      return;
+    }
+    const scope = keySel ? document.querySelector<HTMLElement>(keySel) : null;
+    if (!scope) return;
+    scope.focus({ preventScroll: true });
+    if (keyed !== el && cls) scope.querySelector<HTMLElement>(cls)?.focus({ preventScroll: true });
+  };
+}
+
 export function openModal(opts: { title: string; className: string; build: (body: HTMLElement, close: () => void) => void }): HTMLDialogElement {
-  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const opener = focusReturner(document.activeElement);
   const dlg = mk('dialog', `modal ${opts.className}`);
   const titleId = `md-${Math.random().toString(36).slice(2)}`;
   dlg.setAttribute('aria-labelledby', titleId);
@@ -77,7 +107,7 @@ export function openModal(opts: { title: string; className: string; build: (body
   dlg.append(head, body);
   dlg.addEventListener('close', () => {
     dlg.remove();
-    if (opener?.isConnected) opener.focus();
+    opener();
   }, { once: true });
   opts.build(body, close);
   document.body.appendChild(dlg);
@@ -105,6 +135,16 @@ export function formatRelativeAge(ts: number): string {
   const days = Math.floor(hrs / 24);
   if (days < 30) return t('time.day', { n: days });
   return t('time.month', { n: Math.floor(days / 30) });
+}
+
+/**
+ * Reads `message` to screen readers through the polite live region (status changes, new replies, notices).
+ * A repeat of the same text is changed by a no-break space so assistive tech announces it again.
+ */
+export function announce(message: string): void {
+  const region = D.elLiveRegion;
+  if (!region || !message) return;
+  region.textContent = region.textContent === message ? `${message}\u00a0` : message;
 }
 
 export function showToast(message: string): void {

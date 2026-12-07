@@ -308,12 +308,14 @@ function updateAlertBanners(): void {
 
   if (ST.httpAuthRequired) {
     const b = mk('div', 'banner error');
+    b.setAttribute('role', 'alert');
     b.innerHTML = `<strong>${escapeHtml(t('auth.requiredTitle'))}:</strong> ${escapeHtml(ST.httpAuthError || t('auth.requiredBody'))}`;
     alertSlot.appendChild(b);
     return;
   }
   if (ST.statusError) {
     const b = mk('div', 'banner error');
+    b.setAttribute('role', 'alert');
     const closeBtn = mk('button', 'banner-close', '×');
     closeBtn.setAttribute('aria-label', t('worktree.closePreview'));
     closeBtn.onclick = () => {

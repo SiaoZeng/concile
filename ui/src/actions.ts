@@ -30,11 +30,21 @@ import type {
 import {
   copyTextToClipboard,
   deferPanelRefreshOnBlur,
+  announce,
   detectActiveSlash,
   safeDigestHex,
   safeRandomUuid,
   showToast,
 } from './utils';
+
+/** The transcript log is `aria-live=off`; replies and notes that arrive while the room is open are spoken here. */
+function announceArrivals(events: ConcileEvent[]): void {
+  const replies = events.filter((ev) => ev.author_seat !== 'user' && ['proposal', 'critique', 'decision'].includes(ev.kind));
+  const notes = events.filter((ev) => ev.kind === 'system_note');
+  if (replies.length === 1) announce(t('a11y.newReply', { seat: replies[0].author_seat }));
+  else if (replies.length > 1) announce(t('a11y.newReplies', { count: replies.length }));
+  else if (notes.length) announce(t('a11y.newNote', { text: notes[notes.length - 1].content.slice(0, 200) }));
+}
 
 export async function createConversationInProject(
   workspacePath: string,
@@ -329,6 +339,7 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
         }
       }
       H.appendCommittedEvents(newlyArrived, room);
+      announceArrivals(newlyArrived);
     }
   }
 

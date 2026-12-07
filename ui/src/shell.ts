@@ -18,6 +18,11 @@ export function updateShellLocale(): void {
   D.elEmptyZone.innerHTML = `<h2>${escapeHtml(t('empty.title'))}</h2><p>${t('empty.bodyHtml')}</p>`;
   D.elJumpBtn.textContent = t('canvas.jumpBottom');
   D.elComposerTa.placeholder = t('composer.placeholder');
+  D.elComposerTa.setAttribute('aria-label', t('a11y.composer'));
+  D.elSidebar.setAttribute('aria-label', t('a11y.sidebar'));
+  D.elHistoryZone.setAttribute('aria-label', t('a11y.transcript'));
+  D.elLiveZone.setAttribute('aria-label', t('a11y.liveZone'));
+  D.elSlashPopup.setAttribute('aria-label', t('a11y.slashCommands'));
 }
 
 export function rerenderAllForLocale(): void {
@@ -54,6 +59,8 @@ export function mountShell(): void {
   // 1. Sidebar (Antigravity-style Projects tree + 8-item conversation menu)
   D.elSidebar = document.createElement('aside');
   D.elSidebar.className = 'sidebar';
+  D.elSidebar.setAttribute('role', 'navigation');
+  D.elSidebar.setAttribute('aria-label', t('a11y.sidebar'));
 
   const sHead = document.createElement('div');
   sHead.className = 'sidebar-head';
@@ -84,6 +91,17 @@ export function mountShell(): void {
 
   D.elRoomList = document.createElement('div');
   D.elRoomList.className = 'room-list';
+  // Arrow keys move between conversations (each row is a focusable button).
+  D.elRoomList.addEventListener('keydown', (e) => {
+    const rows = Array.from(D.elRoomList.querySelectorAll<HTMLElement>('.room-item[data-room-id]'));
+    const idx = rows.indexOf(e.target as HTMLElement);
+    if (idx < 0) return;
+    const next = e.key === 'ArrowDown' ? idx + 1 : e.key === 'ArrowUp' ? idx - 1
+      : e.key === 'Home' ? 0 : e.key === 'End' ? rows.length - 1 : -1;
+    if (next < 0 || next >= rows.length) return;
+    e.preventDefault();
+    rows[next]?.focus();
+  });
   D.elSidebar.append(sHead, D.elRoomList);
 
   // Close floating 3-dot context menu on outside click or Escape
@@ -95,7 +113,7 @@ export function mountShell(): void {
   });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      if (D.elContextMenu) H.closeRoomMenu();
+      if (D.elContextMenu) H.closeRoomMenu(true);
       if (S.renamingRoomId) {
         S.renamingRoomId = null;
         S.lastSidebarKey = '';
@@ -113,6 +131,7 @@ export function mountShell(): void {
   // 2. Main grid
   const main = document.createElement('div');
   main.className = 'main';
+  main.setAttribute('role', 'main');
 
   D.elHeader = document.createElement('header');
   D.elHeader.className = 'header';
@@ -145,9 +164,16 @@ export function mountShell(): void {
 
   D.elHistoryZone = document.createElement('div');
   D.elHistoryZone.className = 'history-zone';
+  // A log, announced selectively: new replies and seat status go to the polite live region (`announce`),
+  // so a room switch or a re-layout never reads the whole history aloud.
+  D.elHistoryZone.setAttribute('role', 'log');
+  D.elHistoryZone.setAttribute('aria-live', 'off');
+  D.elHistoryZone.setAttribute('aria-label', t('a11y.transcript'));
 
   D.elLiveZone = document.createElement('div');
   D.elLiveZone.className = 'live-zone';
+  D.elLiveZone.setAttribute('role', 'region');
+  D.elLiveZone.setAttribute('aria-label', t('a11y.liveZone'));
 
   D.elCanvasContent.append(D.elEmptyZone, D.elHistoryZone, D.elLiveZone);
   D.elCanvas.appendChild(D.elCanvasContent);
@@ -199,6 +225,9 @@ export function mountShell(): void {
 
   D.elSlashPopup = document.createElement('div');
   D.elSlashPopup.className = 'slash-popup';
+  D.elSlashPopup.id = 'concile-slash-popup';
+  D.elSlashPopup.setAttribute('role', 'listbox');
+  D.elSlashPopup.setAttribute('aria-label', t('a11y.slashCommands'));
   D.elSlashPopup.style.display = 'none';
 
   D.elMentionBar = document.createElement('div');
@@ -226,6 +255,10 @@ export function mountShell(): void {
   D.elComposerTa = document.createElement('textarea');
   D.elComposerTa.id = 'concile-composer';
   D.elComposerTa.placeholder = t('composer.placeholder');
+  D.elComposerTa.setAttribute('aria-label', t('a11y.composer'));
+  D.elComposerTa.setAttribute('aria-controls', D.elSlashPopup.id);
+  D.elComposerTa.setAttribute('aria-autocomplete', 'list');
+  D.elComposerTa.setAttribute('aria-expanded', 'false');
   D.elComposerTa.oninput = () => {
     H.updateSlashPopup();
     H.updateRoutePreview();

@@ -225,7 +225,7 @@ export interface UiHooks {
   mountShell: () => void;
   updateShellLocale: () => void;
   rerenderAllForLocale: () => void;
-  closeRoomMenu: () => void;
+  closeRoomMenu: (restoreFocus?: boolean) => void;
   updateSidebar: () => void;
   updateHeader: () => void;
   updateProviderPanel: () => void;

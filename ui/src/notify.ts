@@ -6,8 +6,8 @@
  * (permission is only requested from that click) and the page is not in front, as a system notification.
  */
 import { t } from './i18n';
-import { D, H, selectRunningRuns, selectWaitingInteractions, store, type AppState } from './state';
-import { showToast } from './utils';
+import { H, selectRunningRuns, selectWaitingInteractions, store, type AppState } from './state';
+import { announce, showToast } from './utils';
 
 const PREF_KEY = 'concile.notify';
 
@@ -112,7 +112,7 @@ function deliver(n: Notice, currentRoomId: string): void {
   const text = noticeText(n);
   // A turn that ends in the chat on screen needs no toast (the transcript shows it); screen readers still hear it.
   if (n.kind === 'waiting' || n.roomId !== currentRoomId || document.hidden) showToast(text);
-  if (D.elLiveRegion) D.elLiveRegion.textContent = text;
+  announce(text);
   if (!browserNotificationsOn() || (!document.hidden && document.hasFocus())) return;
   try {
     const note = new Notification(t('notify.title'), { body: text, tag: `concile-${n.kind}-${n.roomId}` });

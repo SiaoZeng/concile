@@ -157,6 +157,8 @@ export function updateHeader(): void {
   const accSeg = document.createElement('div');
   accSeg.className = 'seg';
   accSeg.title = t('header.accessAllTitle');
+  accSeg.setAttribute('role', 'group');
+  accSeg.setAttribute('aria-label', t('header.accessAllTitle'));
   for (const [id, lbl, danger] of [
     ['read-only', t('header.accessRead'), false],
     ['workspace-edit', t('header.accessEdit'), false],
@@ -193,6 +195,8 @@ export function updateHeader(): void {
 
   const laySeg = document.createElement('div');
   laySeg.className = 'seg';
+  laySeg.setAttribute('role', 'group');
+  laySeg.setAttribute('aria-label', t('a11y.layout'));
   for (const [id, lbl] of [
     ['stream', t('header.layoutStream')],
     ['split', t('header.layoutSplit')],
@@ -200,6 +204,7 @@ export function updateHeader(): void {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = room.layout === id ? 'active' : '';
+    b.setAttribute('aria-pressed', String(room.layout === id));
     b.textContent = lbl;
     b.onclick = () => {
       if (room.layout !== id) void H.setRoomLayout(room.room_id, id);

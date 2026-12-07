@@ -2,7 +2,7 @@ import { getLocale, localizedSeatStatus, t } from './i18n';
 import { escapeHtml, StreamingMarkdownView } from './markdown';
 import { D, H, pruneStoppingRoom, S, ST } from './state';
 import type { LiveCardRefs, Room, SeatRunState } from './types';
-import { providerBadgeMeta, providerClass, seatSupportsLiveSteer, showToast, stripModelPath } from './utils';
+import { announce, providerBadgeMeta, providerClass, seatSupportsLiveSteer, showToast, stripModelPath } from './utils';
 
 function rescueDraftToComposer(handle: string, draft: string): void {
   const clean = draft.trim();
@@ -262,6 +262,7 @@ export function reconcileLiveZone(room: Room): void {
       refs = createLiveCard(handle, st, room.room_id, runId);
       S.liveCards.set(key, refs);
       D.elLiveZone.appendChild(refs.card);
+      announce(t('a11y.seatStatus', { seat: handle, status: localizedSeatStatus(st.status) }));
     }
     refs.lastTurnId = st.turn_id || refs.lastTurnId;
     refs.lastRawStatus = st.status || refs.lastRawStatus;
@@ -277,6 +278,13 @@ export function reconcileLiveZone(room: Room): void {
     if (stopIds?.size && stopIds.has(runId) && (isQueued || isActive)) S.stoppingSeats.add(key);
 
     if (effectiveStatusKey !== refs.lastStatus) {
+      // Status transitions of a seat card are spoken (not the first render, not every streamed token).
+      if (refs.lastStatus) {
+        announce(t('a11y.seatStatus', {
+          seat: handle,
+          status: isStopping && (isQueued || isActive) ? t('msg.statusStopping') : localizedSeatStatus(st.status),
+        }));
+      }
       refs.lastStatus = effectiveStatusKey;
       if (isStopping && (isQueued || isActive)) {
         refs.statusPill.textContent = t('msg.statusStopping');

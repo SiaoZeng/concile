@@ -83,6 +83,17 @@ export function closeSlashPopup(): void {
     D.elSlashPopup.style.display = 'none';
     D.elSlashPopup.innerHTML = '';
   }
+  syncSlashAria();
+}
+
+/** Combobox wiring of the composer and the popup (listbox): expanded state and the active option. */
+function syncSlashAria(): void {
+  if (!D.elComposerTa) return;
+  const open = S.slashPopupOpen && S.slashMatches.length > 0;
+  D.elComposerTa.setAttribute('aria-expanded', String(open));
+  const active = open ? D.elSlashPopup.children[S.slashSelectedIndex] : undefined;
+  if (active?.id) D.elComposerTa.setAttribute('aria-activedescendant', active.id);
+  else D.elComposerTa.removeAttribute('aria-activedescendant');
 }
 
 export function applySlashChoice(entry: SlashCommandSpec): void {
@@ -121,18 +132,22 @@ export function updateSlashSelection(prevIdx: number): void {
   const children = D.elSlashPopup.children;
   if (prevIdx >= 0 && prevIdx < children.length) {
     children[prevIdx].classList.remove('selected');
+    children[prevIdx].setAttribute('aria-selected', 'false');
   }
   const nextEl = children[S.slashSelectedIndex] as HTMLElement | undefined;
   if (nextEl) {
     nextEl.classList.add('selected');
+    nextEl.setAttribute('aria-selected', 'true');
     nextEl.scrollIntoView({ block: 'nearest' });
   }
+  syncSlashAria();
 }
 
 function renderSlashPopup(): void {
   if (!S.slashPopupOpen || S.slashMatches.length === 0) {
     D.elSlashPopup.style.display = 'none';
     D.elSlashPopup.innerHTML = '';
+    syncSlashAria();
     return;
   }
   D.elSlashPopup.innerHTML = '';
@@ -151,6 +166,10 @@ function renderSlashPopup(): void {
       isNativeUiOnly ? ' native-ui-only' : ''
     }${isUnavailable ? ' unavailable' : ''}`;
     if (isUnavailable) row.setAttribute('aria-disabled', 'true');
+    row.id = `slash-opt-${idx}`;
+    row.setAttribute('role', 'option');
+    row.setAttribute('aria-selected', String(idx === S.slashSelectedIndex));
+    row.tabIndex = -1;
     row.onmousedown = (e) => {
       e.preventDefault();
       applySlashChoice(entry);
@@ -216,6 +235,7 @@ function renderSlashPopup(): void {
   });
 
   D.elSlashPopup.appendChild(frag);
+  syncSlashAria();
   if (selectedEl) {
     (selectedEl as HTMLButtonElement).scrollIntoView({ block: 'nearest' });
   }

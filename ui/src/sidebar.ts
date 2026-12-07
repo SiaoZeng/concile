@@ -5,7 +5,19 @@ import type { Room } from './types';
 import { exportRoom } from './room_io_ui';
 import { confirmDialog, deferPanelRefreshOnBlur, formatRelativeAge, formatTime, showToast } from './utils';
 
-export function closeRoomMenu(): void {
+/**
+ * Focuses the row of `roomId`, or its ⋮ trigger (rows are rebuilt, so both are looked up). The row takes the
+ * focus first: the trigger is only displayed while its row has the focus or the pointer.
+ */
+function focusRoomRow(roomId: string, trigger: boolean): void {
+  const row = D.elRoomList?.querySelector<HTMLElement>(`.room-item[data-room-id="${CSS.escape(roomId)}"]`);
+  row?.focus({ preventScroll: true });
+  if (trigger) row?.querySelector<HTMLElement>('.conv-menu-trigger')?.focus({ preventScroll: true });
+}
+
+/** Closes the room menu; `restoreFocus` returns the keyboard focus to its trigger (Escape, Tab). */
+export function closeRoomMenu(restoreFocus = false): void {
+  const roomId = S.openMenuRoomId;
   if (D.elContextMenu) {
     D.elContextMenu.remove();
     D.elContextMenu = null;
@@ -16,6 +28,34 @@ export function closeRoomMenu(): void {
     S.lastSidebarKey = '';
     updateSidebar();
   }
+  if (restoreFocus && roomId) focusRoomRow(roomId, true);
+}
+
+/** Visible, enabled items of the open menu in document order (submenus included when open). */
+function menuItems(menu: HTMLElement): HTMLButtonElement[] {
+  return Array.from(menu.querySelectorAll<HTMLButtonElement>('button.ctx-menu-item'))
+    .filter((b) => !b.disabled && b.offsetParent !== null);
+}
+
+/** Menu keyboard model (WAI-ARIA menu): arrows/Home/End move, Escape and Tab close, focus starts on the first item. */
+function bindMenuKeys(menu: HTMLElement): void {
+  menu.addEventListener('keydown', (e) => {
+    const items = menuItems(menu);
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+    let next = -1;
+    if (e.key === 'ArrowDown') next = idx + 1 >= items.length ? 0 : idx + 1;
+    else if (e.key === 'ArrowUp') next = idx <= 0 ? items.length - 1 : idx - 1;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = items.length - 1;
+    else if (e.key === 'Escape' || e.key === 'Tab') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeRoomMenu(true);
+      return;
+    } else return;
+    e.preventDefault();
+    items[next]?.focus();
+  });
 }
 
 
@@ -34,7 +74,10 @@ function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
 
   const menu = document.createElement('div');
   menu.className = 'ctx-menu';
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', t('sidebar.actions'));
   D.elContextMenu = menu;
+  bindMenuKeys(menu);
 
   const isRunning = Boolean(
     room.has_running ||
@@ -55,6 +98,12 @@ function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
     b.type = 'button';
     b.className = `ctx-menu-item${opts.danger ? ' danger' : ''}${opts.disabled ? ' disabled' : ''}`;
     b.disabled = Boolean(opts.disabled);
+    b.setAttribute('role', 'menuitem');
+    b.tabIndex = -1;
+    if (opts.submenu) {
+      b.setAttribute('aria-haspopup', 'menu');
+      b.setAttribute('aria-expanded', 'false');
+    }
     const ic = document.createElement('span');
     ic.className = 'ctx-ic';
     ic.textContent = icon;
@@ -150,8 +199,18 @@ function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
     S.openMenuSub = S.openMenuSub === which ? null : which;
     subCopyWrap.style.display = S.openMenuSub === 'copy' ? 'flex' : 'none';
     subSplitWrap.style.display = S.openMenuSub === 'split' ? 'flex' : 'none';
+    copyItem.setAttribute('aria-expanded', String(S.openMenuSub === 'copy'));
+    splitItem.setAttribute('aria-expanded', String(S.openMenuSub === 'split'));
     clampMenuPosition();
+    // Keyboard users land on the first entry of the opened submenu.
+    const opened = S.openMenuSub === 'copy' ? subCopyWrap : S.openMenuSub === 'split' ? subSplitWrap : null;
+    opened?.querySelector<HTMLButtonElement>('button.ctx-menu-item:not(:disabled)')?.focus();
   };
+
+  const copyItem = mkItem('📋', t('menu.copy'), { submenu: true, onClick: () => toggleSub('copy') });
+  const splitItem = mkItem('▥', t('menu.split'), { submenu: true, onClick: () => toggleSub('split') });
+  subCopyWrap.setAttribute('role', 'group');
+  subSplitWrap.setAttribute('role', 'group');
 
   // Group 1: Rename, Pin, Mark Unread
   menu.append(
@@ -177,9 +236,9 @@ function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
     }),
     mkDivider(),
     // Group 2: Copy >, Split >
-    mkItem('📋', t('menu.copy'), { submenu: true, onClick: () => toggleSub('copy') }),
+    copyItem,
     subCopyWrap,
-    mkItem('▥', t('menu.split'), { submenu: true, onClick: () => toggleSub('split') }),
+    splitItem,
     subSplitWrap,
     mkItem('⇩', t('menu.exportRoom'), {
       onClick: () => {
@@ -229,6 +288,7 @@ function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
 
   document.body.appendChild(menu);
   clampMenuPosition();
+  menuItems(menu)[0]?.focus();
 }
 
 function buildConversationRow(r: Room): HTMLDivElement {
@@ -344,6 +404,8 @@ function buildConversationRow(r: Room): HTMLDivElement {
   pinBtn.className = `conv-act-btn${r.pinned ? ' pinned' : ''}`;
   pinBtn.textContent = '📌';
   pinBtn.title = r.pinned ? t('menu.unpin') : t('menu.pin');
+  pinBtn.setAttribute('aria-label', pinBtn.title);
+  pinBtn.setAttribute('aria-pressed', String(Boolean(r.pinned)));
   pinBtn.onclick = (e) => {
     e.stopPropagation();
     void H.setRoomFlags(r.room_id, { pinned: !r.pinned });
@@ -355,6 +417,9 @@ function buildConversationRow(r: Room): HTMLDivElement {
   menuBtn.className = 'conv-act-btn conv-menu-trigger';
   menuBtn.textContent = '⋮';
   menuBtn.title = t('sidebar.actions');
+  menuBtn.setAttribute('aria-label', t('sidebar.actions'));
+  menuBtn.setAttribute('aria-haspopup', 'menu');
+  menuBtn.setAttribute('aria-expanded', String(S.openMenuRoomId === r.room_id));
   menuBtn.onclick = (e) => {
     e.stopPropagation();
     openRoomContextMenu(r, menuBtn);
@@ -396,6 +461,11 @@ export function updateSidebar(): void {
   }
   S.lastSidebarKey = key;
 
+  // The rebuild replaces every row: keep the keyboard focus on the same room (row or ⋮ trigger).
+  const focused = document.activeElement as HTMLElement | null;
+  const focusRow = focused && D.elRoomList.contains(focused) ? focused.closest<HTMLElement>('.room-item[data-room-id]') : null;
+  const focusRoomId = focusRow?.dataset.roomId || '';
+  const focusTrigger = Boolean(focused?.classList.contains('conv-menu-trigger'));
   D.elRoomList.innerHTML = '';
 
   const nonArchived = ST.allRooms.filter((r) => !r.archived);
@@ -512,5 +582,7 @@ export function updateSidebar(): void {
     }
     D.elRoomList.appendChild(archWrap);
   }
+
+  if (focusRoomId && !S.renamingRoomId) focusRoomRow(focusRoomId, focusTrigger);
 }
 

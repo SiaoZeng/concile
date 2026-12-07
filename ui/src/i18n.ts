@@ -478,6 +478,16 @@ const EN = {
   'notify.blocked': 'Browser notifications are blocked here; in-app notices stay on.',
   'notify.turnEnded': 'Turn finished: {room}',
   'notify.waiting': '@{seat} is waiting for your decision in {room}',
+  'a11y.sidebar': 'Conversations',
+  'a11y.transcript': 'Chat history',
+  'a11y.liveZone': 'Running replies',
+  'a11y.slashCommands': 'Slash commands',
+  'a11y.composer': 'Message',
+  'a11y.layout': 'Layout',
+  'a11y.seatStatus': '@{seat}: {status}',
+  'a11y.newReply': 'New reply from @{seat}',
+  'a11y.newReplies': '{count} new replies',
+  'a11y.newNote': 'Note: {text}',
 } as const;
 
 type UiKey = keyof typeof EN;
@@ -872,6 +882,16 @@ const ZH_TW: Record<UiKey, string> = {
   'notify.blocked': '此處已封鎖瀏覽器通知；應用程式內通知仍會顯示。',
   'notify.turnEnded': '回合已結束：{room}',
   'notify.waiting': '@{seat} 正在等待你在「{room}」中的決定',
+  'a11y.sidebar': '對話',
+  'a11y.transcript': '對話紀錄',
+  'a11y.liveZone': '進行中的回覆',
+  'a11y.slashCommands': '斜線指令',
+  'a11y.composer': '訊息',
+  'a11y.layout': '版面配置',
+  'a11y.seatStatus': '@{seat}：{status}',
+  'a11y.newReply': '@{seat} 有新回覆',
+  'a11y.newReplies': '{count} 則新回覆',
+  'a11y.newNote': '附註：{text}',
 };
 
 const DE: Record<UiKey, string> = {
@@ -1263,6 +1283,16 @@ const DE: Record<UiKey, string> = {
   'notify.blocked': 'Browser-Benachrichtigungen sind hier blockiert; Hinweise in der App bleiben an.',
   'notify.turnEnded': 'Zug beendet: {room}',
   'notify.waiting': '@{seat} wartet in {room} auf deine Entscheidung',
+  'a11y.sidebar': 'Unterhaltungen',
+  'a11y.transcript': 'Chatverlauf',
+  'a11y.liveZone': 'Laufende Antworten',
+  'a11y.slashCommands': 'Slash-Befehle',
+  'a11y.composer': 'Nachricht',
+  'a11y.layout': 'Layout',
+  'a11y.seatStatus': '@{seat}: {status}',
+  'a11y.newReply': 'Neue Antwort von @{seat}',
+  'a11y.newReplies': '{count} neue Antworten',
+  'a11y.newNote': 'Hinweis: {text}',
 };
 
 const withShared = (locale: Locale, table: Record<UiKey, string>): Record<MessageKey, string> => {
