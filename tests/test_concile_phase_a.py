@@ -11,6 +11,7 @@ import threading
 import time
 from pathlib import Path
 
+from concile.dispatch_models import SendRequest
 from concile.agy_adapter import AgyAdapter, build_agy_mcp_settings
 from concile.codex_adapter import build_codex_mcp_override_args
 from concile.event_log import EventLog
@@ -65,7 +66,7 @@ def test_multi_seat_writers_run_parallel_by_default_in_chat_and_discuss(tmp_path
         assert room["mcp_profile"] == "lean"
 
         # 1. Default `chat` executes both writers concurrently (barrier succeeds!)
-        r_chat = orch.send_message(room_id=room["room_id"], prompt="wie ist der status?", mode="chat")
+        r_chat = orch.send_message(SendRequest(room_id=room["room_id"], prompt="wie ist der status?", mode="chat"))
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             cur = log.get_run(r_chat["run_id"])
@@ -80,7 +81,7 @@ def test_multi_seat_writers_run_parallel_by_default_in_chat_and_discuss(tmp_path
         # 2. Even if `serial_writers=True` is opted in, `/discuss` stays parallel!
         log.ensure_room(room_id=room["room_id"], serial_writers=True)
         barrier.reset()
-        r_disc = orch.send_message(room_id=room["room_id"], prompt="", mode="discuss")
+        r_disc = orch.send_message(SendRequest(room_id=room["room_id"], prompt="", mode="discuss"))
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             cur = log.get_run(r_disc["run_id"])

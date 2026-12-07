@@ -24,6 +24,7 @@ from concile.agy_adapter import AgyAdapter
 from concile.attachments import AttachmentStore
 from concile.claude_adapter import ClaudeCodeAdapter
 from concile.codex_adapter import CodexAdapter
+from concile.dispatch_models import SendRequest
 from concile.event_log import EventLog
 from concile.execution_ledger import ExecutionLedger, StaleLeaseOwnerError
 from concile.hermes_adapter import HermesAdapter
@@ -168,9 +169,9 @@ class ConcileOrchestrator:
 
     # ------------------------------------------------------------------ upward ports implemented by the root
 
-    def send_message(self, **kwargs: Any) -> Dict[str, Any]:
+    def send_message(self, request: SendRequest) -> Dict[str, Any]:
         """`TurnDispatcher`: dispatch a user message (`TurnService.send_message`)."""
-        return self.turns.send_message(**kwargs)
+        return self.turns.send_message(request)
 
     def handle_provider_continuation(self, event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """`ContinuationSink`: a provider's post-settle reply (`InteractionService.handle_provider_continuation`)."""

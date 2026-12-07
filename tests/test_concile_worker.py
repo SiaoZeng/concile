@@ -404,7 +404,7 @@ def test_drain_serializes_admission_and_preserves_pending_requests(tmp_path, mon
             assert release.wait(5)
             run = log.create_run(room_id=rid, round_id="", mode="chat", prompt_preview="fixture", seat_configs=[])
             return {"text": "accepted", "structured": {"run_id": run["run_id"]}}
-        if request["action"] == "resolve_interaction":
+        if request.action == "resolve_interaction":
             return {"text": "answered", "structured": {"action": "resolve_interaction"}}
         return dispatch(request, receipt)
 

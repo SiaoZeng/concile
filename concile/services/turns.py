@@ -24,6 +24,7 @@ from concile.autopilot import (
     with_compact_baseline,
     with_compact_failure_cooldown,
 )
+from concile.dispatch_models import SendRequest
 from concile.event_log_rooms import RoomNotFoundError
 from concile.execution_ledger import (
     LeaseConflictError,
@@ -230,51 +231,25 @@ class TurnService:
             except Exception:
                 logger.debug("auto-compact: could not clear the seat activity", exc_info=True)
 
-    def send_message(
-        self,
-        *,
-        room_id: str,
-        prompt: str,
-        mode: str = "chat",
-        explicit_targets: Optional[Sequence[str]] = None,
-        attachment_ids: Optional[Sequence[str]] = None,
-        timeout: Optional[int] = None,
-        wait_seconds: int = 0,
-        client_request_id: Optional[str] = None,
-        scheduled_limits: Optional[Dict[str, float]] = None,
-        confirmed_resume_revision: Optional[int] = None,
-        reserved_request: Optional[Tuple[str, str]] = None,
-        workflow_id: str = "",
-        workflow_verifier: str = "",
-        workflow_verify_only: bool = False,
-        auto_mode: Optional[str] = None,
-    ) -> Dict[str, Any]:
+    def send_message(self, request: SendRequest) -> Dict[str, Any]:
         """Dispatch a user message: resolve it, take a pre-dispatch side path, or plan, open and dispatch one wave.
 
         An Autopilot session continues on its own (`turns/coordinator.AutopilotCoordinator`); its further waves
-        never pass through here. `wait_seconds` waits for the run (for an Autopilot session: for the session).
+        never pass through here. `request.wait_seconds` waits for the run (for an Autopilot session: for the
+        session).
 
         Refused once `close()` started (`OrchestratorClosedError`), then admitted as room work: refused with
         `RoomDeletionRejected` before its first write while the room is being deleted, and a deletion waits
         until every call admitted before its barrier rose has returned.
         """
         self._gate.raise_if_closed()  # `close()` admits no new message (Autopilot waves check it in the service)
-        with self._room_work.room_work_admission(str(room_id or "")):
-            return self._send(
-                room_id=room_id, prompt=prompt, mode=mode, explicit_targets=explicit_targets,
-                attachment_ids=attachment_ids, timeout=timeout, wait_seconds=wait_seconds,
-                client_request_id=client_request_id, scheduled_limits=scheduled_limits,
-                confirmed_resume_revision=confirmed_resume_revision, reserved_request=reserved_request,
-                workflow_id=workflow_id, workflow_verifier=workflow_verifier,
-                workflow_verify_only=workflow_verify_only, auto_mode=auto_mode,
-            )
+        with self._room_work.room_work_admission(str(request.room_id or "")):
+            return self._send(request)
 
-    def _send(self, *, room_id: str, prompt: str, mode: str, explicit_targets: Optional[Sequence[str]],
-              attachment_ids: Optional[Sequence[str]], timeout: Optional[int], wait_seconds: int,
-              client_request_id: Optional[str], scheduled_limits: Optional[Dict[str, float]],
-              confirmed_resume_revision: Optional[int], reserved_request: Optional[Tuple[str, str]],
-              workflow_id: str, workflow_verifier: str, workflow_verify_only: bool,
-              auto_mode: Optional[str]) -> Dict[str, Any]:
+    def _send(self, req: SendRequest) -> Dict[str, Any]:
+        room_id, prompt, mode, explicit_targets = req.room_id, req.prompt, req.mode, req.explicit_targets
+        attachment_ids, scheduled_limits, auto_mode = req.attachment_ids, req.scheduled_limits, req.auto_mode
+        confirmed_resume_revision = req.confirmed_resume_revision
         room = self.log.get_room(room_id)
         if room is None:
             raise RoomNotFoundError(t("room.not_found", effective_locale(self.log), room=room_id))
@@ -282,7 +257,7 @@ class TurnService:
             not isinstance(attachment_ids, (list, tuple)) or any(not isinstance(aid, str) for aid in attachment_ids)
         ):
             raise ValueError(t("attachment.invalid_ids", effective_locale(self.log)))
-        dedup_req_id = str(client_request_id or "").strip()
+        dedup_req_id = str(req.client_request_id or "").strip()
         if dedup_req_id:
             cached = self._reserve_send_request(dedup_req_id, room_id, {
                 "prompt": str(prompt or ""),
@@ -293,13 +268,13 @@ class TurnService:
             })
             if cached is not None:
                 return cached
-        request = reserved_request or (dedup_req_id, room_id)
+        request = req.reserved_request or (dedup_req_id, room_id)
         clean_prompt = redact_text(str(prompt or "").strip())
         parsed_slash = parse_slash_command(clean_prompt) if clean_prompt else None
         cmd = SendCommand(
             prompt=clean_prompt, mode=mode, explicit_targets=tuple(explicit_targets or ()),
-            has_attachments=bool(attachment_ids), scheduled=scheduled_limits is not None, workflow_id=workflow_id,
-            workflow_verifier=workflow_verifier, timeout=timeout, auto_mode=auto_mode,
+            has_attachments=bool(attachment_ids), scheduled=scheduled_limits is not None, workflow_id=req.workflow_id,
+            workflow_verifier=req.workflow_verifier, timeout=req.timeout, auto_mode=auto_mode,
         )
         try:
             self._validate_send_inputs(room["seat_configs"], parsed_slash, mode, explicit_targets, scheduled_limits,
@@ -314,7 +289,7 @@ class TurnService:
             room=room, room_id=room_id, locale=effective_locale(self.log), cmd=cmd, route=route,
             targets=list(route.targets), request=request, dedup_req_id=dedup_req_id, raw_prompt=prompt,
             attachment_ids=attachment_ids, scheduled_limits=scheduled_limits,
-            confirmed_resume_revision=confirmed_resume_revision, workflow_verify_only=workflow_verify_only,
+            confirmed_resume_revision=confirmed_resume_revision, workflow_verify_only=req.workflow_verify_only,
         )
         early = self._send_side_path(spec)
         if early is None:
@@ -322,8 +297,8 @@ class TurnService:
         if early is not None:
             return early
         wave = self.open_wave(spec)
-        coordinator = self._dispatch_wave(wave, timeout=timeout, explicit_auto_mode=auto_mode is not None)
-        wait = max(0, min(int(wait_seconds), wave.ctx.timeout_clamped + 10))
+        coordinator = self._dispatch_wave(wave, timeout=req.timeout, explicit_auto_mode=auto_mode is not None)
+        wait = max(0, min(int(req.wait_seconds), wave.ctx.timeout_clamped + 10))
         if wait > 0:
             wave.ctx.done_ev.wait(timeout=float(wait))
         return self._send_response(wave, coordinator)

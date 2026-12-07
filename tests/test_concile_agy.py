@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from concile.dispatch_models import SendRequest
 from concile.agy_adapter import AgyAdapter, parse_agy_models_output
 
 
@@ -382,7 +383,7 @@ sys.exit(1)
     log.upsert_seat_session(room["room_id"], "antigravity", external_thread_id="conv_real_99", transport="agy_stream_json")
     orch = ConcileOrchestrator(event_log=log, agy=adapter)
     try:
-        res = orch.send_message(room_id=room["room_id"], prompt="@antigravity apply patch", wait_seconds=5)
+        res = orch.send_message(SendRequest(room_id=room["room_id"], prompt="@antigravity apply patch", wait_seconds=5))
         assert counter_file.read_text() == "1"  # ZERO blind retry!
         sess = log.get_seat_session(room["room_id"], "antigravity")
         assert sess is not None and sess["external_thread_id"] == "conv_real_99"

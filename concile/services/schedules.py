@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Sequence, Tuple
 
+from concile.dispatch_models import SendRequest
 from concile.i18n import t
 from concile.ledger_common import check_goal_budget_exhausted
 from concile.providers import registry
@@ -80,12 +81,12 @@ class ScheduleService:
         budget = sched.get("budget") or {}
         remaining = {key: float(budget["budget_" + key]) - float(budget.get("used_" + key, 0))
                      for key in ("seconds", "usd") if budget.get("budget_" + key) is not None}
-        res = self._dispatcher.send_message(
+        res = self._dispatcher.send_message(SendRequest(
             room_id=str(sched["room_id"]),
             prompt=str(sched["prompt"]),
             explicit_targets=[str(sched["seat_handle"])],
             client_request_id=sched["claim_run_id"],
             scheduled_limits=remaining,
             wait_seconds=0,
-        )
+        ))
         return {"run_id": res["run_id"], "pending_run": True}

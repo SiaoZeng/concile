@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from concile.dispatch_models import SendRequest
 from concile.event_log import EventLog
 from concile.i18n import _MESSAGES, SUPPORTED_LOCALES, normalize_locale, resolve_locale, t, use_locale
 from concile.orchestrator import ConcileOrchestrator, detect_dissent, parse_mentions
@@ -382,7 +383,7 @@ def test_persisted_slash_events_use_room_locale(tmp_path, locale, worktree, rewi
         log.set_locale(locale)
         room = log.ensure_room()
         for prompt, expected in [("/worktree status", worktree), ("/rewind", rewind)]:
-            result = orch.send_message(room_id=room["room_id"], prompt=prompt)
+            result = orch.send_message(SendRequest(room_id=room["room_id"], prompt=prompt))
             events = log.list_events(room["room_id"])
             assert any(e["event_id"] == result["question_event_id"] and expected in e["content"] for e in events)
     finally:

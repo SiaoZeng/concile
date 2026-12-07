@@ -20,6 +20,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import concile_server
+from concile.dispatch_models import SendRequest
 from concile.services import instances as instances_service
 from concile.event_log import EventLog
 from concile.i18n import t
@@ -160,7 +161,7 @@ def test_two_instances_of_one_driver_run_side_by_side_in_a_room(rig):
     room = log.create_room(title="Pis", workspace_path=str(rig["workspace"]), seat_configs=seats)
     assert [c["instance"] for c in room["seat_configs"]] == ["pi-fast", "pi-deep", "pi"]  # missing -> provider
 
-    res = orch.send_message(room_id=room["room_id"], prompt="hello pis", wait_seconds=10)
+    res = orch.send_message(SendRequest(room_id=room["room_id"], prompt="hello pis", wait_seconds=10))
     run = _wait_done(log, res["run_id"])
     assert run["status"] == "completed"
     by_adapter = {name: adapter.calls for name, adapter in created.items()}
@@ -200,12 +201,12 @@ def test_instance_of_another_driver_or_disabled_instance_fails_closed(rig):
     pol = orch.instances.seat_access_policy(fast, "full-access", locale="de")
     assert pol["blocked"] and pol["reason"].startswith("Provider-Instanz `pi-fast` ist nicht verfügbar")
     with pytest.raises(ValueError):
-        orch.send_message(room_id=room["room_id"], prompt="@fast hi", wait_seconds=5)
+        orch.send_message(SendRequest(room_id=room["room_id"], prompt="@fast hi", wait_seconds=5))
     assert rig["created"]["pi-fast"].closed  # disabling released the adapter
 
     orch.set_provider_instance_enabled("pi-fast", True)
     assert isinstance(orch.instances.seat_instance(fast), Instance)
-    res = orch.send_message(room_id=room["room_id"], prompt="@fast hi", wait_seconds=10)
+    res = orch.send_message(SendRequest(room_id=room["room_id"], prompt="@fast hi", wait_seconds=10))
     assert _wait_done(log, res["run_id"])["status"] == "completed"
     assert len(rig["created"]["pi-fast"].calls) == 1
 

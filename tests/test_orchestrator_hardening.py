@@ -6,6 +6,7 @@ import threading
 import time
 from typing import Any, Dict, List
 
+from concile.dispatch_models import SendRequest
 from concile.event_log import EventLog
 from concile.orchestrator import ConcileOrchestrator
 
@@ -85,12 +86,12 @@ def test_btw_never_runs_unfenced_sidecar_when_read_only_is_not_enforceable(tmp_p
         )
         rid = room["room_id"]
         main_thread = threading.Thread(
-            target=lambda: orch.send_message(room_id=rid, prompt="@neon LONG_RUN", wait_seconds=15), daemon=True,
+            target=lambda: orch.send_message(SendRequest(room_id=rid, prompt="@neon LONG_RUN", wait_seconds=15)), daemon=True,
         )
         main_thread.start()
         assert fake.main_started.wait(timeout=5.0)
 
-        btw = orch.send_message(room_id=rid, prompt="@neon /btw quick question", wait_seconds=0)
+        btw = orch.send_message(SendRequest(room_id=rid, prompt="@neon /btw quick question", wait_seconds=0))
         time.sleep(0.6)
         assert fake.sidecar_calls == [], "unenforced read-only seat must never get a concurrent sidecar"
         btw_run = log.get_run(btw["run_id"]) or {}
@@ -141,7 +142,7 @@ def test_parallel_seat_exception_is_reported_as_error_not_completed(tmp_path, mo
             return real_get_seat_lock(room_id, handle)
 
         monkeypatch.setattr(orch.seat_locks, "get", _boom)
-        out = orch.send_message(room_id=rid, prompt="hello both", wait_seconds=10)
+        out = orch.send_message(SendRequest(room_id=rid, prompt="hello both", wait_seconds=10))
         run = out.get("run") or log.get_run(out["run_id"]) or {}
         assert run.get("status") != "completed"
         argon = (run.get("seat_states") or {}).get("argon") or {}

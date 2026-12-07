@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional
 
 import pytest
 
+from concile.dispatch_models import SendRequest
 from concile.agy_adapter import AgyAdapter, find_agy_bin
 from concile.agy_profile import (
     agy_version_supports_prompt_steering,
@@ -699,7 +700,7 @@ def test_orchestrator_non_blocking_fast_btw_sidecar_and_idle_fork_and_auto_compa
         t_main: Optional[threading.Thread] = None
         t_main = threading.Thread(
             target=lambda: main_out.update(
-                orch.send_message(room_id=rid, prompt="@neon LONG_GPU_RUN", wait_seconds=15)
+                orch.send_message(SendRequest(room_id=rid, prompt="@neon LONG_GPU_RUN", wait_seconds=15))
             ),
             daemon=True,
         )
@@ -707,13 +708,13 @@ def test_orchestrator_non_blocking_fast_btw_sidecar_and_idle_fork_and_auto_compa
         assert main_started.wait(timeout=5.0), "Main turn did not enter active execution"
 
         # 2. Live-steer `@neon` via `/steer` while main turn is running!
-        steer_res = orch.send_message(room_id=rid, prompt="@neon /steer also log val accuracy", wait_seconds=5)
+        steer_res = orch.send_message(SendRequest(room_id=rid, prompt="@neon /steer also log val accuracy", wait_seconds=5))
         assert (steer_res.get("steer") or {}).get("ok") is True
         assert fake_agy.steer_calls and fake_agy.steer_calls[0]["text"] == "also log val accuracy"
 
         # 3. Send `/btw` WHILE `@neon` IS STILL BUSY -> MUST finish immediately via stateless sidecar!
         t0 = time.monotonic()
-        btw_busy = orch.send_message(room_id=rid, prompt="@neon /btw What is the current loss?", wait_seconds=5)
+        btw_busy = orch.send_message(SendRequest(room_id=rid, prompt="@neon /btw What is the current loss?", wait_seconds=5))
         btw_elapsed = time.monotonic() - t0
         assert btw_elapsed < 3.0
         assert not release_main.is_set(), "Sidecar /btw MUST complete before main turn releases!"
@@ -740,7 +741,7 @@ def test_orchestrator_non_blocking_fast_btw_sidecar_and_idle_fork_and_auto_compa
 
         # 4. Now `@neon` is IDLE with `conv_main_1` -> `/btw` MUST use `fork_session=True`, `effort='medium'`,
         #    `read-only`, and MUST NOT overwrite `conv_main_1`!
-        btw_idle = orch.send_message(room_id=rid, prompt="@neon /btw Summarize in 1 sentence", wait_seconds=5)
+        btw_idle = orch.send_message(SendRequest(room_id=rid, prompt="@neon /btw Summarize in 1 sentence", wait_seconds=5))
         assert (btw_idle.get("run") or {}).get("status") == "completed"
         fork_call = next(c for c in fake_agy.acp_calls if c.get("fork_session"))
         assert fork_call["conversation_id"] == "conv_main_1"
@@ -749,7 +750,7 @@ def test_orchestrator_non_blocking_fast_btw_sidecar_and_idle_fork_and_auto_compa
         assert log.get_seat_session(rid, "neon")["external_thread_id"] == "conv_main_1"
 
         # 5. Next normal turn sees 225k active tokens (>= 200k AGY cap) -> triggers in-session ACP `/compact`!
-        next_turn = orch.send_message(room_id=rid, prompt="@neon Continue next step", wait_seconds=5)
+        next_turn = orch.send_message(SendRequest(room_id=rid, prompt="@neon Continue next step", wait_seconds=5))
         assert (next_turn.get("run") or {}).get("status") == "completed"
         compact_calls = [c for c in fake_agy.acp_calls if c["prompt"].strip() == "/compact"]
         assert len(compact_calls) == 1

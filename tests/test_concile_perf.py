@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import concile_server
+from concile.dispatch_models import SendRequest
 from concile import event_log as event_log_mod
 from concile.event_log import EventLog
 from concile.orchestrator import ConcileOrchestrator
@@ -375,7 +376,7 @@ def test_stop_pressed_before_provider_registers_still_cancels(tmp_path):
     orch = ConcileOrchestrator(event_log=log, agy=agy, codex=_QuietAdapter(), claude=_QuietAdapter(), hermes=_QuietHermes())
     try:
         room = _only_agy_room(log, tmp_path)
-        res = orch.send_message(room_id=room["room_id"], prompt="@antigravity lange Aufgabe")
+        res = orch.send_message(SendRequest(room_id=room["room_id"], prompt="@antigravity lange Aufgabe"))
         time.sleep(0.15)  # turn is in flight but the provider has not registered its process yet
         orch.stop_room_run(room["room_id"])
         run = _wait_status(log, res["run_id"])
@@ -396,7 +397,7 @@ def test_stop_from_peer_process_cancels_owner_run(tmp_path):
     peer = ConcileOrchestrator(event_log=peer_log, agy=_QuietAdapter(), codex=_QuietAdapter(), claude=_QuietAdapter(), hermes=_QuietHermes())
     try:
         room = _only_agy_room(owner_log, tmp_path)
-        res = owner.send_message(room_id=room["room_id"], prompt="@antigravity lange Aufgabe")
+        res = owner.send_message(SendRequest(room_id=room["room_id"], prompt="@antigravity lange Aufgabe"))
         assert agy.registered.wait(3)
         t0 = time.monotonic()
         peer.stop_room_run(room["room_id"])  # e.g. Stop clicked in the Hermes browser tab
@@ -1607,7 +1608,7 @@ def test_control_plane_service_coupling():
         (ports.RoomControl, rooms.RoomControlService), (ports.Autopilot, autopilot.AutopilotService),
         (ports.Goals, goals.GoalService), (ports.Interactions, interactions.InteractionService),
         (ports.SlashCommands, slash.SlashService), (ports.SlashCatalog, catalog.CatalogService),
-        (ports.WaveOpener, turn_service.TurnService),
+        (ports.WaveOpener, turn_service.TurnService), (ports.TurnDispatcher, turn_service.TurnService),
     ]
     for port, impl in provided:
         for name, member in inspect.getmembers(port):

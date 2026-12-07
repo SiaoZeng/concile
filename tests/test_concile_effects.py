@@ -23,6 +23,7 @@ for _p in (ROOT, ROOT / "tests"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from concile.dispatch_models import SendRequest
 from concile import db_schema
 from concile.db_schema import latest_schema_version, migrate_database, schema_signature
 from concile.event_log import EventLog
@@ -399,7 +400,7 @@ def test_seat_turns_and_the_autopilot_coordinator_record_their_effects(tmp_path,
     orch = ConcileOrchestrator(event_log=log, **providers)
     try:
         rid = _room(log, tmp_path, [_seat("codex", "codex"), _seat("pi", "pi")])
-        out = orch.send_message(room_id=rid, prompt="@codex @pi Review the plan", wait_seconds=60)
+        out = orch.send_message(SendRequest(room_id=rid, prompt="@codex @pi Review the plan", wait_seconds=60))
         assert out["run"]["status"] == "completed"
         rows = _effects(log, rid)
         assert sorted((r["kind"], r["seat_handle"], r["status"], r["process_bound"]) for r in rows) == [

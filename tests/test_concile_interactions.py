@@ -13,6 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import concile_server
+from concile.dispatch_models import SendRequest
 from concile.claude_adapter import ClaudeCodeAdapter
 from concile.codex_adapter import CodexAdapter
 from concile.event_log import EventLog
@@ -723,12 +724,12 @@ def test_codex_live_server_request_timeout_fail_closed_decline(tmp_path):
         room = _make_single_seat_room(log, ws, seat="codex", access_mode="full-access")
         rid = room["room_id"]
 
-        dispatched = orch.send_message(
+        dispatched = orch.send_message(SendRequest(
             room_id=rid,
             prompt="@codex Clean artifacts",
             explicit_targets=["codex"],
             wait_seconds=0,
-        )
+        ))
         run_id = dispatched["run_id"]
 
         # Confirm the interaction opens, then intentionally leave it unanswered so it times out
@@ -778,12 +779,12 @@ def test_claude_live_permission_prompts_stdio_approve_and_deny(tmp_path):
         rid = room["room_id"]
 
         # --- Path A: Approve ---
-        d_allow = orch.send_message(
+        d_allow = orch.send_message(SendRequest(
             room_id=rid,
             prompt="@claude Run pytest with approval",
             explicit_targets=["claude"],
             wait_seconds=0,
-        )
+        ))
         allow_pending = _wait_until(
             lambda: orch.ledger.list_pending_interactions(rid),
             desc="Claude approve permission request",
@@ -816,12 +817,12 @@ def test_claude_live_permission_prompts_stdio_approve_and_deny(tmp_path):
         assert "--permission-prompts" in argv and argv[argv.index("--permission-prompts") + 1] == "host"
 
         # --- Path B: Deny ---
-        d_deny = orch.send_message(
+        d_deny = orch.send_message(SendRequest(
             room_id=rid,
             prompt="@claude Attempt bash command that user denies",
             explicit_targets=["claude"],
             wait_seconds=0,
-        )
+        ))
         deny_pending = _wait_until(
             lambda: orch.ledger.list_pending_interactions(rid),
             desc="Claude deny permission request",
@@ -876,12 +877,12 @@ def test_policy_drift_access_mode_and_workspace_change_forces_recheck_and_denies
         room_a = _make_single_seat_room(log, ws_a, seat="codex", access_mode="full-access", title="Drift Mode")
         rid_a = room_a["room_id"]
 
-        d_codex = orch.send_message(
+        d_codex = orch.send_message(SendRequest(
             room_id=rid_a,
             prompt="@codex Run command before access_mode narrows",
             explicit_targets=["codex"],
             wait_seconds=0,
-        )
+        ))
         pending_a = _wait_until(
             lambda: orch.ledger.list_pending_interactions(rid_a),
             desc="pending Codex approval prior to access_mode drift",
@@ -908,12 +909,12 @@ def test_policy_drift_access_mode_and_workspace_change_forces_recheck_and_denies
         room_b = _make_single_seat_room(log, ws_a, seat="claude", access_mode="workspace-edit", title="Drift WS")
         rid_b = room_b["room_id"]
 
-        d_claude = orch.send_message(
+        d_claude = orch.send_message(SendRequest(
             room_id=rid_b,
             prompt="@claude Run command before workspace changes",
             explicit_targets=["claude"],
             wait_seconds=0,
-        )
+        ))
         pending_b = _wait_until(
             lambda: orch.ledger.list_pending_interactions(rid_b),
             desc="pending Claude approval prior to workspace drift",
@@ -1057,12 +1058,12 @@ def test_fail_closed_rollback_cancels_open_interactions_wakes_waiters_and_blocks
         assert pre_claude_pol["enforceable"] is True
 
         # Waiter 1: Live Codex turn blocked waiting for `approval`
-        d_codex = orch.send_message(
+        d_codex = orch.send_message(SendRequest(
             room_id=rid,
             prompt="@codex Run command that will be rolled back",
             explicit_targets=["codex"],
             wait_seconds=0,
-        )
+        ))
 
         # Waiter 2: Blocked `user_input` waiter thread via `_request_provider_interaction`
         user_input_result: List[Dict[str, Any]] = []
@@ -1188,12 +1189,12 @@ def test_codex_live_server_request_cancel_and_disabled_bridge_fail_closed(tmp_pa
     try:
         room = _make_single_seat_room(log, ws, seat="codex", access_mode="full-access", title="Cancel Room")
         rid = room["room_id"]
-        dispatched = orch.send_message(
+        dispatched = orch.send_message(SendRequest(
             room_id=rid,
             prompt="@codex Test cancel responses",
             explicit_targets=["codex"],
             wait_seconds=0,
-        )
+        ))
 
         for req_id in ("srv_app_1", "srv_in_2", "srv_elicit_3"):
             inter = _wait_until(
@@ -1223,12 +1224,12 @@ def test_codex_live_server_request_cancel_and_disabled_bridge_fail_closed(tmp_pa
     try:
         room2 = _make_single_seat_room(log2, ws, seat="codex", access_mode="full-access", title="Disabled Bridge")
         rid2 = room2["room_id"]
-        dispatched2 = orch2.send_message(
+        dispatched2 = orch2.send_message(SendRequest(
             room_id=rid2,
             prompt="@codex Run with bridge disabled",
             explicit_targets=["codex"],
             wait_seconds=0,
-        )
+        ))
         run2 = _wait_run_done(log2, dispatched2["run_id"])
         assert run2["status"] == "completed"
         msgs2 = [e for e in log2.list_events(rid2) if e["author_seat"] == "codex" and e["kind"] == "proposal"]

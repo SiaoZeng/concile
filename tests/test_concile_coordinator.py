@@ -25,6 +25,7 @@ for _p in (ROOT, ROOT / "tests"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from concile.dispatch_models import SendRequest
 from concile.event_log import EventLog
 from concile.i18n import t
 from concile.orchestrator import ConcileOrchestrator
@@ -101,8 +102,8 @@ def test_twenty_autopilot_sessions_progress_through_one_coordinator_worker(env):
 
     def _send(room_id: str) -> None:
         try:
-            results[room_id] = orch.send_message(room_id=room_id, prompt="@codex Build the compiler",
-                                                 wait_seconds=SEND_WAIT)
+            results[room_id] = orch.send_message(SendRequest(room_id=room_id, prompt="@codex Build the compiler",
+                                                 wait_seconds=SEND_WAIT))
         except BaseException as exc:  # noqa: BLE001 - re-raised in the test thread
             errors.append(exc)
 
@@ -151,11 +152,11 @@ def test_sync_session_launches_its_rounds_without_reentering_send_message(env):
     launches: List[Dict[str, Any]] = []
     orig_send = orch.send_message
 
-    def _send(**kwargs: Any) -> Dict[str, Any]:
+    def _send(request: SendRequest) -> Dict[str, Any]:
         depth.n = getattr(depth, "n", 0) + 1
         calls.append(depth.n)
         try:
-            return orig_send(**kwargs)
+            return orig_send(request)
         finally:
             depth.n -= 1
 
@@ -168,7 +169,7 @@ def test_sync_session_launches_its_rounds_without_reentering_send_message(env):
     orch.send_message = _send  # type: ignore[method-assign]
     orch.autopilot.transition_hook = _hook
     try:
-        out = orch.send_message(room_id=room_id, prompt="@codex Build the compiler", wait_seconds=SEND_WAIT)
+        out = orch.send_message(SendRequest(room_id=room_id, prompt="@codex Build the compiler", wait_seconds=SEND_WAIT))
         assert out["autopilot"]["stop_reason"] == "max_rounds"
         assert len(codex.calls) == 3
         assert calls == [1]  # one call, depth 1: the coordinator never re-enters `send_message`
@@ -227,7 +228,7 @@ def test_a_stop_racing_a_supersession_ends_the_session_as_stopped_in_both_loops(
     orch.autopilot.transition_hook = _hook
     try:
         prompt = " ".join(f"@{h}" for h in handles) + " Build the compiler"
-        out = orch.send_message(room_id=room_id, prompt=prompt, wait_seconds=SEND_WAIT)
+        out = orch.send_message(SendRequest(room_id=room_id, prompt=prompt, wait_seconds=SEND_WAIT))
         assert policies == [kind]
         assert out["autopilot"]["stop_reason"] == "user_stop"
         with log._read() as conn:
@@ -264,7 +265,7 @@ def test_a_failed_wave_launch_writes_the_same_terminal_note_in_both_loops(env, h
     monkeypatch.setattr(orch.autopilot, "launch_autopilot_wave", _no_wave)
     try:
         prompt = " ".join(f"@{h}" for h in handles) + " Build the compiler"
-        out = orch.send_message(room_id=room_id, prompt=prompt, wait_seconds=SEND_WAIT)
+        out = orch.send_message(SendRequest(room_id=room_id, prompt=prompt, wait_seconds=SEND_WAIT))
         assert policies == [kind]
         assert out["autopilot"]["stop_reason"] == "seat_error"
         notes = [e for e in log.list_events(room_id) if (e.get("metadata") or {}).get("reason_code") == "seat_error"]
@@ -286,7 +287,7 @@ def _send_async(orch: ConcileOrchestrator, room_id: str, prompt: str) -> Dict[st
 
     def _run() -> None:
         try:
-            box["result"] = orch.send_message(room_id=room_id, prompt=prompt, wait_seconds=SEND_WAIT)
+            box["result"] = orch.send_message(SendRequest(room_id=room_id, prompt=prompt, wait_seconds=SEND_WAIT))
         except BaseException as exc:  # noqa: BLE001 - re-raised in the test thread
             box["error"] = exc
 
@@ -449,8 +450,8 @@ def test_a_deleted_room_ends_the_session_at_once_in_both_loops(env, handles, kin
 
     orch.autopilot.transition_hook = _hook
     try:
-        out = orch.send_message(room_id=room_id, prompt=" ".join(f"@{h}" for h in handles) + " Build the parser",
-                                wait_seconds=SEND_WAIT)
+        out = orch.send_message(SendRequest(room_id=room_id, prompt=" ".join(f"@{h}" for h in handles) + " Build the parser",
+                                wait_seconds=SEND_WAIT))
         assert policies == [kind]
         assert out["autopilot"]["stop_reason"] == "user_stop"
         assert _autopilot_notes(log, room_id) == []

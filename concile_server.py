@@ -14,7 +14,7 @@ import time
 import uuid
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 _REPO_ROOT = Path(__file__).resolve().parent
 if str(_REPO_ROOT) not in sys.path:
@@ -71,11 +71,10 @@ from concile.mcp_protocol import (
     UI_RESOURCE,
     initialize_result,
 )
+from concile.dispatch_models import DispatchInputError, DispatchRequest, WorkflowActionRequest, parse_request
 from concile.server_dispatch import (  # noqa: F401 (re-exported)
     DISPATCH_ACTIONS,
     ServerDispatchMixin,
-    _MAX_WORKFLOW_WAIT_SECONDS,
-    _workflow_wait_seconds,
 )
 
 logger = get_logger("concile.server")
@@ -358,42 +357,56 @@ class ConcileServer(ServerDispatchMixin):
         return {"text": t("dispatch.app.catalog", cat.get("locale")), "structured": cat}
 
     def _tool_app_dispatch(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        args = dict(args)
+        """`concile_app_dispatch`: read the envelope, parse the payload once into its typed request, then journal
+        and run it (a payload the validator refuses is journaled as `failed` under its request id)."""
+        payload = dict(args)
         locale = self.orch.effective_locale()
-        action = str(args.get("action") or "").strip().lower()
+        action = str(payload.get("action") or "").strip().lower()
         if not action:
             raise ValueError(t("dispatch.app.action_required", locale))
         try:
-            scope = validate_id(args.get("room_id"), "room_id") or GLOBAL_REQUEST_SCOPE
+            scope = validate_id(payload.get("room_id"), "room_id") or GLOBAL_REQUEST_SCOPE
         except ValueError as error:
             raise ValueError(t("dispatch.app.id_invalid", locale, field="room_id")) from error
         try:
-            request_id = validate_request_id(args.pop("client_request_id", None))
+            request_id = validate_request_id(payload.pop("client_request_id", None))
         except ValueError as error:
             raise ValueError(t("dispatch.app.id_invalid", locale, field="client_request_id")) from error
         try:
             with use_locale(locale):
+                request, refusal = self._parse_dispatch(action, args)
                 if action == "request_status":
+                    if refusal is not None:
+                        raise refusal
                     record = self.orch.ledger.get_request(request_id, scope_room_id=scope)
                     if record is None:
                         raise ValueError(t("request.no_outcome", request_id=request_id))
                     return self._dispatch_receipt(record)
-                with self._admission.admit(while_draining=self._allowed_during_drain(action, args)) as allowed:
+                with self._admission.admit(while_draining=self._allowed_during_drain(action, request)) as allowed:
                     if not allowed:
                         if request_id:
                             record = self.orch.ledger.get_request(request_id, scope_room_id=scope)
                             if record:
-                                self.orch.ledger.reserve_request(request_id, scope_room_id=scope, action=action, payload=args)
+                                self.orch.ledger.reserve_request(request_id, scope_room_id=scope, action=action,
+                                                                 payload=payload)
                                 return self._dispatch_receipt(record)
                         raise RuntimeError(t("dispatch.app.draining"))
-                    reply = self._journaled_dispatch(args, request_id, scope, action)
-                if action == "workflow_action" and args.get("wait_seconds") and not reply.get("is_error"):
-                    self._wait_for_workflow_result(reply, args)
+                    reply = self._journaled_dispatch(payload, request, refusal, request_id, scope, action)
+                if isinstance(request, WorkflowActionRequest) and request.wait_seconds and not reply.get("is_error"):
+                    self._wait_for_workflow_result(reply, request)
                 return reply
         except DedupScopeError as error:
             raise DedupScopeError(t("dispatch.app.request_scope", locale, request_id=request_id, room=scope)) from error
         except DedupConflictError as error:
             raise DedupConflictError(t("dispatch.app.request_conflict", locale, request_id=request_id)) from error
+
+    @staticmethod
+    def _parse_dispatch(action: str, args: Dict[str, Any]) -> Tuple[Optional[DispatchRequest], Optional[DispatchInputError]]:
+        """The typed request, or the validator's refusal (journaled as `failed` before any write)."""
+        try:
+            return parse_request(action, args), None
+        except DispatchInputError as refusal:
+            return None, refusal
 
     def handle_rpc(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Handle one MCP JSON-RPC message (requests answered, notifications/responses ignored)."""
@@ -762,11 +775,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         if is_dispatch:
             raw_args = params.get("arguments")
             args = dict(raw_args) if isinstance(raw_args, dict) else {}
-            try:
-                timeout += _workflow_wait_seconds(args)
-            except ValueError:
-                # Forward invalid input so the worker can journal its rejection.
-                logger.debug("invalid workflow wait time; using the default proxy timeout", exc_info=True)
+            if str(args.get("action") or "").strip().lower() == "workflow_action":
+                # Invalid input is forwarded unchanged so the worker journals its rejection.
+                wait_request, _refusal = ConcileServer._parse_dispatch("workflow_action", args)
+                if isinstance(wait_request, WorkflowActionRequest):
+                    timeout += wait_request.wait_budget
             request_id = args.get("client_request_id")
             if request_id is None or (isinstance(request_id, str) and not request_id.strip()):
                 args["client_request_id"] = uuid.uuid4().hex

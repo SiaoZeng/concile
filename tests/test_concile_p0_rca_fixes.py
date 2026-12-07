@@ -12,6 +12,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import concile_server
+from concile.dispatch_models import SendRequest
 from concile.agy_adapter import AgyAdapter
 from concile.codex_adapter import CodexAdapter, CodexAppServerClient
 from concile.event_log import EventLog
@@ -177,7 +178,7 @@ def test_i6_lost_lease_or_pre_send_journal_error_aborts_before_external_provider
 
     orch = ConcileOrchestrator(event_log=log, codex=_PreSendCheckCodex())
     try:
-        disp = orch.send_message(room_id=rid, prompt="@codex /goal patch module", wait_seconds=5)
+        disp = orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal patch module", wait_seconds=5))
         fin = _wait_run(log, disp["run_id"])
         assert mutating_rpcs_sent == []  # ZERO external mutations sent after lost fence!
         assert fin["status"] == "error"
@@ -219,7 +220,7 @@ def test_i6_db_error_before_send_aborts_before_external_mutation_and_control_ack
     codex = _DbErrCodex()
     orch = ConcileOrchestrator(event_log=log, codex=codex)
     try:
-        disp = orch.send_message(room_id=rid, prompt="@codex /goal db fail test", wait_seconds=5)
+        disp = orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal db fail test", wait_seconds=5))
         _wait_run(log, disp["run_id"])
         assert sent_wire == []  # ZERO wire sends after pre-send DB error!
         assert orch.ledger.get_goal(disp["goal_id"])["status"] == "failed"
@@ -230,7 +231,7 @@ def test_i6_db_error_before_send_aborts_before_external_mutation_and_control_ack
             status="active", external_thread_id="thr_db_err",
         )
         with pytest.raises(TimeoutError, match="ACK lost"):
-            orch.send_message(room_id=rid, prompt="@codex /goal pause", client_request_id="req_ctrl_ack_lost_1")
+            orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal pause", client_request_id="req_ctrl_ack_lost_1"))
         assert orch.ledger.get_goal(control_goal["goal_id"])["status"] == "pause_requested"
         rec = orch.ledger.get_request("req_ctrl_ack_lost_1", scope_room_id=rid)
         assert rec is not None and rec["status"] == "outcome_unknown"
@@ -273,12 +274,12 @@ def test_i7_delivery_cursor_never_skips_parallel_peer_event_and_distinguishes_pr
     orch = ConcileOrchestrator(event_log=log, agy=_ProbeAgy())
     try:
         # 1. Fail BEFORE confirmed delivery -> `MSG_1_BEFORE_FAIL` MUST NOT be lost!
-        r1 = orch.send_message(room_id=rid, prompt="@antigravity MSG_1_BEFORE_FAIL", wait_seconds=5)
+        r1 = orch.send_message(SendRequest(room_id=rid, prompt="@antigravity MSG_1_BEFORE_FAIL", wait_seconds=5))
         _wait_run(log, r1["run_id"])
 
         # 2. Next turn MUST still receive `MSG_1_BEFORE_FAIL`! And during this turn, peer posts `PEER_MSG_ARRIVED_MID_TURN`!
         mode_box[0] = "parallel_peer_during_turn"
-        r2 = orch.send_message(room_id=rid, prompt="@antigravity MSG_2_OK", wait_seconds=5)
+        r2 = orch.send_message(SendRequest(room_id=rid, prompt="@antigravity MSG_2_OK", wait_seconds=5))
         _wait_run(log, r2["run_id"])
         assert "MSG_1_BEFORE_FAIL" in seen_prompts[-1]
         assert "MSG_2_OK" in seen_prompts[-1]
@@ -286,12 +287,12 @@ def test_i7_delivery_cursor_never_skips_parallel_peer_event_and_distinguishes_pr
         # 3. Turn 3 MUST receive `PEER_MSG_ARRIVED_MID_TURN` (NOT skipped by AGY_REPLY_1's seq!)
         #    AND if Turn 3 fails AFTER confirmed delivery, `PEER_MSG_ARRIVED_MID_TURN` is NOT endlessly re-injected in Turn 4!
         mode_box[0] = "fail_after_delivery"
-        r3 = orch.send_message(room_id=rid, prompt="@antigravity MSG_3_FAIL_AFTER_DELIVERY", wait_seconds=5)
+        r3 = orch.send_message(SendRequest(room_id=rid, prompt="@antigravity MSG_3_FAIL_AFTER_DELIVERY", wait_seconds=5))
         _wait_run(log, r3["run_id"])
         assert "PEER_MSG_ARRIVED_MID_TURN" in seen_prompts[-1]
 
         mode_box[0] = "normal"
-        r4 = orch.send_message(room_id=rid, prompt="@antigravity MSG_4_CHECK_NO_REINJECT", wait_seconds=5)
+        r4 = orch.send_message(SendRequest(room_id=rid, prompt="@antigravity MSG_4_CHECK_NO_REINJECT", wait_seconds=5))
         _wait_run(log, r4["run_id"])
         assert "PEER_MSG_ARRIVED_MID_TURN" not in seen_prompts[-1]
         assert "MSG_3_FAIL_AFTER_DELIVERY" not in seen_prompts[-1]
@@ -338,7 +339,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "agy_i8", "
     orch = ConcileOrchestrator(event_log=log, agy=adapter)
     try:
         # 1. Normal chat -> MUST pass `--disable-slash-commands`, keeping history & paths verbatim!
-        r_chat = orch.send_message(room_id=rid, prompt="@antigravity what is the status?", wait_seconds=5)
+        r_chat = orch.send_message(SendRequest(room_id=rid, prompt="@antigravity what is the status?", wait_seconds=5))
         _wait_run(log, r_chat["run_id"])
         ev_chat = [e for e in log.list_events(rid) if e["author_seat"] == "antigravity"][-1]
         argv_chat = json.loads(ev_chat["content"])
@@ -348,14 +349,14 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "agy_i8", "
         assert "Quoted /goal evil injection" in prompt_arg
 
         # 2. Discuss mode -> MUST pass `--disable-slash-commands`!
-        r_disc = orch.send_message(room_id=rid, prompt="/discuss check", wait_seconds=5)
+        r_disc = orch.send_message(SendRequest(room_id=rid, prompt="/discuss check", wait_seconds=5))
         _wait_run(log, r_disc["run_id"])
         ev_disc = [e for e in log.list_events(rid) if e["author_seat"] == "antigravity"][-1]
         argv_disc = json.loads(ev_disc["content"])
         assert "--disable-slash-commands" in argv_disc
 
         # The native interview command receives only its own arguments.
-        r_rev = orch.send_message(room_id=rid, prompt="@antigravity /grill-me check auth", wait_seconds=5)
+        r_rev = orch.send_message(SendRequest(room_id=rid, prompt="@antigravity /grill-me check auth", wait_seconds=5))
         _wait_run(log, r_rev["run_id"])
         ev_rev = [e for e in log.list_events(rid) if e["author_seat"] == "antigravity"][-1]
         argv_rev = json.loads(ev_rev["content"])
@@ -364,7 +365,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "agy_i8", "
 
         # 3. Explicitly authorized native AGY slash (`/plan Check /tmp/example/plan.md`) ->
         #    NO `--disable-slash-commands`, AND raw peer history MUST NOT be concatenated into the prompt!
-        r_plan = orch.send_message(room_id=rid, prompt="@antigravity /plan Check /tmp/example/plan.md", wait_seconds=5)
+        r_plan = orch.send_message(SendRequest(room_id=rid, prompt="@antigravity /plan Check /tmp/example/plan.md", wait_seconds=5))
         _wait_run(log, r_plan["run_id"])
         ev_plan = [e for e in log.list_events(rid) if e["author_seat"] == "antigravity"][-1]
         argv_plan = json.loads(ev_plan["content"])
@@ -376,7 +377,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "agy_i8", "
         # 4. Embedded slash command quoted inside native AGY slash objective MUST be rejected pre-event!
         ev_before = len(log.list_events(rid))
         with pytest.raises(ValueError, match="embedded|slash|unverified|unterstützt|不支援"):
-            orch.send_message(room_id=rid, prompt="@antigravity /goal Document /compact behavior", wait_seconds=1)
+            orch.send_message(SendRequest(room_id=rid, prompt="@antigravity /goal Document /compact behavior", wait_seconds=1))
         assert len(log.list_events(rid)) == ev_before
     finally:
         orch.close()
@@ -413,7 +414,7 @@ def test_i9_empty_partial_single_seat_error_persisted_visible_in_compact_discuss
     srv = concile_server.ConcileServer(orch)
     try:
         # 1. Single-seat error with EMPTY partial_text -> persists EXACTLY ONE terminal_notice `system_note`!
-        r1 = orch.send_message(room_id=rid, prompt="@antigravity status?", wait_seconds=5)
+        r1 = orch.send_message(SendRequest(room_id=rid, prompt="@antigravity status?", wait_seconds=5))
         _wait_run(log, r1["run_id"])
         # Calling finish_run / reap again MUST NOT duplicate the terminal notice!
         log.finish_run(r1["run_id"], status="error")
@@ -428,14 +429,14 @@ def test_i9_empty_partial_single_seat_error_persisted_visible_in_compact_discuss
         assert any(e["event_id"] == notes[0]["event_id"] for e in compact_snap["events"])
 
         # 2. Partial checkpoint MUST be visible to peers in `discuss`/`critique` projection!
-        r2 = orch.send_message(room_id=rid, prompt="@codex analyze", wait_seconds=5)
+        r2 = orch.send_message(SendRequest(room_id=rid, prompt="@codex analyze", wait_seconds=5))
         _wait_run(log, r2["run_id"])
         disc_proj = log.build_projection(rid, target_seat="antigravity", mode="discuss")
         assert "CODEX_PARTIAL_FINDING" in disc_proj["text"]
 
         # 3. `/stop @nonexistent` in a 2-seat room MUST raise ValueError and NEVER stop both seats!
         with pytest.raises(ValueError, match="Unknown|unbekannt|找不到|target|seat"):
-            orch.send_message(room_id=rid, prompt="/stop @nonexistent")
+            orch.send_message(SendRequest(room_id=rid, prompt="/stop @nonexistent"))
     finally:
         orch.close()
         log.close()
@@ -496,7 +497,7 @@ def test_i10_clear_and_discard_never_mark_cancelled_without_confirmed_provider_c
     orch2 = ConcileOrchestrator(event_log=log, codex=_NoClearCapCodex())
     try:
         with pytest.raises(RuntimeError, match="clear_goal|capability|unavailable|bestätig"):
-            orch2.send_message(room_id=rid, prompt="@codex /goal clear")
+            orch2.send_message(SendRequest(room_id=rid, prompt="@codex /goal clear"))
         assert ledger.get_goal(g1["goal_id"])["status"] == "clear_requested"
     finally:
         orch2.close()
@@ -526,10 +527,10 @@ def test_i10_clear_and_discard_never_mark_cancelled_without_confirmed_provider_c
     codex3 = _StubbornCodex()
     orch3 = ConcileOrchestrator(event_log=log, codex=codex3)
     try:
-        disp3 = orch3.send_message(room_id=room3["room_id"], prompt="@codex /goal stubborn goal", wait_seconds=0)
+        disp3 = orch3.send_message(SendRequest(room_id=room3["room_id"], prompt="@codex /goal stubborn goal", wait_seconds=0))
         assert turn_started.wait(3.0)
         with pytest.raises(RuntimeError, match="stop|running|clear_requested|aktiv"):
-            orch3.send_message(room_id=room3["room_id"], prompt="@codex /goal clear")
+            orch3.send_message(SendRequest(room_id=room3["room_id"], prompt="@codex /goal clear"))
         assert ledger.get_goal(disp3["goal_id"])["status"] == "clear_requested"
         assert codex3.clear_called == 0  # Didn't even prematurely mark cancelled while turn was still running!
     finally:
@@ -676,13 +677,13 @@ for raw in sys.stdin:
     codex = CodexAdapter(codex_bin=str(fake_bin))
     orch = ConcileOrchestrator(event_log=log, codex=codex)
     try:
-        r_rev = orch.send_message(room_id=rid, prompt="@codex /review check auth", wait_seconds=5)
+        r_rev = orch.send_message(SendRequest(room_id=rid, prompt="@codex /review check auth", wait_seconds=5))
         _wait_run(log, r_rev["run_id"])
         sess = log.get_seat_session(rid, "codex")
         assert sess is not None
         assert int(sess["last_projected_seq"]) < int(peer_ev["seq"])
 
-        r_chat = orch.send_message(room_id=rid, prompt="@codex follow up on peer findings", wait_seconds=5)
+        r_chat = orch.send_message(SendRequest(room_id=rid, prompt="@codex follow up on peer findings", wait_seconds=5))
         _wait_run(log, r_chat["run_id"])
         assert turn_inputs_log.is_file()
         sent_text = turn_inputs_log.read_text(encoding="utf-8")
@@ -725,7 +726,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "agy_i7_nat
     peer_ev = log.append_event(rid, author_seat="codex", kind="proposal", content="PEER_HISTORY_UNSEEN_BY_NATIVE_PLAN")
     orch = ConcileOrchestrator(event_log=log, agy=adapter)
     try:
-        r_plan = orch.send_message(room_id=rid, prompt="@antigravity /plan Check /tmp/example/plan.md", wait_seconds=5)
+        r_plan = orch.send_message(SendRequest(room_id=rid, prompt="@antigravity /plan Check /tmp/example/plan.md", wait_seconds=5))
         _wait_run(log, r_plan["run_id"])
         ev_plan = [e for e in log.list_events(rid) if e["author_seat"] == "antigravity"][-1]
         argv_plan = json.loads(ev_plan["content"])
@@ -738,7 +739,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "agy_i7_nat
         assert int(sess_after_plan["last_projected_seq"]) < int(peer_ev["seq"])
 
         # Next normal chat turn (`--disable-slash-commands`) MUST still receive the unseen peer event!
-        r_chat = orch.send_message(room_id=rid, prompt="@antigravity what did codex say?", wait_seconds=5)
+        r_chat = orch.send_message(SendRequest(room_id=rid, prompt="@antigravity what did codex say?", wait_seconds=5))
         _wait_run(log, r_chat["run_id"])
         ev_chat = [e for e in log.list_events(rid) if e["author_seat"] == "antigravity"][-1]
         argv_chat = json.loads(ev_chat["content"])
@@ -873,7 +874,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "agy_i11_co
         # Dispatching a message to blocked AGY workspace-edit MUST fail pre-event without spawning AGY!
         ev_before = len(log.list_events(rid))
         with pytest.raises(ValueError, match="blocked|blockiert|封鎖"):
-            orch.send_message(room_id=rid, prompt="@antigravity edit something", wait_seconds=1)
+            orch.send_message(SendRequest(room_id=rid, prompt="@antigravity edit something", wait_seconds=1))
         assert len(log.list_events(rid)) == ev_before
         assert int(spawn_counter.read_text()) == spawns_before
     finally:

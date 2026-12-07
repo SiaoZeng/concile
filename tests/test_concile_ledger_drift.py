@@ -9,6 +9,7 @@ import threading
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from concile.dispatch_models import SendRequest
 from concile import db_schema
 from concile.codex_adapter import CodexAdapter
 from concile.event_log import EventLog
@@ -86,7 +87,7 @@ def goal_room(tmp_path):
                                            external_thread_id="thread1", **fields)
 
         def status():
-            return orch.send_message(room_id=rid, prompt="@codex /goal status")["goal"]
+            return orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal status"))["goal"]
 
         yield orch, provider, create, status
 
@@ -189,5 +190,5 @@ def test_codex_goal_ack_binds_generation_before_first_turn(tmp_path, monkeypatch
             raise AssertionError(method)
 
         monkeypatch.setattr(client, "_request", respond)
-        orch.send_message(room_id=rid, prompt="@codex /goal Check", wait_seconds=5)
+        orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal Check", wait_seconds=5))
         assert seen == [987]

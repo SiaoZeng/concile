@@ -27,7 +27,7 @@ import pytest
 
 from concile.mcp_protocol import TOOLS
 from concile.providers.drivers import driver_catalog
-from concile.server_dispatch import _validate_instance_input
+from concile.dispatch_models import parse_request
 from test_concile_ui_e2e import NODE_BIN, _find_playwright_module_path, _start_isolated_http_server
 from test_concile_ui_ux_comprehensive import _run_node_esm
 
@@ -274,12 +274,12 @@ def test_ui_instance_helpers_and_dispatch_payloads_match_schema() -> None:
     assert schema.get("additionalProperties") is False
     for payload in payloads:
         assert not _schema_errors(payload, schema), (payload, _schema_errors(payload, schema))
-        _validate_instance_input(payload)  # the server's own pre-write checks accept every UI payload
+        parse_request("instance_action", payload, strict=True)  # the server's validator accepts every UI payload
 
     # The UI refuses what the server refuses: a plain value under a secret-like name.
     with pytest.raises(ValueError) as exc:
-        _validate_instance_input({"action": "instance_action", "subaction": "save", "instance_id": "pi-x", "driver": "pi",
-                                  "env": [{"name": "OPENAI_API_KEY", "value": PLAIN_SECRET}]})
+        parse_request("instance_action", {"subaction": "save", "instance_id": "pi-x", "driver": "pi",
+                                          "env": [{"name": "OPENAI_API_KEY", "value": PLAIN_SECRET}]})
     assert PLAIN_SECRET not in str(exc.value)
 
 

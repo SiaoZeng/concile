@@ -525,6 +525,16 @@ def isolated_env(base: Path) -> Iterator[None]:
                 os.environ[k] = v
 
 
+def _turn_sender(orch: Any) -> Callable[..., Dict[str, Any]]:
+    """`orch.send_message` for the side's API: a typed `SendRequest` (plan 4E) or, on an older `--ab` REF,
+    keyword arguments. Resolved once per rig (after the side's code root was selected), outside the timed path."""
+    try:
+        from concile.dispatch_models import SendRequest
+    except ImportError:  # REF predates the typed dispatch API
+        return orch.send_message
+    return lambda **fields: orch.send_message(SendRequest(**fields))
+
+
 class Rig:
     """One fresh EventLog + orchestrator + MCP server on a temp database with fake adapters."""
 
@@ -550,6 +560,7 @@ class Rig:
             hermes_acp=self.fakes["hermes_acp"],
         )
         self.server = concile_server.ConcileServer(self.orch)
+        self.send = _turn_sender(self.orch)
         self.seats = tuple(seats)
         seat_configs = [
             {"handle": p, "provider": p, "label": p, "model": f"{p}-bench", "effort": "medium",
@@ -577,8 +588,8 @@ class Rig:
             self.fakes[p].script_status(AUTOPILOT_STATUS_SCRIPT)
         self.txns.reset()
         t0 = time.perf_counter()
-        res = self.orch.send_message(room_id=self.room_id, prompt=f"bench autopilot {self._turn_no}", mode="chat",
-                                     wait_seconds=TURN_WAIT_SECONDS)
+        res = self.send(room_id=self.room_id, prompt=f"bench autopilot {self._turn_no}", mode="chat",
+                        wait_seconds=TURN_WAIT_SECONDS)
         wall = time.perf_counter() - t0
         fg, bg = self.txns.snapshot()
         ap = res.get("autopilot") or {}
@@ -601,8 +612,8 @@ class Rig:
             f.take_self_times()
         self.txns.reset()
         t0 = time.perf_counter()
-        res = self.orch.send_message(room_id=self.room_id, prompt=f"bench turn {self._turn_no}", mode="chat",
-                                     wait_seconds=TURN_WAIT_SECONDS)
+        res = self.send(room_id=self.room_id, prompt=f"bench turn {self._turn_no}", mode="chat",
+                        wait_seconds=TURN_WAIT_SECONDS)
         wall = time.perf_counter() - t0
         fg, bg = self.txns.snapshot()
         run = res.get("run") or {}

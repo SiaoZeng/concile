@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import concile_server
+from concile.dispatch_models import SendRequest
 from concile.providers.acp.adapter import AcpAdapter
 from concile.codex_adapter import CodexAdapter
 from concile.event_log import EventLog
@@ -1082,7 +1083,7 @@ def _crash_after_migration(db_path: Path, repo: Path, room_id: str, objective: s
     log = EventLog(db_path=db_path)
     orch = ConcileOrchestrator(event_log=log, codex=CrashAtAck())
     try:
-        orch.send_message(room_id=room_id, prompt="@codex /goal " + objective, wait_seconds=5)
+        orch.send_message(SendRequest(room_id=room_id, prompt="@codex /goal " + objective, wait_seconds=5))
     finally:
         orch.close()
         log.close()
@@ -1318,7 +1319,7 @@ def _run_h1_bridge1_immortal_goals(work_dir: Path) -> Dict[str, Any]:
         # Confirm `/goal resume` is blocked before user reconciliation
         resume_blocked = False
         try:
-            orch.send_message(room_id=rid, prompt="@codex /goal resume", wait_seconds=1)
+            orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal resume", wait_seconds=1))
         except ValueError:
             resume_blocked = True
 
@@ -1570,10 +1571,10 @@ def _dispatch_pricing_candidates(log: EventLog, repo: Path, *, isolated: bool):
     try:
         plan = {}
         if isolated:
-            plan = orch.send_message(room_id=rid, prompt="/worktree create",
-                                     explicit_targets=["codex", "claude"])["plan"]
-        result = orch.send_message(room_id=rid, prompt="/discuss Fix apply_discount input validation in pricing.py",
-                                   wait_seconds=10)
+            plan = orch.send_message(SendRequest(room_id=rid, prompt="/worktree create",
+                                     explicit_targets=["codex", "claude"]))["plan"]
+        result = orch.send_message(SendRequest(room_id=rid, prompt="/discuss Fix apply_discount input validation in pricing.py",
+                                   wait_seconds=10))
         assert result["run"]["status"] == "completed", result["run"]["seat_states"]
         messages = [ev for ev in log.list_events(rid) if ev["kind"] == "critique"]
         assert {ev["author_seat"] for ev in messages} == {"codex", "claude"}
@@ -1871,10 +1872,10 @@ def _run_h2_bridge2_worktree_arena(work_dir: Path) -> Dict[str, Any]:
         assert v_claude["status"] == "completed"
 
         # One explicit user action: confirm verified patch apply of winning tested worktree (`claude`)
-        applied = review_orch.send_message(
+        applied = review_orch.send_message(SendRequest(
             room_id=rid, explicit_targets=["claude"],
             prompt=f"/worktree apply {claude_preview['base_commit']} {claude_preview['patch_sha256']}",
-        )["apply"]
+        ))["apply"]
         canonical_rc, canonical_out = _run_unittest(repo, "test_pricing.py")
 
         duration_ms = int(round((time.perf_counter() - t0) * 1000))

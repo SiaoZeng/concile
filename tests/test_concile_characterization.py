@@ -28,6 +28,7 @@ for _p in (ROOT, ROOT / "tests"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from concile.dispatch_models import SendRequest
 from concile.event_log import EventLog
 from concile.orchestrator import ConcileOrchestrator
 from concile.redaction import normalize_workspace_path
@@ -122,8 +123,8 @@ class Harness:
 
         def _run() -> None:
             try:
-                box["result"] = self.orch.send_message(room_id=self.room_id, prompt=prompt, wait_seconds=SEND_WAIT,
-                                                       **kwargs)
+                box["result"] = self.orch.send_message(SendRequest(room_id=self.room_id, prompt=prompt,
+                                                                   wait_seconds=SEND_WAIT, **kwargs))
             except BaseException as exc:  # noqa: BLE001 - re-raised in the test thread
                 box["error"] = exc
 
@@ -225,7 +226,7 @@ def harness_factory(tmp_path, monkeypatch):
 
 def test_send_message_one_seat(harness_factory):
     h = harness_factory()
-    out = h.orch.send_message(room_id=h.room_id, prompt="@codex Say hello", wait_seconds=SEND_WAIT)
+    out = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@codex Say hello", wait_seconds=SEND_WAIT))
     assert out["run"]["status"] == "completed"
     compare_golden("send_message_one_seat", h.snapshot([out]))
 
@@ -320,7 +321,7 @@ def test_send_message_live_steer_one_busy_seat(harness_factory):
     h.providers["codex"].script("wait_steer")
     box = h.send_async("@codex Refactor the module")
     h.gates.wait_passed("codex:streaming")
-    steered = h.orch.send_message(room_id=h.room_id, prompt="@codex Focus on the parser", wait_seconds=SEND_WAIT)
+    steered = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@codex Focus on the parser", wait_seconds=SEND_WAIT))
     assert steered.get("live_steered") is True
     h.gates.release("codex:before_return")
     out = h.finish(box)
@@ -340,8 +341,8 @@ def test_send_message_btw_sidecar_while_seat_busy(harness_factory):
     codex.script("reply", text="parse() returns an AST")
     box = h.send_async("@codex Review the module")
     h.gates.wait_reached("codex:hold")
-    side = h.orch.send_message(room_id=h.room_id, prompt="@codex /btw What does parse() return?",
-                               wait_seconds=SEND_WAIT)
+    side = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@codex /btw What does parse() return?",
+                               wait_seconds=SEND_WAIT))
     # The sidecar finished while the main turn is still held at its gate.
     assert h.gates.passed("codex:returning#2") and not h.gates.passed("codex:returning#1")
     h.gates.release("codex:hold")
@@ -383,6 +384,7 @@ _CRASH_CHILD = r"""
 import json, sys, threading
 root, db, workspace, seats = sys.argv[1:5]
 sys.path[:0] = [root, root + "/tests"]
+from concile.dispatch_models import SendRequest
 from concile.event_log import EventLog
 from concile.orchestrator import ConcileOrchestrator
 from replay.fake_provider import scripted_providers
@@ -395,7 +397,7 @@ log = EventLog(db_path=db)
 orch = ConcileOrchestrator(event_log=log, **providers)
 room = log.create_room(title="Characterization", workspace_path=workspace, seat_configs=json.loads(seats),
                        default_access_mode="read-only")
-out = orch.send_message(room_id=room["room_id"], prompt="@codex Write a long report", wait_seconds=0)
+out = orch.send_message(SendRequest(room_id=room["room_id"], prompt="@codex Write a long report", wait_seconds=0))
 gates.wait_passed("codex:streaming")
 log.coalescer.flush_all()  # the partial checkpoint a flusher tick would have written before the crash
 print(json.dumps({"room_id": room["room_id"], "run_id": out["run_id"]}), flush=True)
@@ -470,7 +472,7 @@ def test_send_message_crash_mid_turn_recovered_on_restart(tmp_path, monkeypatch)
         assert run["seat_states"]["codex"]["partial_text"] == "Partial answer"  # the checkpoint survives
 
         # The room is usable at once: the next turn of the same seat claims it and completes.
-        out = orch.send_message(room_id=room_id, prompt="@codex Try again", wait_seconds=SEND_WAIT)
+        out = orch.send_message(SendRequest(room_id=room_id, prompt="@codex Try again", wait_seconds=SEND_WAIT))
         assert out["run"]["status"] == "completed"
         assert [(e["status"], e["seat_handle"]) for e in _effects()] == [("cancelled", "codex"), ("done", "codex")]
 
@@ -565,7 +567,7 @@ def test_autopilot_max_rounds_sync_recursion(harness_factory):
     codex.script("reply", text=_reply("Tokenizer.", "continue", "implement the tokenizer stage now"))
     codex.script("reply", text=_reply("Parser.", "continue", "implement the parser stage after that"))
     codex.script("reply", text=_reply("Printer.", "continue", "implement the printer stage last"))
-    out = h.orch.send_message(room_id=h.room_id, prompt="@codex Build the compiler", wait_seconds=SEND_WAIT)
+    out = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@codex Build the compiler", wait_seconds=SEND_WAIT))
     assert out["autopilot"]["stop_reason"] == "max_rounds"
     assert len(codex.calls) == 3
     compare_golden("send_message_autopilot_max_rounds", _autopilot_snapshot(h, [out]))
@@ -575,7 +577,7 @@ def test_autopilot_stagnation(harness_factory):
     """One seat repeats the same non-substantive `continue`: the second round trips `stagnation`."""
     h = harness_factory(auto_mode="complete", auto_max_rounds=5)
     h.providers["codex"].default_text = _reply("Working.", "continue", "same")
-    out = h.orch.send_message(room_id=h.room_id, prompt="@codex Keep going", wait_seconds=SEND_WAIT)
+    out = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@codex Keep going", wait_seconds=SEND_WAIT))
     assert out["autopilot"]["stop_reason"] == "stagnation"
     compare_golden("send_message_autopilot_stagnation", _autopilot_snapshot(h, [out]))
 
@@ -586,7 +588,7 @@ def test_autopilot_need_human(harness_factory):
     codex = h.providers["codex"]
     codex.script("reply", text=_reply("Schema drafted.", "continue", "implement the migration scripts next"))
     codex.script("reply", text=_reply("Two targets possible.", "need_human", "which database should we target"))
-    out = h.orch.send_message(room_id=h.room_id, prompt="@codex Migrate the schema", wait_seconds=SEND_WAIT)
+    out = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@codex Migrate the schema", wait_seconds=SEND_WAIT))
     assert out["autopilot"]["stop_reason"] == "need_human"
     compare_golden("send_message_autopilot_need_human", _autopilot_snapshot(h, [out]))
 
@@ -595,7 +597,7 @@ def test_autopilot_usage_limit(harness_factory):
     """A provider failure that reads as a usage limit stops the session with `usage_limit` in round 1."""
     h = harness_factory(auto_mode="complete", auto_max_rounds=5)
     h.providers["codex"].script("error", text="You've hit your usage limit. Try again at 5pm.")
-    out = h.orch.send_message(room_id=h.room_id, prompt="@codex Build the parser", wait_seconds=SEND_WAIT)
+    out = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@codex Build the parser", wait_seconds=SEND_WAIT))
     assert out["autopilot"]["stop_reason"] == "usage_limit"
     compare_golden("send_message_autopilot_usage_limit", _autopilot_snapshot(h, [out]))
 
@@ -609,7 +611,7 @@ def test_autopilot_seat_error_serial_writers(harness_factory):
     codex.script("error", text="codex exited with status 1")
     pi.script("error", text="pi exited with status 2")
     pi.script("error", text="pi exited with status 2 again")
-    out = h.orch.send_message(room_id=h.room_id, prompt="Build the parser and document it", wait_seconds=SEND_WAIT)
+    out = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="Build the parser and document it", wait_seconds=SEND_WAIT))
     assert out["autopilot"]["stop_reason"] == "seat_error"
     hist = h.gates.history
     # Serial: within each wave @pi starts only after @codex finished.
@@ -684,7 +686,7 @@ def test_autopilot_live_steer_busy_seat(harness_factory):
     codex.script("wait_steer", gate="codex:r1")
     box = h.send_async("@codex Refactor the module")
     h.gates.wait_passed("codex:streaming")
-    steered = h.orch.send_message(room_id=h.room_id, prompt="@codex Focus on the parser", wait_seconds=SEND_WAIT)
+    steered = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@codex Focus on the parser", wait_seconds=SEND_WAIT))
     assert steered.get("live_steered") is True
     h.gates.release("codex:r1")
     out = h.finish(box)
@@ -706,8 +708,8 @@ def test_autopilot_btw_sidecar(harness_factory):
     codex.script("reply", text=_reply("Review done.", "done", "error handling reviewed"))
     box = h.send_async("@codex Review the module")
     h.gates.wait_reached("codex:hold")
-    side = h.orch.send_message(room_id=h.room_id, prompt="@codex /btw What does parse() return?",
-                               wait_seconds=SEND_WAIT)
+    side = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@codex /btw What does parse() return?",
+                               wait_seconds=SEND_WAIT))
     assert h.gates.passed("codex:returning#2") and not h.gates.passed("codex:returning#1")
     assert "autopilot" not in side
     h.gates.release("codex:hold")
@@ -793,11 +795,11 @@ def test_send_message_unknown_recipient_marks_request_failed(harness_factory):
     (a retry with the same `client_request_id` gets that outcome back), and nothing is written into the room."""
     h = harness_factory()
     with pytest.raises(ValueError) as refused:
-        h.orch.send_message(room_id=h.room_id, prompt="@nobody hello", client_request_id="req-4ca-unknown")
+        h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@nobody hello", client_request_id="req-4ca-unknown"))
     rec = h.orch.ledger.get_request("req-4ca-unknown", scope_room_id=h.room_id)
     assert rec is not None and rec["status"] == "failed", rec
     assert rec["result"]["error"] == str(refused.value)
-    retry = h.orch.send_message(room_id=h.room_id, prompt="@nobody hello", client_request_id="req-4ca-unknown")
+    retry = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@nobody hello", client_request_id="req-4ca-unknown"))
     assert retry["deduplicated"] is True and retry["request_status"] == "failed"
     assert h.log.list_events(h.room_id) == []
 
@@ -814,7 +816,7 @@ def test_send_message_unresolvable_seat_scope_marks_request_failed(harness_facto
 
     monkeypatch.setattr(h.orch.scopes, "seat_execution_scope", _no_scope)
     with pytest.raises(WorktreeError):
-        h.orch.send_message(room_id=h.room_id, prompt="@codex hello", client_request_id="req-4cd-scope")
+        h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@codex hello", client_request_id="req-4cd-scope"))
     rec = h.orch.ledger.get_request("req-4cd-scope", scope_room_id=h.room_id)
     assert rec is not None and rec["status"] == "failed", rec
     assert rec["result"]["error"] == "worktree for @codex is broken"

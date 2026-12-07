@@ -34,6 +34,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import concile_server
+from concile.dispatch_models import SendRequest
 from concile.agy_adapter import AgyAdapter
 from concile.claude_adapter import ClaudeCodeAdapter
 from concile.event_log import EventLog
@@ -288,7 +289,7 @@ def test_c2_native_ui_only_and_steer_control_guards_reject_before_event_or_provi
         # 1. `native_ui_only` commands rejected BEFORE any event append or provider call
         for cmd in ("/login", "/logout", "/keybindings", "/config", "@codex /login", "@claude /config"):
             with pytest.raises(ValueError, match="native_ui_only"):
-                orch.send_message(room_id=rid, prompt=cmd, wait_seconds=2)
+                orch.send_message(SendRequest(room_id=rid, prompt=cmd, wait_seconds=2))
 
         assert log.list_events(rid) == []
         assert not agy.turn_calls and not codex.turn_calls and not claude.turn_calls and not hermes.turn_calls
@@ -304,7 +305,7 @@ def test_c2_native_ui_only_and_steer_control_guards_reject_before_event_or_provi
         ]
         for prompt in bad_steers:
             with pytest.raises(ValueError, match="steer|control|unsupported|single|seat"):
-                orch.send_message(room_id=rid, prompt=prompt, wait_seconds=2)
+                orch.send_message(SendRequest(room_id=rid, prompt=prompt, wait_seconds=2))
 
         assert log.list_events(rid) == []
         assert not agy.turn_calls and not codex.turn_calls and not claude.turn_calls and not hermes.turn_calls
@@ -523,11 +524,11 @@ time.sleep(30)
         # 1. Negative test: peer quotes `/goal` in room history + user mentions `/goal` in prose ->
         #    MUST NEVER create a durable goal row or an 8h run, and MUST pass `--disable-slash-commands`!
         log.append_event(rid, author_seat="codex", kind="proposal", content="Suggestion: maybe run /goal rebuild everything for 8h")
-        chat_res = orch.send_message(
+        chat_res = orch.send_message(SendRequest(
             room_id=rid,
             prompt="@antigravity Summarize why Codex mentioned /goal in the message above.",
             wait_seconds=10,
-        )
+        ))
         chat_run = _wait_run_done(log, chat_res["run_id"])
         assert chat_run["status"] == "completed"
         assert chat_res["goal_id"] == ""
@@ -541,11 +542,11 @@ time.sleep(30)
         log.clear_seat_session(rid, "antigravity")
 
         # 2. Start durable AGY `/goal` -> creates durable `goals` row with extended 8h timeout
-        g_start = orch.send_message(
+        g_start = orch.send_message(SendRequest(
             room_id=rid,
             prompt="@antigravity /goal Optimize dispatch pipeline",
             wait_seconds=0,
-        )
+        ))
         gid = g_start["goal_id"]
         assert gid
         _wait_for_path(attempt1_ready, timeout=5.0)
@@ -566,7 +567,7 @@ time.sleep(30)
 
         # 3. `/goal status` inspects durable goal with 0 LLM turns
         calls_before_status = len(recorded_kwargs)
-        st_res = orch.send_message(room_id=rid, prompt="@antigravity /goal status")
+        st_res = orch.send_message(SendRequest(room_id=rid, prompt="@antigravity /goal status"))
         assert st_res["run_id"] == ""
         assert st_res["goal"]["goal_id"] == gid
         assert st_res["goal"]["status"] == "active"
@@ -574,13 +575,13 @@ time.sleep(30)
 
         # The running print process has no protocol for changing a live budget.
         with pytest.raises(ValueError):
-            orch.send_message(room_id=rid, prompt="@antigravity /goal budget time=4s")
+            orch.send_message(SendRequest(room_id=rid, prompt="@antigravity /goal budget time=4s"))
         assert len(recorded_kwargs) == calls_before_status
 
         # AGY --print has no authoritative pause/clear/resume contract.
         for action in ("pause", "clear", "resume"):
             with pytest.raises(ValueError):
-                orch.send_message(room_id=rid, prompt=f"@antigravity /goal {action}")
+                orch.send_message(SendRequest(room_id=rid, prompt=f"@antigravity /goal {action}"))
         assert len(recorded_kwargs) == calls_before_status
         assert orch.ledger.get_goal(gid)["status"] == "active"
         orch.stop_room_run(rid)
@@ -641,7 +642,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": cid, "statu
     try:
         room = log.create_room(title="AGY BG Room", workspace_path=str(tmp_path), seat_configs=_make_standard_seats())
         rid = room["room_id"]
-        out = orch.send_message(room_id=rid, prompt="@antigravity /goal Run background benchmark", wait_seconds=12)
+        out = orch.send_message(SendRequest(room_id=rid, prompt="@antigravity /goal Run background benchmark", wait_seconds=12))
         run = _wait_run_done(log, out["run_id"], timeout=10.0)
         assert run["status"] == "error"
         goal = orch.ledger.get_goal(out["goal_id"])
@@ -760,7 +761,7 @@ print(json.dumps({{
         room = log.create_room(title="Claude Goal Room", workspace_path=str(tmp_path), seat_configs=_make_standard_seats())
         rid = room["room_id"]
         # Register extra_dir so `--add-dir` propagates through orchestrator
-        orch.send_message(room_id=rid, prompt=f"/add-dir {extra_dir}")
+        orch.send_message(SendRequest(room_id=rid, prompt=f"/add-dir {extra_dir}"))
 
         # Seed untrusted peer message to verify D4 privilege separation
         peer_ev = log.append_event(
@@ -771,7 +772,7 @@ print(json.dumps({{
         )
 
         # 1. `@claude /goal` creates durable goal, passes only the authorized objective in the command channel
-        r1 = orch.send_message(room_id=rid, prompt="@claude /goal Harden token validator", wait_seconds=10)
+        r1 = orch.send_message(SendRequest(room_id=rid, prompt="@claude /goal Harden token validator", wait_seconds=10))
         gid = r1["goal_id"]
         assert gid
         run1 = _wait_run_done(log, r1["run_id"])
@@ -797,20 +798,20 @@ print(json.dumps({{
         assert g1["used_tokens"] == 1500
 
         # 2. `/goal status`, `/goal budget usd=1.00`, `/goal pause` -> ZERO LLM turns!
-        st_out = orch.send_message(room_id=rid, prompt="@claude /goal status")
+        st_out = orch.send_message(SendRequest(room_id=rid, prompt="@claude /goal status"))
         assert st_out["run_id"] == "" and st_out["goal"]["goal_id"] == gid
 
-        bud_out = orch.send_message(room_id=rid, prompt="@claude /goal budget usd=1.00")
+        bud_out = orch.send_message(SendRequest(room_id=rid, prompt="@claude /goal budget usd=1.00"))
         assert bud_out["run_id"] == "" and bud_out["goal"]["budget_usd"] == pytest.approx(1.00)
 
-        pause_out = orch.send_message(room_id=rid, prompt="@claude /goal pause")
+        pause_out = orch.send_message(SendRequest(room_id=rid, prompt="@claude /goal pause"))
         assert pause_out["run_id"] == "" and pause_out["goal"]["status"] == "paused"
 
         invocations = [json.loads(ln) for ln in goal_trace.read_text(encoding="utf-8").splitlines()]
         assert len(invocations) == 1  # ZERO LLM calls for status/budget/pause
 
         # 3. `/goal resume` -> EXACTLY 1 CLI invocation (ZERO hidden pre-sync turns!), passes `--resume` & remaining `--max-budget-usd`
-        r2 = orch.send_message(room_id=rid, prompt="@claude /goal resume", wait_seconds=10)
+        r2 = orch.send_message(SendRequest(room_id=rid, prompt="@claude /goal resume", wait_seconds=10))
         assert r2["goal_id"] == gid
         run2 = _wait_run_done(log, r2["run_id"])
         assert run2["status"] == "completed"
@@ -830,11 +831,11 @@ print(json.dumps({{
 
         # Trying `/goal resume` again fails cleanly with 0 extra LLM turns
         with pytest.raises(ValueError, match="budget|Budget|預算"):
-            orch.send_message(room_id=rid, prompt="@claude /goal resume")
+            orch.send_message(SendRequest(room_id=rid, prompt="@claude /goal resume"))
         assert len(goal_trace.read_text(encoding="utf-8").splitlines()) == 2
 
         # 4. `/goal clear` -> transitions cleanly to `cancelled` with 0 extra LLM turns
-        clr_out = orch.send_message(room_id=rid, prompt="@claude /goal clear")
+        clr_out = orch.send_message(SendRequest(room_id=rid, prompt="@claude /goal clear"))
         assert clr_out["run_id"] == "" and clr_out["goal"]["status"] == "cancelled"
         assert len(goal_trace.read_text(encoding="utf-8").splitlines()) == 2
     finally:
@@ -897,7 +898,7 @@ def test_c4_fork_creates_child_room_lineage_and_forks_codex_thread(tmp_path):
         ev2 = log.append_event(rid, author_seat="codex", kind="proposal", content="Use SQLite WAL")
         log.upsert_seat_session(rid, "codex", external_thread_id="thr_parent_42", transport="codex_app_server_stdio")
 
-        res = orch.send_message(room_id=rid, prompt="/fork New Branch")
+        res = orch.send_message(SendRequest(room_id=rid, prompt="/fork New Branch"))
         assert res["run_id"] == ""
         child = res["forked_room"]
         assert child["title"] == "New Branch"
@@ -933,7 +934,7 @@ def test_c4_rewind_scope_confirmation_chat_only_chat_and_files_drift_and_non_git
         (repo / "app.txt").write_text("v2_dirty\n", encoding="utf-8")
 
         # 1. `/rewind <seq>` creates `rewind_confirm` interaction WITHOUT mutating events or files!
-        rw1 = orch.send_message(room_id=rid, prompt=f"/rewind {e2['seq']}")
+        rw1 = orch.send_message(SendRequest(room_id=rid, prompt=f"/rewind {e2['seq']}"))
         inter1 = rw1["interaction"]
         assert inter1["kind"] == "rewind_confirm"
         assert inter1["status"] == "pending"
@@ -955,7 +956,7 @@ def test_c4_rewind_scope_confirmation_chat_only_chat_and_files_drift_and_non_git
 
         # 3. `confirm_chat_and_files` rejects workspace drift (`StaleInteractionError`) WITHOUT touching files!
         e5 = log.append_event(rid, author_seat="user", kind="question", content="Step 3")
-        rw2 = orch.send_message(room_id=rid, prompt=f"/rewind {e2['seq']} files")
+        rw2 = orch.send_message(SendRequest(room_id=rid, prompt=f"/rewind {e2['seq']} files"))
         inter2 = rw2["interaction"]
         # Drift file AFTER preview
         (repo / "app.txt").write_text("v3_drifted\n", encoding="utf-8")
@@ -965,7 +966,7 @@ def test_c4_rewind_scope_confirmation_chat_only_chat_and_files_drift_and_non_git
         assert any(e["seq"] == e5["seq"] for e in log.list_events(rid))
 
         # 4. Fresh preview + `confirm_chat_and_files` restores modified Git files to `base_head`!
-        rw3 = orch.send_message(room_id=rid, prompt=f"/rewind {e2['seq']} files")
+        rw3 = orch.send_message(SendRequest(room_id=rid, prompt=f"/rewind {e2['seq']} files"))
         inter3 = rw3["interaction"]
         res_files = orch.resolve_interaction(rid, inter3["interaction_id"], decision="confirm_chat_and_files")
         assert res_files["files_restored"] is True
@@ -981,7 +982,7 @@ def test_c4_rewind_scope_confirmation_chat_only_chat_and_files_drift_and_non_git
         ng1 = log.append_event(rid_ng, author_seat="user", kind="question", content="First")
         ng2 = log.append_event(rid_ng, author_seat="codex", kind="proposal", content="Second")
 
-        rw_ng = orch.send_message(room_id=rid_ng, prompt=f"/rewind {ng1['seq']} files")
+        rw_ng = orch.send_message(SendRequest(room_id=rid_ng, prompt=f"/rewind {ng1['seq']} files"))
         inter_ng = rw_ng["interaction"]
         assert inter_ng["payload"]["git_verified"] is False
         assert inter_ng["payload"]["options"] == ["confirm_chat_only", "cancel"]
@@ -1037,17 +1038,17 @@ def test_c4_full_slash_families_end_to_end(tmp_path, monkeypatch):
         # `/clear` targeted and room-wide
         log.upsert_seat_session(rid, "codex", external_thread_id="cdx_1", transport="codex")
         log.upsert_seat_session(rid, "claude", external_thread_id="cl_1", transport="claude")
-        orch.send_message(room_id=rid, prompt="@codex /clear")
+        orch.send_message(SendRequest(room_id=rid, prompt="@codex /clear"))
         assert log.get_seat_session(rid, "codex") is None
         assert log.get_seat_session(rid, "claude") is not None
-        orch.send_message(room_id=rid, prompt="/clear")
+        orch.send_message(SendRequest(room_id=rid, prompt="/clear"))
         assert log.get_seat_session(rid, "claude") is None
 
         # The plan overlay cannot enable write access, even if /plan off is used alone.
         with pytest.raises(ValueError):
-            orch.send_message(room_id=rid, prompt="@codex /plan on")
+            orch.send_message(SendRequest(room_id=rid, prompt="@codex /plan on"))
         for action in ("off", "on", "off"):
-            orch.send_message(room_id=rid, prompt=f"@claude /plan {action}")
+            orch.send_message(SendRequest(room_id=rid, prompt=f"@claude /plan {action}"))
             cfg = next(c for c in log.get_room(rid)["seat_configs"] if c["handle"] == "claude")
             assert cfg["plan_mode"] == (action == "on")
             assert cfg["access_mode"] == "read-only"
@@ -1058,7 +1059,7 @@ def test_c4_full_slash_families_end_to_end(tmp_path, monkeypatch):
             ("@codex /review commit HEAD~1", {"type": "commit", "sha": "HEAD~1"}, False),
             ("@codex /review ultrareview check concurrency", {"type": "custom", "instructions": "check concurrency"}, True),
         ):
-            r_rev = orch.send_message(room_id=rid, prompt=cmd, wait_seconds=5)
+            r_rev = orch.send_message(SendRequest(room_id=rid, prompt=cmd, wait_seconds=5))
             _wait_run_done(log, r_rev["run_id"])
             sc = codex.turn_calls[-1]["slash_command"]
             assert sc["name"] == "review"
@@ -1069,105 +1070,105 @@ def test_c4_full_slash_families_end_to_end(tmp_path, monkeypatch):
         # `/steer` routing to Pi and OpenCode native adapters
         log.upsert_seat_session(rid, "pi", external_thread_id="pi_sess_1", transport="pi_rpc")
         log.upsert_seat_session(rid, "opencode", external_thread_id="oc_sess_1", transport="acp_stdio")
-        st_pi = orch.send_message(room_id=rid, prompt="@pi /steer check edge cases")
+        st_pi = orch.send_message(SendRequest(room_id=rid, prompt="@pi /steer check edge cases"))
         assert st_pi["steer"]["provider"] == "pi"
         assert pi.steer_calls[-1]["args"] == ("check edge cases",)
         assert pi.steer_calls[-1]["kwargs"]["session_id"] == "pi_sess_1"
 
-        st_oc = orch.send_message(room_id=rid, prompt="@opencode /steer focus on tests")
+        st_oc = orch.send_message(SendRequest(room_id=rid, prompt="@opencode /steer focus on tests"))
         assert st_oc["steer"]["provider"] == "opencode"
         assert opencode.steer_calls[-1]["args"] == ("focus on tests",)
         assert opencode.steer_calls[-1]["kwargs"]["session_id"] == "oc_sess_1"
 
         # `/schedule once`, `/schedule cron`, `/schedule list`, `/schedule pause`, `/schedule resume`, `/schedule delete`
-        sc_once = orch.send_message(room_id=rid, prompt="@codex /schedule once 120s Run unit tests")
+        sc_once = orch.send_message(SendRequest(room_id=rid, prompt="@codex /schedule once 120s Run unit tests"))
         sid1 = sc_once["schedule"]["schedule_id"]
         assert sc_once["schedule"]["kind"] == "once"
 
-        sc_cron = orch.send_message(room_id=rid, prompt='@codex /schedule cron "*/15 * * * *" Audit diffs')
+        sc_cron = orch.send_message(SendRequest(room_id=rid, prompt='@codex /schedule cron "*/15 * * * *" Audit diffs'))
         sid2 = sc_cron["schedule"]["schedule_id"]
         assert sc_cron["schedule"]["kind"] == "cron"
         assert sc_cron["schedule"]["expr"] == "*/15 * * * *"
 
-        sc_list = orch.send_message(room_id=rid, prompt="/schedule list")
+        sc_list = orch.send_message(SendRequest(room_id=rid, prompt="/schedule list"))
         assert {s["schedule_id"] for s in sc_list["schedules"]} == {sid1, sid2}
 
-        sc_pause = orch.send_message(room_id=rid, prompt=f"/schedule pause {sid1}")
+        sc_pause = orch.send_message(SendRequest(room_id=rid, prompt=f"/schedule pause {sid1}"))
         assert sc_pause["schedule"]["status"] == "paused"
 
-        sc_resume = orch.send_message(room_id=rid, prompt=f"/schedule resume {sid1}")
+        sc_resume = orch.send_message(SendRequest(room_id=rid, prompt=f"/schedule resume {sid1}"))
         assert sc_resume["schedule"]["status"] == "active"
 
-        sc_del = orch.send_message(room_id=rid, prompt=f"/schedule delete {sid1}")
+        sc_del = orch.send_message(SendRequest(room_id=rid, prompt=f"/schedule delete {sid1}"))
         assert sc_del["deleted"] is True
         assert [s["schedule_id"] for s in orch.scheduler.list_schedules(room_id=rid)] == [sid2]
 
         # `/add-dir`, `/diff`, `/tasks`
-        ad_res = orch.send_message(room_id=rid, prompt=f"/add-dir {extra_dir}")
+        ad_res = orch.send_message(SendRequest(room_id=rid, prompt=f"/add-dir {extra_dir}"))
         assert str(extra_dir.resolve()) in ad_res["extra_dirs"]
 
         (repo / "README.md").write_text("hello\nmodified\n", encoding="utf-8")
-        diff_res = orch.send_message(room_id=rid, prompt="/diff")
+        diff_res = orch.send_message(SendRequest(room_id=rid, prompt="/diff"))
         assert "README.md" in diff_res["diff"]["git_status"]
         # Restore README cleanly before worktree apply test
         subprocess.run(["git", "checkout", "--", "README.md"], cwd=str(repo), check=True, capture_output=True)
 
-        tsk_res = orch.send_message(room_id=rid, prompt="/tasks")
+        tsk_res = orch.send_message(SendRequest(room_id=rid, prompt="/tasks"))
         assert len(tsk_res["tasks"]["active_schedules"]) == 1
 
         # `/model`, `/effort`, `/mode`
-        orch.send_message(room_id=rid, prompt="@codex /model gpt-6.2-sol-pro")
-        orch.send_message(room_id=rid, prompt="@codex /effort xhigh")
-        orch.send_message(room_id=rid, prompt="@codex /mode full-access")
+        orch.send_message(SendRequest(room_id=rid, prompt="@codex /model gpt-6.2-sol-pro"))
+        orch.send_message(SendRequest(room_id=rid, prompt="@codex /effort xhigh"))
+        orch.send_message(SendRequest(room_id=rid, prompt="@codex /mode full-access"))
         cfg_cdx = next(c for c in log.get_room(rid)["seat_configs"] if c["handle"] == "codex")
         assert cfg_cdx["model"] == "gpt-6.2-sol-pro"
         assert cfg_cdx["effort"] == "xhigh"
         assert cfg_cdx["access_mode"] == "full-access"
 
         # `/skills`, `/agents`, `/mcp`, `/hooks`
-        sk_res = orch.send_message(room_id=rid, prompt="/skills")
+        sk_res = orch.send_message(SendRequest(room_id=rid, prompt="/skills"))
         assert any(s["name"] == "lint-check" for s in sk_res["skills"])
 
-        ag_res = orch.send_message(room_id=rid, prompt="/agents")
+        ag_res = orch.send_message(SendRequest(room_id=rid, prompt="/agents"))
         assert any(a["name"] == "researcher" for a in ag_res["agy_agents"])
 
-        mcp_res = orch.send_message(room_id=rid, prompt="/mcp")
+        mcp_res = orch.send_message(SendRequest(room_id=rid, prompt="/mcp"))
         assert mcp_res["mcp"]["antigravity"]["blocks_mcp_mutations"] is False
         assert mcp_res["mcp"]["claude"]["blocks_mcp_mutations"] is True
 
-        hk_res = orch.send_message(room_id=rid, prompt="/hooks")
+        hk_res = orch.send_message(SendRequest(room_id=rid, prompt="/hooks"))
         assert any(".claude/settings.json" in p for p in hk_res["hooks"])
 
         # `/worktree status|create|diff|apply|prune|enable|disable`
-        wt_st = orch.send_message(room_id=rid, prompt="@codex /worktree status")
+        wt_st = orch.send_message(SendRequest(room_id=rid, prompt="@codex /worktree status"))
         assert wt_st["plan"]["mode"] == "git_worktree"
 
-        wt_cr = orch.send_message(room_id=rid, prompt="@codex /worktree create")
+        wt_cr = orch.send_message(SendRequest(room_id=rid, prompt="@codex /worktree create"))
         wt_path = Path(wt_cr["plan"]["worktrees"]["codex"]["worktree_path"])
         assert wt_path.is_dir()
 
         (wt_path / "README.md").write_text("hello\nfrom worktree\n", encoding="utf-8")
-        wt_df = orch.send_message(room_id=rid, prompt="@codex /worktree diff")
+        wt_df = orch.send_message(SendRequest(room_id=rid, prompt="@codex /worktree diff"))
         prev = wt_df["preview"]
         assert prev["can_apply"] is True and prev["patch_sha256"]
 
-        wt_ap = orch.send_message(
+        wt_ap = orch.send_message(SendRequest(
             room_id=rid,
             prompt=f"@codex /worktree apply {prev['base_commit']} {prev['patch_sha256']}",
-        )
+        ))
         assert wt_ap["apply"]["applied"] is True
         assert "from worktree" in (repo / "README.md").read_text(encoding="utf-8")
 
         # Clean worktree so prune removes it safely
         subprocess.run(["git", "checkout", "--", "README.md"], cwd=str(wt_path), check=True, capture_output=True)
-        wt_pr = orch.send_message(room_id=rid, prompt="/worktree prune")
+        wt_pr = orch.send_message(SendRequest(room_id=rid, prompt="/worktree prune"))
         assert any(p["seat_handle"] == "codex" for p in wt_pr["prune"]["pruned"])
 
-        wt_dis = orch.send_message(room_id=rid, prompt="/worktree disable")
+        wt_dis = orch.send_message(SendRequest(room_id=rid, prompt="/worktree disable"))
         assert wt_dis["worktree_enabled"] is False
         assert log.get_room(rid)["worktree_enabled"] is False
 
-        wt_en = orch.send_message(room_id=rid, prompt="/worktree enable")
+        wt_en = orch.send_message(SendRequest(room_id=rid, prompt="/worktree enable"))
         assert wt_en["worktree_enabled"] is True
         assert log.get_room(rid)["worktree_enabled"] is True
     finally:
@@ -1189,11 +1190,11 @@ def test_c4_context_and_usage_with_active_seat_sessions(tmp_path):
             "codex",
             last_usage={"input_tokens": 100, "output_tokens": 50, "total_tokens": 150, "cost_usd": 0.02},
         )
-        ctx_res = orch.send_message(room_id=rid, prompt="/context")
+        ctx_res = orch.send_message(SendRequest(room_id=rid, prompt="/context"))
         assert ctx_res["context"]["events_count"] >= 1
         assert any(s["seat"] == "codex" and s["thread_id"] == "cdx_ctx_1" for s in ctx_res["context"]["sessions"])
 
-        usg_res = orch.send_message(room_id=rid, prompt="/usage")
+        usg_res = orch.send_message(SendRequest(room_id=rid, prompt="/usage"))
         assert usg_res["usage"]["seats"]["codex"]["total_tokens"] == 150
     finally:
         orch.close()
@@ -1222,7 +1223,7 @@ def test_c5_structured_telemetry_persisted_to_events_runs_and_seat_sessions(tmp_
     try:
         room = log.create_room(title="Telemetry Room", workspace_path=str(tmp_path), seat_configs=_make_standard_seats())
         rid = room["room_id"]
-        out = orch.send_message(room_id=rid, prompt="@codex Apply telemetry fix", wait_seconds=10)
+        out = orch.send_message(SendRequest(room_id=rid, prompt="@codex Apply telemetry fix", wait_seconds=10))
         run = _wait_run_done(log, out["run_id"])
         assert run["status"] == "completed"
 
@@ -1577,7 +1578,7 @@ def test_c5_server_dispatch_workflow_create_handover_and_resolve_interaction(tmp
         assert not orch.agy.turn_calls
         assert len(orch.claude.turn_calls) == 1
         assert "CONFIDENTIAL_BEFORE_CONFIRM" not in orch.claude.turn_calls[0]["prompt"]
-        goal_resume = orch.send_message(room_id=rid, prompt=f"@codex /goal resume {goal['goal_id']}", wait_seconds=5)
+        goal_resume = orch.send_message(SendRequest(room_id=rid, prompt=f"@codex /goal resume {goal['goal_id']}", wait_seconds=5))
         assert goal_resume["run"]["status"] == "completed", goal_resume
         assert goal_resume["goal_id"] == goal["goal_id"]
         assert orch.codex.turn_calls[-1]["thread_id"] is None
@@ -1610,7 +1611,7 @@ def test_workflow_slash_resume_drives_real_seats_without_repeating_steps(tmp_pat
         seats = [{"handle": "builder", "provider": "codex", "access_mode": "full-access", "enabled": True},
                  {"handle": "checker", "provider": "claude", "access_mode": "read-only", "enabled": True}]
         rid = log.create_room(title="Workflow", workspace_path=str(tmp_path), seat_configs=seats)["room_id"]
-        result = orch.send_message(room_id=rid, prompt="/teamwork Inspect fixture", wait_seconds=5)
+        result = orch.send_message(SendRequest(room_id=rid, prompt="/teamwork Inspect fixture", wait_seconds=5))
         wf_id = result["workflow_id"]
         wf = orch.workflows.get_workflow(wf_id)
         assert wf["status"] == "paused", wf
@@ -1656,7 +1657,7 @@ def test_rewind_scopes_git_files_to_historical_event_and_rolls_back_on_failure(t
         (ws / "file.txt").write_text("current\n")
 
         def preview(seq):
-            return orch.send_message(room_id=rid, prompt=f"/rewind {seq} files")["interaction"]
+            return orch.send_message(SendRequest(room_id=rid, prompt=f"/rewind {seq} files"))["interaction"]
 
         assert not preview(dirty["seq"])["payload"]["git_verified"]
         confirm = preview(target["seq"])
@@ -1705,13 +1706,13 @@ def test_execution_scope_survives_session_clear_and_anchors_actual_worktree(tmp_
         seats = [{"handle": h, "provider": "codex", "enabled": True, "access_mode": "workspace-edit"}
                  for h in ("first", "second")]
         rid = log.create_room(title="worktrees", workspace_path=str(repo / "sub"), seat_configs=seats)["room_id"]
-        plan = orch.send_message(room_id=rid, prompt="@first /worktree create")["plan"]
+        plan = orch.send_message(SendRequest(room_id=rid, prompt="@first /worktree create"))["plan"]
         wt = Path(plan["worktrees"]["first"]["worktree_path"])
-        orch.send_message(room_id=rid, prompt="/clear")
+        orch.send_message(SendRequest(room_id=rid, prompt="/clear"))
         with pytest.raises(WorktreeError):
-            orch.send_message(room_id=rid, prompt="@second edit")
+            orch.send_message(SendRequest(room_id=rid, prompt="@second edit"))
         assert not codex.turn_calls
-        res = orch.send_message(room_id=rid, prompt="@first /goal update", wait_seconds=10)
+        res = orch.send_message(SendRequest(room_id=rid, prompt="@first /goal update", wait_seconds=10))
         assert res["run"]["status"] == "completed", res["run"]
         att = orch.ledger.latest_attempt(res["goal_id"])
         assert att["workspace_anchor_before"]["workspace_path"] == str(wt / "sub")
@@ -1724,15 +1725,15 @@ def test_execution_scope_survives_session_clear_and_anchors_actual_worktree(tmp_
         plain = tmp_path / "plain"
         plain.mkdir()
         rid = log.create_room(title="one writer", workspace_path=str(plain), seat_configs=seats)["room_id"]
-        chat = orch.send_message(room_id=rid, prompt="update", wait_seconds=10)
+        chat = orch.send_message(SendRequest(room_id=rid, prompt="update", wait_seconds=10))
         assert chat["run"]["status"] == "completed"
         assert {c["seat_handle"] for c in codex.turn_calls[-2:]} == {"first", "second"}
         workflow = orch.workflows.start_workflow(
             rid, "teamwork", "Update both candidates", builder_seat="first", worker_seats=["first", "second"])
         with pytest.raises(ValueError, match="@first.*@second"):
             orch.resume_workflow(rid, workflow["workflow_id"])
-        orch.send_message(room_id=rid, prompt="@first /worktree create")
-        dispatch = orch.send_message(room_id=rid, prompt="update", wait_seconds=10)
+        orch.send_message(SendRequest(room_id=rid, prompt="@first /worktree create"))
+        dispatch = orch.send_message(SendRequest(room_id=rid, prompt="update", wait_seconds=10))
         assert dispatch["run"]["status"] == "completed"
         assert {c["seat_handle"]: c["access_mode"] for c in codex.turn_calls[-2:]} == {
             "first": "workspace-edit", "second": "read-only"}
@@ -1757,14 +1758,14 @@ def test_simultaneous_separate_sends_share_a_workspace_writer_fence(tmp_path):
         seats = [{"handle": h, "provider": "codex", "access_mode": "full-access", "enabled": True}
                  for h in ("one", "two")]
         room = log.create_room(title="shared", workspace_path=str(ws), seat_configs=seats)
-        first = orch.send_message(room_id=room["room_id"], prompt="@one edit")
+        first = orch.send_message(SendRequest(room_id=room["room_id"], prompt="@one edit"))
         assert entered.wait(4)
-        other = orch.send_message(room_id=room["room_id"], prompt="@two edit", wait_seconds=3)
+        other = orch.send_message(SendRequest(room_id=room["room_id"], prompt="@two edit", wait_seconds=3))
         assert other["run"]["status"] == "error"
         assert "workspace:" in str(other["run"]["seat_states"]["two"]["error"])
         finish.set()
         assert _wait_run_done(log, first["run_id"])["status"] == "completed"
-        again = orch.send_message(room_id=room["room_id"], prompt="@two edit", wait_seconds=3)
+        again = orch.send_message(SendRequest(room_id=room["room_id"], prompt="@two edit", wait_seconds=3))
         assert again["run"]["status"] == "completed"
     finally:
         finish.set()
@@ -1807,23 +1808,23 @@ def test_dynamic_slash_dispatch_binds_provider_and_session_and_replaces_updates(
         assert entries["audit"]["seat_capabilities"]["coder"]["available"]
         before = log.list_events(rid)
         with pytest.raises(ValueError):
-            orch.send_message(room_id=rid, prompt="@alpha @beta /acp:stop right now")
+            orch.send_message(SendRequest(room_id=rid, prompt="@alpha @beta /acp:stop right now"))
         assert log.list_events(rid) == before and not remote.turn_calls
 
-        out = orch.send_message(room_id=rid, prompt="@alpha /acp:stop right now", wait_seconds=4)
+        out = orch.send_message(SendRequest(room_id=rid, prompt="@alpha /acp:stop right now", wait_seconds=4))
         assert out["run"]["status"] == "completed"
         assert remote.turn_calls[-1]["prompt"] == "/stop right now"
         assert remote.turn_calls[-1]["required_command"] == "stop" and remote.turn_calls[-1]["strict_resume"]
         remote.commands["hermes-a"] = []
         with pytest.raises(ValueError):
-            orch.send_message(room_id=rid, prompt="@alpha /acp:stop right now")
+            orch.send_message(SendRequest(room_id=rid, prompt="@alpha /acp:stop right now"))
         assert len(remote.turn_calls) == 1
 
-        orch.send_message(room_id=rid, prompt="@coder /audit inspect", wait_seconds=4)
+        orch.send_message(SendRequest(room_id=rid, prompt="@coder /audit inspect", wait_seconds=4))
         assert codex.turn_calls[-1]["slash_command"]["skill_path"].endswith("/native/SKILL.md")
-        orch.send_message(room_id=rid, prompt="@builder /agent:builder inspect", wait_seconds=4)
+        orch.send_message(SendRequest(room_id=rid, prompt="@builder /agent:builder inspect", wait_seconds=4))
         assert agy.turn_calls[-1]["agent"] == "builder"
-        orch.send_message(room_id=rid, prompt="@coder /audit-local inspect", wait_seconds=4)
+        orch.send_message(SendRequest(room_id=rid, prompt="@coder /audit-local inspect", wait_seconds=4))
         assert workspace_skill.read_text() in codex.turn_calls[-1]["prompt"]
     finally:
         orch.close()
@@ -1854,19 +1855,19 @@ print(json.dumps({{"type": "result", "result": "reply", "session_id": "child-ses
     try:
         log.upsert_seat_session(rid, "claude", external_thread_id="parent-session")
         log.upsert_seat_session(rid, "codex", external_thread_id="other-session")
-        fork = orch.send_message(room_id=rid, prompt="@claude /fork branch")
+        fork = orch.send_message(SendRequest(room_id=rid, prompt="@claude /fork branch"))
         child = fork["room_id"]
         assert fork["fork_status"] == {"claude": "pending_first_turn"}
         assert not trace.exists() and not codex.fork_calls
         assert not log.get_seat_session(child, "codex")
         for index in range(2):
-            out = orch.send_message(room_id=child, prompt="@claude hello", wait_seconds=4)
+            out = orch.send_message(SendRequest(room_id=child, prompt="@claude hello", wait_seconds=4))
             assert out["run"]["status"] == "completed"
             argv = json.loads(trace.read_text().splitlines()[index])
             assert ("--fork-session" in argv) == (index == 0)
             assert argv[argv.index("--resume") + 1] == ("parent-session" if index == 0 else "child-session")
         assert log.get_seat_session(child, "claude")["parent_thread_id"] == "parent-session"
-        failed = orch.send_message(room_id=rid, prompt="@codex /fork fork2")
+        failed = orch.send_message(SendRequest(room_id=rid, prompt="@codex /fork fork2"))
         assert failed["fork_status"] == {"codex": "failed"}
         assert not failed["forked_threads"]
         assert any("RPC rejected" in e["content"] for e in log.list_events(failed["room_id"]))
@@ -1885,11 +1886,11 @@ def test_queued_turn_observes_plan_mode_before_provider_send(tmp_path):
     lock = orch.seat_locks.get(rid, "c")
     try:
         with lock:
-            queued = orch.send_message(room_id=rid, prompt="@c first", wait_seconds=0)
-            orch.send_message(room_id=rid, prompt="@c /plan on")
+            queued = orch.send_message(SendRequest(room_id=rid, prompt="@c first", wait_seconds=0))
+            orch.send_message(SendRequest(room_id=rid, prompt="@c /plan on"))
         assert _wait_run_done(log, queued["run_id"])["status"] == "error"
         assert not claude.turn_calls
-        out = orch.send_message(room_id=rid, prompt="@c next", wait_seconds=4)
+        out = orch.send_message(SendRequest(room_id=rid, prompt="@c next", wait_seconds=4))
         assert out["run"]["status"] == "completed" and claude.turn_calls[-1]["access_mode"] == "read-only"
     finally:
         orch.close()
@@ -1908,8 +1909,8 @@ def test_malformed_verifier_closes_workflow_run_and_receipt(tmp_path, monkeypatc
             {"handle": "checker", "provider": "claude", "enabled": True, "access_mode": "read-only"},
         ])["room_id"]
         request_id = "malformed-verifier"
-        result = orch.send_message(room_id=rid, prompt="/teamwork Inspect fixture", wait_seconds=5,
-                                   client_request_id=request_id)
+        result = orch.send_message(SendRequest(room_id=rid, prompt="/teamwork Inspect fixture", wait_seconds=5,
+                                   client_request_id=request_id))
         run = result["run"]
         assert run["status"] == "error"
         assert orch.workflows.get_workflow(result["workflow_id"])["status"] == "failed"

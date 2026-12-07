@@ -13,6 +13,7 @@ from __future__ import annotations
 import threading
 from typing import Any, Callable, ContextManager, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 
+from concile.dispatch_models import SendRequest
 from concile.turns.waves import AutopilotSession, WaveRunner, WaveSpec
 
 Predicate = Callable[[Any], Any]
@@ -25,7 +26,7 @@ class TurnDispatcher(Protocol):
     """Dispatch a user turn (`TurnService.send_message` behind the facade): slash `/workflow` resume,
     interaction resumption and scheduled jobs."""
 
-    def send_message(self, **kwargs: Any) -> Dict[str, Any]: ...
+    def send_message(self, request: SendRequest) -> Dict[str, Any]: ...
 
 
 class ContinuationSink(Protocol):

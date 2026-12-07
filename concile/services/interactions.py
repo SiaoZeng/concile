@@ -15,6 +15,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from concile.autopilot import strip_control_footer
+from concile.dispatch_models import SendRequest
 from concile.execution_ledger import LeaseConflictError, StaleInteractionError
 from concile.i18n import t
 from concile.log import get_logger
@@ -635,10 +636,10 @@ class InteractionService:
             )
             reply = {"interaction": resolved_inter, "goal": updated_goal, "event": ev}
             if effective_resume_now:
-                dispatched = self._dispatcher.send_message(
+                dispatched = self._dispatcher.send_message(SendRequest(
                     room_id=room_id, prompt=f"/goal resume {gid}", explicit_targets=[goal["seat_handle"]],
                     client_request_id=resume_request_id, confirmed_resume_revision=goal["revision"] + 1,
-                )
+                ))
                 reply.update(dispatch=dispatched, run_id=dispatched["run_id"])
             return reply
 

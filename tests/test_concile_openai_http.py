@@ -24,6 +24,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import concile_server
+from concile.dispatch_models import SendRequest
 from concile.event_log import EventLog
 from concile.i18n import t
 from concile.log import ROOT_LOGGER_NAME
@@ -583,7 +584,7 @@ def test_seat_turn_through_the_orchestrator_with_an_instance_saved_by_dispatch(o
     assert policy["effective_access_mode"] == "read-only" and not policy["blocked"]
     assert policy["reason"] == t("http_provider.read_only_only", "de")
 
-    res = orch.send_message(room_id=room["room_id"], prompt="hello local model", wait_seconds=10)
+    res = orch.send_message(SendRequest(room_id=room["room_id"], prompt="hello local model", wait_seconds=10))
     run = _wait_done(log, res["run_id"])
     assert run["status"] == "completed", run
     replies = [e for e in log.list_events(room["room_id"]) if e["kind"] == "proposal"]
@@ -594,7 +595,7 @@ def test_seat_turn_through_the_orchestrator_with_an_instance_saved_by_dispatch(o
     assert not log.list_seat_sessions(room["room_id"]).get("llm", {}).get("external_thread_id")
 
     # No server-side session: the next turn carries the room transcript (incl. the previous answer) again.
-    res = orch.send_message(room_id=room["room_id"], prompt="and once more", wait_seconds=10)
+    res = orch.send_message(SendRequest(room_id=room["room_id"], prompt="and once more", wait_seconds=10))
     assert _wait_done(log, res["run_id"])["status"] == "completed"
     second = _chat_requests(fake)[1]["body"]["messages"]
     assert len(second) == 1 and second[0]["role"] == "user"

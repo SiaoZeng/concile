@@ -29,6 +29,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import concile_server as srv
+from concile.dispatch_models import SendRequest
 from concile.providers.acp.adapter import AcpAdapter, AcpClient
 from concile.agy_adapter import AgyAdapter
 from concile.claude_adapter import ClaudeCodeAdapter
@@ -378,7 +379,7 @@ def test_e2e_worktree_dispatch_and_slash_lifecycle(tmp_path):
         assert sc_p["effective_seat_policies"]["codex"]["blocked"] is False
 
         # 3d. `/worktree enable` provisions worktrees for enabled seats (never bricks them).
-        en_out = orch.send_message(room_id=rid, prompt="/worktree enable")
+        en_out = orch.send_message(SendRequest(room_id=rid, prompt="/worktree enable"))
         assert en_out["room_id"] == rid
         pols = orch.get_snapshot(rid)["effective_seat_policies"]
         assert pols["codex"]["blocked"] is False
@@ -388,10 +389,10 @@ def test_e2e_worktree_dispatch_and_slash_lifecycle(tmp_path):
         wt_file = Path(wt_info["worktree_path"]) / "a.txt"
         wt_file.write_text("v2\n", encoding="utf-8")
         diff_info = wm.preview_patch(rid, "codex")
-        apply_out = orch.send_message(
+        apply_out = orch.send_message(SendRequest(
             room_id=rid,
             prompt=f"/worktree apply @codex {diff_info['base_commit']} {diff_info['patch_sha256']}",
-        )
+        ))
         assert apply_out["room_id"] == rid
         assert (repo / "a.txt").read_text(encoding="utf-8") == "v2\n"
     finally:
@@ -555,7 +556,7 @@ def test_e2e_slash_clear_rewind_interleaved_learn_model_effort_and_fork(tmp_path
         # 4a. `/clear @codex` (trailing mention) clears ONLY @codex, preserving @antigravity.
         log.upsert_seat_session(rid1, "codex", external_thread_id="cdx_s1", transport="codex")
         log.upsert_seat_session(rid1, "antigravity", external_thread_id="agy_s1", transport="antigravity")
-        orch.send_message(room_id=rid1, prompt="/clear @codex")
+        orch.send_message(SendRequest(room_id=rid1, prompt="/clear @codex"))
         assert log.get_seat_session(rid1, "codex") is None
         assert log.get_seat_session(rid1, "antigravity")["external_thread_id"] == "agy_s1"
 
@@ -564,17 +565,17 @@ def test_e2e_slash_clear_rewind_interleaved_learn_model_effort_and_fork(tmp_path
         _ev_b1 = log.append_event(rid2, author_seat="user", kind="question", content="B q1")
         _ev_b2 = log.append_event(rid2, author_seat="codex", kind="proposal", content="B a1")
         _ev_a2 = log.append_event(rid1, author_seat="user", kind="question", content="A q2")
-        rw = orch.send_message(room_id=rid1, prompt="/rewind")
+        rw = orch.send_message(SendRequest(room_id=rid1, prompt="/rewind"))
         assert rw["interaction"]["payload"]["target_seq"] == ev_a1["seq"]
 
         # 4c. `@codex /learn` without arg succeeds; `@codex /model` reports models; `@codex /effort bogus` fails.
-        lrn = orch.send_message(room_id=rid1, prompt="@codex /learn", wait_seconds=5)
+        lrn = orch.send_message(SendRequest(room_id=rid1, prompt="@codex /learn", wait_seconds=5))
         assert lrn["room_id"] == rid1
-        mdl = orch.send_message(room_id=rid1, prompt="@codex /model")
+        mdl = orch.send_message(SendRequest(room_id=rid1, prompt="@codex /model"))
         ev_mdl = log.list_events(rid1)[-1]
         assert "codex-m1" in ev_mdl["content"]
         with pytest.raises(ValueError):
-            orch.send_message(room_id=rid1, prompt="@codex /effort bogus_level")
+            orch.send_message(SendRequest(room_id=rid1, prompt="@codex /effort bogus_level"))
 
         # 4d. `send` with `/fork` returns snapshot of the newly forked room.
         fk = _call_tool(server, "concile_app_dispatch", {"action": "send", "room_id": rid1, "prompt": "/fork Audit Fork"})

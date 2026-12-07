@@ -26,6 +26,7 @@ from typing import Dict, List
 
 import pytest
 
+from concile.dispatch_models import SendRequest
 from concile import git_utils
 from concile.event_log import EventLog
 from concile.orchestrator import ConcileOrchestrator
@@ -518,7 +519,7 @@ def test_slash_diff_runs_through_the_hardened_facade(tmp_path):
     orch = ConcileOrchestrator(event_log=log)
     try:
         rid = log.create_room(title="RCE", workspace_path=str(repo))["room_id"]
-        out = orch.send_message(room_id=rid, prompt="/diff")
+        out = orch.send_message(SendRequest(room_id=rid, prompt="/diff"))
         assert "app.py" in out["diff"]["git_status"]
         assert "app.py" in out["diff"]["diff_stat"]
     finally:
