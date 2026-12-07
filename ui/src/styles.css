@@ -451,6 +451,13 @@ html, body {
   transform: translateY(0);
 }
 
+/* Stacked toasts (several notices of one snapshot): one line each. */
+.concile-toast > div + div {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.18);
+}
+
 .icon-btn {
   border: none;
   background: transparent;

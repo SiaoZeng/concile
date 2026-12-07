@@ -91,9 +91,11 @@ async function saveFile(bytes: Uint8Array<ArrayBuffer>, filename: string): Promi
   if (S.transportMode === 'mcp') {
     // The MCP Apps sandbox has no `allow-downloads`; only the host can save a file.
     if (!app.getHostCapabilities()?.downloadFile) throw new Error(t('roomio.downloadUnsupported'));
-    await app.downloadFile({
+    const result = await app.downloadFile({
       contents: [{ type: 'resource', resource: { uri: `file:///${filename}`, mimeType: 'application/json', blob: bytesToBase64(bytes) } }],
     });
+    // Refused or cancelled by the host (a thrown request error reaches the caller as it is): nothing was saved.
+    if (result?.isError) throw new Error(t('roomio.downloadRefused'));
     return;
   }
   const url = URL.createObjectURL(new Blob([bytes], { type: 'application/json' }));
@@ -108,11 +110,13 @@ async function saveFile(bytes: Uint8Array<ArrayBuffer>, filename: string): Promi
 }
 
 let exporting = false;
+/** Progress and result of one export/import share one toast line (updated in place, not stacked). */
+const TOAST_KEY = 'roomio';
 
 export async function exportRoom(roomId: string): Promise<void> {
   if (exporting) return;
   exporting = true;
-  showToast(t('roomio.exporting', { percent: 0 }));
+  showToast(t('roomio.exporting', { percent: 0 }), TOAST_KEY);
   try {
     const { bytes, filename } = await assembleExport(
       (offset, exportedAt) => H.dispatch({
@@ -122,10 +126,10 @@ export async function exportRoom(roomId: string): Promise<void> {
         chunk_bytes: EXPORT_CHUNK_BYTES,
         ...(exportedAt !== undefined ? { exported_at: exportedAt } : {}),
       }) as Promise<ExportChunk>,
-      (done, total) => showToast(t('roomio.exporting', { percent: Math.floor((done * 100) / Math.max(1, total)) })),
+      (done, total) => showToast(t('roomio.exporting', { percent: Math.floor((done * 100) / Math.max(1, total)) }), TOAST_KEY),
     );
     await saveFile(bytes, filename);
-    showToast(t('roomio.exported', { kib: Math.ceil(bytes.length / 1024) }));
+    showToast(t('roomio.exported', { kib: Math.ceil(bytes.length / 1024) }), TOAST_KEY);
   } catch (err: any) {
     setStatusError(err instanceof ExportAssemblyError ? t(FAILURE_KEYS[err.reason]) : String(err?.message || err), 'action');
   } finally {
@@ -139,10 +143,10 @@ export async function importRoomFile(file: File): Promise<void> {
     setStatusError(t('roomio.fileTooLarge', { mib: IMPORT_MAX_BYTES / (1024 * 1024) }), 'action');
     return;
   }
-  showToast(t('roomio.importing'));
+  showToast(t('roomio.importing'), TOAST_KEY);
   try {
     await H.dispatch({ action: 'import_room', document: await file.text() });
-    showToast(t('roomio.imported'));
+    showToast(t('roomio.imported'), TOAST_KEY);
   } catch (err: any) {
     setStatusError(String(err?.message || err), 'action');
   }

@@ -41,9 +41,9 @@ import {
 function announceArrivals(events: ConcileEvent[]): void {
   const replies = events.filter((ev) => ev.author_seat !== 'user' && ['proposal', 'critique', 'decision'].includes(ev.kind));
   const notes = events.filter((ev) => ev.kind === 'system_note');
-  if (replies.length === 1) announce(t('a11y.newReply', { seat: replies[0].author_seat }));
-  else if (replies.length > 1) announce(t('a11y.newReplies', { count: replies.length }));
-  else if (notes.length) announce(t('a11y.newNote', { text: notes[notes.length - 1].content.slice(0, 200) }));
+  if (replies.length === 1) announce(t('a11y.newReply', { seat: replies[0].author_seat }), 'reply');
+  else if (replies.length > 1) announce(t('a11y.newReplies', { count: replies.length }), 'reply');
+  else if (notes.length) announce(t('a11y.newNote', { text: notes[notes.length - 1].content.slice(0, 200) }), 'reply');
 }
 
 export async function createConversationInProject(
@@ -520,7 +520,21 @@ function reusableRequestId(stored: string | null | undefined): string | undefine
   return Number.isFinite(ts) && Date.now() - ts < DISPATCH_RETRY_WINDOW_MS ? stored.slice(0, at) : undefined;
 }
 
+/**
+ * Read-only actions: no user intent to make idempotent (no retry key, no `request_status` recovery, whose receipt
+ * would not carry the result), no snapshot to apply and no status side effects (an action error on screen stays).
+ */
+const READ_ONLY_ACTIONS: ReadonlySet<string> = new Set(['search', 'export_room_chunk']);
+
+async function readOnlyDispatch(args: Record<string, any>): Promise<any> {
+  const sc = (await callServerTool('concile_app_dispatch', args))?.structuredContent;
+  if (!sc) throw new Error(t('error.loadFailed'));
+  if (sc.error) throw new Error(String(sc.error));
+  return sc;
+}
+
 export async function dispatch(args: Record<string, any>): Promise<any> {
+  if (READ_ONLY_ACTIONS.has(String(args.action))) return readOnlyDispatch(args);
   const key = 'concile.pending.' + (await safeDigestHex(JSON.stringify(args)));
   let requestId = reusableRequestId(S.pendingDispatchIds.get(key));
   try { requestId ??= reusableRequestId(sessionStorage.getItem(key)); } catch { /* Embedded storage may be disabled. */ }

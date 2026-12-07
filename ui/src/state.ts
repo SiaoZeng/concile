@@ -163,7 +163,6 @@ export const S = {
   renamingRoomId: null as string | null,
   openMenuRoomId: null as string | null,
   openMenuSub: null as 'copy' | 'split' | null,
-  toastTimer: null as number | null,
 
   slashMatches: [] as SlashCommandSpec[],
   slashSelectedIndex: 0,

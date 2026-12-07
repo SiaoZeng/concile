@@ -262,7 +262,7 @@ export function reconcileLiveZone(room: Room): void {
       refs = createLiveCard(handle, st, room.room_id, runId);
       S.liveCards.set(key, refs);
       D.elLiveZone.appendChild(refs.card);
-      announce(t('a11y.seatStatus', { seat: handle, status: localizedSeatStatus(st.status) }));
+      announce(t('a11y.seatStatus', { seat: handle, status: localizedSeatStatus(st.status) }), 'seatStatus');
     }
     refs.lastTurnId = st.turn_id || refs.lastTurnId;
     refs.lastRawStatus = st.status || refs.lastRawStatus;
@@ -283,7 +283,7 @@ export function reconcileLiveZone(room: Room): void {
         announce(t('a11y.seatStatus', {
           seat: handle,
           status: isStopping && (isQueued || isActive) ? t('msg.statusStopping') : localizedSeatStatus(st.status),
-        }));
+        }), 'seatStatus');
       }
       refs.lastStatus = effectiveStatusKey;
       if (isStopping && (isQueued || isActive)) {

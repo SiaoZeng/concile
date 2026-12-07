@@ -5,7 +5,8 @@
  * - `set(patch)` assigns the changed top-level keys (identity comparison) and notifies once.
  * - `batch(fn)` defers notification until the outermost batch ends (one render per snapshot).
  * - `subscribe(select, listener, equals)` runs `listener(next, prev)` only when the selected value changed
- *   under `equals` (default `Object.is`; `shallowEqual` for tuples of slices).
+ *   under `equals` (default `Object.is`; `shallowEqual` for tuples of slices); a throwing listener is reported
+ *   and does not stop the others.
  *
  * The state object itself is stable (consumers may keep `store.state` in a constant); `Readonly<T>` makes
  * every direct top-level assignment a type error, so all writes go through `set` and reach the subscribers.
@@ -18,6 +19,12 @@ export function shallowEqual(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
   return a.every((v, i) => Object.is(v, b[i]));
+}
+
+/** Reports a listener's error as uncaught (`reportError`: console + window `error` event), else to the console. */
+function reportListenerError(err: unknown): void {
+  if (typeof globalThis.reportError === 'function') globalThis.reportError(err);
+  else console.error('[concile] store listener failed', err);
 }
 
 interface Subscription<T> {
@@ -80,7 +87,10 @@ export class Store<T extends object> {
     };
   }
 
-  /** Notifies every subscriber whose selection changed; a `set` from a listener triggers one more pass. */
+  /**
+   * Notifies every subscriber whose selection changed; a `set` from a listener triggers one more pass. Listeners
+   * are isolated: a throwing one is reported (`reportListenerError`) and the others still run.
+   */
   private flush(): void {
     if (this.flushing) return;
     this.flushing = true;
@@ -93,7 +103,13 @@ export class Store<T extends object> {
           if (sub.equals(next, sub.last)) continue;
           const prev = sub.last;
           sub.last = next;
-          sub.listener(next, prev);
+          try {
+            sub.listener(next, prev);
+          } catch (err) {
+            // One failing listener must not starve the others nor abort the caller's render after `set`
+            // (snapshot application). It is reported like an uncaught error (console, `error` event), never hidden.
+            reportListenerError(err);
+          }
         }
       }
     } finally {

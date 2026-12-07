@@ -3,7 +3,8 @@
  *
  * Driven by a store subscription (`selectNotifyState`), compared with `diffNotifications` (pure). Every notice is
  * shown in-app (toast + the polite live region) and, when the user enabled browser notifications with the bell
- * (permission is only requested from that click) and the page is not in front, as a system notification.
+ * (permission is only requested from that click) and the page is hidden, as a system notification. A visible page
+ * without focus (the app inside an MCP host's iframe while the user types in the host) gets the in-app notice only.
  */
 import { t } from './i18n';
 import { H, selectRunningRuns, selectWaitingInteractions, store, type AppState } from './state';
@@ -112,8 +113,8 @@ function deliver(n: Notice, currentRoomId: string): void {
   const text = noticeText(n);
   // A turn that ends in the chat on screen needs no toast (the transcript shows it); screen readers still hear it.
   if (n.kind === 'waiting' || n.roomId !== currentRoomId || document.hidden) showToast(text);
-  announce(text);
-  if (!browserNotificationsOn() || (!document.hidden && document.hasFocus())) return;
+  announce(text, n.kind);
+  if (!browserNotificationsOn() || !document.hidden) return;
   try {
     const note = new Notification(t('notify.title'), { body: text, tag: `concile-${n.kind}-${n.roomId}` });
     note.onclick = () => {

@@ -251,6 +251,13 @@ export function createCompactI18nPlugin(sharedFile = SHARED_CATALOG_FILE) {
 const TEXT_PROPERTIES = new Set(['textContent', 'innerText', 'title', 'placeholder', 'ariaLabel', 'alt']);
 const TEXT_ATTRIBUTES = new Set(['title', 'aria-label', 'placeholder', 'alt']);
 const TEXT_CALLS = new Set(['showToast', 'createTextNode']);
+/**
+ * Technical identifiers that are no language and read the same in every locale (an algorithm name before a digest).
+ * Keep this list narrow: a word a translator would translate goes through `t()`.
+ */
+const TECHNICAL_TOKENS = /\bsha256\b/g;
+/** DOM methods whose string arguments become text nodes (every argument). */
+const TEXT_NODE_CALLS = new Set(['append', 'prepend', 'replaceChildren', 'before', 'after']);
 
 /** Literal text parts that reach the rendered value of `node` (branches, `+`/`||`/`??` operands, template parts). */
 function renderedLiterals(node, out) {
@@ -274,9 +281,10 @@ function renderedLiterals(node, out) {
 /**
  * Labels only by key (plan 5C): lists `file:line: text` for every literal with a word of three or more letters
  * that `ui/src/*.ts` (except the catalog `i18n.ts`) renders through a text sink: an assignment to
- * `TEXT_PROPERTIES`, `setAttribute` of `TEXT_ATTRIBUTES`, or `showToast`/`createTextNode`. Message keys
- * (arguments of `t(...)`), conditions and other call arguments are not rendered text; command and mention
- * tokens (`/btw`, `@seat`) are not words. The build fails on any hit, so new UI text goes through `t()`.
+ * `TEXT_PROPERTIES`, `setAttribute` of `TEXT_ATTRIBUTES`, `showToast`/`createTextNode`, the text argument of
+ * `mk(tag, cls, text)`, or a string argument of `TEXT_NODE_CALLS` (`el.append('…')`, `el.prepend('…')`).
+ * Message keys (arguments of `t(...)`), conditions and other call arguments are not rendered text; command and
+ * mention tokens (`/btw`, `@seat`) and `TECHNICAL_TOKENS` are not words. The build fails on any hit, so new UI text goes through `t()`.
  */
 export function untranslatedUiLiterals(srcDir = path.join(__dirname, 'src')) {
   const hits = [];
@@ -287,7 +295,7 @@ export function untranslatedUiLiterals(srcDir = path.join(__dirname, 'src')) {
       const literals = [];
       renderedLiterals(expr, literals);
       for (const lit of literals) {
-        if (/[A-Za-z]{3,}/.test(lit.text.replace(/[/@][\w.-]+/g, ''))) {
+        if (/[A-Za-z]{3,}/.test(lit.text.replace(/[/@][\w.-]+/g, '').replace(TECHNICAL_TOKENS, ''))) {
           const { line } = sf.getLineAndCharacterOfPosition(lit.getStart(sf));
           hits.push(`ui/src/${name}:${line + 1}: ${JSON.stringify(lit.text)}`);
         }
@@ -300,11 +308,15 @@ export function untranslatedUiLiterals(srcDir = path.join(__dirname, 'src')) {
       } else if (ts.isCallExpression(node)) {
         const callee = node.expression;
         const fn = ts.isPropertyAccessExpression(callee) ? callee.name.text : ts.isIdentifier(callee) ? callee.text : '';
-        const [first, second] = node.arguments;
+        const [first, second, third] = node.arguments;
         if (fn === 'setAttribute' && first && second && ts.isStringLiteral(first) && TEXT_ATTRIBUTES.has(first.text)) {
           check(second);
         } else if (TEXT_CALLS.has(fn) && first) {
           check(first);
+        } else if (fn === 'mk' && ts.isIdentifier(callee) && third) {
+          check(third); // `mk(tag, cls, text)` sets `textContent`
+        } else if (TEXT_NODE_CALLS.has(fn) && ts.isPropertyAccessExpression(callee)) {
+          node.arguments.forEach(check);
         }
       }
       ts.forEachChild(node, visit);
