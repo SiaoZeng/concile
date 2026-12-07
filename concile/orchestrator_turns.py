@@ -17,7 +17,6 @@ from typing import Any, Dict, List, Optional, Sequence, Set
 from concile.autopilot import (
     DEFAULT_ROLLING_GRACE_S,
     build_autopilot_instruction,
-    clamp_auto_max_rounds,
     evaluate_autopilot_round,
     explicit_stop_decision,
     is_usage_limit_error,
@@ -43,9 +42,7 @@ from concile.execution_ledger import (
 from concile.i18n import t, use_locale
 from concile.orchestrator_cancel import RoomDeletionRejected, _strip_leading_target_mentions, room_admitted
 from concile.orchestrator_common import (
-    _MENTION_RE,
     detect_dissent,
-    parse_mentions,
 )
 from concile.orchestrator_lifecycle import OrchestratorClosedError
 from concile.providers import registry
@@ -57,14 +54,27 @@ from concile.redaction import (
     SessionResumeError,
     TurnCancelledError,
     TurnExecutionError,
-    normalize_seat_handle,
     redact_nested,
     redact_text,
 )
+from concile.turns.plan import (
+    ROUTE_STOP,
+    SESSION_CONTINUE,
+    SESSION_START,
+    RoundState,
+    SeatFacts,
+    SendCommand,
+    btw_fork_allowed,
+    btw_sidecar_allowed,
+    embedded_native_slash_rejection,
+    needs_verifier_probe,
+    plan_btw_access,
+    plan_round,
+    plan_timeouts,
+    route_send,
+)
 from concile.slash_commands import (
-    AGY_NATIVE_SLASH,
     COMMAND_SPECS_BY_NAME,
-    LONG_HORIZON_SLASH,
     expands_natively,
     find_embedded_agy_slash,
     format_prompt_for_provider,
@@ -73,7 +83,7 @@ from concile.slash_commands import (
     seat_execution_kind,
     validate_slash_dispatch,
 )
-from concile.workflows import WORKFLOW_KINDS, WorkflowError
+from concile.workflows import WorkflowError
 from concile.workspace_evidence import (
     capture_artifact_fingerprint,
     capture_workspace_anchor,
@@ -267,6 +277,24 @@ class OrchestratorTurnMixin:
                 return DEFAULT_ROLLING_GRACE_S
         return DEFAULT_ROLLING_GRACE_S
 
+    def _sibling_multi_autopilot(self, room_id: str, targets: Sequence[Dict[str, Any]]) -> bool:
+        """Whether a live multi-seat Autopilot session runs seats of the room outside `targets`.
+
+        A 1-seat session must not start beside it (split-brain `quorum_done`); `plan_round` decides.
+        """
+        tgt_set = {c["handle"] for c in targets}
+        with self._run_lock:
+            return any(
+                len(prev.get("participants") or ()) > 1
+                and not prev["cancel_ev"].is_set()
+                and not (prev.get("superseded_ev") is not None and prev["superseded_ev"].is_set())
+                and any(
+                    info.get("room_id") == room_id and info.get("seat_handle") not in tgt_set
+                    for info in self._active_seats.values()
+                )
+                for prev in self._autopilot_sessions.get(room_id, ())
+            )
+
     @room_admitted
     def send_message(
         self,
@@ -347,18 +375,17 @@ class OrchestratorTurnMixin:
         if attachment_ids and (parsed_slash is not None or mode != "chat"):
             raise ValueError(t("attachment.chat_only", self._effective_locale()))
 
-        # Concile-native meta slash commands (`/stop [@seat]`, `/discuss`).
-        if parsed_slash and parsed_slash.name == "stop":
-            stop_seat_handles: Optional[List[str]] = None
-            if _MENTION_RE.search(clean_prompt):
-                stop_seat_handles = [c["handle"] for c in parse_mentions(
-                    clean_prompt, seat_configs, locale=self._effective_locale(), include_disabled=True,
-                )]
-            elif explicit_targets:
-                stop_seat_handles = [c["handle"] for c in parse_mentions(
-                    " ".join("@" + normalize_seat_handle(h) for h in explicit_targets),
-                    seat_configs, locale=self._effective_locale(), include_disabled=True,
-                )]
+        cmd = SendCommand(
+            prompt=clean_prompt, mode=mode, explicit_targets=tuple(explicit_targets or ()),
+            has_attachments=bool(attachment_ids), scheduled=scheduled_limits is not None, workflow_id=workflow_id,
+            workflow_verifier=workflow_verifier, timeout=timeout, auto_mode=auto_mode,
+            autopilot_round=_autopilot_round, autopilot_max_rounds=_autopilot_max_rounds,
+            continues_autopilot=_autopilot_session is not None, serial_writers_override=_serial_writers_override,
+        )
+        # Concile-native meta slash commands (`/stop [@seat]`, `/discuss`) and the target seats.
+        route = route_send(cmd, parsed_slash, seat_configs, locale=self._effective_locale())
+        if route.kind == ROUTE_STOP:
+            stop_seat_handles = list(route.stop_handles) if route.stop_handles is not None else None
             stopped = self.stop_room_run(room_id, seat_handles=stop_seat_handles)
             stop_req, stop_scope = reserved_request or (dedup_req_id, room_id)
             if stop_req:
@@ -375,25 +402,8 @@ class OrchestratorTurnMixin:
                 "stopped": stopped.get("stopped", []),
                 "run": None,
             }
-        if parsed_slash and parsed_slash.name == "discuss":
-            mode = "discuss"
-            clean_prompt = parsed_slash.arg
-            parsed_slash = None
-
-        if explicit_targets:
-            addresses = " ".join("@" + normalize_seat_handle(h) for h in explicit_targets)
-            targets = parse_mentions(addresses, seat_configs, locale=self._effective_locale())
-        elif mode == "discuss":
-            targets = [c for c in seat_configs if c.get("enabled")]
-        elif parsed_slash and parsed_slash.name in ("goal", "btw"):
-            # I1: For `/goal` and `/btw`, only leading `@mentions` select target seats; `@mentions`
-            # inside the body text remain plain data and never steer seat selection.
-            if parsed_slash.leading_mentions:
-                targets = parse_mentions(" ".join(f"@{m}" for m in parsed_slash.leading_mentions), seat_configs, locale=self._effective_locale())
-            else:
-                targets = [c for c in seat_configs if c.get("enabled")]
-        else:
-            targets = parse_mentions(clean_prompt, seat_configs, locale=self._effective_locale())
+        mode, clean_prompt, parsed_slash = route.mode, route.prompt, route.slash
+        targets = list(route.targets)
 
         run_locale = self._effective_locale()
 
@@ -421,15 +431,7 @@ class OrchestratorTurnMixin:
 
         # Targeted follow-up addressed solely to seat(s) currently queued in an active serial run
         # attaches cleanly as pre-turn guidance instead of colliding with the active workspace lease.
-        if (
-            mode == "chat"
-            and parsed_slash is None
-            and not attachment_ids
-            and scheduled_limits is None
-            and not workflow_id
-            and clean_prompt
-            and bool(explicit_targets or _MENTION_RE.search(clean_prompt))
-        ):
+        if route.queued_guidance:
             try:
                 queued_res = self._attach_queued_seat_guidance(
                     room_id,
@@ -468,9 +470,9 @@ class OrchestratorTurnMixin:
                 }
             # Targeted follow-up addressed to a SINGLE already-running seat with native mid-turn
             # steering routes cleanly to `steer_seat()` instead of starting a colliding concurrent run.
-            if len(targets) == 1 and _autopilot_round == 1:
+            if route.live_steer_handle:
                 tgt_cfg = targets[0]
-                tgt_h = tgt_cfg["handle"]
+                tgt_h = route.live_steer_handle
                 active_key = f"{room_id}:{tgt_h}"
                 with self._run_lock:
                     active_info = dict(self._active_seats.get(active_key) or {})
@@ -840,15 +842,10 @@ class OrchestratorTurnMixin:
                 is_durable_goal_run = bool(durable_targets)
 
         # I8 / D4: Reject embedded AGY slash command tokens inside native AGY slash arguments pre-event!
-        if parsed_slash and parsed_slash.name in AGY_NATIVE_SLASH and parsed_slash.action in ("run", "start"):
-            agy_targets = [c for c in targets if expands_natively(parsed_slash.name, c["provider"], self._seat_caps(c))]
-            if agy_targets:
-                embedded_tok = find_embedded_agy_slash(parsed_slash.arg)
-                if embedded_tok:
-                    _reject_pre_dispatch(ValueError(
-                        f"Embedded slash token `{embedded_tok}` inside native Antigravity `/{parsed_slash.name}` "
-                        f"cannot be safely sent on `agy --print` (unanchored body scanner; no separate literal field)."
-                    ))
+        native_reject = embedded_native_slash_rejection(
+            parsed_slash, [(c["provider"], self._seat_caps(c)) for c in targets])
+        if native_reject is not None:
+            _reject_pre_dispatch(ValueError(native_reject.message))
 
         # P0-A3 & D3: Fail-closed dispatch guard when EVERY targeted seat has an unavailable/blocked access policy.
         seat_scopes = {cfg["handle"]: self._seat_execution_scope(room, cfg) for cfg in targets}
@@ -861,85 +858,32 @@ class OrchestratorTurnMixin:
                 cfg_mode,
                 locale=run_locale,
             )
-        verifier_handle = workflow_verifier if workflow_id else ""
-        if parsed_slash and parsed_slash.name in WORKFLOW_KINDS and len(targets) > 1:
-            def _leaves_unblocked_worker(cand_handle: str) -> bool:
-                return any(
-                    o["handle"] != cand_handle and not target_policies[o["handle"]].get("blocked")
-                    for o in targets
-                )
-
-            explicit_ro = [
-                c["handle"]
-                for c in targets
-                if seat_scopes[c["handle"]][1] == "read-only"
-                and not self._seat_access_policy(c, "read-only", locale=run_locale).get("blocked")
-                and _leaves_unblocked_worker(c["handle"])
-            ]
-            # Prefer schema-enforced `@claude` when multiple seats are explicitly read-only.
-            def _schema_read_only(seat: Dict[str, Any]) -> bool:
-                return self._seat_has(seat, lambda caps: caps.structured_output and caps.read_only_enforced)
-
-            explicit_ro.sort(
-                key=lambda h: 1 if any(c["handle"] == h and _schema_read_only(c) for c in targets) else 0
-            )
-            schema_ro = [
-                c["handle"]
-                for c in targets
-                if _schema_read_only(c)
-                and not self._seat_access_policy(c, "read-only", locale=run_locale).get("blocked")
-                and _leaves_unblocked_worker(c["handle"])
-            ]
-            ro_candidates = explicit_ro or schema_ro
-            # Use an independent strict read-only verifier when a seat is explicitly configured
-            # read-only (or supports native schema-enforced read-only verification like @claude)
-            # AND at least one unblocked worker seat remains; otherwise run writer seats collaboratively.
-            if ro_candidates:
-                verifier_handle = ro_candidates[-1]
-        is_btw_slash = bool(parsed_slash and parsed_slash.name == "btw")
-        writers = [] if is_btw_slash else [
-            handle for handle, policy in target_policies.items()
-            if handle != verifier_handle and not policy.get("blocked") and not policy.get("blocks_file_writes")
-        ]
-        shared_writers = not room.get("worktree_enabled") and len(writers) > 1
-        strict_serial = (
-            bool(room.get("serial_writers", False))
-            if _serial_writers_override is None
-            else bool(_serial_writers_override)
-        )
-        is_goal_slash = bool(parsed_slash and parsed_slash.name == "goal")
-        # Multi-seat `discuss` is ALWAYS parallel; `chat` is parallel by default and only
-        # serializes when the room opted into `serial_writers=True` or on multi-seat durable `/goal`.
-        serial_chat = (
-            shared_writers
-            and (strict_serial or is_goal_slash)
-            and not workflow_id
-            and not (parsed_slash and parsed_slash.name in WORKFLOW_KINDS)
-            and mode == "chat"
-        )
-        parallel_shared_writers = (
-            shared_writers
-            and not serial_chat
-            and not is_goal_slash
-            and not workflow_id
-            and not (parsed_slash and parsed_slash.name in WORKFLOW_KINDS)
-            and mode in ("chat", "discuss")
-        )
-        workflow_serial = bool(parsed_slash and parsed_slash.name in WORKFLOW_KINDS and not workflow_id)
-        if shared_writers and not serial_chat and not parallel_shared_writers and not workflow_serial:
-            _reject_pre_dispatch(ValueError(t("worktree.parallel_writers", run_locale, seats=", ".join("@" + h for h in writers))))
-        if all(target_policies[c["handle"]].get("blocked") for c in targets):
-            first = targets[0]
-            pol = target_policies[first["handle"]]
-            _reject_pre_dispatch(ValueError(
-                t(
-                    "policy.mode_blocked",
-                    run_locale,
-                    seat=f"@{first['handle']}",
-                    mode=pol["configured_access_mode"],
-                    reason=pol.get("reason") or pol["effective_access_mode"],
-                )
-            ))
+        # The round plan (`turns/plan.py`): verifier, writer set and serialization, workflow, Autopilot.
+        probe_ro = needs_verifier_probe(route, len(targets))
+        plan = plan_round(RoundState(
+            route=route,
+            seats=tuple(SeatFacts(
+                handle=c["handle"], provider=str(c.get("provider") or ""), caps=self._seat_caps(c),
+                workspace=seat_scopes[c["handle"]][0], access_mode=seat_scopes[c["handle"]][1],
+                policy=target_policies[c["handle"]],
+                read_only_blocked=bool(probe_ro and self._seat_access_policy(
+                    c, "read-only", locale=run_locale).get("blocked")),
+            ) for c in targets),
+            room_serial_writers=bool(room.get("serial_writers", False)),
+            worktree_enabled=bool(room.get("worktree_enabled")),
+            room_auto_mode=room.get("auto_mode", "off"),
+            room_auto_max_rounds=room.get("auto_max_rounds", 12),
+            durable_goal_run=is_durable_goal_run,
+            sibling_multi_autopilot=self._sibling_multi_autopilot(room_id, targets),
+        ), cmd)
+        if plan.reject is not None:
+            _reject_pre_dispatch(ValueError(t(plan.reject.key, run_locale, **plan.reject.params)))
+        is_btw_slash = route.is_btw
+        writers = list(plan.writers)
+        strict_serial = plan.strict_serial
+        is_goal_slash = route.is_goal
+        serial_chat = plan.serial_chat
+        parallel_shared_writers = plan.parallel_shared_writers
 
         if is_durable_goal_run and not seat_goals and parsed_slash is not None:
             # D4: Objective is strictly the user's explicit `/goal` argument (never peer history).
@@ -966,36 +910,20 @@ class OrchestratorTurnMixin:
         multi_seat_goal = bool(parsed_slash and parsed_slash.name == "goal" and len(targets) > 1)
 
         active_workflow_id = workflow_id
-        if parsed_slash and parsed_slash.name in WORKFLOW_KINDS:
-            native_review = parsed_slash.name == "review"
-            native_agy_wf = (
-                len(targets) == 1
-                and self._seat_has(targets[0], lambda c: c.native_slash_expansion)
-                and parsed_slash.name in ("teamwork", "swarm", "learn")
-            )
-            default_obj = "uncommitted" if native_review else ("Capture key lessons from this conversation" if parsed_slash.name == "learn" else "")
-            workers = [
-                c["handle"]
-                for c in targets
-                if c["handle"] != verifier_handle and not target_policies[c["handle"]].get("blocked")
-            ] or [targets[0]["handle"]]
-            single_native_steps = (
-                [{"name": parsed_slash.name, "title": clean_prompt, "seat": workers[0]}]
-                if (native_review and len(workers) == 1) or native_agy_wf
-                else None
-            )
+        if plan.workflow is not None:
+            wf_plan = plan.workflow
             wf = self.workflows.start_workflow(
-                room_id, parsed_slash.name, parsed_slash.arg or default_obj,
-                builder_seat=workers[0], worker_seats=workers,
-                verifier_seat=verifier_handle,
-                verifier_budget={"max_seconds": min(int(timeout) if timeout is not None else 3600, 300)},
-                steps=single_native_steps,
+                room_id, wf_plan.kind, wf_plan.objective,
+                builder_seat=wf_plan.workers[0], worker_seats=list(wf_plan.workers),
+                verifier_seat=wf_plan.verifier,
+                verifier_budget={"max_seconds": wf_plan.verifier_max_seconds},
+                steps=[dict(step) for step in wf_plan.single_native_steps] if wf_plan.single_native_steps else None,
             )
             active_workflow_id = wf["workflow_id"]
 
         round_id = str(_round_id or "").strip() or f"rnd_{uuid.uuid4().hex[:8]}"
         question_ev: Optional[Dict[str, Any]] = None
-        if clean_prompt:
+        if plan.question == "question":
             q_meta: Dict[str, Any] = {"mode": mode}
             if attachment_ids:
                 q_meta["attachment_ids"] = list(dict.fromkeys(attachment_ids))
@@ -1014,7 +942,7 @@ class OrchestratorTurnMixin:
                 target_seats=[c["handle"] for c in targets],
                 metadata=q_meta,
             )
-        elif mode == "discuss" and _autopilot_round == 1:
+        elif plan.question == "discuss_note":
             question_ev = self.log.append_event(
                 room_id,
                 author_seat="user",
@@ -1025,58 +953,27 @@ class OrchestratorTurnMixin:
                 metadata={"mode": "discuss"},
             )
 
-        effective_auto_mode = normalize_auto_mode(
-            auto_mode if auto_mode is not None else room.get("auto_mode", "off")
-        )
-        autopilot_active = bool(
-            effective_auto_mode in ("consensus", "complete")
-            and not active_workflow_id
-            and not is_durable_goal_run
-            and not parsed_slash
-            and scheduled_limits is None
-        )
-        ap_max_rounds = clamp_auto_max_rounds(
-            _autopilot_max_rounds if _autopilot_max_rounds is not None else room.get("auto_max_rounds", 12)
-        )
+        effective_auto_mode = plan.autopilot.mode
+        autopilot_active = plan.autopilot.active
+        ap_max_rounds = plan.autopilot.max_rounds
         all_enabled_handles = [c["handle"] for c in seat_configs if c.get("enabled")]
-        if _autopilot_session is not None:
-            ap_session: Optional[Dict[str, Any]] = _autopilot_session
-            ap_cancel_ev: Optional[threading.Event] = _autopilot_session["cancel_ev"]
-            ap_superseded_ev: Optional[threading.Event] = _autopilot_session.get("superseded_ev")
-        elif autopilot_active and _autopilot_round == 1:
-            # Never spawn a competing 1-seat Autopilot session while a multi-seat Autopilot is
-            # actively running sibling seats in the same room (prevents split-brain `quorum_done`).
-            with self._run_lock:
-                tgt_set = {c["handle"] for c in targets}
-                sibling_multi_ap = any(
-                    len(prev.get("participants") or ()) > 1
-                    and not prev["cancel_ev"].is_set()
-                    and not (prev.get("superseded_ev") is not None and prev["superseded_ev"].is_set())
-                    and any(
-                        info.get("room_id") == room_id and info.get("seat_handle") not in tgt_set
-                        for info in self._active_seats.values()
-                    )
-                    for prev in self._autopilot_sessions.get(room_id, ())
-                )
-            if len(targets) == 1 and sibling_multi_ap:
-                autopilot_active = False
-                ap_cancel_ev = None
-                ap_superseded_ev = None
-                ap_session = None
-            else:
-                ap_cancel_ev = threading.Event()
-                ap_superseded_ev = threading.Event()
-                ap_session = {
-                    "cancel_ev": ap_cancel_ev,
-                    "superseded_ev": ap_superseded_ev,
-                    "run_id": "",
-                    "run_ids": set(),
-                    "participants": [c["handle"] for c in targets],
-                }
-        else:
-            ap_cancel_ev = None
-            ap_superseded_ev = None
-            ap_session = None
+        ap_session: Optional[Dict[str, Any]] = None
+        ap_cancel_ev: Optional[threading.Event] = None
+        ap_superseded_ev: Optional[threading.Event] = None
+        if plan.autopilot.session == SESSION_CONTINUE:
+            ap_session = _autopilot_session
+            ap_cancel_ev = ap_session["cancel_ev"]
+            ap_superseded_ev = ap_session.get("superseded_ev")
+        elif plan.autopilot.session == SESSION_START:
+            ap_cancel_ev = threading.Event()
+            ap_superseded_ev = threading.Event()
+            ap_session = {
+                "cancel_ev": ap_cancel_ev,
+                "superseded_ev": ap_superseded_ev,
+                "run_id": "",
+                "run_ids": set(),
+                "participants": [c["handle"] for c in targets],
+            }
         ap_summary: Dict[str, Any] = {
             "mode": effective_auto_mode,
             "active": autopilot_active,
@@ -1170,24 +1067,13 @@ class OrchestratorTurnMixin:
         done_ev = threading.Event()
         cancel_ev = threading.Event()
         seat_cancel_evs: Dict[str, threading.Event] = {c["handle"]: threading.Event() for c in targets}
-        is_workflow_run = bool(active_workflow_id or workflow_serial)
+        is_workflow_run = plan.is_workflow_run
         serial_lock = threading.Lock()
         pending_serial_seats: Set[str] = {c["handle"] for c in targets} if serial_chat else set()
         unstarted_seats: Set[str] = set() if is_workflow_run else {c["handle"] for c in targets}
         serial_cancelled_seats: Set[str] = set()
         pending_guidance: Dict[str, List[Dict[str, Any]]] = {}
-        agy_native_slash_handles: Set[str] = (
-            set()
-            if is_workflow_run
-            else {
-                c["handle"]
-                for c in targets
-                if parsed_slash is not None
-                and expands_natively(parsed_slash.name, c["provider"], self._seat_caps(c))
-                and parsed_slash.action in ("run", "start")
-                and not parsed_slash.escaped
-            }
-        )
+        agy_native_slash_handles: Set[str] = set(plan.native_slash_handles)
         inflight_entry: Dict[str, Any] = {
             "room_id": room_id,
             "cancel_ev": cancel_ev,
@@ -1270,79 +1156,18 @@ class OrchestratorTurnMixin:
                 )
         self._ensure_cancel_watcher()
 
-        effective_parallel = 1 if serial_chat else max(1, len(writers))
-        is_long_horizon = bool(parsed_slash and parsed_slash.name in LONG_HORIZON_SLASH and parsed_slash.subcommand != "clear")
-        raw_goal_env = str(os.environ.get("CONCILE_GOAL_TIMEOUT") or "").strip().lower()
-        goal_unlimited = raw_goal_env in ("", "0", "inf", "unlimited", "none")
-        if goal_unlimited:
-            goal_base_timeout = 28800
-        else:
-            try:
-                goal_base_timeout = max(3600, int(raw_goal_env))
-            except ValueError:
-                goal_base_timeout = 28800
-                goal_unlimited = True
-        try:
-            turn_default_timeout = max(60, int(os.environ.get("CONCILE_TURN_TIMEOUT") or 3600))
-        except ValueError:
-            turn_default_timeout = 3600
-        raw_max_env = str(os.environ.get("CONCILE_TURN_MAX_TIMEOUT") or "").strip().lower()
-        if raw_max_env in ("", "0", "inf", "unlimited", "none"):
-            turn_max_timeout = 0  # unlimited while actively progressing (idle_timeout still guards hangs)
-        else:
-            try:
-                parsed_max = int(raw_max_env)
-                turn_max_timeout = 0 if parsed_max <= 0 else max(turn_default_timeout, parsed_max)
-            except ValueError:
-                turn_max_timeout = 0
-        raw_idle_env = str(os.environ.get("CONCILE_IDLE_TIMEOUT") or "").strip().lower()
-        if raw_idle_env in ("", "0", "off", "none", "inf", "unlimited", "false"):
-            turn_default_idle = 0  # idle freeze-guard disabled by default (multi-day silent training/GPU runs)
-        else:
-            try:
-                parsed_idle = int(raw_idle_env)
-                turn_default_idle = 0 if parsed_idle <= 0 else max(30, parsed_idle)
-            except ValueError:
-                turn_default_idle = 0
-        explicit_timeout_passed = timeout is not None
-        eff_req_timeout = int(timeout) if explicit_timeout_passed else turn_default_timeout
-        allow_auto_extend = (not explicit_timeout_passed) and (not scheduled_limits) and (not active_workflow_id)
-        if is_long_horizon:
-            timeout_clamped = max(15, min(max(eff_req_timeout, goal_base_timeout), goal_base_timeout))
-            if allow_auto_extend and goal_unlimited:
-                idle_clamped = 0 if turn_default_idle == 0 else min(turn_default_idle, timeout_clamped)
-                turn_auto_max_timeout: Optional[int] = 0
-            else:
-                idle_clamped = (
-                    min(1800, timeout_clamped)
-                    if turn_default_idle == 0
-                    else min(turn_default_idle, timeout_clamped)
-                )
-                turn_auto_max_timeout = None
-        else:
-            if explicit_timeout_passed:
-                ceiling = max(3600, eff_req_timeout) if turn_max_timeout == 0 else max(3600, turn_max_timeout)
-            else:
-                ceiling = max(3600, turn_default_timeout)
-            timeout_clamped = max(15, min(eff_req_timeout, ceiling))
-            if allow_auto_extend:
-                idle_clamped = 0 if turn_default_idle == 0 else min(turn_default_idle, timeout_clamped)
-                turn_auto_max_timeout = 0 if turn_max_timeout == 0 else max(timeout_clamped, turn_max_timeout)
-            else:
-                idle_clamped = timeout_clamped if turn_default_idle == 0 else min(turn_default_idle, timeout_clamped)
-                turn_auto_max_timeout = None
-        # RCA Addendum #4: Bound long-running goal timeout strictly by remaining durable `budget_seconds`!
-        if active_goal is not None and active_goal.get("budget_seconds") is not None:
-            rem_secs = max(1, int(active_goal["budget_seconds"]) - int(active_goal.get("used_seconds") or 0))
-            timeout_clamped = min(timeout_clamped, rem_secs)
-            idle_clamped = timeout_clamped if idle_clamped <= 0 else min(idle_clamped, timeout_clamped)
-            turn_auto_max_timeout = None
+        effective_parallel = plan.parallel_writers
+        timeouts = plan_timeouts(
+            os.environ, timeout=timeout, long_horizon=plan.long_horizon, scheduled_limits=scheduled_limits,
+            workflow_active=bool(active_workflow_id),
+            goal_budget=(
+                (int(active_goal["budget_seconds"]), int(active_goal.get("used_seconds") or 0))
+                if active_goal is not None and active_goal.get("budget_seconds") is not None else None),
+        )
+        timeout_clamped, idle_clamped, turn_auto_max_timeout = timeouts.timeout, timeouts.idle, timeouts.auto_max
         deadline_timer = None
         if scheduled_limits and "seconds" in scheduled_limits:
             seconds = scheduled_limits["seconds"]
-            timeout_clamped = min(timeout_clamped, max(1, int(seconds)))
-            idle_clamped = timeout_clamped if idle_clamped <= 0 else min(idle_clamped, timeout_clamped)
-            turn_auto_max_timeout = None
             deadline_timer = threading.Timer(seconds, self.stop_room_run, args=(room_id,), kwargs={"run_id": run_id})
             deadline_timer.daemon = True
             deadline_timer.start()
@@ -1371,9 +1196,8 @@ class OrchestratorTurnMixin:
                 elif is_btw_slash:
                     # Cap `/btw` thinking effort to `medium` (fast side answers without mutating room config)
                     # and enforce read-only on every provider where read-only is supported.
-                    if str(effort or "").strip().lower() in ("high", "xhigh", "max"):
-                        effort = "medium"
-                    if access_mode != "read-only":
+                    effort, wants_read_only = plan_btw_access(effort, access_mode)
+                    if wants_read_only:
                         ro_pol = self._seat_access_policy(cfg, "read-only", locale=run_locale)
                         if not ro_pol.get("blocked"):
                             access_mode = "read-only"
@@ -1459,19 +1283,14 @@ class OrchestratorTurnMixin:
                 # Serialize concurrent turns per seat so a running session is NEVER corrupted
                 # or raced by a second `--resume` process. Exception: `/btw` side questions run
                 # immediately as a stateless read-only sidecar when the target seat is busy!
-                btw_sidecar = False
                 seat_lock_acquired = seat_lock.acquire(blocking=False)
                 # Fail-closed (CONTRIBUTING #4): a concurrent sidecar is only safe when the provider
                 # *enforces* read-only. Otherwise `/btw` queues behind the running turn like any writer.
-                btw_read_only_enforced = bool(seat_policy.get("blocks_file_writes"))
-                if (
-                    not seat_lock_acquired
-                    and is_btw_slash
-                    and btw_read_only_enforced
-                    and not seat_goal_id
-                    and workflow_prompt is None
-                ):
-                    btw_sidecar = True
+                btw_sidecar = btw_sidecar_allowed(
+                    lock_acquired=seat_lock_acquired, is_btw=is_btw_slash,
+                    read_only_enforced=bool(seat_policy.get("blocks_file_writes")), has_goal=bool(seat_goal_id),
+                    workflow_turn=workflow_prompt is not None)
+                if btw_sidecar:
                     run_key = f"{room_id}:{handle}:btw:{run_id}"
                 elif not seat_lock_acquired:
                     self.log.coalescer.update_seat(
@@ -1749,12 +1568,9 @@ class OrchestratorTurnMixin:
 
                     sess = {} if btw_sidecar else (proj.get("session") if isinstance(proj.get("session"), dict) else (self.log.get_seat_session(room_id, handle) or {}))
                     ext_tid = "" if btw_sidecar else str((seat_goal or {}).get("external_thread_id") or sess.get("external_thread_id") or "")
-                    btw_fork = bool(
-                        is_btw_slash
-                        and not btw_sidecar
-                        and ext_tid
-                        and seat_caps is not None and seat_caps.fork_session
-                    )
+                    btw_fork = btw_fork_allowed(
+                        is_btw=is_btw_slash, sidecar=btw_sidecar, session_id=ext_tid,
+                        can_fork=seat_caps is not None and seat_caps.fork_session)
                     if btw_sidecar:
                         # Build a compact Room Context Digest + live snapshot of the busy target seat
                         # so `/btw` answers immediately without touching the active seat's lock or session.
@@ -2843,13 +2659,7 @@ class OrchestratorTurnMixin:
                 _submit_rolling_wave(_rolling_detach)
                 return
 
-            rolling_autopilot = bool(
-                autopilot_active
-                and _autopilot_round == 1
-                and not serial_chat
-                and not active_workflow_id
-                and len(targets) >= 2
-            )
+            rolling_autopilot = plan.autopilot.rolling
 
             dissent: Dict[str, Any] = {"detected": False, "notes": []}
             try:

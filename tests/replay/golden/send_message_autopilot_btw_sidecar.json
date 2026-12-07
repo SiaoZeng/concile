@@ -1,0 +1,419 @@
+{
+  "adapter_calls": {
+    "codex": [
+      {
+        "access_mode": "read-only",
+        "callbacks": [
+          "cancellation_requested",
+          "on_context_delivered",
+          "on_delta",
+          "on_mutating_send",
+          "on_server_request",
+          "on_session_bound",
+          "on_status",
+          "on_thinking",
+          "on_turn_started"
+        ],
+        "effort": "medium",
+        "goal_mode": false,
+        "mode": "reply",
+        "model": "gpt-6.2-sol",
+        "prompt": "[Concile Group Chat: Characterization | You are @codex]\nParticipants: @codex (codex/gpt-6.2-sol), @pi (pi/anthropic/claude-sonnet-4-5)\nWorkspace: <workspace>\n\n## Group Chat History (includes @-addressed exchanges with other participants so you stay fully in sync)\n[User -> @codex]: @codex Review the module\n\n## Turn Instruction\nRespond naturally, concisely, and directly as part of this shared project chat.\nAutopilot Round 1/5 (Autonomous Execution -> Until Done with @pi): Execute concrete progress now instead of only proposing. Use `status=continue` if more work/verification remains for you; use `status=discuss` or `status=handoff to=@peer` if you hit a blocker, need peer review, or want to discuss a finding; use `status=done` ONLY when your part is verified complete; use `status=need_human` ONLY if a human decision is strictly required.\nEnd your reply with this exact single status line:\n[CONCILE_STATUS status=continue|discuss|handoff|done|need_human to=@peer reason=\"brief reason\"]",
+        "run_key": "<room#1>:codex"
+      },
+      {
+        "access_mode": "read-only",
+        "callbacks": [
+          "cancellation_requested",
+          "on_context_delivered",
+          "on_delta",
+          "on_mutating_send",
+          "on_server_request",
+          "on_session_bound",
+          "on_status",
+          "on_thinking",
+          "on_turn_started"
+        ],
+        "effort": "medium",
+        "goal_mode": false,
+        "mode": "reply",
+        "model": "gpt-6.2-sol",
+        "prompt": "SIDE QUESTION (`/btw`, READ-ONLY, LIVE SIDECAR): @codex is currently busy in an ongoing turn. Answer the user's side question concisely and immediately using the live room context below (and read-only workspace inspection only if needed). Do NOT modify files, run shell commands, or interrupt the active task.\n\n## Busy Seat Live Status\nLive partial output tail:\nReview started.\n[CONCILE_STATUS status=continue reason=\"check the error handling paths next\"]\n\n## Recent Room Context\n- [user]: @codex Review the module\n\n## User `/btw` Question\nWhat does parse() return?",
+        "run_key": "<room#1>:codex:btw:<run#3>",
+        "slash_command": {
+          "action": "run",
+          "arg": "What does parse() return?",
+          "name": "btw",
+          "subcommand": ""
+        }
+      },
+      {
+        "access_mode": "read-only",
+        "callbacks": [
+          "cancellation_requested",
+          "on_context_delivered",
+          "on_delta",
+          "on_mutating_send",
+          "on_server_request",
+          "on_session_bound",
+          "on_status",
+          "on_thinking",
+          "on_turn_started"
+        ],
+        "effort": "medium",
+        "goal_mode": false,
+        "mode": "reply",
+        "model": "gpt-6.2-sol",
+        "prompt": "[Concile Group Chat: Characterization | You are @codex]\nParticipants: @codex (codex/gpt-6.2-sol), @pi (pi/anthropic/claude-sonnet-4-5)\nWorkspace: <workspace>\n\n## Group Chat History (includes @-addressed exchanges with other participants so you stay fully in sync)\n[User -> @codex]: @codex /btw What does parse() return?\n[@codex (gpt-6.2-sol)]: parse() returns an AST\n\n## Turn Instruction\nRespond naturally, concisely, and directly as part of this shared project chat.\nAutopilot Round 2/5 (Autonomous Execution -> Until Done with @pi): Execute concrete progress now instead of only proposing. Use `status=continue` if more work/verification remains for you; use `status=discuss` or `status=handoff to=@peer` if you hit a blocker, need peer review, or want to discuss a finding; use `status=done` ONLY when your part is verified complete; use `status=need_human` ONLY if a human decision is strictly required.\nEnd your reply with this exact single status line:\n[CONCILE_STATUS status=continue|discuss|handoff|done|need_human to=@peer reason=\"brief reason\"]\n[User]: Autopilot Round 2/5: Continue implementing, testing, and verifying the next concrete step.",
+        "run_key": "<room#1>:codex",
+        "thread_id": "codex_thread_1"
+      }
+    ]
+  },
+  "adapter_side_effects": {},
+  "control_plane": {
+    "effects": [
+      [
+        "room.autopilot",
+        "#autopilot:<run#1>",
+        "done",
+        ""
+      ],
+      [
+        "seat.turn.start",
+        "codex",
+        "done",
+        ""
+      ],
+      [
+        "seat.turn.start",
+        "codex",
+        "done",
+        ""
+      ],
+      [
+        "seat.turn.start",
+        "codex+btw:<run#3>",
+        "done",
+        ""
+      ]
+    ],
+    "leases_held": [
+      "owner"
+    ]
+  },
+  "dispatch": [
+    {
+      "autopilot": {
+        "active": true,
+        "final_run_id": "<run#2>",
+        "max_rounds": 5,
+        "mode": "complete",
+        "rounds": 2,
+        "stop_reason": "quorum_done"
+      },
+      "question_event_id": "<evt#1>",
+      "round_id": "<rnd#1>",
+      "run_id": "<run#1>",
+      "targets": [
+        "codex"
+      ]
+    },
+    {
+      "question_event_id": "<evt#2>",
+      "round_id": "<rnd#2>",
+      "run_id": "<run#3>",
+      "targets": [
+        "codex"
+      ]
+    }
+  ],
+  "events": [
+    {
+      "author_seat": "user",
+      "content": "@codex Review the module",
+      "event_id": "<evt#1>",
+      "kind": "question",
+      "metadata": {
+        "mode": "chat"
+      },
+      "round_id": "<rnd#1>",
+      "target_seats": [
+        "codex"
+      ]
+    },
+    {
+      "author_seat": "user",
+      "content": "@codex /btw What does parse() return?",
+      "event_id": "<evt#2>",
+      "kind": "question",
+      "metadata": {
+        "mode": "chat",
+        "slash": {
+          "action": "run",
+          "arg": "What does parse() return?",
+          "name": "btw",
+          "subcommand": ""
+        }
+      },
+      "round_id": "<rnd#2>",
+      "target_seats": [
+        "codex"
+      ]
+    },
+    {
+      "author_seat": "codex",
+      "content": "parse() returns an AST",
+      "event_id": "<evt#3>",
+      "kind": "proposal",
+      "metadata": {
+        "access_mode": "read-only",
+        "btw_sidecar": true,
+        "configured_access_mode": "read-only",
+        "cost_reported": false,
+        "duration_ms": "<time>",
+        "effective_access_mode": "read-only",
+        "effort": "medium",
+        "label": "Codex",
+        "model": "gpt-6.2-sol",
+        "provider": "codex",
+        "run_id": "<run#3>",
+        "slash": "btw",
+        "transport": "codex_fake",
+        "usage": {
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15
+        }
+      },
+      "round_id": "<rnd#2>",
+      "target_seats": []
+    },
+    {
+      "author_seat": "codex",
+      "content": "Review started.\n[CONCILE_STATUS status=continue reason=\"check the error handling paths next\"]",
+      "event_id": "<evt#4>",
+      "kind": "proposal",
+      "metadata": {
+        "access_mode": "read-only",
+        "autopilot": {
+          "explicit": true,
+          "max_rounds": 5,
+          "reason": "check the error handling paths next",
+          "round": 1,
+          "status": "continue",
+          "to": []
+        },
+        "configured_access_mode": "read-only",
+        "cost_reported": false,
+        "duration_ms": "<time>",
+        "effective_access_mode": "read-only",
+        "effort": "medium",
+        "label": "Codex",
+        "model": "gpt-6.2-sol",
+        "provider": "codex",
+        "run_id": "<run#1>",
+        "transport": "codex_fake",
+        "usage": {
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15
+        }
+      },
+      "round_id": "<rnd#1>",
+      "target_seats": []
+    },
+    {
+      "author_seat": "user",
+      "content": "[Autopilot · Round 2/5] Continuing work on @codex…",
+      "event_id": "<evt#5>",
+      "kind": "system_note",
+      "metadata": {
+        "autopilot": true,
+        "autopilot_event": "continue_work",
+        "max_rounds": 5,
+        "reason_code": "work_remaining",
+        "round": 2
+      },
+      "round_id": "<rnd#3>",
+      "target_seats": [
+        "codex"
+      ]
+    },
+    {
+      "author_seat": "codex",
+      "content": "Review done.\n[CONCILE_STATUS status=done reason=\"error handling reviewed\"]",
+      "event_id": "<evt#6>",
+      "kind": "proposal",
+      "metadata": {
+        "access_mode": "read-only",
+        "autopilot": {
+          "explicit": true,
+          "max_rounds": 5,
+          "reason": "error handling reviewed",
+          "round": 2,
+          "status": "done",
+          "to": []
+        },
+        "configured_access_mode": "read-only",
+        "cost_reported": false,
+        "duration_ms": "<time>",
+        "effective_access_mode": "read-only",
+        "effort": "medium",
+        "label": "Codex",
+        "model": "gpt-6.2-sol",
+        "provider": "codex",
+        "run_id": "<run#2>",
+        "transport": "codex_fake",
+        "usage": {
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15
+        }
+      },
+      "round_id": "<rnd#3>",
+      "target_seats": []
+    },
+    {
+      "author_seat": "user",
+      "content": "[Autopilot] Completed (all seats verified done after 2 round(s)).",
+      "event_id": "<evt#7>",
+      "kind": "system_note",
+      "metadata": {
+        "auto_mode": "complete",
+        "autopilot": true,
+        "autopilot_event": "stop_done",
+        "reason_code": "quorum_done",
+        "resumable": false,
+        "round": 2,
+        "workspace_scan_capped": false
+      },
+      "round_id": "",
+      "target_seats": []
+    }
+  ],
+  "interactions": [],
+  "runs": [
+    {
+      "attempt_id": "",
+      "dissent": {
+        "detected": false,
+        "notes": []
+      },
+      "goal_id": "",
+      "mode": "chat",
+      "prompt_preview": "@codex Review the module",
+      "round_id": "<rnd#1>",
+      "run_id": "<run#1>",
+      "seat_states": {
+        "codex": {
+          "access_mode": "read-only",
+          "activity": "",
+          "cost_reported": false,
+          "duration_ms": "<time>",
+          "effort": "medium",
+          "error": "",
+          "event_id": "<evt#4>",
+          "label": "Codex",
+          "model": "gpt-6.2-sol",
+          "partial_text": "Review started.\n[CONCILE_STATUS status=continue reason=\"check the error handling paths next\"]",
+          "partial_thinking": "",
+          "provider": "codex",
+          "queued_note_mode": "",
+          "status": "completed",
+          "thread_id": "codex_thread_1",
+          "transport": "codex_fake",
+          "turn_id": "codex_turn_1",
+          "updated_at": "<time>",
+          "usage": {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "total_tokens": 15
+          }
+        }
+      },
+      "status": "completed"
+    },
+    {
+      "attempt_id": "",
+      "dissent": {
+        "detected": false,
+        "notes": []
+      },
+      "goal_id": "",
+      "mode": "chat",
+      "prompt_preview": "@codex /btw What does parse() return?",
+      "round_id": "<rnd#2>",
+      "run_id": "<run#3>",
+      "seat_states": {
+        "codex": {
+          "access_mode": "read-only",
+          "activity": "",
+          "cost_reported": false,
+          "duration_ms": "<time>",
+          "effort": "medium",
+          "error": "",
+          "event_id": "<evt#3>",
+          "label": "Codex",
+          "model": "gpt-6.2-sol",
+          "partial_text": "parse() returns an AST",
+          "partial_thinking": "",
+          "provider": "codex",
+          "queued_note_mode": "",
+          "slash": "btw",
+          "status": "completed",
+          "thread_id": "",
+          "transport": "codex_fake",
+          "turn_id": "codex_turn_2",
+          "updated_at": "<time>",
+          "usage": {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "total_tokens": 15
+          }
+        }
+      },
+      "status": "completed"
+    },
+    {
+      "attempt_id": "",
+      "dissent": {
+        "detected": false,
+        "notes": []
+      },
+      "goal_id": "",
+      "mode": "chat",
+      "prompt_preview": "Autopilot Round 2/5: Continue implementing, testing, and verifying the next concrete step.",
+      "round_id": "<rnd#3>",
+      "run_id": "<run#2>",
+      "seat_states": {
+        "codex": {
+          "access_mode": "read-only",
+          "activity": "",
+          "cost_reported": false,
+          "duration_ms": "<time>",
+          "effort": "medium",
+          "error": "",
+          "event_id": "<evt#6>",
+          "label": "Codex",
+          "model": "gpt-6.2-sol",
+          "partial_text": "Review done.\n[CONCILE_STATUS status=done reason=\"error handling reviewed\"]",
+          "partial_thinking": "",
+          "provider": "codex",
+          "queued_note_mode": "",
+          "status": "completed",
+          "thread_id": "codex_thread_1",
+          "transport": "codex_fake",
+          "turn_id": "codex_turn_3",
+          "updated_at": "<time>",
+          "usage": {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "total_tokens": 15
+          }
+        }
+      },
+      "status": "completed"
+    }
+  ]
+}

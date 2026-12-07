@@ -77,18 +77,36 @@ class Harness:
 
         # Instrument persistence hooks (instance attributes only) so tests can wait on them.
         orig_append = self.log.append_event
+        counts: Dict[str, int] = {}
+        counts_lock = threading.Lock()
+
+        def _mark_counted(label: str) -> None:
+            # `<label>` once, plus `<label>#<n>` for the n-th occurrence (multi-round scenarios).
+            with counts_lock:
+                counts[label] = counts.get(label, 0) + 1
+                n = counts[label]
+            self.gates.mark(label)
+            self.gates.mark(f"{label}#{n}")
 
         def _append_event(*args: Any, **kwargs: Any) -> Dict[str, Any]:
             ev = orig_append(*args, **kwargs)
-            self.gates.mark(f"event:{ev.get('author_seat')}:{ev.get('kind')}")
-            self.gates.mark(f"event:{ev.get('author_seat')}")
+            _mark_counted(f"event:{ev.get('author_seat')}:{ev.get('kind')}")
+            _mark_counted(f"event:{ev.get('author_seat')}")
             meta = ev.get("metadata") if isinstance(ev.get("metadata"), dict) else {}
             if meta.get("reason_code"):
                 # Autopilot notes (`waiting_inflight`, `rolling_work`, `quorum_done`, ...).
-                self.gates.mark(f"note:{meta['reason_code']}")
+                _mark_counted(f"note:{meta['reason_code']}")
             return ev
 
         monkeypatch.setattr(self.log, "append_event", _append_event)
+        orig_finish = self.log.finish_run
+
+        def _finish_run(*args: Any, **kwargs: Any) -> Any:
+            out = orig_finish(*args, **kwargs)
+            _mark_counted("run_finished")
+            return out
+
+        monkeypatch.setattr(self.log, "finish_run", _finish_run)
         orig_create = self.orch.ledger.create_interaction
 
         def _create_interaction(*args: Any, **kwargs: Any) -> Dict[str, Any]:
@@ -129,13 +147,27 @@ class Harness:
                     if isinstance(e.get("metadata"), dict) and e["metadata"].get("run_id")]
         return list(dict.fromkeys(ids))
 
-    def snapshot(self, dispatched: List[Dict[str, Any]], *, all_runs: bool = False) -> Dict[str, Any]:
+    def control_plane(self) -> Dict[str, Any]:
+        """Settled control plane after the scenario: every effect (sorted, order-free) and the leases still held."""
+        with self.log._read() as conn:
+            effects = [[str(r[0]), str(r[1] or ""), str(r[2]), str(r[3] or "")] for r in conn.execute(
+                "SELECT kind, seat_handle, status, error FROM effects WHERE room_id = ? ORDER BY created_at",
+                (self.room_id,))]
+            # A released lease keeps its row with an empty owner; the process's `owner:` lease lives until close().
+            leases = sorted(str(r[0]).split(":", 1)[0] for r in conn.execute(
+                "SELECT lease_key FROM seat_leases WHERE owner_id != ''"))
+        # Normalized after the rest of the snapshot (alias numbering follows the events), then sorted: the
+        # creation order of parallel seats' effects is not part of the contract.
+        return {"effects": sorted(self.norm.value(effects)), "leases_held": leases}
+
+    def snapshot(self, dispatched: List[Dict[str, Any]], *, all_runs: bool = False,
+                 control_plane: bool = False) -> Dict[str, Any]:
         events = self.log.list_events(self.room_id)
         runs = [self.log.get_run(rid) for rid in self._run_ids(dispatched, events, all_runs)]
         for run in runs:
             assert run is not None and run["status"] != "running", f"run still running: {run}"
         interactions = self.orch.ledger.list_pending_interactions(self.room_id, include_terminal=True)
-        return {
+        snap = {
             "dispatch": [self.norm.value({
                 **{k: d.get(k) for k in ("run_id", "round_id", "targets", "question_event_id")},
                 # Pre-dispatch routing outcomes (live-steer, queued guidance) and the Autopilot summary.
@@ -159,6 +191,9 @@ class Harness:
                                      for name, p in sorted(self.providers.items())
                                      if p.cancel_keys or p.steers or p.decisions},
         }
+        if control_plane:
+            snap["control_plane"] = self.control_plane()
+        return snap
 
     def close(self) -> None:
         self.gates.abort()
@@ -451,3 +486,269 @@ def test_send_message_crash_mid_turn_recovered_on_restart(tmp_path, monkeypatch)
             p.close()
         orch.close()
         log.close()
+
+
+# --------------------------------------------------------------------------- Autopilot and wave scenarios (4C)
+#
+# Pinned before `send_message` is decomposed (plan task 4C): the Autopilot coordinator (rolling waves with
+# `_rolling_detach`, the synchronous round loop that recurses through `send_message(_inline_execute=True)`),
+# its stop reasons and the pre-dispatch paths that run while an Autopilot session is active. Every scenario
+# also pins the settled control plane (effects and leases). Seat replies end in the machine status footer the
+# coordinator parses; interleavings are forced with gates and counted checkpoints (`<label>#<n>`).
+
+_STATUS = '[CONCILE_STATUS status={} reason="{}"]'
+
+
+def _reply(text: str, status: str, reason: str, to: str = "") -> str:
+    footer = _STATUS.format(status, reason)
+    if to:
+        footer = footer.replace(f"status={status} ", f"status={status} to={to} ")
+    return f"{text}\n{footer}"
+
+
+def _autopilot_snapshot(h: Harness, dispatched: List[Dict[str, Any]]) -> Dict[str, Any]:
+    return h.snapshot(dispatched, all_runs=True, control_plane=True)
+
+
+def test_autopilot_consensus_rolling_three_rounds(harness_factory):
+    """Consensus, two seats, rolling waves: round 1 chat, rounds 2-3 discuss, ends by `quorum_consensus`.
+
+    Each round @pi is held until the coordinator has evaluated @codex alone (`waiting_inflight`), so every
+    batch holds exactly one seat. Round 2 @pi raises `discuss`, which clears the quorum for round 3.
+    """
+    h = harness_factory(gates=["pi:r1", "pi:r2", "pi:r3"], auto_mode="consensus", auto_max_rounds=5)
+    h.orch._autopilot_rolling_grace_s = 0.0
+    codex, pi = h.providers["codex"], h.providers["pi"]
+    codex.script("reply", text=_reply("Option A: SQLite.", "done", "sqlite fits the single-writer model"))
+    codex.script("reply", text=_reply("Still option A.", "done", "sqlite still fits after review"))
+    codex.script("reply", text=_reply("WAL answers the edge case.", "done", "wal mode covers concurrent reads"))
+    pi.script("reply", text=_reply("Option A as well.", "done", "sqlite is enough here"), gate="pi:r1")
+    pi.script("reply", text=_reply("Concurrent readers?", "discuss", "concurrent readers need a check"), gate="pi:r2")
+    pi.script("reply", text=_reply("Agreed.", "done", "wal mode settles it"), gate="pi:r3")
+    box = h.send_async("Which storage engine should we use?")
+    for rnd in (1, 2, 3):
+        h.gates.wait_passed(f"note:waiting_inflight#{rnd}")
+        h.gates.release(f"pi:r{rnd}")
+    out = h.finish(box)
+    assert out["autopilot"]["stop_reason"] == "quorum_consensus"
+    assert out["autopilot"]["rounds"] == 3
+    compare_golden("send_message_autopilot_consensus_three_rounds", _autopilot_snapshot(h, [out]))
+
+
+def test_autopilot_rolling_detach_four_waves(harness_factory):
+    """Complete, two seats: @codex rolls through waves 2 and 3 (`_rolling_detach`) while @pi is in flight,
+    then a late-result sync wave 4 integrates @pi before `quorum_done`."""
+    h = harness_factory(gates=["pi:hold"], auto_mode="complete", auto_max_rounds=6)
+    h.orch._autopilot_rolling_grace_s = 0.0
+    codex, pi = h.providers["codex"], h.providers["pi"]
+    codex.default_text = _reply("Synced.", "done", "late result integrated")
+    codex.script("reply", text=_reply("Module skeleton.", "continue", "draft the parser module first"))
+    codex.script("reply", text=_reply("Parser drafted.", "continue", "write unit tests for the parser next"))
+    codex.script("reply", text=_reply("Tests written.", "done", "parser and tests complete"))
+    pi.script("reply", text=_reply("Docs updated.", "done", "documentation complete"), gate="pi:hold")
+    box = h.send_async("Build the parser and document it")
+    h.gates.wait_reached("pi:hold")
+    h.gates.wait_passed("note:waiting_inflight")
+    assert h.gates.passed("codex:returning#3") and not h.gates.passed("pi:returning")
+    h.gates.release("pi:hold")
+    out = h.finish(box)
+    assert out["autopilot"]["stop_reason"] == "quorum_done"
+    assert out["autopilot"]["rounds"] == 4
+    compare_golden("send_message_autopilot_rolling_detach_four_waves", _autopilot_snapshot(h, [out]))
+
+
+def test_autopilot_max_rounds_sync_recursion(harness_factory):
+    """One seat: the synchronous round loop recurses through `send_message(_inline_execute=True)` until
+    `max_rounds` (3) stops it; every round is its own run."""
+    h = harness_factory(auto_mode="complete", auto_max_rounds=3)
+    codex = h.providers["codex"]
+    codex.script("reply", text=_reply("Tokenizer.", "continue", "implement the tokenizer stage now"))
+    codex.script("reply", text=_reply("Parser.", "continue", "implement the parser stage after that"))
+    codex.script("reply", text=_reply("Printer.", "continue", "implement the printer stage last"))
+    out = h.orch.send_message(room_id=h.room_id, prompt="@codex Build the compiler", wait_seconds=SEND_WAIT)
+    assert out["autopilot"]["stop_reason"] == "max_rounds"
+    assert len(codex.calls) == 3
+    compare_golden("send_message_autopilot_max_rounds", _autopilot_snapshot(h, [out]))
+
+
+def test_autopilot_stagnation(harness_factory):
+    """One seat repeats the same non-substantive `continue`: the second round trips `stagnation`."""
+    h = harness_factory(auto_mode="complete", auto_max_rounds=5)
+    h.providers["codex"].default_text = _reply("Working.", "continue", "same")
+    out = h.orch.send_message(room_id=h.room_id, prompt="@codex Keep going", wait_seconds=SEND_WAIT)
+    assert out["autopilot"]["stop_reason"] == "stagnation"
+    compare_golden("send_message_autopilot_stagnation", _autopilot_snapshot(h, [out]))
+
+
+def test_autopilot_need_human(harness_factory):
+    """Round 2 asks for a human decision: `need_human` stops the session (not resumable)."""
+    h = harness_factory(auto_mode="complete", auto_max_rounds=5)
+    codex = h.providers["codex"]
+    codex.script("reply", text=_reply("Schema drafted.", "continue", "implement the migration scripts next"))
+    codex.script("reply", text=_reply("Two targets possible.", "need_human", "which database should we target"))
+    out = h.orch.send_message(room_id=h.room_id, prompt="@codex Migrate the schema", wait_seconds=SEND_WAIT)
+    assert out["autopilot"]["stop_reason"] == "need_human"
+    compare_golden("send_message_autopilot_need_human", _autopilot_snapshot(h, [out]))
+
+
+def test_autopilot_usage_limit(harness_factory):
+    """A provider failure that reads as a usage limit stops the session with `usage_limit` in round 1."""
+    h = harness_factory(auto_mode="complete", auto_max_rounds=5)
+    h.providers["codex"].script("error", text="You've hit your usage limit. Try again at 5pm.")
+    out = h.orch.send_message(room_id=h.room_id, prompt="@codex Build the parser", wait_seconds=SEND_WAIT)
+    assert out["autopilot"]["stop_reason"] == "usage_limit"
+    compare_golden("send_message_autopilot_usage_limit", _autopilot_snapshot(h, [out]))
+
+
+def test_autopilot_seat_error_serial_writers(harness_factory):
+    """Serial writers inside every wave (synchronous loop, two seats). Round 1: @pi fails alone, the session
+    continues; round 2: both fail, `seat_error` stops it."""
+    h = harness_factory(serial_writers=True, auto_mode="complete", auto_max_rounds=5)
+    codex, pi = h.providers["codex"], h.providers["pi"]
+    codex.script("reply", text=_reply("Parser drafted.", "continue", "write unit tests for the parser next"))
+    codex.script("error", text="codex exited with status 1")
+    pi.script("error", text="pi exited with status 2")
+    pi.script("error", text="pi exited with status 2 again")
+    out = h.orch.send_message(room_id=h.room_id, prompt="Build the parser and document it", wait_seconds=SEND_WAIT)
+    assert out["autopilot"]["stop_reason"] == "seat_error"
+    hist = h.gates.history
+    # Serial: within each wave @pi starts only after @codex finished.
+    assert hist.index("passed:codex:returning#1") < hist.index("passed:pi:entered#1")
+    assert hist.index("passed:codex:failing") < hist.index("passed:pi:entered#2")
+    compare_golden("send_message_autopilot_seat_error_serial", _autopilot_snapshot(h, [out]))
+
+
+def test_autopilot_handoff_then_discuss_serial(harness_factory):
+    """Signals: @codex hands off to @pi (`peer_handoff`, wave of @pi alone), @pi raises a blocker
+    (`blocker_discuss`, a parallel discuss wave of both), both agree: `quorum_done` after 3 rounds."""
+    h = harness_factory(serial_writers=True, gates=["pi:r3"], auto_mode="complete", auto_max_rounds=6)
+    codex, pi = h.providers["codex"], h.providers["pi"]
+    codex.script("reply", text=_reply("Tokenizer done.", "handoff", "please review the tokenizer edge cases",
+                                      to="@pi"))
+    codex.script("reply", text=_reply("Escapes fixed.", "done", "unicode escape fix is complete"))
+    pi.script("reply", text=_reply("Docs outline.", "continue", "drafting the documentation outline now"))
+    pi.script("reply", text=_reply("Found a bug.", "discuss", "tokenizer drops unicode escapes", to="@codex"))
+    pi.script("reply", text=_reply("Verified.", "done", "verified the unicode escape fix"), gate="pi:r3")
+    box = h.send_async("Build the tokenizer and document it")
+    h.gates.wait_passed("event:codex:critique")  # the discuss wave runs both seats in parallel
+    h.gates.release("pi:r3")
+    out = h.finish(box)
+    assert out["autopilot"]["stop_reason"] == "quorum_done"
+    assert out["autopilot"]["rounds"] == 3
+    compare_golden("send_message_autopilot_handoff_discuss", _autopilot_snapshot(h, [out]))
+
+
+def test_autopilot_user_stop_mid_rolling_wave(harness_factory):
+    """Stop while wave 2 (@codex, streaming) runs and wave 1 @pi is still in flight: the coordinator drains
+    both waves, then ends with `user_stop`."""
+    h = harness_factory(gates=["pi:hold"], auto_mode="complete", auto_max_rounds=5)
+    h.orch._autopilot_rolling_grace_s = 0.0
+    codex, pi = h.providers["codex"], h.providers["pi"]
+    codex.script("reply", text=_reply("Module skeleton.", "continue", "draft the parser module first"))
+    codex.script("stream_until_cancel")
+    pi.script("reply", text=_reply("Docs updated.", "done", "documentation complete"), gate="pi:hold")
+    box = h.send_async("Build the parser and document it")
+    h.gates.wait_passed("codex:streaming")
+    stopped = h.orch.stop_room_run(h.room_id)
+    h.gates.wait_passed("run_finished#1")  # wave 2 (@codex alone) is finalized before @pi returns
+    h.gates.release("pi:hold")
+    out = h.finish(box)
+    assert sorted(stopped["stopped"]) == ["codex", "pi"]
+    assert out["autopilot"]["stop_reason"] == "user_stop"
+    compare_golden("send_message_autopilot_user_stop_mid_wave", _autopilot_snapshot(h, [out]))
+
+
+def test_autopilot_cancel_during_sync_round(harness_factory):
+    """One seat, synchronous loop: a Stop while round 2 streams cancels the nested run and ends `user_stop`."""
+    h = harness_factory(auto_mode="complete", auto_max_rounds=5)
+    codex = h.providers["codex"]
+    codex.script("reply", text=_reply("Tokenizer.", "continue", "implement the tokenizer stage now"))
+    codex.script("stream_until_cancel")
+    box = h.send_async("@codex Build the compiler")
+    h.gates.wait_passed("codex:streaming")
+    stopped = h.orch.stop_room_run(h.room_id)
+    out = h.finish(box)
+    assert stopped["stopped"] == ["codex"]
+    assert out["autopilot"]["stop_reason"] == "user_stop"
+    compare_golden("send_message_autopilot_cancel_sync_round", _autopilot_snapshot(h, [out]))
+
+
+def test_autopilot_live_steer_busy_seat(harness_factory):
+    """A targeted message to the seat an Autopilot round is running is live-steered into that turn; the
+    session then continues to `quorum_done`."""
+    h = harness_factory(gates=["codex:r1"], auto_mode="complete", auto_max_rounds=5)
+    codex = h.providers["codex"]
+    codex.default_text = _reply("Parser focused.", "done", "parser refactor complete")
+    codex.script("wait_steer", gate="codex:r1")
+    box = h.send_async("@codex Refactor the module")
+    h.gates.wait_passed("codex:streaming")
+    steered = h.orch.send_message(room_id=h.room_id, prompt="@codex Focus on the parser", wait_seconds=SEND_WAIT)
+    assert steered.get("live_steered") is True
+    h.gates.release("codex:r1")
+    out = h.finish(box)
+    assert out["autopilot"]["stop_reason"] == "quorum_done"
+    assert steered["run_id"] == out["run_id"]
+    compare_golden("send_message_autopilot_live_steer", _autopilot_snapshot(h, [out, steered]))
+
+
+def test_autopilot_btw_sidecar(harness_factory):
+    """`/btw` to the read-only seat an Autopilot round is running: a stateless sidecar answers at once (the
+    sidecar send never starts Autopilot itself); the session continues afterwards."""
+    h = harness_factory(gates=["codex:hold"], auto_mode="complete", auto_max_rounds=5,
+                        seats=[_seat("codex", "codex", "gpt-6.2-sol", access="read-only"),
+                               _seat("pi", "pi", "anthropic/claude-sonnet-4-5")])
+    codex = h.providers["codex"]
+    codex.script("reply", text=_reply("Review started.", "continue", "check the error handling paths next"),
+                 gate="codex:hold")
+    codex.script("reply", text="parse() returns an AST")
+    codex.script("reply", text=_reply("Review done.", "done", "error handling reviewed"))
+    box = h.send_async("@codex Review the module")
+    h.gates.wait_reached("codex:hold")
+    side = h.orch.send_message(room_id=h.room_id, prompt="@codex /btw What does parse() return?",
+                               wait_seconds=SEND_WAIT)
+    assert h.gates.passed("codex:returning#2") and not h.gates.passed("codex:returning#1")
+    assert "autopilot" not in side
+    h.gates.release("codex:hold")
+    out = h.finish(box)
+    assert out["autopilot"]["stop_reason"] == "quorum_done"
+    compare_golden("send_message_autopilot_btw_sidecar", _autopilot_snapshot(h, [out, side]))
+
+
+def test_autopilot_serial_toggle_runs_next_wave_inline(harness_factory):
+    """`serial_writers` switched on during a rolling session: the next two-seat chat wave runs serially and
+    inline in the coordinator (`run_wave_serial_inline`, no detach), then `quorum_done`.
+
+    A long coalescing grace window makes the coordinator wait for @pi, so wave 1 is evaluated as one batch.
+    """
+    h = harness_factory(gates=["codex:r1", "pi:r1"], auto_mode="complete", auto_max_rounds=5)
+    h.orch._autopilot_rolling_grace_s = 60.0
+    codex, pi = h.providers["codex"], h.providers["pi"]
+    codex.script("reply", text=_reply("Parser drafted.", "continue", "write unit tests for the parser next"),
+                 gate="codex:r1")
+    codex.script("reply", text=_reply("Tests written.", "done", "parser and tests complete"))
+    pi.script("reply", text=_reply("Outline drafted.", "continue", "write the usage section of the docs next"),
+              gate="pi:r1")
+    pi.script("reply", text=_reply("Docs written.", "done", "documentation complete"))
+    box = h.send_async("Build the parser and document it")
+    h.gates.wait_reached("codex:r1")
+    h.gates.wait_reached("pi:r1")
+    h.log.ensure_room(room_id=h.room_id, serial_writers=True)
+    h.gates.release("codex:r1")
+    h.gates.wait_passed("event:codex:proposal#1")
+    h.gates.release("pi:r1")
+    out = h.finish(box)
+    assert out["autopilot"]["stop_reason"] == "quorum_done"
+    hist = h.gates.history
+    assert hist.index("passed:codex:returning#2") < hist.index("passed:pi:entered#2")
+    compare_golden("send_message_autopilot_serial_toggle_inline", _autopilot_snapshot(h, [out]))
+
+
+def test_send_message_unknown_recipient_leaves_request_reserved(harness_factory):
+    """Pinned as found (suspicious): an unresolvable `@mention` raises while targets are resolved, before the
+    pre-dispatch rejection path exists, so a journaled request keeps its reserved status instead of `failed`."""
+    h = harness_factory()
+    with pytest.raises(ValueError):
+        h.orch.send_message(room_id=h.room_id, prompt="@nobody hello", client_request_id="req-4ca-unknown")
+    rec = h.orch.ledger.get_request("req-4ca-unknown", scope_room_id=h.room_id)
+    assert rec is not None and rec["status"] == "reserved", rec
+    assert h.log.list_events(h.room_id) == []
