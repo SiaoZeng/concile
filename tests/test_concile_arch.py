@@ -70,8 +70,6 @@ OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
     "concile/services/goals.py::GoalService.handle_goal_control": 185,
     "concile/services/goals.py::GoalService._reconcile_goals": 208,
     "concile/services/interactions.py::InteractionService.resolve_interaction": 352,
-    "concile/services/slash.py::SlashService.handle_concile_slash": 560,
-    "concile/slash_commands.py::parse_slash_command": 152,
     "concile/workflows.py::WorkflowEngine.confirm_handover": 182,
     "concile/workflows.py::WorkflowEngine.create_handover_interaction": 202,
     "concile/workflows.py::WorkflowEngine.run_verifier": 269,
