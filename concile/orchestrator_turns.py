@@ -249,18 +249,21 @@ class OrchestratorTurnMixin:
             })
             if cached is not None:
                 return cached
+        request = reserved_request or (dedup_req_id, room_id)
         clean_prompt = redact_text(str(prompt or "").strip())
         parsed_slash = parse_slash_command(clean_prompt) if clean_prompt else None
-        self._validate_send_inputs(room["seat_configs"], parsed_slash, mode, explicit_targets, scheduled_limits,
-                                   attachment_ids)
         cmd = SendCommand(
             prompt=clean_prompt, mode=mode, explicit_targets=tuple(explicit_targets or ()),
             has_attachments=bool(attachment_ids), scheduled=scheduled_limits is not None, workflow_id=workflow_id,
             workflow_verifier=workflow_verifier, timeout=timeout, auto_mode=auto_mode,
         )
-        # Concile-native meta slash commands (`/stop [@seat]`, `/discuss`) and the target seats.
-        route = route_send(cmd, parsed_slash, room["seat_configs"], locale=self._effective_locale())
-        request = reserved_request or (dedup_req_id, room_id)
+        try:
+            self._validate_send_inputs(room["seat_configs"], parsed_slash, mode, explicit_targets, scheduled_limits,
+                                       attachment_ids)
+            # Concile-native meta slash commands (`/stop [@seat]`, `/discuss`) and the target seats.
+            route = route_send(cmd, parsed_slash, room["seat_configs"], locale=self._effective_locale())
+        except ValueError as refused:  # an invalid input or an unresolvable `@mention`: nothing was dispatched
+            self._reject_send(request, refused)
         if route.kind == ROUTE_STOP:
             return self._send_stop(room_id, route, request)
         spec = WaveSpec(
