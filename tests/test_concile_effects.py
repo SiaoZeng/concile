@@ -86,9 +86,9 @@ def log(tmp_path):
 
 
 def test_fresh_database_has_the_effects_table_with_constraints(log, tmp_path):
-    assert latest_schema_version() == 6
+    assert latest_schema_version() >= 6
     with log._read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == latest_schema_version()
         assert conn.execute("SELECT sql FROM sqlite_master WHERE name = 'effects'").fetchone()[0] == EFFECTS_DDL
         indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'effects'")}
         assert {"idx_effects_claim", "idx_effects_owner"} <= indexes
@@ -135,6 +135,7 @@ def test_migration_006_upgrades_a_v005_database_without_touching_data(tmp_path, 
     with closing(sqlite3.connect(db)) as conn:
         before = {table: conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
                   for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    monkeypatch.setattr(db_schema, "MIGRATIONS", db_schema.MIGRATIONS[:6])  # migration 007 is checked on its own
     result = migrate_database(db)
     assert (result.from_version, result.to_version, result.applied) == (5, 6, (6,))
     assert result.backup_path is not None and result.backup_path.exists()
