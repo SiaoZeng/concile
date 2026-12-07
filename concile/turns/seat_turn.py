@@ -184,6 +184,8 @@ class SeatTurnState:
     mutating_method: str = ""
     status_ts: float = 0.0
     status_text: str = ""
+    # the driver's classification of the error the provider turn raised (`TurnCallbacks.on_failure`)
+    provider_failure: Optional[Tuple[BaseException, ProviderFailure]] = None
     # accounting and outcome
     total_tokens: int = 0
     cost_usd: float = 0.0
@@ -224,25 +226,30 @@ class SeatError:
 # --------------------------------------------------------------------------- pure decisions
 
 
-def classify_seat_error(exc: BaseException, *, confirmed_resume: bool,
-                        stop_requested: Callable[[], bool]) -> SeatError:
-    """Classify a failed seat turn. `stop_requested` is consulted only for a confirmed cancellation."""
+def classify_seat_error(exc: BaseException, *, confirmed_resume: bool, stop_requested: Callable[[], bool],
+                        failure: Optional[ProviderFailure] = None) -> SeatError:
+    """Classify a failed seat turn. `stop_requested` is consulted only for a confirmed cancellation.
+
+    `failure`: the driver's classification of `exc` (its `TurnTerminal`), which may use structured provider data
+    (e.g. Codex `codexErrorInfo`, a reset time); without it the failure is derived from `exc`. A usage limit is a
+    clean end only for a provider's own error (`TurnExecutionError`) with a known outcome.
+    """
     message = redact_text(str(exc))
     raw_term = str(getattr(exc, "terminal_status", "") or "").strip().lower()
     unknown = bool(getattr(exc, "outcome_unknown", False) or (
         confirmed_resume and isinstance(exc, StaleInteractionError)))
-    failure: Optional[ProviderFailure] = None
+    classified: Optional[ProviderFailure] = None  # None for a cancellation or interruption
     if isinstance(exc, TurnCancelledError) or raw_term in ("cancelled", "interrupted"):
         confirmed = not isinstance(exc, TimeoutError) and not unknown
         status = "cancelled" if confirmed and stop_requested() else "interrupted"
     else:
         status = "error"
-        failure = classify_failure(exc)
+        classified = failure if failure is not None else classify_failure(exc)
     return SeatError(
         status=status, message=message, outcome_unknown=unknown,
-        usage_limit=bool(isinstance(exc, TurnExecutionError) and failure is not None and not unknown
-                         and failure.cls == "usage_limit"),
-        failure=failure,
+        usage_limit=bool(isinstance(exc, TurnExecutionError) and classified is not None and not unknown
+                         and classified.cls == "usage_limit"),
+        failure=classified,
         partial_text=str(getattr(exc, "partial_text", "") or "").strip(),
         partial_thinking=str(getattr(exc, "partial_thinking", "") or "").strip(),
         thread_id=str(getattr(exc, "thread_id", "") or "").strip(),
@@ -852,16 +859,18 @@ class SeatTurn:
         host.log.clear_seat_session(w.room_id, st.handle, guard=self._assert_fences)
         st.session = {}
         host.log.coalescer.update_seat(w.run_id, st.handle, {"activity": t("status.session_reloading", w.run_locale)})
-        full_proj = host.log.build_projection(
+        # The rebuilt projection replaces the first one: its cold-start floor is what the retried turn's
+        # acknowledgements (context delivered, reply) must start the cleared session's watermark from.
+        st.proj = host.log.build_projection(
             w.room_id, target_seat=st.handle, mode=w.mode, current_round_id=w.round_id,
             prompt_override=w.ap_prompt_override, extra_instruction=st.ap_instruction,
-            parallel_writers=w.effective_parallel, force_full_history=True)
+            parallel_writers=w.effective_parallel, force_full_history=True, room=w.room)
         if not st.native_slash and self.req.workflow_prompt is None:
-            st.projected_seqs = list(full_proj.get("projected_seqs") or [])
-            self._apply_queued_notes(full_proj, st.projected_seqs)
+            st.projected_seqs = list(st.proj.get("projected_seqs") or [])
+            self._apply_queued_notes(st.proj, st.projected_seqs)
         st.thread_id = ""
         st.btw_fork = False
-        return self._invoke(full_proj["text"], None)
+        return self._invoke(st.proj["text"], None)
 
     def _invoke(self, prompt_text: str, tid: Optional[str]) -> Dict[str, Any]:
         st, w, host, req = self.st, self.w, self.host, self.req
@@ -884,6 +893,7 @@ class SeatTurn:
             on_goal_event=self._on_goal_event if st.goal_id or (
                 w.room.get("worktree_enabled") and not w.room.get("primary_writer")) else None,
         )
+        st.provider_failure = None
         session = inst.open_session(SeatRef(w.room_id, st.handle))
         turn = TurnInput(
             room_id=w.room_id, seat=st.handle, run_id=w.run_id, run_key=st.run_key,
@@ -902,6 +912,7 @@ class SeatTurn:
             on_delta=self._on_delta, on_thinking=self._on_thinking, on_status=self._on_status,
             on_session_bound=self._on_session_bound, on_context_delivered=self._on_context_delivered,
             on_turn_started=self._on_turn_started, on_request=self._on_provider_interaction,
+            on_failure=self._on_failure,
         ))
 
     def _route_prompt(self, prompt_text: str, tid: Optional[str], caps: Any) -> str:
@@ -1033,6 +1044,9 @@ class SeatTurn:
         self.host.log.coalescer.update_seat(self.w.run_id, self.st.handle, {"thread_id": t_id, "turn_id": trn_id})
         if self.st.attempt_id and trn_id:
             self.host.ledger.update_attempt(self.st.attempt_id, external_turn_id=trn_id, fence=self.st.leases.seat_fence)
+
+    def _on_failure(self, error: BaseException, failure: ProviderFailure) -> None:
+        self.st.provider_failure = (error, failure)
 
     def _on_provider_interaction(self, req_info: Dict[str, Any]) -> Dict[str, Any]:
         w, st = self.w, self.st
@@ -1234,8 +1248,7 @@ class SeatTurn:
         st, w, host = self.st, self.w, self.host
         st.finished.set()
         elapsed_ms = int((time.monotonic() - st.started) * 1000)
-        err = classify_seat_error(exc, confirmed_resume=w.confirmed_resume_revision is not None,
-                                  stop_requested=self._stop_requested)
+        err = self._classify(exc)
         if isinstance(err.usage, dict) and err.usage:
             try:
                 st.total_tokens = max(st.total_tokens, int(err.usage.get("total_tokens") or 0))
@@ -1275,6 +1288,13 @@ class SeatTurn:
             "timed_out": is_timeout_exc,
             "user_stopped": is_user_stop_exc,
         })
+
+    def _classify(self, exc: BaseException) -> SeatError:
+        """`classify_seat_error` with the driver's failure, if the driver classified this very error."""
+        driver = self.st.provider_failure
+        return classify_seat_error(exc, confirmed_resume=self.w.confirmed_resume_revision is not None,
+                                   stop_requested=self._stop_requested,
+                                   failure=driver[1] if driver is not None and driver[0] is exc else None)
 
     def _journal_goal_failure(self, err: SeatError, elapsed_ms: int) -> None:
         """Journal the failed goal attempt and move its goal on. A deterministic provider usage/rate-limit end
@@ -1336,17 +1356,19 @@ class SeatTurn:
             w.pending_guidance.pop(st.handle, None)
         try:
             with st.control_lock:
-                st.leases.heartbeat_stop.set()
-                if st.leases.hb_slot_id:
-                    host._unregister_hb_slot(st.leases.hb_slot_id)
-                to_release = st.leases.to_release(host._owner_id)
-                try:  # lease release and the seat effect's outcome in one transaction (Anhang C.6)
-                    st.claim.settle(w.results, lambda g: host.ledger.release_leases(to_release, guard=g))
-                except Exception:
-                    logger.warning("could not release the leases / settle the effect of a seat", exc_info=True)
-                self._unregister_active_seat()
+                try:
+                    st.leases.heartbeat_stop.set()
+                    if st.leases.hb_slot_id:
+                        host._unregister_hb_slot(st.leases.hb_slot_id)
+                    to_release = st.leases.to_release(host._owner_id)
+                    try:  # lease release and the seat effect's outcome in one transaction (Anhang C.6)
+                        st.claim.settle(w.results, lambda g: host.ledger.release_leases(to_release, guard=g))
+                    except Exception:
+                        logger.warning("could not release the leases / settle the effect of a seat", exc_info=True)
+                finally:
+                    # Still under the control lock: a Stop or steer that waited for it no longer finds this turn.
+                    self._unregister_active_seat()
         finally:
-            self._unregister_active_seat()
             if st.lock_acquired:
                 st.seat_lock.release()
 

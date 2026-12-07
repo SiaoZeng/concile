@@ -786,12 +786,34 @@ def test_autopilot_serial_drain_while_seats_run(harness_factory):
     compare_golden("send_message_autopilot_serial_drain", _autopilot_snapshot(h, [out]))
 
 
-def test_send_message_unknown_recipient_leaves_request_reserved(harness_factory):
-    """Pinned as found (suspicious): an unresolvable `@mention` raises while targets are resolved, before the
-    pre-dispatch rejection path exists, so a journaled request keeps its reserved status instead of `failed`."""
+def test_send_message_unknown_recipient_marks_request_failed(harness_factory):
+    """An unresolvable `@mention` is refused before dispatch: the journaled request ends `failed` with the error
+    (a retry with the same `client_request_id` gets that outcome back), and nothing is written into the room."""
     h = harness_factory()
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as refused:
         h.orch.send_message(room_id=h.room_id, prompt="@nobody hello", client_request_id="req-4ca-unknown")
     rec = h.orch.ledger.get_request("req-4ca-unknown", scope_room_id=h.room_id)
-    assert rec is not None and rec["status"] == "reserved", rec
+    assert rec is not None and rec["status"] == "failed", rec
+    assert rec["result"]["error"] == str(refused.value)
+    retry = h.orch.send_message(room_id=h.room_id, prompt="@nobody hello", client_request_id="req-4ca-unknown")
+    assert retry["deduplicated"] is True and retry["request_status"] == "failed"
     assert h.log.list_events(h.room_id) == []
+
+
+def test_send_message_unresolvable_seat_scope_marks_request_failed(harness_factory, monkeypatch):
+    """A target seat whose execution scope cannot be resolved (worktree or git failure) is refused before
+    dispatch: the journaled request ends `failed`, and no run or event is created."""
+    from concile.worktree_manager import WorktreeError
+
+    h = harness_factory()
+
+    def _no_scope(_room: Any, _seat: Any) -> Any:
+        raise WorktreeError("worktree for @codex is broken")
+
+    monkeypatch.setattr(h.orch, "_seat_execution_scope", _no_scope)
+    with pytest.raises(WorktreeError):
+        h.orch.send_message(room_id=h.room_id, prompt="@codex hello", client_request_id="req-4cd-scope")
+    rec = h.orch.ledger.get_request("req-4cd-scope", scope_room_id=h.room_id)
+    assert rec is not None and rec["status"] == "failed", rec
+    assert rec["result"]["error"] == "worktree for @codex is broken"
+    assert h.log.list_events(h.room_id) == [] and h.log.list_runs(h.room_id) == []

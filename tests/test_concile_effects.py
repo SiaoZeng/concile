@@ -365,6 +365,31 @@ def test_startup_recovery_classifies_a_gone_owners_effects_runs_and_leases(tmp_p
         log.close()
 
 
+@pytest.mark.parametrize("stop_reason,stopped,aborted,outcome", [
+    ("quorum_done", False, False, ("done", None)),
+    ("quorum_consensus", False, False, ("done", None)),
+    ("max_rounds", False, False, ("done", None)),
+    ("need_human", False, False, ("done", None)),
+    ("stagnation", False, False, ("done", None)),
+    ("auto_off", False, False, ("done", None)),
+    ("no_targets", False, False, ("done", None)),
+    ("", False, False, ("done", None)),
+    ("user_stop", False, False, ("cancelled", None)),  # a per-seat Stop ends the session without its Stop event
+    ("user_stop", True, False, ("cancelled", None)),
+    ("shutdown", True, False, ("cancelled", None)),
+    ("superseded", False, False, ("cancelled", None)),
+    ("quorum_done", True, False, ("cancelled", None)),  # the Stop arrived while the last decision was taken
+    ("seat_error", False, False, ("failed", "seat_error")),
+    ("seat_timeout", False, False, ("failed", "seat_timeout")),
+    ("usage_limit", False, False, ("failed", "usage_limit")),
+    ("", False, True, ("failed", fx.COORDINATOR_ERROR)),
+    ("user_stop", True, True, ("failed", fx.COORDINATOR_ERROR)),
+])
+def test_autopilot_effect_outcome_follows_the_stop_reason(stop_reason, stopped, aborted, outcome):
+    """C.3: one mapping from how an Autopilot session ended to the outcome of its `room.autopilot` effect."""
+    assert fx.autopilot_outcome(stop_reason, stopped=stopped, aborted=aborted) == outcome
+
+
 def test_seat_turns_and_the_autopilot_coordinator_record_their_effects(tmp_path, monkeypatch):
     monkeypatch.setenv("CONCILE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("CONCILE_LANG", "en")

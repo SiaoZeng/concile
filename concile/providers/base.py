@@ -431,6 +431,8 @@ class TurnCallbacks:
     on_context_delivered: Optional[Callable[[], None]] = None
     on_turn_started: Optional[Callable[[str, str], None]] = None  # (native session id, provider turn id)
     on_request: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None  # approvals / user input
+    # A failed turn: the driver's classification (rule A.3/6) of the error `run_turn` is about to re-raise.
+    on_failure: Optional[Callable[[BaseException, "ProviderFailure"], None]] = None
 
 
 def run_turn(session: SeatSession, inp: TurnInput, callbacks: TurnCallbacks) -> Dict[str, Any]:
@@ -471,6 +473,8 @@ def run_turn(session: SeatSession, inp: TurnInput, callbacks: TurnCallbacks) -> 
         raise RuntimeError("seat session ended without a terminal event")
     end = terminal[-1]
     if end.error is not None:
+        if end.failure is not None and cb.on_failure is not None:
+            cb.on_failure(end.error, end.failure)
         raise end.error
     if end.status != "completed":
         raise RuntimeError(f"seat turn ended as {end.status} without an error")

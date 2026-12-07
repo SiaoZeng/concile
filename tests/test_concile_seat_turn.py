@@ -19,9 +19,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from concile.codex_adapter import CodexTurnError
 from concile.ledger_common import StaleInteractionError
-from concile.providers.base import InstanceSpec
+from concile.providers.base import InstanceSpec, TurnCallbacks, TurnTerminal, run_turn
+from concile.providers.codex.session import codex_failure
 from concile.providers.drivers import default_capabilities
+from concile.providers.failure import classify_failure
 from concile.providers.registry import Instance, Unavailable
 from concile.providers.timeouts import TurnTimeoutError
 from concile.redaction import TurnCancelledError, TurnExecutionError
@@ -176,6 +179,48 @@ def test_classify_usage_limit_text_outside_a_provider_error() -> None:
     assert (err.status, err.usage_limit) == ("error", False)
 
 
+def test_classify_takes_the_drivers_failure_of_the_raised_error() -> None:
+    """Rule A.3/6: the driver classified the failure (Codex `codexErrorInfo` rateLimitExceeded, with the reset time
+    of the exhausted window); re-deriving it from the message alone ("slow down") lost the usage limit."""
+    exc = CodexTurnError("Codex turn failed: slow down", error_info="rateLimitExceeded",
+                         rate_limits={"primary": {"usedPercent": 100, "resetsAt": 1700000000}})
+    assert classify_seat_error(exc, confirmed_resume=False, stop_requested=_never_asked).usage_limit is False
+    err = classify_seat_error(exc, confirmed_resume=False, stop_requested=_never_asked, failure=codex_failure(exc))
+    assert (err.status, err.usage_limit, err.outcome_unknown) == ("error", True, False)
+    assert err.failure == codex_failure(exc) and err.failure.reset_at == 1700000000.0
+
+
+def test_classify_driver_usage_limit_of_a_non_provider_error_is_no_clean_end() -> None:
+    exc = ValueError("rate limit exceeded")
+    err = classify_seat_error(exc, confirmed_resume=False, stop_requested=_never_asked, failure=classify_failure(exc))
+    assert err.failure is not None and err.failure.cls == "usage_limit" and err.usage_limit is False
+
+
+def test_run_turn_hands_the_terminal_failure_to_the_turn_engine() -> None:
+    exc = CodexTurnError("Codex turn failed: slow down", error_info="rateLimitExceeded")
+    failure = codex_failure(exc)
+
+    class _Session:
+        caps = default_capabilities(NATIVE_PROVIDER)
+
+        def start_turn(self, inp: Any, emit: Any) -> None:
+            emit(TurnTerminal("failed", failure, "reusable", error=exc))
+
+    seen: List[Tuple[BaseException, Any]] = []
+    with pytest.raises(CodexTurnError) as raised:
+        run_turn(_Session(), None, TurnCallbacks(on_failure=lambda e, f: seen.append((e, f))))  # type: ignore[arg-type]
+    assert raised.value is exc and seen == [(exc, failure)]
+
+
+def test_fail_phase_uses_the_drivers_failure_only_for_the_error_it_classified() -> None:
+    exc = CodexTurnError("Codex turn failed: slow down", error_info="rateLimitExceeded")
+    turn, _host = _turn()
+    turn._on_failure(exc, codex_failure(exc))
+    assert turn._classify(exc).usage_limit is True
+    other = TurnExecutionError("Codex turn failed: slow down")  # raised after the provider turn, e.g. by a fence
+    assert turn._classify(other).usage_limit is False
+
+
 @pytest.mark.parametrize("confirmed_resume", [True, False])
 def test_classify_stale_resume_is_uncertain_only_for_a_confirmed_resume(confirmed_resume: bool) -> None:
     err = classify_seat_error(StaleInteractionError("workspace drifted"), confirmed_resume=confirmed_resume,
@@ -282,3 +327,40 @@ def test_finalize_of_a_sidecar_acknowledges_nothing() -> None:
     turn.finalize({"response": "side answer", "prompt_delivered": False})
     assert host.log.named("acknowledge_delivered_events") == []
     assert turn.st.result is not None and turn.st.result["status"] == "completed"
+
+
+# --------------------------------------------------------------------------- lost-session retry
+
+
+def test_retry_with_full_history_acknowledges_against_the_rebuilt_projection() -> None:
+    """The provider lost the session: the retry rebuilds the full history from the wave's room snapshot, and
+    every acknowledgement of the retried turn (context delivered, reply) uses that projection's cold-start
+    floor. With the first (warm) projection's floor 0 the cleared session's watermark could never pass the
+    history the rebuilt prompt deliberately left out, so later turns would re-send it."""
+    turn, host = _turn(instance=_instance(NATIVE_PROVIDER))
+    room = {"room_id": "room_1", "title": "Snapshot"}
+    turn.w.room, turn.w.ap_prompt_override, turn.w.effective_parallel = room, "", 1
+    full = {"text": "full history", "projected_seqs": [20, 21, 22], "cold_start_floor_seq": 19}
+    projections: List[Dict[str, Any]] = []
+
+    def _build_projection(room_id: str, **kwargs: Any) -> Dict[str, Any]:
+        projections.append(kwargs)
+        return full
+
+    host.log.build_projection = _build_projection
+    prompts: List[Tuple[str, Optional[str]]] = []
+
+    def _invoke(prompt_text: str, tid: Optional[str]) -> Dict[str, Any]:
+        prompts.append((prompt_text, tid))
+        turn._on_context_delivered()
+        return {"response": "ok"}
+
+    turn._invoke = _invoke  # type: ignore[method-assign]
+    out = turn._retry_with_full_history()
+    assert prompts == [("full history", None)]
+    [kwargs] = projections
+    assert kwargs["force_full_history"] is True and kwargs["room"] is room
+    assert turn.st.proj is full and turn.st.projected_seqs == [20, 21, 22]
+    turn.finalize(out)
+    acks = host.log.named("acknowledge_delivered_events")
+    assert [(list(args[2]), kwargs["floor_seq"]) for args, kwargs in acks] == [([20, 21, 22], 19), ([20, 21, 22, 7], 19)]

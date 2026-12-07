@@ -754,6 +754,27 @@ def test_shared_workspace_chat_routes_replies_and_keeps_mentions_in_room_history
         log.close()
 
 
+def test_send_to_an_unknown_seat_is_a_failed_request_not_an_uncertain_one(tmp_path):
+    """An unresolvable target is refused before dispatch: the journal records `failed`, never `outcome_unknown`."""
+    log = EventLog(tmp_path / "room.db")
+    orch = ConcileOrchestrator(event_log=log, agy=_FakeAgy(), codex=_FakeCodex())
+    srv = concile_server.ConcileServer(orch)
+    try:
+        rid = log.create_room(workspace_path=str(tmp_path), seat_configs=[
+            {"handle": "code", "provider": "codex", "access_mode": "full-access", "enabled": True}])["room_id"]
+        for request_id, extra in (("unknown-mention", {"prompt": "@nobody hello"}),
+                                  ("unknown-target", {"prompt": "hello", "targets": ["nobody"]})):
+            reply = srv.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "concile_app_dispatch",
+                "arguments": {"room_id": rid, "action": "send", "client_request_id": request_id, **extra}}})["result"]
+            assert reply["isError"] is True and reply["structuredContent"]["request_status"] == "failed"
+            assert orch.ledger.get_request(request_id, scope_room_id=rid)["status"] == "failed"
+        assert log.list_events(rid) == []
+    finally:
+        orch.close()
+        log.close()
+
+
 def test_old_rejected_chat_receipt_can_be_retried_without_replaying_uncertain_turns(tmp_path):
     from concile.execution_ledger import ExecutionLedger
     db = tmp_path / "legacy.db"

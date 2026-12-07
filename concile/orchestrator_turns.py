@@ -33,6 +33,7 @@ from concile.providers.base import SeatRef, TurnCallbacks, TurnInput
 from concile.providers.registry import Instance
 from concile.redaction import TurnCancelledError, redact_text
 from concile.turns.coordinator import AutopilotCoordinator, WaveLaunch
+from concile.turns.effects import autopilot_outcome
 from concile.turns.plan import (
     ROUTE_STOP,
     SESSION_CONTINUE,
@@ -66,6 +67,7 @@ from concile.turns.waves import (
 )
 from concile.workflows import WorkflowError
 from concile.workspace_evidence import capture_workspace_anchor
+from concile.worktree_manager import WorktreeError
 from concile.log import get_logger
 
 logger = get_logger(__name__)
@@ -249,18 +251,21 @@ class OrchestratorTurnMixin:
             })
             if cached is not None:
                 return cached
+        request = reserved_request or (dedup_req_id, room_id)
         clean_prompt = redact_text(str(prompt or "").strip())
         parsed_slash = parse_slash_command(clean_prompt) if clean_prompt else None
-        self._validate_send_inputs(room["seat_configs"], parsed_slash, mode, explicit_targets, scheduled_limits,
-                                   attachment_ids)
         cmd = SendCommand(
             prompt=clean_prompt, mode=mode, explicit_targets=tuple(explicit_targets or ()),
             has_attachments=bool(attachment_ids), scheduled=scheduled_limits is not None, workflow_id=workflow_id,
             workflow_verifier=workflow_verifier, timeout=timeout, auto_mode=auto_mode,
         )
-        # Concile-native meta slash commands (`/stop [@seat]`, `/discuss`) and the target seats.
-        route = route_send(cmd, parsed_slash, room["seat_configs"], locale=self._effective_locale())
-        request = reserved_request or (dedup_req_id, room_id)
+        try:
+            self._validate_send_inputs(room["seat_configs"], parsed_slash, mode, explicit_targets, scheduled_limits,
+                                       attachment_ids)
+            # Concile-native meta slash commands (`/stop [@seat]`, `/discuss`) and the target seats.
+            route = route_send(cmd, parsed_slash, room["seat_configs"], locale=self._effective_locale())
+        except ValueError as refused:  # an invalid input or an unresolvable `@mention`: nothing was dispatched
+            self._reject_send(request, refused)
         if route.kind == ROUTE_STOP:
             return self._send_stop(room_id, route, request)
         spec = WaveSpec(
@@ -829,7 +834,10 @@ class OrchestratorTurnMixin:
         if native_reject is not None:
             self._reject_send(spec.request, ValueError(native_reject.message))
         # P0-A3 & D3: Fail-closed dispatch guard when EVERY targeted seat has an unavailable/blocked access policy.
-        seat_scopes = {cfg["handle"]: self._seat_execution_scope(room, cfg) for cfg in targets}
+        try:
+            seat_scopes = {cfg["handle"]: self._seat_execution_scope(room, cfg) for cfg in targets}
+        except (ValueError, WorktreeError, OSError) as no_scope:  # e.g. a broken worktree: nothing dispatched yet
+            self._reject_send(spec.request, no_scope)
         dispatch_policy_hashes = {
             cfg["handle"]: self._compute_seat_policy_hash(room_id, cfg["handle"], room=room) for cfg in targets}
         target_policies = {
@@ -1208,8 +1216,10 @@ class OrchestratorTurnMixin:
         try:
             with self._run_lock:
                 self._unlist_session_locked(ctx.room_id, coordinator.session)
-            self._settle_effect(ctx.admission_effect_id,
-                                "cancelled" if coordinator.session.cancel_ev.is_set() else "done")
+            status, error = autopilot_outcome(coordinator.summary.stop_reason,
+                                              stopped=coordinator.session.cancel_ev.is_set(),
+                                              aborted=coordinator.aborted)
+            self._settle_effect(ctx.admission_effect_id, status, error)
             ctx.done_ev.set()
         finally:
             self._release_room_executor(ctx.room_id)

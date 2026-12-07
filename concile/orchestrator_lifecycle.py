@@ -107,12 +107,12 @@ class OrchestratorLifecycleMixin:
                     self._hb_slots.pop(_OWNER_LEASE_SLOT, None)
         return []
 
-    def _settle_effect(self, effect_id: Optional[str], status: str) -> None:
+    def _settle_effect(self, effect_id: Optional[str], status: str, error: Optional[str] = None) -> None:
         """Settle an own effect from a cleanup path (never raises; a failure is logged, shutdown settles it)."""
         if not effect_id:
             return
         try:
-            self.effects.settle(effect_id, status)
+            self.effects.settle(effect_id, status, error)
         except Exception:
             logger.warning("could not settle effect %s as %s", effect_id, status, exc_info=True)
 
