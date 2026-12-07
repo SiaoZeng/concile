@@ -330,6 +330,24 @@ def test_finalize_of_a_sidecar_acknowledges_nothing() -> None:
     assert turn.st.result is not None and turn.st.result["status"] == "completed"
 
 
+@pytest.mark.parametrize("out,expected", [
+    ({"response": "cut off", "stop_reason": "max_tokens", "incomplete": True},
+     {"stop_reason": "max_tokens", "incomplete": True}),
+    ({"response": "cut off", "stop_reason": "max_turn_requests", "incomplete": True},
+     {"stop_reason": "max_turn_requests", "incomplete": True}),
+    ({"response": "done", "stop_reason": "end_turn"}, {}),  # a normal reply carries neither field
+    ({"response": "done"}, {}),
+])
+def test_finalize_marks_the_reply_of_an_incomplete_turn(out: Dict[str, Any], expected: Dict[str, Any]) -> None:
+    """A provider that stopped at a limit (ACP `max_tokens` / `max_turn_requests`) answered incompletely: the
+    reply event says so with the stop reason; a complete reply's metadata is unchanged."""
+    turn, host = _turn(instance=_instance(NATIVE_PROVIDER))
+    turn.finalize(out)
+    ((_, kwargs),) = host.log.named("append_event")
+    meta = kwargs["metadata"]
+    assert {k: meta[k] for k in ("stop_reason", "incomplete") if k in meta} == expected
+
+
 _USER_STOP = {"room_id": "room_1", "cancel_all": True, "cancel_seats": []}
 
 
@@ -558,3 +576,15 @@ def test_fail_records_the_failure_class_and_reset_for_the_autopilot() -> None:
     turn.st.provider_failure = (exc, failure)
     turn.fail(exc)
     assert (turn.st.result["failure_class"], turn.st.result["reset_at"]) == ("usage_limit", failure.reset_at)
+
+
+def test_fail_reports_an_uncertain_usage_limit_as_outcome_unknown_for_the_autopilot() -> None:
+    """A driver's usage-limit class on an error with an uncertain outcome never reaches the Autopilot as a quota
+    stop: the seat result reports `outcome_unknown` without a reset time."""
+    exc, failure = _http_429(reset_in=90.0)
+    exc.outcome_unknown = True
+    turn, _host, _stop, _attempts = _retrying_turn([])
+    turn.st.provider_failure = (exc, failure)
+    turn.fail(exc)
+    assert turn.st.result["outcome_unknown"] is True
+    assert (turn.st.result["failure_class"], turn.st.result["reset_at"]) == ("outcome_unknown", None)

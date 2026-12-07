@@ -75,7 +75,10 @@ class _StubAdapter:
             kw["on_mutating_send"]("turn/start")
         if kw.get("on_context_delivered"):
             kw["on_context_delivered"]()
-        if self.mode == "usage_limit":
+        if self.mode == "usage_limit_after_edit":
+            # The provider changed the workspace before it hit the usage limit: the effects are uncertain.
+            (Path(kw["workspace_path"]) / "half_done.txt").write_text("partial edit\n", encoding="utf-8")
+        if self.mode in ("usage_limit", "usage_limit_after_edit"):
             # Deterministic provider usage-limit terminal failure (`outcome_unknown=False`)
             raise TurnExecutionError(
                 "You've hit your usage limit. Upgrade to Plus to continue using Codex, or try again at 3:44 PM.",
@@ -162,6 +165,39 @@ def test_n4_terminal_usage_limit_goal_releases_workspace_lease_and_never_deadloc
         codex.mode = "ok"
         r_resume = orch.send_message(SendRequest(room_id=rid1, prompt="@codex /goal resume", wait_seconds=5))
         assert r_resume["run"]["status"] == "completed"
+    finally:
+        orch.close()
+        log.close()
+
+
+def test_usage_limit_after_a_workspace_change_needs_reconcile_and_is_no_usage_limit_for_the_autopilot(
+        tmp_path, monkeypatch):
+    """A usage limit that ends a `/goal` turn after the provider changed the workspace is no clean end: the goal
+    needs reconciliation (leases held), and the seat result reports `outcome_unknown`, not `usage_limit`, so the
+    Autopilot does not treat it as a quota stop."""
+    from concile.turns.seat_turn import SeatTurn
+
+    results: List[Dict[str, Any]] = []
+    record = SeatTurn._record
+    monkeypatch.setattr(SeatTurn, "_record", lambda self, result: (results.append(result), record(self, result))[1])
+    ws = tmp_path / "repo"
+    _init_git_repo(ws)
+    log = EventLog(db_path=tmp_path / "concile.db")
+    codex = _StubAdapter("codex", mode="usage_limit_after_edit")
+    orch = ConcileOrchestrator(event_log=log, codex=codex, agy=_StubAdapter("antigravity"),
+                               hermes=_StubAdapter("hermes"))
+    try:
+        rid = log.create_room(title="Goal Room", workspace_path=str(ws))["room_id"]
+        res = orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal build feature X", wait_seconds=5))
+        assert res["run"]["status"] == "error"
+        assert res["run"]["seat_states"]["codex"].get("outcome_unknown") is True
+        goals = orch.ledger.list_goals(rid, include_all_open=True)
+        assert len(goals) == 1 and goals[0]["status"] == "needs_reconcile"
+        att = orch.ledger.latest_attempt(goals[0]["goal_id"])
+        assert att is not None and att["status"] == "outcome_unknown"
+        (seat_result,) = [r for r in results if r["handle"] == "codex"]
+        assert seat_result["outcome_unknown"] is True
+        assert (seat_result["failure_class"], seat_result["reset_at"]) == ("outcome_unknown", None)
     finally:
         orch.close()
         log.close()
