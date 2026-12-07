@@ -64,7 +64,7 @@ from concile.providers.driver_base import DriverBase
 from concile.providers.registry import Instance, Unavailable, build_instance
 from concile.providers.usage import Usage, normalize_usage, turn_token_counts
 from concile.redaction import SessionResumeError, TurnCancelledError, TurnExecutionError
-from concile.slash_commands import _COMMAND_SPECS
+from concile.slash import registry as slash_registry
 from test_concile_proc_lifecycle import isolate_provider_configs
 
 REPO = Path(__file__).resolve().parents[1]
@@ -248,8 +248,8 @@ def _orchestrator_can_live_steer(prov: str, adapter: Any) -> bool:
 
 
 def _catalog_steer_available(prov: str, caps: Any) -> bool:
-    """services/catalog.py plus the `/steer` provider modes of slash_commands."""
-    modes = next(spec for spec in _COMMAND_SPECS if spec["name"] == "steer")["provider_modes"]
+    """services/catalog.py plus the `/steer` provider modes of the slash registry."""
+    modes = slash_registry.get("steer").provider_modes
     if prov not in modes:
         return False
     if prov not in ("opencode", "acp", "hermes_acp", "antigravity"):

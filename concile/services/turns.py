@@ -78,12 +78,9 @@ from concile.turns.plan import (
     plan_timeouts,
     route_send,
 )
-from concile.slash_commands import (
-    COMMAND_SPECS_BY_NAME,
-    parse_slash_command,
-    read_workspace_skill,
-    validate_slash_dispatch,
-)
+from concile.slash import registry as slash_registry
+from concile.slash.skills import read_workspace_skill
+from concile.slash_commands import parse_slash_command, validate_slash_dispatch
 from concile.turns.seat_turn import SeatTurn, SeatTurnRequest, dispatch_policy_current
 from concile.turns.waves import (
     AutopilotSession,
@@ -500,7 +497,7 @@ class TurnService:
     def _prepare_slash(self, spec: WaveSpec, explicit_targets: Optional[Sequence[str]]) -> Optional[Dict[str, Any]]:
         room, slash, locale = spec.room, spec.parsed_slash, spec.locale
         catalog = self._catalog.slash_catalog(room, room.get("workspace_path") or "", locale,
-                                      discover=slash.name not in COMMAND_SPECS_BY_NAME,
+                                      discover=not slash_registry.is_builtin(slash.name),
                                       probe_interview=slash.name == "grill-me")
         try:
             spec.command_entry = validate_slash_dispatch(slash, spec.targets, catalog=catalog,

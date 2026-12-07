@@ -105,7 +105,7 @@ Every warm provider process (Antigravity stream-json follow-ups, `agy acp` seat 
 
 ## 3. Complete Slash Command Families
 
-Concile uses a unified declarative command registry (`concile/slash_commands.py`) with 4 execution kinds (`native`, `concile`, `prompt_template`, `native_ui_only`) plus collision-safe workspace skill discovery (`.agents/skills`, `.claude/skills`, `.codex/skills`, `~/.hermes/skills`).
+Concile uses a unified declarative command registry (`concile/slash/`, one `SlashCommandSpec` per command with its help text, argument parser and handler; parsed, listed and validated by `concile/slash_commands.py`) with 4 execution kinds (`native`, `concile`, `prompt_template`, `native_ui_only`) plus collision-safe workspace skill discovery (`.agents/skills`, `.claude/skills`, `.codex/skills`, `~/.hermes/skills`).
 
 | Category | Commands | Notes |
 |---|---|---|
