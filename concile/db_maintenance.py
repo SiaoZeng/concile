@@ -2,7 +2,10 @@
 
 Retention is unlimited (plan §1): nothing here deletes events, runs, goals, interactions, workflows or
 backups. `backup()` is online-safe and works while the worker runs; `maintenance()` needs exclusive
-ownership of the data directory and refuses while a worker, standalone or HTTP owner holds its flock.
+ownership of the data directory and refuses while a worker, standalone or HTTP owner holds its flock, and
+refuses a database a newer Concile already migrated (`DatabaseNewerError`, the downgrade guard of the open
+path) before it writes anything. `backup()` stays allowed on such a database: it is a read-only copy that
+changes no row or schema of the source, and a copy is what a downgrade needs before restoring an older backup.
 With `reredact_events=True` (opt-in, never automatic) `maintenance()` also applies today's redaction to
 event rows stored before a redaction rule existed, after a verified backup of the unchanged database.
 """
@@ -16,7 +19,14 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Tuple, Union
 
-from concile.db_schema import _quote, backup_database, latest_schema_version, schema_signature
+from concile.db_schema import (
+    DatabaseNewerError,
+    _peek_user_version,
+    _quote,
+    backup_database,
+    latest_schema_version,
+    schema_signature,
+)
 from concile.event_log_write import reredact_event_rows
 from concile.log import get_logger
 from concile.migrations_007_search import SEARCH_TABLE, search_index_exists
@@ -258,7 +268,8 @@ def maintenance(data_dir: Union[str, Path], *, vacuum: bool = False, reredact_ev
     With `reredact_events=True` it first writes a verified `backup()` (under the flock, so the backup is exactly
     the state before the rewrite; a failed backup raises before anything is written) and, on a healthy database,
     re-redacts stored events (`event_log_write.reredact_event_rows`); the report's `reredact_events` holds counts.
-    Raises `MaintenanceRefusedError` if there is no database or another Concile process owns the directory.
+    Raises `MaintenanceRefusedError` if there is no database or another Concile process owns the directory, and
+    `DatabaseNewerError` (before any backup or write) if a newer Concile already migrated the database.
     """
     canon, db_path = _database_path(data_dir)
     try:
@@ -271,9 +282,14 @@ def maintenance(data_dir: Union[str, Path], *, vacuum: bool = False, reredact_ev
             "--maintenance again. --backup works while the worker runs."
         ) from busy
     try:
+        # Downgrade guard, as on the open path (`migrate_database`): read the version without creating
+        # `-wal`/`-shm`, under the flock (no migration can race it) and before the re-redaction backup.
+        current, supported = _peek_user_version(db_path), latest_schema_version()
+        if current > supported:
+            raise DatabaseNewerError(db_path, current, supported)
         report: Dict[str, Any] = {
             "ok": False, "data_dir": str(canon), "db_path": str(db_path),
-            "latest_schema_version": latest_schema_version(), "vacuum_requested": bool(vacuum),
+            "latest_schema_version": supported, "vacuum_requested": bool(vacuum),
             "vacuumed": False, "optimized": False, "auto_vacuum_switch": "pending",
             "incremental_vacuum_pages": 0, "foreign_key_violation_count": 0, "foreign_key_violations": [],
             "messages": [],
