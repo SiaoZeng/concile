@@ -338,3 +338,5 @@ Hinweise zum Block:
 | E-3b | *Korrektur 2026-12-06:* Seit dem Tag `v1.1.0` enthält `[Unreleased]` neue Features (Rolling Autopilot, natives AGY-ACP, Live-Steer, `/btw`-Sidecar u. a.). Release-Kandidat daher **1.2.0** (Minor nach SemVer); Zielversion der Plan-Wellen 2–5 wird **1.3.0**. |
 | E-4 | Logging: stderr bleibt Default für alle Prozesse; der Owner-Prozess installiert zusätzlich den privaten Rotating-File-Handler (Empfehlung übernommen). |
 | E-5 | Provider-ID `acp` wird in 3A in eine ACP-Instanz (`flavor=agy`) migriert (Empfehlung übernommen). |
+| E-6 | *2026-12-07 (aus 4C-d):* Stopp mitten in einer Welle — ein Seat, der trotz Stopp fertig antwortet, bleibt `completed` (Antwort wird behalten); die Stopp-Meldung trennt ehrlich zwischen „gestoppt“ und „hat trotz Stopp fertig geantwortet“. Kein neuer DB-Status. |
+| E-7 | *2026-12-07 (aus 4C-d):* `auto_mode=off` mitten in einer Sitzung — beide Autopilot-Modi (synchron und rollend) werten die laufende Runde noch aus und zeigen ihre Abschluss-Notiz; `LoopPolicy.early_room_check` entfällt. |
