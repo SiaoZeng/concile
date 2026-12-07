@@ -12,7 +12,7 @@ from __future__ import annotations
 import threading
 from typing import Any, Callable, Dict, List, Optional
 
-from concile.redaction import TurnCancelledError
+from concile.redaction import TurnCancelledError, TurnExecutionError
 
 from .gates import DEFAULT_TIMEOUT, GateTimeout, ReplayGates
 
@@ -46,12 +46,13 @@ class ScriptedProvider:
     # ------------------------------------------------------------------ scripting
     def script(self, mode: str = "reply", *, text: Optional[str] = None,
                gate: Optional[str] = None) -> "ScriptedProvider":
-        """Queue the behaviour of the next turn: reply | stream_until_cancel | wait_steer | approval.
+        """Queue the behaviour of the next turn: reply | stream_until_cancel | wait_steer | approval | error.
 
+        `error` raises a provider failure (`TurnExecutionError`) whose message is `text`.
         `gate` replaces the shared `<name>:before_return` gate for this turn only, so one turn can be
         held while a later turn of the same adapter (a `/btw` sidecar, a rolling wave) returns.
         """
-        if mode not in ("reply", "stream_until_cancel", "wait_steer", "approval"):
+        if mode not in ("reply", "stream_until_cancel", "wait_steer", "approval", "error"):
             raise ValueError(mode)
         self._scripts.append({"mode": mode, "text": text, "gate": gate})
         return self
@@ -136,6 +137,9 @@ class ScriptedProvider:
         self.gates.mark(f"{self.name}:entered#{turn_no}")
         text = script["text"] or self.default_text
         mode = script["mode"]
+        if mode == "error":
+            self.gates.mark(f"{self.name}:failing")
+            raise TurnExecutionError(text, thread_id=tid, turn_id=turn_id)
         if mode == "stream_until_cancel":
             if cb("on_delta"):
                 kw["on_delta"]("Partial answer", "Partial answer")

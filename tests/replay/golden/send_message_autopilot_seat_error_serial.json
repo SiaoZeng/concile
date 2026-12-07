@@ -1,0 +1,406 @@
+{
+  "adapter_calls": {
+    "codex": [
+      {
+        "access_mode": "full-access",
+        "callbacks": [
+          "cancellation_requested",
+          "on_context_delivered",
+          "on_delta",
+          "on_mutating_send",
+          "on_server_request",
+          "on_session_bound",
+          "on_status",
+          "on_thinking",
+          "on_turn_started"
+        ],
+        "effort": "medium",
+        "goal_mode": false,
+        "mode": "reply",
+        "model": "gpt-6.2-sol",
+        "prompt": "[Concile Group Chat: Characterization | You are @codex]\nParticipants: @codex (codex/gpt-6.2-sol), @pi (pi/anthropic/claude-sonnet-4-5)\nWorkspace: <workspace>\n\n## Group Chat History (includes @-addressed exchanges with other participants so you stay fully in sync)\n[User -> @codex, @pi]: Build the parser and document it\n\n## Turn Instruction\nRespond naturally, concisely, and directly as part of this shared project chat.\nAutopilot Round 1/5 (Autonomous Execution -> Until Done with @pi): Execute concrete progress now instead of only proposing. Use `status=continue` if more work/verification remains for you; use `status=discuss` or `status=handoff to=@peer` if you hit a blocker, need peer review, or want to discuss a finding; use `status=done` ONLY when your part is verified complete; use `status=need_human` ONLY if a human decision is strictly required.\nEnd your reply with this exact single status line:\n[CONCILE_STATUS status=continue|discuss|handoff|done|need_human to=@peer reason=\"brief reason\"]",
+        "run_key": "<room#1>:codex"
+      },
+      {
+        "access_mode": "full-access",
+        "callbacks": [
+          "cancellation_requested",
+          "on_context_delivered",
+          "on_delta",
+          "on_mutating_send",
+          "on_server_request",
+          "on_session_bound",
+          "on_status",
+          "on_thinking",
+          "on_turn_started"
+        ],
+        "effort": "medium",
+        "goal_mode": false,
+        "mode": "error",
+        "model": "gpt-6.2-sol",
+        "prompt": "[Concile Group Chat: Characterization | You are @codex]\nParticipants: @codex (codex/gpt-6.2-sol), @pi (pi/anthropic/claude-sonnet-4-5)\nWorkspace: <workspace>\n\n## Group Chat History (includes @-addressed exchanges with other participants so you stay fully in sync)\n[@pi (terminal notice)]: pi exited with status 2\n\n## Turn Instruction\nRespond naturally, concisely, and directly as part of this shared project chat.\nAutopilot Round 2/5 (Autonomous Execution -> Until Done with @pi): Execute concrete progress now instead of only proposing. Use `status=continue` if more work/verification remains for you; use `status=discuss` or `status=handoff to=@peer` if you hit a blocker, need peer review, or want to discuss a finding; use `status=done` ONLY when your part is verified complete; use `status=need_human` ONLY if a human decision is strictly required.\nEnd your reply with this exact single status line:\n[CONCILE_STATUS status=continue|discuss|handoff|done|need_human to=@peer reason=\"brief reason\"]\n[User]: Autopilot Round 2/5: Continue implementing, testing, and verifying the next concrete step.",
+        "run_key": "<room#1>:codex",
+        "thread_id": "codex_thread_1"
+      }
+    ],
+    "pi": [
+      {
+        "access_mode": "full-access",
+        "callbacks": [
+          "on_context_delivered",
+          "on_delta",
+          "on_session_bound",
+          "on_status",
+          "on_thinking"
+        ],
+        "effort": "medium",
+        "mode": "error",
+        "model": "anthropic/claude-sonnet-4-5",
+        "prompt": "[Concile Group Chat: Characterization | You are @pi]\nParticipants: @codex (codex/gpt-6.2-sol), @pi (pi/anthropic/claude-sonnet-4-5)\nWorkspace: <workspace>\n\n## Group Chat History (includes @-addressed exchanges with other participants so you stay fully in sync)\n[User -> @codex, @pi]: Build the parser and document it\n\n## Turn Instruction\nRespond naturally, concisely, and directly as part of this shared project chat.\nAutopilot Round 1/5 (Autonomous Execution -> Until Done with @codex): Execute concrete progress now instead of only proposing. Use `status=continue` if more work/verification remains for you; use `status=discuss` or `status=handoff to=@peer` if you hit a blocker, need peer review, or want to discuss a finding; use `status=done` ONLY when your part is verified complete; use `status=need_human` ONLY if a human decision is strictly required.\nEnd your reply with this exact single status line:\n[CONCILE_STATUS status=continue|discuss|handoff|done|need_human to=@peer reason=\"brief reason\"]",
+        "run_key": "<room#1>:pi"
+      },
+      {
+        "access_mode": "full-access",
+        "callbacks": [
+          "on_context_delivered",
+          "on_delta",
+          "on_session_bound",
+          "on_status",
+          "on_thinking"
+        ],
+        "effort": "medium",
+        "mode": "error",
+        "model": "anthropic/claude-sonnet-4-5",
+        "prompt": "[Concile Group Chat: Characterization | You are @pi]\nParticipants: @codex (codex/gpt-6.2-sol), @pi (pi/anthropic/claude-sonnet-4-5)\nWorkspace: <workspace>\n\n## Group Chat History (includes @-addressed exchanges with other participants so you stay fully in sync)\n[@codex (gpt-6.2-sol)]: Parser drafted.\n[CONCILE_STATUS status=continue reason=\"write unit tests for the parser next\"]\n[@pi (terminal notice)]: pi exited with status 2\n\n## Turn Instruction\nRespond naturally, concisely, and directly as part of this shared project chat.\nAutopilot Round 2/5 (Autonomous Execution -> Until Done with @codex): Execute concrete progress now instead of only proposing. Use `status=continue` if more work/verification remains for you; use `status=discuss` or `status=handoff to=@peer` if you hit a blocker, need peer review, or want to discuss a finding; use `status=done` ONLY when your part is verified complete; use `status=need_human` ONLY if a human decision is strictly required.\nEnd your reply with this exact single status line:\n[CONCILE_STATUS status=continue|discuss|handoff|done|need_human to=@peer reason=\"brief reason\"]\n[User]: Autopilot Round 2/5: Continue implementing, testing, and verifying the next concrete step.",
+        "run_key": "<room#1>:pi",
+        "session_id": "pi_thread_1"
+      }
+    ]
+  },
+  "adapter_side_effects": {},
+  "control_plane": {
+    "effects": [
+      [
+        "room.autopilot",
+        "#autopilot:<run#1>",
+        "done",
+        ""
+      ],
+      [
+        "seat.turn.start",
+        "codex",
+        "done",
+        ""
+      ],
+      [
+        "seat.turn.start",
+        "codex",
+        "failed",
+        ""
+      ],
+      [
+        "seat.turn.start",
+        "pi",
+        "failed",
+        ""
+      ],
+      [
+        "seat.turn.start",
+        "pi",
+        "failed",
+        ""
+      ]
+    ],
+    "leases_held": [
+      "owner"
+    ]
+  },
+  "dispatch": [
+    {
+      "autopilot": {
+        "active": true,
+        "final_run_id": "<run#2>",
+        "max_rounds": 5,
+        "mode": "complete",
+        "rounds": 2,
+        "stop_reason": "seat_error"
+      },
+      "question_event_id": "<evt#1>",
+      "round_id": "<rnd#1>",
+      "run_id": "<run#1>",
+      "targets": [
+        "codex",
+        "pi"
+      ]
+    }
+  ],
+  "events": [
+    {
+      "author_seat": "user",
+      "content": "Build the parser and document it",
+      "event_id": "<evt#1>",
+      "kind": "question",
+      "metadata": {
+        "mode": "chat"
+      },
+      "round_id": "<rnd#1>",
+      "target_seats": [
+        "codex",
+        "pi"
+      ]
+    },
+    {
+      "author_seat": "codex",
+      "content": "Parser drafted.\n[CONCILE_STATUS status=continue reason=\"write unit tests for the parser next\"]",
+      "event_id": "<evt#2>",
+      "kind": "proposal",
+      "metadata": {
+        "access_mode": "full-access",
+        "autopilot": {
+          "explicit": true,
+          "max_rounds": 5,
+          "reason": "write unit tests for the parser next",
+          "round": 1,
+          "status": "continue",
+          "to": []
+        },
+        "configured_access_mode": "full-access",
+        "cost_reported": false,
+        "duration_ms": "<time>",
+        "effective_access_mode": "full-access",
+        "effort": "medium",
+        "label": "Codex",
+        "model": "gpt-6.2-sol",
+        "provider": "codex",
+        "run_id": "<run#1>",
+        "transport": "codex_fake",
+        "usage": {
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15
+        }
+      },
+      "round_id": "<rnd#1>",
+      "target_seats": []
+    },
+    {
+      "author_seat": "pi",
+      "content": "pi exited with status 2",
+      "event_id": "<evt#3>",
+      "kind": "system_note",
+      "metadata": {
+        "checkpoint_seq": 1,
+        "checkpoint_version": 1,
+        "error": "pi exited with status 2",
+        "has_partial_text": false,
+        "model": "anthropic/claude-sonnet-4-5",
+        "partial_checkpoint": false,
+        "provider": "pi",
+        "run_id": "<run#1>",
+        "seat_handle": "pi",
+        "terminal_notice": true,
+        "terminal_status": "error"
+      },
+      "round_id": "<rnd#1>",
+      "target_seats": []
+    },
+    {
+      "author_seat": "user",
+      "content": "[Autopilot · Round 2/5] Continuing work on @codex, @pi…",
+      "event_id": "<evt#4>",
+      "kind": "system_note",
+      "metadata": {
+        "autopilot": true,
+        "autopilot_event": "continue_work",
+        "max_rounds": 5,
+        "reason_code": "work_remaining",
+        "round": 2
+      },
+      "round_id": "<rnd#2>",
+      "target_seats": [
+        "codex",
+        "pi"
+      ]
+    },
+    {
+      "author_seat": "codex",
+      "content": "codex exited with status 1",
+      "event_id": "<evt#5>",
+      "kind": "system_note",
+      "metadata": {
+        "checkpoint_seq": 1,
+        "checkpoint_version": 1,
+        "error": "codex exited with status 1",
+        "has_partial_text": false,
+        "model": "gpt-6.2-sol",
+        "partial_checkpoint": false,
+        "provider": "codex",
+        "run_id": "<run#2>",
+        "seat_handle": "codex",
+        "terminal_notice": true,
+        "terminal_status": "error"
+      },
+      "round_id": "<rnd#2>",
+      "target_seats": []
+    },
+    {
+      "author_seat": "pi",
+      "content": "pi exited with status 2 again",
+      "event_id": "<evt#6>",
+      "kind": "system_note",
+      "metadata": {
+        "checkpoint_seq": 1,
+        "checkpoint_version": 1,
+        "error": "pi exited with status 2 again",
+        "has_partial_text": false,
+        "model": "anthropic/claude-sonnet-4-5",
+        "partial_checkpoint": false,
+        "provider": "pi",
+        "run_id": "<run#2>",
+        "seat_handle": "pi",
+        "terminal_notice": true,
+        "terminal_status": "error"
+      },
+      "round_id": "<rnd#2>",
+      "target_seats": []
+    },
+    {
+      "author_seat": "user",
+      "content": "[Autopilot] Paused — seat execution failed on @codex, @pi.",
+      "event_id": "<evt#7>",
+      "kind": "system_note",
+      "metadata": {
+        "auto_mode": "complete",
+        "autopilot": true,
+        "autopilot_event": "stop_andon",
+        "reason_code": "seat_error",
+        "resumable": true,
+        "round": 2,
+        "workspace_scan_capped": false
+      },
+      "round_id": "",
+      "target_seats": []
+    }
+  ],
+  "interactions": [],
+  "runs": [
+    {
+      "attempt_id": "",
+      "dissent": {
+        "detected": true,
+        "notes": [
+          "Partial failure: @pi failed."
+        ]
+      },
+      "goal_id": "",
+      "mode": "chat",
+      "prompt_preview": "Build the parser and document it",
+      "round_id": "<rnd#1>",
+      "run_id": "<run#1>",
+      "seat_states": {
+        "codex": {
+          "access_mode": "full-access",
+          "activity": "",
+          "cost_reported": false,
+          "duration_ms": "<time>",
+          "effort": "medium",
+          "error": "",
+          "event_id": "<evt#2>",
+          "label": "Codex",
+          "model": "gpt-6.2-sol",
+          "partial_text": "Parser drafted.\n[CONCILE_STATUS status=continue reason=\"write unit tests for the parser next\"]",
+          "partial_thinking": "",
+          "provider": "codex",
+          "queued_note_mode": "",
+          "status": "completed",
+          "thread_id": "codex_thread_1",
+          "transport": "codex_fake",
+          "turn_id": "codex_turn_1",
+          "updated_at": "<time>",
+          "usage": {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "total_tokens": 15
+          }
+        },
+        "pi": {
+          "access_mode": "full-access",
+          "activity": "",
+          "checkpoint_seq": 1,
+          "duration_ms": "<time>",
+          "effort": "medium",
+          "error": "pi exited with status 2",
+          "event_id": "",
+          "label": "Pi",
+          "model": "anthropic/claude-sonnet-4-5",
+          "partial_event_id": "<evt#3>",
+          "partial_text": "",
+          "partial_thinking": "",
+          "provider": "pi",
+          "queued_note_mode": "",
+          "status": "error",
+          "thread_id": "pi_thread_1",
+          "transport": "pi_fake",
+          "updated_at": "<time>"
+        }
+      },
+      "status": "partial_error"
+    },
+    {
+      "attempt_id": "",
+      "dissent": {
+        "detected": false,
+        "notes": []
+      },
+      "goal_id": "",
+      "mode": "chat",
+      "prompt_preview": "Autopilot Round 2/5: Continue implementing, testing, and verifying the next concrete step.",
+      "round_id": "<rnd#2>",
+      "run_id": "<run#2>",
+      "seat_states": {
+        "codex": {
+          "access_mode": "full-access",
+          "activity": "",
+          "checkpoint_seq": 1,
+          "duration_ms": "<time>",
+          "effort": "medium",
+          "error": "codex exited with status 1",
+          "event_id": "",
+          "label": "Codex",
+          "model": "gpt-6.2-sol",
+          "partial_event_id": "<evt#5>",
+          "partial_text": "",
+          "partial_thinking": "",
+          "provider": "codex",
+          "queued_note_mode": "",
+          "status": "error",
+          "thread_id": "codex_thread_1",
+          "transport": "codex_fake",
+          "turn_id": "codex_turn_2",
+          "updated_at": "<time>"
+        },
+        "pi": {
+          "access_mode": "full-access",
+          "activity": "",
+          "checkpoint_seq": 1,
+          "duration_ms": "<time>",
+          "effort": "medium",
+          "error": "pi exited with status 2 again",
+          "event_id": "",
+          "label": "Pi",
+          "model": "anthropic/claude-sonnet-4-5",
+          "partial_event_id": "<evt#6>",
+          "partial_text": "",
+          "partial_thinking": "",
+          "provider": "pi",
+          "queued_note_mode": "",
+          "status": "error",
+          "thread_id": "pi_thread_1",
+          "transport": "pi_fake",
+          "updated_at": "<time>"
+        }
+      },
+      "status": "error"
+    }
+  ]
+}
