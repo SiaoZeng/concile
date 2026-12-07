@@ -35,7 +35,7 @@ import random
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -242,6 +242,14 @@ class SeatError:
     partial_thinking: str = ""
     thread_id: str = ""
     usage: Any = None
+
+    def mark_outcome_unknown(self) -> None:
+        """Harden to an uncertain outcome: no clean usage-limit end, and the failure class says so (the Autopilot
+        reads `failure_class` from the seat result, so an uncertain end must never read as a usage limit)."""
+        self.outcome_unknown = True
+        self.usage_limit = False
+        if self.failure is not None and self.failure.cls != "outcome_unknown":
+            self.failure = replace(self.failure, cls="outcome_unknown", retryable=False, reset_at=None)
 
 
 # --------------------------------------------------------------------------- pure decisions
@@ -1300,6 +1308,9 @@ class SeatTurn:
                 **({"rate_limits": rate_limits_payload} if rate_limits_payload else {}),
                 **({"thinking": thinking_text} if thinking_text else {}),
                 **({"fallback_reason": out["fallback_reason"]} if out.get("fallback_reason") else {}),
+                # The provider stopped at a limit (ACP `max_tokens` / `max_turn_requests`): the answer is cut off.
+                **({"stop_reason": str(out.get("stop_reason") or ""), "incomplete": True}
+                   if out.get("incomplete") else {}),
             },
         )
 
@@ -1381,6 +1392,7 @@ class SeatTurn:
         if st.goal_id and st.attempt_id and st.leases.seat_lease is not None:
             self._journal_goal_failure(err, elapsed_ms)
         if err.outcome_unknown:
+            err.mark_outcome_unknown()
             host.log.coalescer.update_seat(w.run_id, st.handle, {"outcome_unknown": True})
         is_timeout_exc = isinstance(exc, TimeoutError)
         is_user_stop_exc = bool(self._stop_requested()) and not is_timeout_exc
@@ -1407,9 +1419,11 @@ class SeatTurn:
                                    locale=self.w.run_locale)
 
     def _journal_goal_failure(self, err: SeatError, elapsed_ms: int) -> None:
-        """Journal the failed goal attempt and move its goal on. A deterministic provider usage/rate-limit end
-        (`err.usage_limit`) marks the goal `usage_limited` and releases the leases instead of trapping peers;
-        an uncertain outcome holds the leases for recovery. Hardens `err` (outcome, message) in place."""
+        """Journal the failed goal attempt and move its goal on. An uncertain outcome (unknown, a changed workspace,
+        a mutating send without a usage limit) holds the leases for recovery (`needs_reconcile`), also for a usage
+        limit; otherwise a deterministic provider usage/rate-limit end (`err.usage_limit`) marks the goal
+        `usage_limited` and releases the leases instead of trapping peers. Hardens `err` (outcome, message) in
+        place; `fail` then reports an uncertain outcome as `outcome_unknown` (`SeatError.mark_outcome_unknown`)."""
         st, w, host = self.st, self.w, self.host
         seat_fence = SeatLeases.fence_of(st.leases.seat_lease, host.owner_id)
         try:
@@ -1418,10 +1432,14 @@ class SeatTurn:
             effects_rec = {**self._policy_record(), "mutating_sent": bool(st.mutating_sent),
                            **({"mutating_method": st.mutating_method} if st.mutating_method else {})}
             diff_info = compare_anchors(st.before_anchor, after_anchor, external_effects=effects_rec)
-            if err.usage_limit:
-                att_stat = "failed"
-            elif err.outcome_unknown or st.mutating_sent or (diff_info["changed"] and err.status != "completed"):
+            # Uncertainty first: a usage limit is a clean end only while nothing shows an effect. A changed
+            # workspace always makes the outcome uncertain; a mere mutating send does not for a provider-confirmed
+            # usage limit (Codex marks every `turn/start` mutating, and its quota error follows it; N-4).
+            if (err.outcome_unknown or (diff_info["changed"] and err.status != "completed")
+                    or (st.mutating_sent and not err.usage_limit)):
                 att_stat = "outcome_unknown"
+            elif err.usage_limit:
+                att_stat = "failed"
             else:
                 att_stat = err.status if err.status in ("cancelled", "interrupted") else "failed"
             st.leases.hold_for_recovery = att_stat == "outcome_unknown"

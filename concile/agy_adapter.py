@@ -792,8 +792,10 @@ class AgyAdapter:
         self._pool_binding = PoolBinding()
         self._warm = self._pool_binding.scope(GROUP_AGY, close=_close_warm_slot, process=lambda slot: slot.get("proc"),
                                               alive=_warm_slot_alive, label=_LABEL)
+        # A seat client whose post-settle continuation is still streaming works without a lease: `busy` keeps it
+        # from being idled out or evicted mid-work, and every continuation update touches its entry.
         self._acp = self._pool_binding.scope(GROUP_AGY_ACP, close=AcpClient.close, process=lambda client: client._proc,
-                                             label=_LABEL)
+                                             busy=AcpClient.has_open_continuation, label=_LABEL)
         self._acp_lock = threading.Lock()
         self._acp_active_sessions: Dict[str, str] = {}  # seat key -> session id of its running ACP turn
         self._acp_sidecar_clients: Dict[str, AcpClient] = {}
@@ -885,7 +887,8 @@ class AgyAdapter:
         return cmd, env_overrides
 
     def _build_acp_client(self, launch: Tuple[List[str], Dict[str, str]], *,
-                          on_continuation: Optional[ContinuationCallback] = None) -> AcpClient:
+                          on_continuation: Optional[ContinuationCallback] = None,
+                          on_continuation_activity: Optional[Callable[[], None]] = None) -> AcpClient:
         """A new (unconnected) `agy acp` client; cheap, so the session pool may build it under its lock."""
         cmd, env_overrides = launch
         return AcpClient(
@@ -895,6 +898,7 @@ class AgyAdapter:
             approval_bridge_enabled=self._approval_bridge_enabled,
             use_live_permissions=True,
             on_continuation=on_continuation,
+            on_continuation_activity=on_continuation_activity,
         )
 
     def _lease_acp_client(self, binary: str, clean_key: str, norm_mcp: str, *, ephemeral: bool,
@@ -915,8 +919,10 @@ class AgyAdapter:
             if ephemeral:
                 lease = self._acp.ephemeral(lambda: self._build_acp_client(launch))
             else:
-                lease = self._acp.acquire(clean_key, lambda: self._build_acp_client(launch, on_continuation=sink),
-                                          fingerprint=norm_mcp, exclusive=True)
+                lease = self._acp.acquire(
+                    clean_key, lambda: self._build_acp_client(
+                        launch, on_continuation=sink, on_continuation_activity=lambda: self._acp.touch(clean_key)),
+                    fingerprint=norm_mcp, exclusive=True)
         except BaseException as exc:
             with self._acp_lock:
                 self._acp_active_sessions.pop(clean_key, None)
@@ -1065,6 +1071,9 @@ class AgyAdapter:
                 "tool_calls": list(res.get("tool_calls") or []),
                 "plan": res.get("plan"),
                 "prompt_delivered": bool(res.get("prompt_delivered", True)),
+                # The agent stopped at a limit (`max_tokens` / `max_turn_requests`): the answer is cut off.
+                **({"stop_reason": str(res.get("stop_reason") or ""), "incomplete": True}
+                   if res.get("incomplete") else {}),
             }
         finally:
             with self._acp_lock:

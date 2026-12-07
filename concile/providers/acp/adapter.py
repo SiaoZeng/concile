@@ -1661,6 +1661,13 @@ class AcpAdapter:
                          on_continuation=self._continuation_sink(clean_key),
                          on_continuation_activity=lambda: self._seat_clients.touch(clean_key))
 
+    def reset_warm_session(self, run_key: str) -> None:
+        """Retire the seat's pooled client (a `broken` turn): closed now when idle, else when its lease ends; the
+        seat's next turn spawns a fresh agent process and reattaches its session."""
+        clean_key = str(run_key or "").strip()
+        if clean_key:
+            self._seat_clients.discard(clean_key)
+
     def _lease_seat_client(self, clean_key: str) -> Lease[AcpClient]:
         """Lease the seat's pooled client (created on first use) and mark the seat's turn active.
 

@@ -405,6 +405,7 @@ class AntigravitySeatSession(OneShotSeatSession):
     """
 
     EXTRAS = frozenset({"agent", "allow_slash_commands", "fork_session", "strict_resume", "warm", "sidecar"})
+    _broken_run_key = ""  # run key of this session's last turn when it ended `broken` (under `_lock`)
 
     @classmethod
     def bound_capabilities(cls, spec: DriverSpec, inst: InstanceSpec, adapter: Any) -> Capabilities:
@@ -477,9 +478,25 @@ class AntigravitySeatSession(OneShotSeatSession):
                 f"AGY auto-compact returned unexpected session {new_sid!r} != {inp.native_session_id!r}")
         return out
 
+    def start_turn(self, inp: TurnInput, emit: Callable[[ProviderEvent], None]) -> None:
+        """`OneShotSeatSession.start_turn`, remembering whether the turn ended `broken` (`reset_warm_session`)."""
+        def _observe(event: ProviderEvent) -> None:
+            if isinstance(event, TurnTerminal):
+                with self._lock:
+                    self._broken_run_key = inp.run_key if event.disposition == "broken" else ""
+            emit(event)
+        super().start_turn(inp, _observe)
+
     def reset_warm_session(self, run_key: str) -> None:
-        """Drop the warm stream-json follow-up process (after a compaction the next turn must start fresh)."""
-        if self.caps.transport != "stream-json":
+        """Retire the seat's warm provider state so its next turn starts fresh.
+
+        stream-json: the warm follow-up process, after a compaction or a `broken` turn. `agy acp`: the seat's
+        pooled client, only after a `broken` turn of this session; a native `/compact` (which opens its own
+        session object for the reset) keeps it, because the agent compacts inside its ACP session.
+        """
+        with self._lock:
+            broken = bool(run_key) and self._broken_run_key == run_key
+        if self.caps.transport != "stream-json" and not broken:
             return
         reset = getattr(self._adapter, "reset_warm_session", None)
         if callable(reset):

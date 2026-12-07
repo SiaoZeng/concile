@@ -519,6 +519,164 @@ def test_agy_acp_pre_prompt_connect_failure_falls_back_to_stream_json(tmp_path, 
         adapter.close()
 
 
+_AGY_STREAMING_CONTINUATION_SCRIPT = r"""
+import json, os, sys, threading, time
+GATE = os.environ.get("FAKE_AGY_GATE", "")
+STOP = os.environ.get("FAKE_AGY_STOP", "end_turn")
+CRASH_ONCE = os.environ.get("FAKE_AGY_CRASH_ONCE", "")  # marker file: the first prompt dies after some output
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def update(sid, body):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": body}})
+
+def background(sid):
+    i = 0
+    while not os.path.exists(GATE):
+        update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"bg{i} "}})
+        i += 1
+        time.sleep(0.03)
+    update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done"}})
+    update(sid, {"sessionUpdate": "usage_update", "used": 7, "size": 100})
+
+if sys.argv[1:2] != ["acp"]:
+    sys.exit(2)
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    method, mid, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {},
+                                                      "agentInfo": {"name": "antigravity", "version": "1.5.0"}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "agy_ses_bg"}})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Started."}})
+        if CRASH_ONCE and not os.path.exists(CRASH_ONCE):
+            open(CRASH_ONCE, "w").close()
+            os._exit(3)
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": STOP}})
+        if GATE:
+            threading.Thread(target=background, args=(sid,), daemon=True).start()
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+"""
+
+
+def test_agy_acp_pool_ttl_never_closes_a_seat_client_while_its_continuation_streams(tmp_path, monkeypatch):
+    """Native `agy acp` seat clients (pool group `AGY_ACP`): after the turn released its lease, a post-settle
+    continuation keeps the client working. The pool's `busy` hook keeps the TTL reaper (and LRU / budget) off it,
+    every continuation update touches its entry, and the continuation is delivered whole (`usage_update`), not cut
+    by `connection_closed`; once done, the client idles out like any session."""
+    from concile.providers.pool import PoolConfig, SessionPool
+
+    gate = tmp_path / "gate"
+    monkeypatch.setenv("FAKE_AGY_GATE", str(gate))
+    fake_bin = _write_exec(tmp_path / "fake_agy_bg", _AGY_STREAMING_CONTINUATION_SCRIPT)
+    pool = SessionPool(PoolConfig(idle_ttl_s=0.1))
+    adapter = AgyAdapter(agy_bin=fake_bin, prefer_acp=True, data_dir=tmp_path / "data")
+    pool.adopt(adapter)
+    delivered: List[Dict[str, Any]] = []
+    done = threading.Event()
+    adapter.set_continuation_handler(lambda ev: (delivered.append(ev), done.set()))
+    touches: List[str] = []
+    real_touch = adapter._acp.touch
+    adapter._acp.touch = lambda key: (touches.append(key), real_touch(key))  # type: ignore[method-assign]
+    try:
+        res = adapter.run_acp_turn("index", run_key="room:agy", workspace_path=str(tmp_path),
+                                   access_mode="full-access", timeout=10)
+        client = adapter._acp.peek("room:agy")
+        assert res["response"] == "Started." and client is not None
+        deadline = time.monotonic() + 5
+        while not client.has_open_continuation() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert client.has_open_continuation() and pool.metrics()["in_use"] == 0  # unleased, but working
+        time.sleep(0.6)  # six TTLs
+        assert client.is_connected() and pool.metrics()["evictions"]["ttl"] == 0
+        gate.write_text("go", encoding="utf-8")
+        assert done.wait(5)
+        assert len(touches) >= 10 and set(touches) == {"room:agy"}
+        assert [(d["end_reason"], d["run_key"], d["transport"]) for d in delivered] == [
+            ("usage_update", "room:agy", "agy_acp_stdio")]
+        assert delivered[0]["response"].startswith("bg0 bg1 ") and delivered[0]["response"].endswith("done")
+        deadline = time.monotonic() + 5  # done working: now it idles out like any session
+        while pool.metrics()["evictions"]["ttl"] == 0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert pool.metrics()["evictions"]["ttl"] == 1 and adapter._acp.peek("room:agy") is None
+    finally:
+        pool.close_all()
+        adapter.close()
+
+
+@pytest.mark.parametrize("stop,expected", [
+    ("max_tokens", {"stop_reason": "max_tokens", "incomplete": True}),
+    ("end_turn", {}),
+])
+def test_agy_acp_turn_result_carries_an_incomplete_stop(tmp_path, monkeypatch, stop, expected):
+    """Native `agy acp`: a turn that stopped at a limit keeps the stop reason and the `incomplete` flag of the ACP
+    client's result (the seat's reply metadata reads them); a normal turn carries neither."""
+    monkeypatch.setenv("FAKE_AGY_STOP", stop)
+    fake_bin = _write_exec(tmp_path / "fake_agy_stop", _AGY_STREAMING_CONTINUATION_SCRIPT)
+    adapter = AgyAdapter(agy_bin=fake_bin, prefer_acp=True, data_dir=tmp_path / "data")
+    try:
+        res = adapter.run_acp_turn("index", run_key="room:agy", workspace_path=str(tmp_path),
+                                   access_mode="full-access", timeout=10)
+        assert res["transport"] == "agy_acp_stdio" and res["response"].startswith("Started.")
+        assert {k: res[k] for k in ("stop_reason", "incomplete") if k in res} == expected
+    finally:
+        adapter.close()
+
+
+def test_agy_acp_broken_turn_retires_the_seat_client_but_a_native_compaction_keeps_it(tmp_path, monkeypatch):
+    """`AntigravitySeatSession.reset_warm_session` on `agy acp`: after a `broken` turn of the session (the agent
+    died after answering: outcome unknown) the seat's pooled client is discarded and the next turn spawns a fresh
+    `agy acp`; a reset after a reusable turn, or from a session object that ran no turn (the turn engine's reset
+    after a native `/compact`), keeps the client, because agy compacts inside its ACP session."""
+    from concile.providers.base import SeatRef, TurnInput, TurnTerminal
+    from concile.providers.instances import default_instance_spec
+    from concile.providers.registry import build_instance
+
+    crash_marker = tmp_path / "crashed"
+    fake_bin = _write_exec(tmp_path / "fake_agy_reset", _AGY_STREAMING_CONTINUATION_SCRIPT)
+    adapter = AgyAdapter(agy_bin=fake_bin, prefer_acp=True, data_dir=tmp_path / "data")
+    inst = build_instance(default_instance_spec("antigravity"), adapter=adapter)
+    session = inst.open_session(SeatRef("room", "agy"))
+    assert session.caps.transport == "acp"
+
+    def turn(prompt: str) -> TurnTerminal:
+        events: List[Any] = []
+        session.start_turn(TurnInput(room_id="room", seat="agy", run_id="run", run_key="room:agy", prompt=prompt,
+                                     workspace_path=str(tmp_path), access_mode="full-access", timeout_s=10),
+                           events.append)
+        return events[-1]
+
+    try:
+        assert turn("first").disposition == "reusable"
+        first = adapter._acp.peek("room:agy")
+        assert first is not None
+        session.reset_warm_session("room:agy")  # the last turn was reusable
+        inst.open_session(SeatRef("room", "agy")).reset_warm_session("room:agy")  # native /compact's reset
+        assert adapter._acp.peek("room:agy") is first and first.is_connected()
+
+        monkeypatch.setenv("FAKE_AGY_CRASH_ONCE", str(crash_marker))
+        adapter.reset_warm_session("room:agy")  # the next spawn sees the crash marker env
+        broken = turn("dies")
+        assert (broken.status, broken.disposition) == ("failed", "broken") and crash_marker.exists()
+        dead = adapter._acp.peek("room:agy")
+        assert dead is not None
+        session.reset_warm_session("room:agy")
+        assert adapter._acp.peek("room:agy") is None
+        again = turn("again")
+        fresh = adapter._acp.peek("room:agy")
+        assert again.status == "completed" and fresh is not None and fresh is not dead and fresh.is_connected()
+    finally:
+        adapter.close()
+
+
 def test_agy_warm_mode_streams_transcript_texts_while_stdout_hol_blocked(tmp_path):
     """Point 1 fallback parity: warm-mode `_poll_warm_brain` emits `poll_res['texts']` live via `on_delta`."""
     brain_root = tmp_path / "brain"
