@@ -9,7 +9,7 @@ the run; `WaveRunner` executes it in one of four shapes (`WaveKind`):
   seat, no second writer after an uncertain outcome).
 * `STREAMING`: a rolling Autopilot wave; every seat is booked to its `AutopilotCoordinator` on its own and the
   coordinator finalizes the run once all of them were booked.
-* `WORKFLOW`: a workflow driver (`workflows.drive`) runs the seats; blocking, in the dispatch job.
+* `WORKFLOW`: a workflow driver (`WorkflowEngine.drive`, defined in `concile/workflow/runner.py`) runs the seats; blocking, in the dispatch job.
 
 Settling a batch wave (every kind but `STREAMING`) finalizes the run (`finalize`: run status, dissent,
 request journal, in-flight registration) and then calls `on_settled`. No thread waits for a wave: whoever

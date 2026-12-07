@@ -1235,7 +1235,7 @@ class TurnService:
 
     def execute_workflow_turn(self, w: WaveContext, wf: Dict[str, Any], seat: str, packet: Dict[str, Any],
                                verifier: bool, step: Dict[str, Any]) -> Dict[str, Any]:
-        """One workflow step on `seat` (the `workflows.drive` callback of a WORKFLOW wave)."""
+        """One workflow step on `seat` (the `WorkflowEngine.drive` callback of a WORKFLOW wave)."""
         live_room = self.log.get_room(w.room_id)
         cfg = next((c for c in live_room["seat_configs"] if c["handle"] == seat and c["enabled"]), None)
         if not cfg or seat not in w.seat_scopes:

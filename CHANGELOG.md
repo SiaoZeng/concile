@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
-## [1.3.0] - 2026-12-07
+## [1.3.0] — 2026-12-07
 
 Refactoring release: waves 2–5 of [docs/REFACTORING_PLAN_v1.1.md](docs/REFACTORING_PLAN_v1.1.md) and the fixes of its release review (task 6.1), released as 1.3.0 per decision E-3b in [docs/REFACTORING_DELTA_sota-1.2.md](docs/REFACTORING_DELTA_sota-1.2.md) (1.2.0 is the preceding release candidate). Highlights: full-text search (Ctrl/Cmd+K), room export/import, notifications, accessibility, a cost dashboard and a diff viewer; provider instances with custom ACP agents, an OpenAI-compatible HTTP driver and secret references; retry/backoff and usage-limit handling by failure class. The database schema moves to version 7 (migrations 001–007, run once after an automatic backup; see [docs/INSTALLATION.md](docs/INSTALLATION.md) §8). Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
