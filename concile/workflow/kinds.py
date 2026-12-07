@@ -5,7 +5,8 @@ builder steps, its verifier policy and its handover rules. The slash commands of
 `/review` in `concile/slash/turn.py`) take their prompt `mandate` from here, the English preamble: provider prompts
 stay English whatever the room locale, so the localized texts serve the user-facing surfaces (`preamble(locale)`).
 `store.start_workflow` builds the steps, `verifier` and `runner` read the verifier policy, `handover` the handover
-rules. Side-effect free (no DB, no clock): the low-level slash registry imports it.
+rules, and the turn engine (`turns/plan.py`, `services/turns.py`) the default objective and the native-command rules.
+Side-effect free (no DB, no clock): the low-level slash registry imports it.
 """
 
 from __future__ import annotations
@@ -57,12 +58,25 @@ DEFAULT_HANDOVER = HandoverRules(ttl_seconds=1800.0)
 
 @dataclass(frozen=True)
 class WorkflowKind:
-    """One workflow kind: its name (the slash command word), preamble key, default steps and policies."""
+    """One workflow kind: its name (the slash command word), preamble key, default steps and policies.
+
+    Kind-specific turn rules (read by `turns/plan.py` and `services/turns.py`, which name no kind themselves):
+
+    * `default_objective`: the objective when the slash command has no argument.
+    * `native_command`: a provider `Capabilities` flag. A seat with it runs the kind's own slash command natively as
+      the workflow step named like the kind (builder or verifier); a round with exactly one worker plans that single
+      native step instead of the default steps.
+    * `native_single_step`: a provider `Capabilities` flag. A round whose only target seat has it plans the kind as
+      that single native step, and the builder seat's CLI runs the kind's own slash command natively.
+    """
 
     name: str
     steps: Tuple[StepTemplate, ...]
     verifier: VerifierPolicy = DEFAULT_VERIFIER
     handover: HandoverRules = DEFAULT_HANDOVER
+    default_objective: str = ""
+    native_command: str = ""
+    native_single_step: str = ""
 
     @property
     def preamble_key(self) -> str:
@@ -78,6 +92,11 @@ class WorkflowKind:
         return self.preamble(DEFAULT_LOCALE)
 
 
+# The provider capability flags the native rules name (`concile.providers.base.Capabilities` fields; a test checks).
+SLASH_PAYLOAD = "slash_payload"  # the CLI takes the slash command as a structured payload (native `/review`)
+NATIVE_SLASH_EXPANSION = "native_slash_expansion"  # the CLI expands its own slash commands found in the prompt
+
+
 def _steps(*triples: Tuple[str, str]) -> Tuple[StepTemplate, ...]:
     return tuple(StepTemplate(name, title) for name, title in triples)
 
@@ -88,12 +107,12 @@ KINDS: Tuple[WorkflowKind, ...] = (
         ("plan", "Decompose objective and plan changes"),
         ("implement", "Implement changes with tests and concrete proof"),
         ("summarize", "Assemble evidence package for independent verification"),
-    )),
+    ), native_single_step=NATIVE_SLASH_EXPANSION),
     WorkflowKind("swarm", _steps(
         ("shard", "Partition task across parallel worker slices"),
         ("execute", "Execute worker slices and collect artifacts"),
         ("integrate", "Integrate outputs and collect verification proof"),
-    )),
+    ), native_single_step=NATIVE_SLASH_EXPANSION),
     WorkflowKind("research", _steps(
         ("frame", "Frame research questions and source scope"),
         ("investigate", "Gather primary sources and concrete citations"),
@@ -103,7 +122,7 @@ KINDS: Tuple[WorkflowKind, ...] = (
         ("inspect", "Inspect diff, invariants, and affected surfaces"),
         ("audit", "Check edge cases, regressions, and test coverage"),
         ("report", "Produce evidence-backed review findings"),
-    )),
+    ), default_objective="uncommitted", native_command=SLASH_PAYLOAD),
     WorkflowKind("brainstorm", _steps(
         ("diverge", "Generate distinct solution frames and alternatives"),
         ("critique", "Stress-test trade-offs and failure modes"),
@@ -113,7 +132,7 @@ KINDS: Tuple[WorkflowKind, ...] = (
         ("capture", "Capture root cause and concrete correction evidence"),
         ("generalize", "Distill reusable invariant or rule"),
         ("validate", "Verify rule against triggering scenario"),
-    )),
+    ), default_objective="Capture key lessons from this conversation", native_single_step=NATIVE_SLASH_EXPANSION),
     WorkflowKind("alien-science", _steps(
         ("atomize", "Extract reusable mechanism atoms with provenance"),
         ("recombine", "Synthesize cross-domain bridges and hypotheses"),
@@ -132,9 +151,14 @@ for _kind in KINDS:
     _BY_NAME[_kind.name] = _kind
 
 
+def find(name: str) -> Optional[WorkflowKind]:
+    """The kind called `name` (case and surrounding blanks ignored), None for an unknown kind."""
+    return _BY_NAME.get(str(name or "").strip().lower())
+
+
 def get(name: str) -> WorkflowKind:
     """The kind called `name` (case and surrounding blanks ignored); ValueError for an unknown kind."""
-    kind = _BY_NAME.get(str(name or "").strip().lower())
+    kind = find(name)
     if kind is None:
         raise ValueError(f"Unsupported workflow kind: {name!r} (expected one of {', '.join(WORKFLOW_KINDS)}).")
     return kind

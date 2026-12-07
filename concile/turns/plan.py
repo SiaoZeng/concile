@@ -23,7 +23,7 @@ from concile.autopilot import clamp_auto_max_rounds, normalize_auto_mode
 from concile.orchestrator_common import _MENTION_RE, parse_mentions
 from concile.redaction import normalize_seat_handle
 from concile.slash_commands import AGY_NATIVE_SLASH, LONG_HORIZON_SLASH, expands_natively, find_embedded_agy_slash
-from concile.workflow.kinds import WORKFLOW_KINDS
+from concile.workflow import kinds as workflow_kinds
 
 ROUTE_STOP = "stop"
 ROUTE_TURN = "turn"
@@ -86,7 +86,7 @@ class CommandRoute:
 
     @property
     def is_workflow_slash(self) -> bool:
-        return self.slash_name in WORKFLOW_KINDS
+        return self.slash_name in workflow_kinds.WORKFLOW_KINDS
 
 
 @dataclass(frozen=True)
@@ -337,22 +337,16 @@ def _choose_verifier(state: RoundState, cmd: SendCommand) -> str:
 def _plan_workflow(state: RoundState, cmd: SendCommand, verifier: str) -> WorkflowPlan:
     slash = state.route.slash
     seats = state.seats
-    native_review = slash.name == "review"
-    expands = bool(seats and seats[0].caps is not None and seats[0].caps.native_slash_expansion)
-    native_agy_wf = len(seats) == 1 and expands and slash.name in ("teamwork", "swarm", "learn")
-    if native_review:
-        default_obj = "uncommitted"
-    elif slash.name == "learn":
-        default_obj = "Capture key lessons from this conversation"
-    else:
-        default_obj = ""
+    kind = workflow_kinds.get(slash.name)
     workers = tuple(s.handle for s in seats if s.handle != verifier and not s.policy.get("blocked")) \
         or (seats[0].handle,)
+    single_seat_native = bool(kind.native_single_step and len(seats) == 1 and seats[0].caps is not None
+                              and getattr(seats[0].caps, kind.native_single_step))
     single = None
-    if (native_review and len(workers) == 1) or native_agy_wf:
-        single = ({"name": slash.name, "title": state.route.prompt, "seat": workers[0]},)
-    return WorkflowPlan(kind=slash.name, objective=slash.arg or default_obj, workers=workers, verifier=verifier,
-                        single_native_steps=single,
+    if (kind.native_command and len(workers) == 1) or single_seat_native:
+        single = ({"name": kind.name, "title": state.route.prompt, "seat": workers[0]},)
+    return WorkflowPlan(kind=kind.name, objective=slash.arg or kind.default_objective, workers=workers,
+                        verifier=verifier, single_native_steps=single,
                         verifier_max_seconds=min(int(cmd.timeout) if cmd.timeout is not None else 3600, 300))
 
 

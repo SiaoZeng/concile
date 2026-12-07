@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple, Union
 
+from concile.event_log_write import MAX_EVENT_CHARS  # noqa: F401 (re-exported; owned by the event writer)
 from concile.i18n import t
 from concile.log import get_logger
 from concile.migrations_002_status_checks import migrate_002_status_checks
@@ -30,7 +31,6 @@ from concile.redaction import normalize_seat_handle, redact_text
 logger = get_logger(__name__)
 
 DEFAULT_PROJECTION_BUDGET = 120_000
-MAX_EVENT_CHARS = 160_000
 LATEST_EVENT_CAP = 80_000
 MAX_ADAPTER_RESPONSE_CHARS = 120_000
 

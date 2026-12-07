@@ -171,6 +171,28 @@ def test_plan_round_workflow_table(prompt, timeout, expect):
             "budget": wf.verifier_max_seconds} == expect
 
 
+@pytest.mark.parametrize("prompt, seats, expect", [
+    # `native_single_step` kinds: one target seat whose CLI expands its own slash commands
+    ("@codex /teamwork ship", (("codex", "full-access", AGY_CAPS),), True),
+    ("@codex /swarm ship", (("codex", "full-access", AGY_CAPS),), True),
+    ("@codex /learn", (("codex", "full-access", AGY_CAPS),), True),
+    ("@codex /teamwork ship", (("codex", "full-access", PLAIN_CAPS),), False),
+    ("@codex @pi /teamwork ship", (("codex", "full-access", AGY_CAPS), ("pi", "full-access", AGY_CAPS)), False),
+    ("@codex /research it", (("codex", "full-access", AGY_CAPS),), False),
+    # `native_command` (/review): exactly one worker, whatever its capabilities
+    ("@codex @pi /review", (("codex", "full-access", PLAIN_CAPS), ("pi", "read-only", PLAIN_CAPS)), True),
+    ("@codex @pi /review", (("codex", "full-access", PLAIN_CAPS), ("pi", "full-access", PLAIN_CAPS)), False),
+])
+def test_plan_round_native_single_step_table(prompt, seats, expect):
+    cmd = P.SendCommand(prompt=prompt)
+    route = P.route_send(cmd, parse_slash_command(prompt), SEATS, locale="en")
+    wf = P.plan_round(_state(route, *(_facts(h, mode, caps=caps) for h, mode, caps in seats)), cmd).workflow
+    assert wf is not None
+    assert (wf.single_native_steps is not None) is expect
+    if expect:
+        assert wf.single_native_steps == ({"name": wf.kind, "title": prompt, "seat": wf.workers[0]},)
+
+
 # --------------------------------------------------------------------------- plan_round: Autopilot
 
 @pytest.mark.parametrize("prompt, kw, room, expect", [

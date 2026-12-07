@@ -91,6 +91,7 @@ from concile.turns.waves import (
     WaveSpec,
     WaveSubmitError,
 )
+from concile.workflow import kinds as workflow_kinds
 from concile.workflow.store import WorkflowError
 from concile.workspace_evidence import capture_workspace_anchor
 from concile.worktree_manager import WorktreeError
@@ -1236,14 +1237,14 @@ class TurnService:
                        "Perform the current step for the user's objective. Cite workspace evidence as file:relative/path.")
         prompt = instruction + "\nReturn JSON matching " + json.dumps(schema) + "\n" + json.dumps(packet, ensure_ascii=False)
         native = None
-        if wf["kind"] == "review" and step.get("name") == "review" and self.instances.seat_has(cfg, lambda c: c.slash_payload):
+        kind = workflow_kinds.find(wf["kind"])
+        # The kind's own slash command runs natively as its like-named step (`WorkflowKind.native_command` for any
+        # role, `native_single_step` for the builder) when the seat has the capability the kind names.
+        capability = (kind.native_command or ("" if verifier else kind.native_single_step)) if kind else ""
+        if (capability and step.get("name") == kind.name
+                and self.instances.seat_has(cfg, attrgetter(capability))):
             proposed = parse_slash_command(step["title"])
-            if proposed and proposed.name == "review" and proposed.action != "invalid":
-                native = proposed
-        elif (not verifier and self.instances.seat_has(cfg, _EXPANDS_SLASH)
-              and wf["kind"] in ("teamwork", "swarm", "learn") and step.get("name") == wf["kind"]):
-            proposed = parse_slash_command(step["title"])
-            if proposed and proposed.name == wf["kind"] and proposed.action != "invalid":
+            if proposed and proposed.name == kind.name and proposed.action != "invalid":
                 native = proposed
         request = SeatTurnRequest(
             parsed_slash=native, slash_payload=native.to_dict() if native else None, timeout_clamped=seconds,

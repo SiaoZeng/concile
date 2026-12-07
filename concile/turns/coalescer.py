@@ -33,10 +33,10 @@ import json
 import sqlite3
 import threading
 import time
-import uuid
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
-from concile.db_schema import MAX_ADAPTER_RESPONSE_CHARS, MAX_EVENT_CHARS
+from concile.db_schema import MAX_ADAPTER_RESPONSE_CHARS
+from concile.event_log_write import clean_event_content, insert_event
 from concile.ledger_common import (
     TERMINAL_SEAT_STATUSES,
     VALID_SEAT_STATUSES,
@@ -158,35 +158,24 @@ def persist_partial_checkpoints(
         if status not in TERMINAL_SEAT_STATUSES:
             st["status"] = norm_term_status
         fallback_msg = raw_error or f"Seat @{norm_handle} ended with status `{norm_term_status}`."
-        clean_content = truncate_text(redact_text(raw_partial if has_partial else fallback_msg), MAX_EVENT_CHARS)
+        clean_content = clean_event_content(raw_partial if has_partial else fallback_msg)
         if not clean_content:
             continue
-        eid = f"evt_{uuid.uuid4().hex[:10]}"
-        meta = redact_nested(
-            {
-                "checkpoint_version": 1,
-                "partial_checkpoint": has_partial,
-                "terminal_notice": True,
-                "has_partial_text": has_partial,
-                "run_id": run_id,
-                "seat_handle": norm_handle,
-                "checkpoint_seq": 1,
-                "terminal_status": norm_term_status,
-                "provider": str(st.get("provider") or ""),
-                "model": str(st.get("model") or ""),
-                "error": raw_error[:600],
-            }
-        )
-        conn.execute(
-            """
-            INSERT INTO events (
-                event_id, room_id, round_id, author_seat, kind,
-                target_seats_json, content, metadata_json, created_at
-            )
-            VALUES (?, ?, ?, ?, 'system_note', '[]', ?, ?, ?)
-            """,
-            (eid, room_id, round_id or "", norm_handle, clean_content, json.dumps(meta, ensure_ascii=False), now),
-        )
+        meta = {
+            "checkpoint_version": 1,
+            "partial_checkpoint": has_partial,
+            "terminal_notice": True,
+            "has_partial_text": has_partial,
+            "run_id": run_id,
+            "seat_handle": norm_handle,
+            "checkpoint_seq": 1,
+            "terminal_status": norm_term_status,
+            "provider": str(st.get("provider") or ""),
+            "model": str(st.get("model") or ""),
+            "error": raw_error[:600],
+        }
+        _seq, eid = insert_event(conn, room_id=room_id, round_id=round_id or "", author_seat=norm_handle,
+                                 kind="system_note", content=clean_content, metadata=meta, created_at=now)
         conn.execute("UPDATE rooms SET updated_at = ? WHERE room_id = ?", (now, room_id))
         st["partial_event_id"] = eid
         st["checkpoint_seq"] = 1
