@@ -282,3 +282,40 @@ def test_finalize_of_a_sidecar_acknowledges_nothing() -> None:
     turn.finalize({"response": "side answer", "prompt_delivered": False})
     assert host.log.named("acknowledge_delivered_events") == []
     assert turn.st.result is not None and turn.st.result["status"] == "completed"
+
+
+# --------------------------------------------------------------------------- lost-session retry
+
+
+def test_retry_with_full_history_acknowledges_against_the_rebuilt_projection() -> None:
+    """The provider lost the session: the retry rebuilds the full history from the wave's room snapshot, and
+    every acknowledgement of the retried turn (context delivered, reply) uses that projection's cold-start
+    floor. With the first (warm) projection's floor 0 the cleared session's watermark could never pass the
+    history the rebuilt prompt deliberately left out, so later turns would re-send it."""
+    turn, host = _turn(instance=_instance(NATIVE_PROVIDER))
+    room = {"room_id": "room_1", "title": "Snapshot"}
+    turn.w.room, turn.w.ap_prompt_override, turn.w.effective_parallel = room, "", 1
+    full = {"text": "full history", "projected_seqs": [20, 21, 22], "cold_start_floor_seq": 19}
+    projections: List[Dict[str, Any]] = []
+
+    def _build_projection(room_id: str, **kwargs: Any) -> Dict[str, Any]:
+        projections.append(kwargs)
+        return full
+
+    host.log.build_projection = _build_projection
+    prompts: List[Tuple[str, Optional[str]]] = []
+
+    def _invoke(prompt_text: str, tid: Optional[str]) -> Dict[str, Any]:
+        prompts.append((prompt_text, tid))
+        turn._on_context_delivered()
+        return {"response": "ok"}
+
+    turn._invoke = _invoke  # type: ignore[method-assign]
+    out = turn._retry_with_full_history()
+    assert prompts == [("full history", None)]
+    [kwargs] = projections
+    assert kwargs["force_full_history"] is True and kwargs["room"] is room
+    assert turn.st.proj is full and turn.st.projected_seqs == [20, 21, 22]
+    turn.finalize(out)
+    acks = host.log.named("acknowledge_delivered_events")
+    assert [(list(args[2]), kwargs["floor_seq"]) for args, kwargs in acks] == [([20, 21, 22], 19), ([20, 21, 22, 7], 19)]

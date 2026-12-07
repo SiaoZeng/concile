@@ -852,16 +852,18 @@ class SeatTurn:
         host.log.clear_seat_session(w.room_id, st.handle, guard=self._assert_fences)
         st.session = {}
         host.log.coalescer.update_seat(w.run_id, st.handle, {"activity": t("status.session_reloading", w.run_locale)})
-        full_proj = host.log.build_projection(
+        # The rebuilt projection replaces the first one: its cold-start floor is what the retried turn's
+        # acknowledgements (context delivered, reply) must start the cleared session's watermark from.
+        st.proj = host.log.build_projection(
             w.room_id, target_seat=st.handle, mode=w.mode, current_round_id=w.round_id,
             prompt_override=w.ap_prompt_override, extra_instruction=st.ap_instruction,
-            parallel_writers=w.effective_parallel, force_full_history=True)
+            parallel_writers=w.effective_parallel, force_full_history=True, room=w.room)
         if not st.native_slash and self.req.workflow_prompt is None:
-            st.projected_seqs = list(full_proj.get("projected_seqs") or [])
-            self._apply_queued_notes(full_proj, st.projected_seqs)
+            st.projected_seqs = list(st.proj.get("projected_seqs") or [])
+            self._apply_queued_notes(st.proj, st.projected_seqs)
         st.thread_id = ""
         st.btw_fork = False
-        return self._invoke(full_proj["text"], None)
+        return self._invoke(st.proj["text"], None)
 
     def _invoke(self, prompt_text: str, tid: Optional[str]) -> Dict[str, Any]:
         st, w, host, req = self.st, self.w, self.host, self.req
