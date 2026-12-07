@@ -2,16 +2,16 @@
   "details": {
     "autopilot_2seat_2round_write_bytes_min_max": [
       [
-        16499,
-        16712
+        16533,
+        16732
       ],
       [
-        16589,
-        16716
+        16521,
+        16739
       ],
       [
-        16516,
-        16715
+        16607,
+        16742
       ]
     ],
     "autopilot_2seat_2round_write_txns_min_max": [
@@ -49,16 +49,16 @@
     ],
     "turn_2seat_write_bytes_min_max": [
       [
-        7429,
-        7522
+        7440,
+        7647
       ],
       [
-        7513,
-        7634
+        7522,
+        7647
       ],
       [
-        7514,
-        7634
+        7438,
+        7644
       ]
     ],
     "turn_2seat_write_txns_min_max": [
@@ -77,23 +77,19 @@
     ],
     "turn_4seat_write_bytes_min_max": [
       [
-        21040,
-        21123
+        19929,
+        21132
       ],
       [
-        19950,
-        21121
+        21064,
+        21142
       ],
       [
-        21063,
-        21138
+        20021,
+        21141
       ]
     ],
     "turn_4seat_write_txns_min_max": [
-      [
-        46,
-        46
-      ],
       [
         45,
         46
@@ -101,20 +97,24 @@
       [
         46,
         46
+      ],
+      [
+        45,
+        46
       ]
     ]
   },
   "metadata": {
     "cpu_count": 18,
     "cpu_model": "Apple M5 Max",
-    "date": "2026-12-07T10:57:27+00:00",
-    "git_commit": "884b2a1bb466338b669684562a77816f09beb0ff",
-    "harness_commit": "884b2a1bb466338b669684562a77816f09beb0ff",
+    "date": "2026-12-07T14:30:38+00:00",
+    "git_commit": "b2d3826f3287c177b40a05a10ba3eb888ae33828",
+    "harness_commit": "b2d3826f3287c177b40a05a10ba3eb888ae33828",
     "implementation": "CPython",
     "load_avg": [
-      4.11,
-      3.83,
-      3.99
+      5.2,
+      4.81,
+      4.9
     ],
     "machine": "arm64",
     "platform": "macOS-27.2.1-arm64-arm-64bit",
@@ -152,22 +152,22 @@
     "autopilot_2seat_2round_overhead_ms": {
       "kind": "timing",
       "runs": [
-        8.3378,
-        8.2134,
-        8.0401
+        10.2495,
+        10.0172,
+        9.7386
       ],
       "unit": "ms",
-      "value": 8.2134
+      "value": 10.0172
     },
     "autopilot_2seat_2round_write_bytes": {
       "kind": "bytes",
       "runs": [
-        16617.0,
-        16629.0,
-        16601.0
+        16616.0,
+        16611.0,
+        16621.0
       ],
       "unit": "B",
-      "value": 16617.0
+      "value": 16616.0
     },
     "autopilot_2seat_2round_write_txns": {
       "kind": "counter",
@@ -182,12 +182,12 @@
     "catalog_warm_ms": {
       "kind": "timing",
       "runs": [
-        0.3217,
-        0.2783,
-        0.2801
+        0.3069,
+        0.2689,
+        0.2729
       ],
       "unit": "ms",
-      "value": 0.2801
+      "value": 0.2729
     },
     "idle_timed_waiters": {
       "kind": "counter",
@@ -212,22 +212,22 @@
     "poll_incremental_bytes": {
       "kind": "bytes",
       "runs": [
-        14864.0,
-        14860.0,
-        14866.0
+        14867.0,
+        14857.0,
+        14872.0
       ],
       "unit": "B",
-      "value": 14864.0
+      "value": 14867.0
     },
     "poll_incremental_ms": {
       "kind": "timing",
       "runs": [
-        1.0007,
-        1.0185,
-        0.991
+        1.1248,
+        1.1611,
+        1.2085
       ],
       "unit": "ms",
-      "value": 1.0007
+      "value": 1.1611
     },
     "poll_unchanged_bytes": {
       "kind": "bytes",
@@ -242,12 +242,12 @@
     "poll_unchanged_ms": {
       "kind": "timing",
       "runs": [
-        0.0082,
-        0.0085,
-        0.0086
+        0.0094,
+        0.0098,
+        0.0101
       ],
       "unit": "ms",
-      "value": 0.0085
+      "value": 0.0098
     },
     "turn_2seat_flusher_bytes": {
       "kind": "info",
@@ -272,22 +272,22 @@
     "turn_2seat_overhead_ms": {
       "kind": "timing",
       "runs": [
-        3.6103,
-        3.7007,
-        3.6884
+        3.747,
+        4.0367,
+        4.0306
       ],
       "unit": "ms",
-      "value": 3.6884
+      "value": 4.0306
     },
     "turn_2seat_write_bytes": {
       "kind": "bytes",
       "runs": [
-        7518.0,
-        7521.0,
-        7518.0
+        7527.0,
+        7531.0,
+        7530.0
       ],
       "unit": "B",
-      "value": 7518.0
+      "value": 7530.0
     },
     "turn_2seat_write_txns": {
       "kind": "counter",
@@ -322,22 +322,22 @@
     "turn_4seat_overhead_ms": {
       "kind": "timing",
       "runs": [
-        7.179,
-        6.8357,
-        6.8908
+        7.5715,
+        8.048,
+        7.8405
       ],
       "unit": "ms",
-      "value": 6.8908
+      "value": 7.8405
     },
     "turn_4seat_write_bytes": {
       "kind": "bytes",
       "runs": [
-        21084.0,
-        21096.0,
-        21085.0
+        21098.0,
+        21131.0,
+        21098.0
       ],
       "unit": "B",
-      "value": 21085.0
+      "value": 21098.0
     },
     "turn_4seat_write_txns": {
       "kind": "counter",
