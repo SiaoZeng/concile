@@ -93,6 +93,13 @@ html, body {
   color: var(--color-text-secondary);
 }
 
+.app-version {
+  margin-right: auto;
+  font-size: 11px;
+  color: var(--color-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
 .sidebar-plus-btn,
 .proj-plus-btn {
   width: 24px;

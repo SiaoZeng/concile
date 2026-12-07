@@ -90,6 +90,7 @@ def test_antigravity_plugin_is_staged_relocatably(tmp_path):
     assert (dest / "assets" / "logo.svg").is_file()
     manifest = json.loads((dest / "plugin.json").read_text())
     assert manifest["logo"] == "assets/logo.svg"
+    assert manifest["version"] == inst.package_version()  # injected from concile/__init__.py
     # Re-running is idempotent and the copy mode produces a self-contained runtime.
     inst.install_antigravity(_opts(tmp_path, ["antigravity"], copy_runtime=True))
     assert not (dest / "runtime").is_symlink()
@@ -103,3 +104,16 @@ def test_atomic_write_dry_run_writes_nothing(tmp_path):
     target = tmp_path / "x.json"
     assert inst.atomic_write(target, "{}", dry_run=True) is True
     assert not target.exists()
+
+
+def test_staged_manifests_take_the_version_from_the_single_source(tmp_path, monkeypatch):
+    """The installer injects `concile/__init__.py::__version__`; a drifted committed manifest is not copied."""
+    import concile
+
+    assert inst.package_version() == concile.__version__
+    src = tmp_path / "plugin.json"
+    src.write_text(json.dumps({"name": "concile", "version": "0.0.1"}))
+    assert json.loads(inst.versioned_manifest(src)) == {"name": "concile", "version": concile.__version__}
+    dest = tmp_path / ".codex" / "plugins" / "concile" / ".codex-plugin" / "plugin.json"
+    inst.install_codex(_opts(tmp_path, ["codex"]))
+    assert json.loads(dest.read_text())["version"] == concile.__version__

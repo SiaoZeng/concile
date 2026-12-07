@@ -39,6 +39,22 @@ class InstallError(RuntimeError):
     """A host could not be configured safely (nothing was written for it)."""
 
 
+def package_version() -> str:
+    """The release version from its single source, `concile/__init__.py` (see `scripts/bump_version.py`)."""
+    match = re.search(r'^__version__\s*=\s*"([^"]+)"', (REPO_ROOT / "concile" / "__init__.py").read_text(encoding="utf-8"),
+                      flags=re.M)
+    if not match:
+        raise InstallError("concile/__init__.py has no __version__")
+    return match.group(1)
+
+
+def versioned_manifest(path: Path) -> str:
+    """A plugin manifest as staged: its `version` is injected from `package_version()`, never copied."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["version"] = package_version()
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
 @dataclass
 class Options:
     hosts: List[str]
@@ -151,8 +167,8 @@ def install_antigravity(opts: Options) -> str:
         print(f"    would stage {src} -> {dest} (runtime: {'copy' if opts.copy_runtime else 'symlink'})")
         return str(dest)
     dest.mkdir(parents=True, exist_ok=True)
-    for name in ("plugin.json", "README.md"):
-        atomic_write(dest / name, (src / name).read_text(encoding="utf-8"), backup=False)
+    atomic_write(dest / "plugin.json", versioned_manifest(src / "plugin.json"), backup=False)
+    atomic_write(dest / "README.md", (src / "README.md").read_text(encoding="utf-8"), backup=False)
     atomic_write(dest / "mcp_config.json", json.dumps(cfg, indent=2) + "\n")
     for sub in ("assets", "skills"):
         target = dest / sub
@@ -204,7 +220,7 @@ def install_codex(opts: Options) -> str:
     }}}
     if not opts.dry_run:
         (dest / ".codex-plugin").mkdir(parents=True, exist_ok=True)
-    atomic_write(dest / ".codex-plugin" / "plugin.json", (src / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"),
+    atomic_write(dest / ".codex-plugin" / "plugin.json", versioned_manifest(src / ".codex-plugin" / "plugin.json"),
                  backup=False, dry_run=opts.dry_run)
     atomic_write(dest / "skills" / "concile" / "SKILL.md",
                  (REPO_ROOT / "plugins" / "antigravity" / "skills" / "concile" / "SKILL.md").read_text(encoding="utf-8"),

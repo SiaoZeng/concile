@@ -93,6 +93,7 @@ const EN = {
   // Sidebar & Shell
   'sidebar.projects': 'Projects',
   'sidebar.newChatTitle': 'New Concile chat',
+  'sidebar.version': 'Concile v{version}',
   'sidebar.pinned': 'Pinned',
   'sidebar.generalNoProject': 'General (No project)',
   'sidebar.noProjectTooltip': 'Chats without a project folder',
@@ -457,6 +458,7 @@ const ZH_TW: Record<UiKey, string> = {
   // Sidebar & Shell
   'sidebar.projects': '專案',
   'sidebar.newChatTitle': '新增 Concile 對話',
+  'sidebar.version': 'Concile v{version}',
   'sidebar.pinned': '已釘選',
   'sidebar.generalNoProject': '一般（無專案）',
   'sidebar.noProjectTooltip': '未綁定專案資料夾的對話',
@@ -818,6 +820,7 @@ const DE: Record<UiKey, string> = {
   // Sidebar & Shell
   'sidebar.projects': 'Projekte',
   'sidebar.newChatTitle': 'Neuer Concile-Chat',
+  'sidebar.version': 'Concile v{version}',
   'sidebar.pinned': 'Angepinnt',
   'sidebar.generalNoProject': 'Allgemein (ohne Projekt)',
   'sidebar.noProjectTooltip': 'Chats ohne Projektordner',
