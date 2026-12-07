@@ -19,9 +19,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from concile.codex_adapter import CodexTurnError
 from concile.ledger_common import StaleInteractionError
-from concile.providers.base import InstanceSpec
+from concile.providers.base import InstanceSpec, TurnCallbacks, TurnTerminal, run_turn
+from concile.providers.codex.session import codex_failure
 from concile.providers.drivers import default_capabilities
+from concile.providers.failure import classify_failure
 from concile.providers.registry import Instance, Unavailable
 from concile.providers.timeouts import TurnTimeoutError
 from concile.redaction import TurnCancelledError, TurnExecutionError
@@ -174,6 +177,48 @@ def test_classify_usage_limit_text_outside_a_provider_error() -> None:
     err = classify_seat_error(ValueError("rate limit exceeded"), confirmed_resume=False, stop_requested=_never_asked)
     assert err.failure is not None and err.failure.cls == "usage_limit"
     assert (err.status, err.usage_limit) == ("error", False)
+
+
+def test_classify_takes_the_drivers_failure_of_the_raised_error() -> None:
+    """Rule A.3/6: the driver classified the failure (Codex `codexErrorInfo` rateLimitExceeded, with the reset time
+    of the exhausted window); re-deriving it from the message alone ("slow down") lost the usage limit."""
+    exc = CodexTurnError("Codex turn failed: slow down", error_info="rateLimitExceeded",
+                         rate_limits={"primary": {"usedPercent": 100, "resetsAt": 1700000000}})
+    assert classify_seat_error(exc, confirmed_resume=False, stop_requested=_never_asked).usage_limit is False
+    err = classify_seat_error(exc, confirmed_resume=False, stop_requested=_never_asked, failure=codex_failure(exc))
+    assert (err.status, err.usage_limit, err.outcome_unknown) == ("error", True, False)
+    assert err.failure == codex_failure(exc) and err.failure.reset_at == 1700000000.0
+
+
+def test_classify_driver_usage_limit_of_a_non_provider_error_is_no_clean_end() -> None:
+    exc = ValueError("rate limit exceeded")
+    err = classify_seat_error(exc, confirmed_resume=False, stop_requested=_never_asked, failure=classify_failure(exc))
+    assert err.failure is not None and err.failure.cls == "usage_limit" and err.usage_limit is False
+
+
+def test_run_turn_hands_the_terminal_failure_to_the_turn_engine() -> None:
+    exc = CodexTurnError("Codex turn failed: slow down", error_info="rateLimitExceeded")
+    failure = codex_failure(exc)
+
+    class _Session:
+        caps = default_capabilities(NATIVE_PROVIDER)
+
+        def start_turn(self, inp: Any, emit: Any) -> None:
+            emit(TurnTerminal("failed", failure, "reusable", error=exc))
+
+    seen: List[Tuple[BaseException, Any]] = []
+    with pytest.raises(CodexTurnError) as raised:
+        run_turn(_Session(), None, TurnCallbacks(on_failure=lambda e, f: seen.append((e, f))))  # type: ignore[arg-type]
+    assert raised.value is exc and seen == [(exc, failure)]
+
+
+def test_fail_phase_uses_the_drivers_failure_only_for_the_error_it_classified() -> None:
+    exc = CodexTurnError("Codex turn failed: slow down", error_info="rateLimitExceeded")
+    turn, _host = _turn()
+    turn._on_failure(exc, codex_failure(exc))
+    assert turn._classify(exc).usage_limit is True
+    other = TurnExecutionError("Codex turn failed: slow down")  # raised after the provider turn, e.g. by a fence
+    assert turn._classify(other).usage_limit is False
 
 
 @pytest.mark.parametrize("confirmed_resume", [True, False])
