@@ -13,8 +13,13 @@ Rules:
   for ASCII only).
 * **Rooms:** hits of deleted rooms are gone with their events (the delete trigger), and hits of a room under its
   `room.delete` barrier are never returned; a search restricted to such a room is refused.
-* **Redaction:** the index holds redacted text only, and every snippet is re-redacted before it leaves the
-  process, so a search never surfaces a secret.
+* **Redaction:** the index holds the text as it was redacted when it was stored, and every snippet is re-redacted
+  with today's rules before it leaves the process, so the *text* a search returns never surfaces a secret. Which
+  events are hits is decided by the index and, for one- and two-character terms, by a scan of the stored
+  `events.content`: a row stored before a redaction rule existed still matches its raw value (a yes/no oracle
+  for a guessed secret, never its text). After a redaction-rule change the operator runs
+  `concile_server.py --maintenance --reredact-events`, which rewrites such rows (`events_fts_au` re-indexes
+  them), so index, scan filter and snippets agree again.
 * **Without FTS5** search raises `SearchUnavailable`; the index is created on the first search on a SQLite build
   that has FTS5 (`ensure_search_index`).
 """
