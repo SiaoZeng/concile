@@ -42,6 +42,7 @@ from concile.orchestrator import ConcileOrchestrator
 from concile.providers.transport import rpc_connection
 from concile.providers.transport.rpc_connection import RpcConnectionClosed
 from concile.scheduler import ConcileScheduler
+from concile.turns.waves import InflightRun
 from concile.worker import WorkerError, WorkerServer, _rotate_worker_log
 from replay.fake_popen import ReplayProcessFactory
 from replay.harness import isolate_env, make_stub_bin
@@ -834,7 +835,8 @@ def test_cancel_watcher_logs_a_failing_cancel_lookup_and_keeps_watching(
         monkeypatch.setattr(orch.log, "cancel_requested_runs", _failing_lookup)
         monkeypatch.setattr(cancel_mod.time, "sleep", lambda _s: None)
         with orch._run_lock:
-            orch._inflight_runs["run_watch_test"] = {"cancelled_seats": set()}
+            orch._inflight_runs["run_watch_test"] = InflightRun(
+                room_id="room_watch_test", cancel_ev=threading.Event(), seat_cancel_evs={}, locale="en")
         orch._cancel_watch_loop()
         assert len(calls) == 3, "a failing lookup must not stop the watcher"
         records = [r for r in capture_concile_log.records if "cancel watcher could not read cancel requests" in r.getMessage()]
@@ -848,7 +850,7 @@ def test_cancel_watcher_logs_a_failing_cancel_lookup_and_keeps_watching(
 def test_autopilot_anchor_capture_failure_is_a_warning_and_the_round_still_settles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capture_concile_log: _ListHandler
 ) -> None:
-    from concile import orchestrator_turns as turns_mod
+    from concile.turns import coordinator as coordinator_mod
 
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -867,7 +869,7 @@ def test_autopilot_anchor_capture_failure_is_a_warning_and_the_round_still_settl
     monkeypatch.setattr(orch.agy, "run_turn", _done)
     monkeypatch.setattr(orch.agy, "run_acp_turn", _done)
     monkeypatch.setattr(orch.codex, "run_turn", _done)
-    monkeypatch.setattr(turns_mod, "capture_workspace_anchor", _failing_anchor)
+    monkeypatch.setattr(coordinator_mod, "capture_workspace_anchor", _failing_anchor)
     seats = [
         {"handle": "antigravity", "label": "Antigravity", "provider": "antigravity", "model": "gemini-4-neon",
          "effort": "medium", "access_mode": "turbo", "enabled": True},
@@ -880,7 +882,7 @@ def test_autopilot_anchor_capture_failure_is_a_warning_and_the_round_still_settl
         out = orch.send_message(room_id=room["room_id"], prompt="do it", wait_seconds=20)
 
         warnings = [r for r in capture_concile_log.records
-                    if r.name == "concile.orchestrator_turns" and r.levelno == logging.WARNING]
+                    if r.name == "concile.turns.coordinator" and r.levelno == logging.WARNING]
         messages = {r.getMessage() for r in warnings}
         assert "autopilot: initial workspace anchor capture failed" in messages
         assert "autopilot: workspace progress measurement failed" in messages

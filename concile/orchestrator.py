@@ -27,6 +27,7 @@ from concile.redaction import normalize_seat_handle
 from concile.scheduler import ConcileScheduler
 from concile.slash_commands import parse_slash_command
 from concile.turns.effects import ROOM_DELETE, EffectStore, EffectWorker
+from concile.turns.waves import AutopilotSession, InflightRun
 from concile.workflows import WorkflowEngine
 from concile.worktree_manager import WorktreeManager
 from concile.execution_ledger import StaleLeaseOwnerError
@@ -129,10 +130,10 @@ class ConcileOrchestrator(
         self._seat_locks: Dict[str, threading.Lock] = {}
         self._seat_locks_guard = threading.Lock()
         self._room_cancel_events: Dict[str, List[threading.Event]] = {}
-        self._autopilot_sessions: Dict[str, List[Dict[str, Any]]] = {}
+        self._autopilot_sessions: Dict[str, List[AutopilotSession]] = {}
         self._autopilot_rolling_grace_s: Optional[float] = None
         # In-flight bookkeeping for fast, race-free Stop (local + cross-process).
-        self._inflight_runs: Dict[str, Dict[str, Any]] = {}
+        self._inflight_runs: Dict[str, InflightRun] = {}
         self._active_seats: Dict[str, Dict[str, Any]] = {}
         self._cancelled_runs: Set[str] = set()
         self._reconcile_lock = threading.RLock()

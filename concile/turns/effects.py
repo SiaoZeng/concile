@@ -7,9 +7,9 @@ An effect is one unit of room work whose ownership has to outlive the in-memory 
   releases the seat's leases (C.6), so a seat turn writes no transaction of its own. Its lane
   (`seat_handle`) is the seat handle; a `/btw` sidecar, which by design runs beside the seat's own turn
   in a forked read-only session, claims its own lane `<handle>+btw:<run_id>`.
-* `room.autopilot` (process-bound): one Autopilot session, i.e. the coordinator loop that drives its waves
-  (one run per wave). Claimed in the transaction that creates the session's first run, settled when the
-  coordinator returns. Lane `#autopilot:<run_id>`: a new session may overlap the one it supersedes.
+* `room.autopilot` (process-bound): one Autopilot session, i.e. the coordinator that drives its waves
+  (one run per wave, `turns/coordinator.py`). Claimed in the transaction that creates the session's first
+  run, settled when the coordinator reaches DONE. Lane `#autopilot:<run_id>`: a new session may overlap the one it supersedes.
 * `room.delete` (not process-bound, lane `NULL` = room-wide): the deletion barrier of a room.
 
 Claim rule (C.2). A lane effect is claimable when the room has no open (`pending`/`running`) room-wide

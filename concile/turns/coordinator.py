@@ -1,0 +1,914 @@
+"""The Autopilot coordinator (plan task 4C, part b): one event-driven state machine per Autopilot session.
+
+`AutopilotCoordinator` runs the session's rounds. It merges the former synchronous round loop (single-seat and
+serial sessions) and the rolling-wave loop (multi-seat parallel sessions) into one state machine with one
+stop/progress evaluation (`_evaluate`, which calls `evaluate_autopilot_round`). No thread waits for it: it is
+re-entered (`kick`) by the events that can change its decision and steps until it has to wait again:
+
+* a seat of a streaming wave finished (`_on_seat_done`, on the seat's thread),
+* a batch wave settled (`_on_wave_settled`, on the thread that finished its last seat),
+* Stop, supersession and `close()` (`wake`, through `AutopilotSession.wakeup_cb`),
+* the end of a rolling grace window (`DeadlineClock`).
+
+Phases (`Phase`): COLLECTING (waves run; completions are evaluated as they arrive) -> GRACE (rolling: the
+completions wait up to the grace window for slower peers) -> COLLECTING ... -> DRAINING (a stop is decided,
+or the session was stopped or superseded: the running seats finish) -> DONE. A wave is launched from
+COLLECTING (`_launch_next`). DONE ends the session: its waves are finalized, the session leaves the registry,
+its `room.autopilot` effect settles (`cancelled` after a Stop, else `done`), the root run's `done_ev` is set
+and the room executor is released.
+
+`LoopPolicy` keeps the behavioral differences of the two former loops that the characterization goldens pin
+(`ROLLING`, `ROUND`); each one is a candidate for unification in plan task 4C-d.
+
+Tests observe the transitions through `orchestrator._autopilot_transition_hook(coordinator, Transition, info)`.
+"""
+
+from __future__ import annotations
+
+import enum
+import heapq
+import itertools
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
+
+from concile.autopilot import evaluate_autopilot_round, explicit_stop_decision, normalize_auto_mode, parse_seat_signal
+from concile.i18n import t
+from concile.log import get_logger
+from concile.orchestrator_common import detect_dissent
+from concile.orchestrator_lifecycle import OrchestratorClosedError
+from concile.redaction import redact_text
+from concile.turns.waves import AutopilotSession, WaveKind, WaveRunner, WaveSubmitError
+from concile.workspace_evidence import (
+    capture_artifact_fingerprint,
+    capture_workspace_anchor,
+    compare_anchors,
+    detect_artifact_progress,
+    detect_external_artifact_dirs,
+)
+
+logger = get_logger(__name__)
+
+
+class Phase(enum.Enum):
+    COLLECTING = "collecting"
+    GRACE = "grace"
+    DRAINING = "draining"
+    DONE = "done"
+
+
+class Transition(enum.Enum):
+    """Transitions reported to the test hook `_autopilot_transition_hook(coordinator, transition, info)`."""
+
+    GRACE = "grace"  # COLLECTING -> GRACE: completions wait for slower peers
+    EVALUATE = "evaluate"  # a batch of completions is evaluated
+    WAIT_INFLIGHT = "wait_inflight"  # the decision waits for in-flight seats
+    REEVALUATE = "reevaluate"  # a seat finished during the evaluation: evaluate again
+    SERIAL_DRAIN = "serial_drain"  # serial writers were switched on: drain the running seats first
+    LAUNCH = "launch"  # the next wave started
+    DRAIN = "drain"  # -> DRAINING: a stop waits for the running seats
+    DONE = "done"  # -> DONE
+
+
+@dataclass(frozen=True)
+class LoopPolicy:
+    """Pinned differences between the former rolling loop and the former synchronous round loop."""
+
+    stream_seats: bool  # seats are booked one by one; stops and supersession drain at the top of every step
+    early_room_check: bool  # a deleted room / `auto_mode=off` ends the session before the evaluation
+    filter_before_measure: bool  # disabled participants are dropped before the progress measurement
+    rolling_inputs: bool  # the evaluation sees in-flight seats, pending wakes, late results and sync peers
+    superseded_first: bool  # after the decision, supersession is checked before an explicit stop
+    pass_serial_override: bool  # the next wave plans with the live `serial_writers` setting
+    legacy_launch_note: bool  # a failed launch always notes `stop_andon` (no scan-cap flag, always resumable)
+
+
+ROLLING = LoopPolicy(stream_seats=True, early_room_check=True, filter_before_measure=True, rolling_inputs=True,
+                     superseded_first=False, pass_serial_override=True, legacy_launch_note=False)
+ROUND = LoopPolicy(stream_seats=False, early_room_check=False, filter_before_measure=False, rolling_inputs=False,
+                   superseded_first=True, pass_serial_override=False, legacy_launch_note=True)
+
+
+@dataclass
+class AutopilotSummary:
+    """The `autopilot` block of the `send_message` response; updated when the session ends."""
+
+    mode: str
+    active: bool
+    rounds: int
+    max_rounds: int
+    stop_reason: str = ""
+    final_run_id: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"mode": self.mode, "active": self.active, "rounds": self.rounds, "max_rounds": self.max_rounds,
+                "stop_reason": self.stop_reason, "final_run_id": self.final_run_id}
+
+
+class Progress(NamedTuple):
+    ws_changed: bool = False
+    scan_capped: bool = False
+    artifact_changed: bool = False
+
+    def merge(self, other: "Progress") -> "Progress":
+        return Progress(self.ws_changed or other.ws_changed, self.scan_capped or other.scan_capped,
+                        self.artifact_changed or other.artifact_changed)
+
+
+class SeatCompletion(NamedTuple):
+    handle: str
+    result: Dict[str, Any]
+    run_id: str
+    round_num: int
+
+
+@dataclass(frozen=True)
+class WaveLaunch:
+    """The next wave as the coordinator decided it (`OrchestratorTurnMixin._launch_autopilot_wave`)."""
+
+    mode: str
+    targets: Tuple[str, ...]
+    round_num: int
+    round_id: str
+    prompt_override: str
+    in_flight: Tuple[str, ...]
+    late_results: Tuple[str, ...]
+    serial_writers: Optional[bool]  # None: the room's setting
+    stream: bool
+
+
+@dataclass
+class CoordinatorState:
+    """The loop variables of the session's evaluation."""
+
+    participants: List[str]
+    room_enabled: List[str]
+    final_run_id: str
+    phase_mode: str  # mode (`chat` / `discuss`) of the current round
+    round: int = 1
+    done_seats: Set[str] = field(default_factory=set)
+    no_progress_streak: int = 0
+    stance_key: str = ""
+    progress_sig: str = ""
+    seen_progress_sigs: Set[str] = field(default_factory=set)
+    hint_emitted: bool = False
+    pending_wakes: List[str] = field(default_factory=list)
+    pending_discuss: bool = False
+    pending_handoff_notes: Dict[str, List[str]] = field(default_factory=dict)
+    rolled_past: Set[Tuple[str, str]] = field(default_factory=set)
+    pending_sync_sources: Dict[str, List[str]] = field(default_factory=dict)
+    wave_had_ok: Dict[str, bool] = field(default_factory=dict)
+    pending_terminal: Optional[Dict[str, Any]] = None
+    pending_terminal_ws_cap: bool = False
+    deferred: Progress = Progress()
+    last_wait_key: Tuple[str, ...] = ()
+    prev_anchors: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    artifact_fps: Dict[str, Any] = field(default_factory=dict)
+    round_started_ns: int = field(default_factory=time.time_ns)
+
+
+class DeadlineClock:
+    """One shared daemon thread that runs callbacks at monotonic deadlines; it exits when it has none."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._heap: List[Tuple[float, int, Callable[[], None]]] = []
+        self._seq = itertools.count()
+        self._thread: Optional[threading.Thread] = None
+
+    def call_at(self, deadline: float, fn: Callable[[], None]) -> None:
+        with self._cond:
+            heapq.heappush(self._heap, (deadline, next(self._seq), fn))
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name="concile-autopilot-clock", daemon=True)
+                self._thread.start()
+            self._cond.notify()
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while True:
+                    if not self._heap:
+                        self._thread = None
+                        return
+                    wait = self._heap[0][0] - time.monotonic()
+                    if wait <= 0:
+                        fn = heapq.heappop(self._heap)[2]
+                        break
+                    self._cond.wait(wait)
+            try:
+                fn()
+            except Exception:
+                logger.warning("autopilot deadline callback failed", exc_info=True)
+
+
+CLOCK = DeadlineClock()
+
+
+class AutopilotCoordinator:
+    """Drives one Autopilot session from its root wave to its end (see the module docstring).
+
+    `host` is the orchestrator. Every mutable field is changed by the one thread that steps the coordinator
+    (`_stepping`); the mailbox (`_completed`, `_active`, `_to_finalize`, `_waves`) is shared under `_lock`.
+    """
+
+    def __init__(self, host: Any, root: WaveRunner, *, timeout: Optional[int], explicit_auto_mode: bool) -> None:
+        ctx = root.ctx
+        assert ctx.ap_session is not None
+        self.host = host
+        self.root = root
+        self.session: AutopilotSession = ctx.ap_session
+        self.room_id = ctx.room_id
+        self.locale = ctx.run_locale
+        self.workspace = ctx.room.get("workspace_path") or ""
+        self.auto_mode = ctx.effective_auto_mode
+        self.explicit_auto_mode = explicit_auto_mode  # `send_message(auto_mode=...)`: the room setting is ignored
+        self.max_rounds = ctx.ap_max_rounds
+        self.timeout = timeout
+        self.policy = ROLLING if root.kind is WaveKind.STREAMING else ROUND
+        self.summary = AutopilotSummary(mode=ctx.effective_auto_mode, active=ctx.autopilot_active, rounds=ctx.ap_round,
+                                        max_rounds=ctx.ap_max_rounds)
+        self.state = CoordinatorState(participants=root.handles, room_enabled=list(ctx.all_enabled_handles),
+                                      final_run_id=ctx.run_id, phase_mode=ctx.mode)
+        self.phase = Phase.COLLECTING
+        self.grace_s = host._resolve_rolling_grace_s() if self.policy.stream_seats else 0.0
+        self._grace_deadline = 0.0
+        self._aborting = False
+        self._lock = threading.Lock()
+        self._completed: List[SeatCompletion] = []
+        self._active: Dict[str, str] = {}  # seat handle -> run id of the wave it runs in
+        self._to_finalize: List[WaveRunner] = []
+        self._waves: List[WaveRunner] = []
+        self._stepping = True  # `start` owns the coordinator until the root wave runs
+        self._dirty = False
+
+    # ------------------------------------------------------------------ start / waves
+
+    def start(self) -> None:
+        """Start the session (the dispatch job): initial workspace anchors, then the root wave."""
+        ctx = self.root.ctx
+        if self.auto_mode == "complete":
+            init_ws_paths = sorted({
+                str(ctx.seat_scopes[c["handle"]][0] or self.workspace)
+                for c in ctx.targets
+                if str(ctx.seat_scopes[c["handle"]][0] or self.workspace)
+            })
+            for ws_p in init_ws_paths:
+                try:
+                    self.state.prev_anchors[ws_p] = capture_workspace_anchor(ws_p)
+                except Exception:
+                    logger.warning("autopilot: initial workspace anchor capture failed", exc_info=True)
+        if self.policy.stream_seats:
+            with self.host._run_lock:
+                self.session.wakeup_cb = self.wake
+                self.session.rolling_multi_writer = bool(len(ctx.writers) > 1 and not ctx.strict_serial)
+        try:
+            self.start_wave(self.root)
+        except Exception:
+            logger.warning("autopilot: starting the root wave of room %s failed", self.room_id, exc_info=True)
+            self._aborting = True
+            with self._lock:
+                self._dirty = True
+        self._run_stepper()  # events that arrived while the root wave started
+
+    def start_wave(self, wave: WaveRunner) -> None:
+        """Register `wave` with the session, then start it. Raises what `WaveRunner.start` raises."""
+        if wave.kind is WaveKind.STREAMING:
+            wave.on_seat_done = self._on_seat_done
+        else:
+            wave.on_settled = self._on_wave_settled
+        # Ownership first: an ultra-fast seat or a partial submit failure must never race the registration.
+        with self._lock:
+            self._waves.append(wave)
+            for handle in wave.handles:
+                self._active[handle] = wave.run_id
+        try:
+            wave.start()
+        except WaveSubmitError as exc:
+            unsubmitted = wave.handles[exc.submitted:]
+            with self._lock:
+                for handle in unsubmitted:
+                    if self._active.get(handle) == wave.run_id:
+                        self._active.pop(handle, None)
+                if wave.kind is WaveKind.STREAMING:
+                    wave.remaining = max(0, wave.remaining - len(unsubmitted))
+                    if exc.submitted and wave.remaining == 0 and not wave.finalized:
+                        self._to_finalize.append(wave)
+            raise
+
+    def _on_seat_done(self, wave: WaveRunner, handle: str, result: Dict[str, Any]) -> None:
+        """A seat of a streaming wave finished: book it exactly once, then step."""
+        with self._lock:
+            if handle in wave.booked:
+                logger.warning("rolling wave %s: seat @%s completed twice; second result ignored", wave.run_id, handle)
+                return
+            wave.booked.add(handle)
+            self._completed.append(SeatCompletion(handle, result, wave.run_id, wave.round_num))
+            if self._active.get(handle) == wave.run_id:
+                self._active.pop(handle, None)
+            wave.remaining = max(0, wave.remaining - 1)
+            if wave.remaining == 0 and not wave.finalized:
+                self._to_finalize.append(wave)
+        self.kick()
+
+    def _on_wave_settled(self, wave: WaveRunner) -> None:
+        """A batch wave finished (its run is finalized): book its results as one batch, then step."""
+        with wave.ctx.res_lock:
+            results = list(wave.ctx.results)
+        with self._lock:
+            if self.phase is Phase.DONE:
+                logger.debug("autopilot: wave %s settled after its session ended", wave.run_id)
+                return
+            for res in results:
+                self._completed.append(SeatCompletion(str(res.get("handle") or ""), res, wave.run_id, wave.round_num))
+            for handle in wave.handles:
+                if self._active.get(handle) == wave.run_id:
+                    self._active.pop(handle, None)
+        self.kick()
+
+    # ------------------------------------------------------------------ stepping
+
+    def wake(self) -> None:
+        """Re-enter from a foreign thread (Stop, supersession, `close()`, the grace clock) without stepping on it."""
+        try:
+            self.host._coord_pool.submit(self.kick)
+        except RuntimeError:
+            logger.debug("autopilot: coordinator pool is shut down; stepping on the waking thread", exc_info=True)
+            self.kick()
+
+    def kick(self) -> None:
+        """Step until the session has to wait for its next event. Re-entrant calls only mark it dirty."""
+        with self._lock:
+            self._dirty = True
+            if self._stepping:
+                return
+            self._stepping = True
+        self._run_stepper()
+
+    def _run_stepper(self) -> None:
+        """Step while events arrive; the caller owns `_stepping`, which this releases."""
+        while True:
+            with self._lock:
+                if not self._dirty or self.phase is Phase.DONE:
+                    self._stepping = False
+                    return
+                self._dirty = False
+            try:
+                while self.phase is not Phase.DONE and self._step():
+                    pass
+            except Exception:
+                logger.warning("autopilot coordinator of room %s failed; the session ends after its running seats",
+                               self.room_id, exc_info=True)
+                self._aborting = True
+                with self._lock:
+                    self._dirty = True
+
+    def _step(self) -> bool:
+        """One pass of the state machine; True to step again at once, False to wait for the next event."""
+        if self._aborting:
+            self._finalize_ready()
+            if not self._running():
+                self._end()
+            return False
+        if self.phase is Phase.GRACE:
+            if not self._grace_over():
+                return False
+            self.phase = Phase.COLLECTING
+            batch, inflight_turns = self._take_batch()
+        else:
+            self._finalize_ready()
+            taken = self._collect()
+            if taken is None:
+                return self.phase is Phase.GRACE  # entered the grace window: check its end at once
+            batch, inflight_turns = taken
+        self._finalize_ready()
+        self._hook(Transition.EVALUATE, seats=[c.handle for c in batch], in_flight=sorted(inflight_turns))
+        return self._evaluate(batch, inflight_turns)
+
+    def _collect(self) -> Optional[Tuple[List[SeatCompletion], Dict[str, str]]]:
+        """Top of a step: drain on a stop, wait for completions, or open the grace window; else a batch."""
+        st = self.state
+        user_stopped = self._user_stopped()
+        superseded = not user_stopped and self.session.superseded_ev.is_set()
+        if self.policy.stream_seats and (st.pending_terminal is not None or user_stopped or superseded):
+            self._drain(user_stopped, superseded)
+            return None
+        with self._lock:
+            running = bool(self._active or self._to_finalize)
+            in_flight = sorted(self._active)
+            grace = bool(self._completed and self._active and self.grace_s > 0.0)
+            if self._completed and not grace:
+                batch = list(self._completed)
+                self._completed.clear()
+                return batch, dict(self._active)
+        if grace:
+            self.phase = Phase.GRACE
+            self._grace_deadline = time.monotonic() + self.grace_s
+            CLOCK.call_at(self._grace_deadline, self.wake)
+            self._hook(Transition.GRACE, in_flight=in_flight)
+        elif not running:
+            self._finish("")
+        return None
+
+    def _grace_over(self) -> bool:
+        with self._lock:
+            if not self._active:
+                return True
+        return bool(
+            time.monotonic() >= self._grace_deadline
+            or self.root.ctx.cancel_ev.is_set()
+            or self.session.cancel_ev.is_set()
+            or self.session.superseded_ev.is_set()
+            or self.host._closed
+        )
+
+    def _take_batch(self) -> Tuple[List[SeatCompletion], Dict[str, str]]:
+        with self._lock:
+            batch = list(self._completed)
+            self._completed.clear()
+            return batch, dict(self._active)
+
+    def _drain(self, user_stopped: bool, superseded: bool) -> None:
+        """A stop is pending (or the session was stopped/superseded): end once no seat runs any more."""
+        st = self.state
+        with self._lock:
+            running = bool(self._active or self._to_finalize)
+            in_flight = sorted(self._active)
+            drained = [] if running else list(self._completed)
+            if not running:
+                self._completed.clear()
+        if running:
+            if self.phase is not Phase.DRAINING:
+                self.phase = Phase.DRAINING
+                self._hook(Transition.DRAIN, in_flight=in_flight)
+            return
+        if any(c.result.get("status") == "cancelled" or bool(c.result.get("user_stopped")) for c in drained):
+            user_stopped, superseded = True, False
+        self.summary.rounds = st.round
+        self.summary.final_run_id = st.final_run_id
+        if superseded:
+            self._finish("superseded")
+            return
+        if user_stopped:
+            term = explicit_stop_decision(shutting_down=self.host._shutting_down(), locale=self.locale)
+            ws_cap = False
+        else:
+            assert st.pending_terminal is not None
+            term, ws_cap = st.pending_terminal, st.pending_terminal_ws_cap
+        self.summary.stop_reason = term["reason_code"]
+        self._finalize_ready()
+        self._emit_terminal_note(term, ws_cap)
+        self._end()
+
+    # ------------------------------------------------------------------ evaluation
+
+    def _evaluate(self, batch: List[SeatCompletion], inflight_turns: Dict[str, str]) -> bool:
+        """The single stop/progress evaluation of a batch of finished seats (`evaluate_autopilot_round`)."""
+        st, pol = self.state, self.policy
+        inflight_now = list(inflight_turns.keys())
+        live_room = self.host.log.get_room(self.room_id)
+        if pol.early_room_check:
+            # Honor a deleted room / mid-run `auto_mode="off"` before a `waiting_inflight` note or another wave.
+            _explicit, auto_off = self._stop_flags(live_room)
+            if live_room is None or auto_off:
+                return self._terminal(self._flag_stop(auto_off), False)
+        if pol.filter_before_measure:
+            self._filter_participants(live_room)
+        late_arrivals_now, batch_wave_rids = self._absorb(batch, inflight_turns)
+        cur_results = [c.result for c in batch]
+        cur_dissent = detect_dissent(cur_results, locale=self.locale)
+        progress = self._measure(cur_results, live_room).merge(st.deferred)
+        user_stopped = self._user_stopped()
+        if not user_stopped and self.session.superseded_ev.is_set():
+            if inflight_now:
+                return True
+            return self._finish("superseded")
+        if not pol.filter_before_measure:
+            self._filter_participants(live_room)
+        prev_streak, prev_stance = st.no_progress_streak, st.stance_key
+        decision = self._decide(cur_results, cur_dissent, progress, user_stopped, inflight_now, late_arrivals_now,
+                                batch_wave_rids)
+        if decision["action"] == "wait_inflight":
+            st.deferred = progress
+            wait_key = tuple(sorted(inflight_now))
+            if wait_key and wait_key != st.last_wait_key and decision.get("reason_text"):
+                st.last_wait_key = wait_key
+                self._note(decision["reason_text"], {
+                    "autopilot": True, "autopilot_event": "wait_inflight", "reason_code": "waiting_inflight",
+                    "in_flight": list(inflight_now), "auto_mode": self.auto_mode, "round": st.round,
+                }, what="coordinator note")
+            self._hook(Transition.WAIT_INFLIGHT, in_flight=sorted(inflight_now))
+            return True
+        if decision["action"] in ("stop_done", "stop_andon"):
+            return self._terminal(decision, progress.scan_capped)
+        return self._advance(decision, progress, prev_streak, prev_stance, inflight_turns)
+
+    def _decide(self, cur_results: List[Dict[str, Any]], cur_dissent: Dict[str, Any], progress: Progress,
+                user_stopped: bool, inflight_now: List[str], late_arrivals_now: List[str],
+                batch_wave_rids: Set[str]) -> Dict[str, Any]:
+        st = self.state
+        kwargs: Dict[str, Any] = dict(
+            auto_mode=self.auto_mode, round_num=st.round, max_rounds=self.max_rounds, results=cur_results,
+            enabled_handles=st.participants, room_enabled_handles=st.room_enabled, done_seats=st.done_seats,
+            dissent=cur_dissent, workspace_changed=progress.ws_changed, no_progress_streak=st.no_progress_streak,
+            prev_stance_key=st.stance_key, phase=st.phase_mode, user_cancelled=user_stopped,
+            shutting_down=self.host._shutting_down(), locale=self.locale, workspace_scan_capped=progress.scan_capped,
+            artifact_changed=progress.artifact_changed, prev_progress_sig=st.progress_sig,
+            seen_progress_sigs=st.seen_progress_sigs,
+        )
+        if self.policy.rolling_inputs:
+            sync_peers_now = [p for p in st.participants if st.pending_sync_sources.get(p)]
+            sync_sources_now: List[str] = list(late_arrivals_now)
+            for p in sync_peers_now:
+                for src in st.pending_sync_sources.get(p) or ():
+                    if src not in sync_sources_now:
+                        sync_sources_now.append(src)
+            kwargs.update(
+                in_flight_handles=inflight_now, pending_wakes=st.pending_wakes, late_result_handles=sync_sources_now,
+                pending_sync_peers=sync_peers_now, pending_discuss=st.pending_discuss,
+                allow_partial_failure_retry=any(st.wave_had_ok.get(wr, False) for wr in batch_wave_rids),
+            )
+        decision = evaluate_autopilot_round(**kwargs)
+        st.done_seats = decision["done_seats"]
+        st.no_progress_streak = decision["no_progress_streak"]
+        st.stance_key = decision["stance_key"]
+        if self.policy.rolling_inputs:
+            st.pending_wakes = list(decision.get("pending_wakes") or ())
+            st.pending_discuss = bool(decision.get("pending_discuss", False))
+        next_sig = str(decision.get("progress_sig") or "")
+        if st.no_progress_streak == 0:
+            st.seen_progress_sigs.clear()
+        if next_sig:
+            st.progress_sig = next_sig
+            st.seen_progress_sigs.add(next_sig)
+        return decision
+
+    def _advance(self, decision: Dict[str, Any], progress: Progress, prev_streak: int, prev_stance: str,
+                 inflight_turns: Dict[str, str]) -> bool:
+        """The decision continues the session: re-check stops, then launch the next wave or wait."""
+        st = self.state
+        live_room = self.host.log.get_room(self.room_id)
+        if self.policy.superseded_first and self.session.superseded_ev.is_set():
+            return self._superseded_stop()
+        explicit, auto_off = self._stop_flags(live_room)
+        if explicit or auto_off:
+            return self._terminal(self._flag_stop(auto_off), False)
+        if self.session.superseded_ev.is_set():
+            return self._superseded_stop()
+        assert live_room is not None
+        # No stale partial wave: a seat that finished during this evaluation is evaluated first.
+        with self._lock:
+            live_inflight = dict(self._active)
+            newly_arrived = bool(self._completed) or set(live_inflight) != set(inflight_turns)
+        if newly_arrived:
+            self._defer(prev_streak, prev_stance, progress)
+            if decision["next_mode"] == "discuss":
+                st.pending_discuss = True
+            elif decision["reason_code"] in ("peer_handoff", "rolling_handoff"):
+                self._add_wakes(decision["next_targets"])
+            self._hook(Transition.REEVALUATE, in_flight=sorted(live_inflight))
+            return True
+        # `serial_writers` switched on mid-session: no more shared rolling writers; drain the running seats first.
+        live_serial_now = bool(live_room.get("serial_writers", False))
+        if live_serial_now:
+            with self.host._run_lock:
+                self.session.rolling_multi_writer = False
+        if live_serial_now and live_inflight:
+            self._defer(prev_streak, prev_stance, progress)
+            if decision["next_mode"] == "discuss":
+                st.pending_discuss = True
+            else:
+                self._add_wakes(decision["next_targets"])
+            self._hook(Transition.SERIAL_DRAIN, in_flight=sorted(live_inflight), wakes=list(st.pending_wakes))
+            return True
+        live_enabled = [c["handle"] for c in live_room["seat_configs"] if c.get("enabled")]
+        st.room_enabled = live_enabled or st.room_enabled
+        next_targets = [h for h in decision["next_targets"] if h in live_enabled and h not in live_inflight]
+        if not next_targets:
+            if live_inflight:
+                self._defer(prev_streak, prev_stance, progress)
+                return True
+            return self._finish("no_targets")
+        return self._launch_next(decision, next_targets, live_room, live_inflight, live_serial_now)
+
+    def _launch_next(self, decision: Dict[str, Any], next_targets: List[str], live_room: Dict[str, Any],
+                     live_inflight: Dict[str, str], live_serial_now: bool) -> bool:
+        st, pol = self.state, self.policy
+        st.participants = list(dict.fromkeys(st.participants + next_targets))
+        self.session.participants = list(st.participants)
+        if self.auto_mode == "complete":
+            live_seat_map = {c["handle"]: c for c in live_room["seat_configs"]}
+            for h in next_targets:
+                cfg_h = live_seat_map.get(h)
+                if cfg_h is not None:
+                    try:
+                        p_ws = str(self.host._seat_execution_scope(live_room, cfg_h)[0] or self.workspace)
+                        if p_ws and p_ws not in st.prev_anchors:
+                            st.prev_anchors[p_ws] = capture_workspace_anchor(p_ws)
+                    except Exception:
+                        logger.warning("autopilot: workspace anchor capture for the next wave failed", exc_info=True)
+        # Track rolled-past long-runners only when independent work advances past them (never on a pure
+        # `late_result_sync` wave: no sync ping-pong).
+        if live_inflight and decision["reason_code"] != "late_result_sync":
+            st.rolled_past.update(live_inflight.items())
+        wave_late_sources: List[str] = []
+        wave_handoff_hints: List[str] = []
+        for h in next_targets:
+            for src in st.pending_sync_sources.pop(h, ()):
+                if src not in wave_late_sources:
+                    wave_late_sources.append(src)
+            for hn in st.pending_handoff_notes.pop(h, ()):
+                if hn not in wave_handoff_hints:
+                    wave_handoff_hints.append(hn)
+        st.last_wait_key = ()
+        next_round_id = f"rnd_{uuid.uuid4().hex[:8]}"
+        if decision["reason_text"]:
+            self._note(decision["reason_text"], {
+                "autopilot": True, "autopilot_event": decision["action"], "reason_code": decision["reason_code"],
+                "round": st.round + 1, "max_rounds": self.max_rounds,
+                **({"in_flight": list(live_inflight.keys())} if live_inflight else {}),
+                **({"late_sources": list(wave_late_sources)} if wave_late_sources else {}),
+            }, what="wave note", round_id=next_round_id, target_seats=next_targets)
+        st.round_started_ns = time.time_ns()
+        st.deferred = Progress()
+        serial_inline = bool(pol.stream_seats and live_serial_now and decision["next_mode"] == "chat"
+                             and len(next_targets) > 1 and not live_inflight)
+        launch = WaveLaunch(
+            mode=decision["next_mode"], targets=tuple(next_targets), round_num=st.round + 1, round_id=next_round_id,
+            prompt_override=self._prompt_override(decision, wave_handoff_hints),
+            in_flight=tuple(live_inflight.keys()), late_results=tuple(wave_late_sources),
+            serial_writers=live_serial_now if pol.pass_serial_override else None,
+            stream=pol.stream_seats and not serial_inline,
+        )
+        try:
+            wave = self.host._launch_autopilot_wave(self, launch)
+        except Exception as exc:
+            logger.warning("autopilot: launching the next wave failed", exc_info=True)
+            return self._launch_failed(exc, next_targets)
+        st.round += 1
+        st.phase_mode = decision["next_mode"]
+        st.final_run_id = wave.run_id
+        self._hook(Transition.LAUNCH, run_id=wave.run_id, targets=list(next_targets), kind=wave.kind.value)
+        return True
+
+    def _prompt_override(self, decision: Dict[str, Any], handoff_hints: Sequence[str]) -> str:
+        nxt = f"Autopilot Round {self.state.round + 1}/{self.max_rounds}"
+        if decision["reason_code"] == "late_result_sync":
+            text = f"{nxt}: New background results arrived above. Integrate and verify all team findings."
+        elif decision["action"] == "continue_discuss":
+            text = f"{nxt}: Resolve the open peer question, blocker, or disagreement above."
+        else:
+            text = f"{nxt}: Continue implementing, testing, and verifying the next concrete step."
+        if handoff_hints:
+            text += " Deferred peer handoff: " + "; ".join(handoff_hints[:3])
+        return text
+
+    def _launch_failed(self, exc: Exception, next_targets: Sequence[str]) -> bool:
+        cause = exc.cause if isinstance(exc, WaveSubmitError) else exc
+        err_label = ", ".join(f"@{h}" for h in next_targets) + f" ({redact_text(str(cause))[:140]})"
+        decision = (
+            # `close()` began between the stop check and this launch.
+            explicit_stop_decision(shutting_down=True, locale=self.locale)
+            if isinstance(cause, OrchestratorClosedError)
+            else {"action": "stop_andon", "reason_code": "seat_error",
+                  "reason_text": t("autopilot.stop.error", self.locale, seats=err_label)}
+        )
+        if not self.policy.legacy_launch_note:
+            return self._terminal(decision, False)
+        st = self.state
+        self.summary.rounds = st.round
+        self.summary.stop_reason = decision["reason_code"]
+        self.summary.final_run_id = st.final_run_id
+        self._note(decision["reason_text"], {
+            "autopilot": True, "autopilot_event": "stop_andon", "reason_code": decision["reason_code"],
+            "auto_mode": self.auto_mode, "round": st.round, "resumable": True,
+        }, what="launch-failure note")
+        self._end()
+        return False
+
+    # ------------------------------------------------------------------ evaluation helpers
+
+    def _absorb(self, batch: Sequence[SeatCompletion], inflight_turns: Dict[str, str]) -> Tuple[List[str], Set[str]]:
+        """Record handoffs to running seats and late results of rolled-past seats; return (late seats, wave ids)."""
+        st = self.state
+        late_arrivals_now: List[str] = []
+        batch_wave_rids: Set[str] = set()
+        for seat_h, seat_res, w_rid, _round in batch:
+            batch_wave_rids.add(w_rid)
+            if seat_res.get("ok"):
+                st.wave_had_ok[w_rid] = True
+                sig_b = parse_seat_signal(str(seat_res.get("text") or ""), handle=seat_h,
+                                          enabled_handles=st.room_enabled, mode=st.phase_mode, ok=True)
+                if (sig_b.get("status") == "handoff" or (sig_b.get("status") == "done" and sig_b.get("explicit"))) \
+                        and sig_b.get("reason"):
+                    for tgt_h in sig_b.get("to") or ():
+                        if tgt_h in inflight_turns:
+                            hlst = st.pending_handoff_notes.setdefault(tgt_h, [])
+                            note_s = f"@{seat_h}: {sig_b['reason']}"[:160]
+                            if note_s not in hlst:
+                                hlst.append(note_s)
+            if (seat_h, w_rid) in st.rolled_past:
+                st.rolled_past.discard((seat_h, w_rid))
+                if seat_res.get("ok"):
+                    if seat_h not in late_arrivals_now:
+                        late_arrivals_now.append(seat_h)
+                    for peer_h in st.participants:
+                        if peer_h != seat_h:
+                            lst = st.pending_sync_sources.setdefault(peer_h, [])
+                            if seat_h not in lst:
+                                lst.append(seat_h)
+        return late_arrivals_now, batch_wave_rids
+
+    def _measure(self, batch_results: Sequence[Dict[str, Any]], live_rm: Optional[Dict[str, Any]]) -> Progress:
+        """Workspace and artifact progress of the round (`complete` mode only)."""
+        st = self.state
+        if self.auto_mode != "complete":
+            return Progress()
+        ws_ch = ws_cap = art_ch = False
+        live_seat_map = {c["handle"]: c for c in ((live_rm or {}).get("seat_configs") or [])}
+        active_ws_paths: Set[str] = set(st.prev_anchors.keys())
+        for h in st.participants:
+            cfg_h = live_seat_map.get(h)
+            if cfg_h is not None and live_rm is not None:
+                try:
+                    p_ws = str(self.host._seat_execution_scope(live_rm, cfg_h)[0] or self.workspace)
+                    if p_ws:
+                        active_ws_paths.add(p_ws)
+                except Exception:
+                    logger.warning("autopilot: could not resolve a participant workspace for progress tracking",
+                                   exc_info=True)
+        if not active_ws_paths and self.workspace:
+            active_ws_paths.add(self.workspace)
+        for ws_p in sorted(active_ws_paths):
+            try:
+                prev_a = st.prev_anchors.get(ws_p)
+                cur_a = capture_workspace_anchor(ws_p, prior_anchor=prev_a)
+                if prev_a is not None:
+                    cmp_res = compare_anchors(prev_a, cur_a)
+                    ws_ch = ws_ch or bool(cmp_res.get("changed"))
+                    ws_cap = ws_cap or bool(cmp_res.get("scan_cap_hit"))
+                elif cur_a.get("scan_cap_hit"):
+                    ws_cap = True
+                st.prev_anchors[ws_p] = cur_a
+            except Exception:
+                logger.warning("autopilot: workspace progress measurement failed", exc_info=True)
+        round_refs: List[str] = []
+        for res_item in batch_results:
+            ev_obj = res_item.get("event") if isinstance(res_item.get("event"), dict) else {}
+            ev_meta = ev_obj.get("metadata") if isinstance(ev_obj.get("metadata"), dict) else {}
+            frefs = ev_meta.get("file_refs")
+            if isinstance(frefs, list):
+                round_refs.extend(str(p) for p in frefs if p)
+        if round_refs:
+            try:
+                extra_roots = [str(p) for p in ((live_rm or {}).get("extra_dirs") or ()) if p]
+                allowed_roots = sorted(active_ws_paths | set(extra_roots))
+                cur_art_fps = capture_artifact_fingerprint(round_refs, workspace_root=self.workspace,
+                                                           allowed_roots=allowed_roots)
+                if detect_artifact_progress(st.artifact_fps, cur_art_fps, round_started_ns=st.round_started_ns):
+                    art_ch = True
+                st.artifact_fps.update(cur_art_fps)
+                if not ws_ch and not art_ch and not st.hint_emitted:
+                    self._external_artifacts_hint(round_refs, allowed_roots)
+            except Exception:
+                logger.warning("autopilot: artifact progress measurement failed", exc_info=True)
+        return Progress(ws_ch, ws_cap, art_ch)
+
+    def _external_artifacts_hint(self, round_refs: Sequence[str], allowed_roots: Sequence[str]) -> None:
+        ext_dirs = detect_external_artifact_dirs(round_refs, workspace_root=self.workspace, allowed_roots=allowed_roots)
+        if not ext_dirs:
+            return
+        self.state.hint_emitted = True
+        self._note(t("autopilot.hint.external_artifacts", self.locale, dirs=", ".join(ext_dirs), first=ext_dirs[0]), {
+            "external_artifacts_hint": True, "external_dirs": ext_dirs, "auto_mode": self.auto_mode,
+            "round": self.state.round,
+        }, what="external-artifacts hint")
+
+    def _filter_participants(self, live_room: Optional[Dict[str, Any]]) -> None:
+        if live_room is None:
+            return
+        live_enabled_now = [c["handle"] for c in live_room["seat_configs"] if c.get("enabled")]
+        if live_enabled_now:
+            self.state.room_enabled = live_enabled_now
+            self.state.participants = [h for h in self.state.participants if h in live_enabled_now]
+
+    def _defer(self, prev_streak: int, prev_stance: str, progress: Progress) -> None:
+        """The decision is not acted on: keep its progress for the next evaluation, undo its streak/stance."""
+        st = self.state
+        st.no_progress_streak = min(prev_streak, st.no_progress_streak)
+        st.stance_key = prev_stance
+        st.deferred = progress
+
+    def _add_wakes(self, handles: Sequence[str]) -> None:
+        for h in handles:
+            if h not in self.state.pending_wakes:
+                self.state.pending_wakes.append(h)
+
+    # ------------------------------------------------------------------ stops and the end
+
+    def _user_stopped(self) -> bool:
+        admission = getattr(getattr(self.host, "scheduler", None), "admission", None)
+        return bool(
+            self.root.ctx.cancel_ev.is_set()
+            or self.session.cancel_ev.is_set()
+            or self.host._closed
+            or (admission is not None and admission.is_draining())
+        )
+
+    def _stop_flags(self, live_room: Optional[Dict[str, Any]]) -> Tuple[bool, bool]:
+        """(explicit stop: room gone, Stop, close or drain; `auto_mode` switched off in the room)."""
+        explicit = bool(live_room is None or self._user_stopped())
+        auto_off = bool(not explicit and live_room is not None and not self.explicit_auto_mode
+                        and normalize_auto_mode(live_room.get("auto_mode")) == "off")
+        return explicit, auto_off
+
+    def _flag_stop(self, auto_off: bool) -> Dict[str, Any]:
+        code = "auto_off" if auto_off else explicit_stop_decision(shutting_down=self.host._shutting_down())["reason_code"]
+        return {"action": "stop_done" if auto_off else "stop_andon", "reason_code": code, "reason_text": ""}
+
+    def _running(self) -> bool:
+        with self._lock:
+            return bool(self._active or self._to_finalize)
+
+    def _terminal(self, decision: Dict[str, Any], ws_cap: bool) -> bool:
+        """A stop decision: drain the running seats first (DRAINING), else end with its terminal note."""
+        if self._running():
+            self.state.pending_terminal = decision
+            self.state.pending_terminal_ws_cap = ws_cap
+            return True
+        st = self.state
+        self.summary.rounds = st.round
+        self.summary.stop_reason = decision["reason_code"]
+        self.summary.final_run_id = st.final_run_id
+        self._emit_terminal_note(decision, ws_cap)
+        self._end()
+        return False
+
+    def _superseded_stop(self) -> bool:
+        if self._running():
+            return True
+        return self._finish("superseded")
+
+    def _finish(self, stop_reason: str) -> bool:
+        st = self.state
+        self.summary.rounds = st.round
+        if stop_reason:
+            self.summary.stop_reason = stop_reason
+        self.summary.final_run_id = st.final_run_id
+        self._end()
+        return False
+
+    def _emit_terminal_note(self, decision: Dict[str, Any], ws_cap: bool) -> None:
+        if not decision.get("reason_text"):
+            return
+        self._note(decision["reason_text"], {
+            "autopilot": True, "autopilot_event": decision["action"], "reason_code": decision["reason_code"],
+            "auto_mode": self.auto_mode, "round": self.state.round, "workspace_scan_capped": ws_cap,
+            "resumable": decision["action"] == "stop_andon" and decision["reason_code"] not in ("auto_off", "need_human"),
+        }, what="terminal note")
+
+    def _note(self, content: str, metadata: Dict[str, Any], *, what: str, **kwargs: Any) -> None:
+        try:
+            self.host.log.append_event(self.room_id, author_seat="user", kind="system_note", content=content,
+                                       metadata=metadata, **kwargs)
+        except Exception:
+            logger.debug("autopilot: could not record the %s", what, exc_info=True)
+
+    def _finalize_ready(self) -> None:
+        while True:
+            with self._lock:
+                if not self._to_finalize:
+                    return
+                wave = self._to_finalize.pop(0)
+                if wave.finalized:
+                    continue
+                wave.finalized = True
+            try:
+                wave.finalize()
+            except Exception:
+                logger.warning("rolling wave finalization failed", exc_info=True)
+
+    def _end(self) -> None:
+        """DONE: finalize the session's streaming waves, then release the session (`_end_autopilot_session`)."""
+        self.phase = Phase.DONE
+        try:
+            self._finalize_ready()
+            for wave in list(self._waves):
+                with self._lock:
+                    if wave.finalized or wave.kind is not WaveKind.STREAMING:
+                        continue
+                    wave.finalized = True
+                try:
+                    wave.finalize()
+                except Exception:
+                    logger.warning("rolling wave finalization failed at coordinator exit", exc_info=True)
+        finally:
+            self.host._end_autopilot_session(self)
+            self._hook(Transition.DONE, stop_reason=self.summary.stop_reason, rounds=self.summary.rounds)
+
+    def _hook(self, transition: Transition, **info: Any) -> None:
+        hook = getattr(self.host, "_autopilot_transition_hook", None)
+        if hook is not None:
+            hook(self, transition, info)

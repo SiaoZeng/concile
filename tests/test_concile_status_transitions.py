@@ -107,8 +107,8 @@ def test_autopilot_vocabulary_enums_match_the_code():
     codes = (_source_literals(source, r'"reason_code":\s*"([a-z_]+)"')
              | _source_literals(source, r'\breason_code\s*=\s*"([a-z_]+)"'))
     assert codes == {c.value for c in AutopilotReasonCode}
-    stop_literals = _source_literals(REPO / "concile" / "orchestrator_turns.py",
-                                     r'ap_summary\["stop_reason"\]\s*=\s*"([a-z_]+)"')
+    stop_literals = _source_literals(REPO / "concile" / "turns" / "coordinator.py", r'_finish\("([a-z_]+)"\)')
+    assert stop_literals == {"superseded", "no_targets"}
     stops = {s.value for s in AutopilotStopReason}
     assert stop_literals | {"auto_off"} <= stops
     assert stops - {"superseded", "no_targets"} <= codes

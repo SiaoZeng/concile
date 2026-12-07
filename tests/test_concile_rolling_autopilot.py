@@ -11,7 +11,7 @@ from typing import Any, Dict, List
 
 import pytest
 
-from concile import orchestrator_turns as orchestrator_turns_mod
+from concile.turns import coordinator as coordinator_mod
 from concile.autopilot import build_autopilot_instruction, evaluate_autopilot_round
 from concile.event_log import EventLog
 from concile.orchestrator import ConcileOrchestrator
@@ -1654,7 +1654,7 @@ def test_ver3_toctou_background_finishes_during_eval_never_declares_premature_co
             time.sleep(0.05)
         return dec
 
-    monkeypatch.setattr("concile.orchestrator_turns.evaluate_autopilot_round", racing_eval)
+    monkeypatch.setattr("concile.turns.coordinator.evaluate_autopilot_round", racing_eval)
 
     def fake_agy(prompt: str, **kw: Any) -> Dict[str, Any]:
         if "carbon" in str(kw.get("model") or ""):
@@ -2575,7 +2575,7 @@ def test_bf4_newly_arrived_after_batch1_workspace_edit_preserves_progress_withou
             "model": "gemini-4-neon",
         }
 
-    orig_eval = orchestrator_turns_mod.evaluate_autopilot_round
+    orig_eval = coordinator_mod.evaluate_autopilot_round
 
     def hooked_eval(*args: Any, **kwargs: Any) -> Dict[str, Any]:
         dec = orig_eval(*args, **kwargs)
@@ -2600,7 +2600,7 @@ def test_bf4_newly_arrived_after_batch1_workspace_edit_preserves_progress_withou
         return dec
 
     monkeypatch.setattr(orch.agy, "run_acp_turn", fake_agy)
-    monkeypatch.setattr(orchestrator_turns_mod, "evaluate_autopilot_round", hooked_eval)
+    monkeypatch.setattr(coordinator_mod, "evaluate_autopilot_round", hooked_eval)
     try:
         seats = [
             {"handle": "antigravity", "provider": "antigravity", "access_mode": "full-access", "enabled": True},

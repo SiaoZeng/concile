@@ -776,7 +776,7 @@ def test_continuation_during_autopilot_session_is_fed_in_as_late_result(orch_fac
     try:
         h.gates.wait_passed("opencode:entered#1")
         ap_session = h.orch._autopilot_sessions[h.room_id][-1]
-        ap_run_id = ap_session["run_id"]
+        ap_run_id = ap_session.run_id
         ev = h.orch.handle_provider_continuation({
             "run_key": f"{h.room_id}:hermes", "session_id": "ses_hm_09", "transport": "acp_stdio:hermes_acp",
             "provider": "hermes_acp", "response": "BG_INDEX_DONE: 3 files indexed.", "end_reason": "usage_update",
@@ -795,4 +795,4 @@ def test_continuation_during_autopilot_session_is_fed_in_as_late_result(orch_fac
     assert "Background result from" not in prompts[0]
     assert "Background result from @hermes just arrived" in prompts[1] and "BG_INDEX_DONE" in prompts[1]
     assert all("Background result from @hermes" not in p for p in prompts[2:])  # announced once
-    assert ap_session.get("late_continuations") == {}  # consumed by the receiving seat
+    assert ap_session.late_continuations == {}  # consumed by the receiving seat

@@ -586,17 +586,18 @@ def test_rolling_wave_submitted_after_the_fence_starts_no_seat(autopilot_factory
     codex, pi = h.providers["codex"], h.providers["pi"]
     codex.script("reply", text=_CONTINUE)
     pi.script("reply", text=_DONE.format("documentation complete"), gate="pi:hold")
-    orig_track = h.orch._track_room_executor
-    launched: List[str] = []
+    orig_watch = h.orch._ensure_cancel_watcher
+    registered: List[str] = []
 
-    def _track_then_fence(room_id: str) -> None:
-        orig_track(room_id)
-        launched.append(room_id)
-        if len(launched) == 2:  # wave 2 (nested `send_message`, run already registered)
-            assert h.orch.begin_room_deletion(room_id)
+    def _registered_then_fence() -> None:
+        # `_register_wave` ends here: the wave's run is registered, its seats are not submitted yet.
+        orig_watch()
+        registered.append(rid)
+        if len(registered) == 2:  # wave 2 (launched by the Autopilot coordinator)
+            assert h.orch.begin_room_deletion(rid)
             h.gates.mark("fence:raised")
 
-    monkeypatch.setattr(h.orch, "_track_room_executor", _track_then_fence)
+    monkeypatch.setattr(h.orch, "_ensure_cancel_watcher", _registered_then_fence)
     try:
         h.orch.send_message(room_id=rid, prompt="Build the parser and document it")
         h.gates.wait_passed("fence:raised")
