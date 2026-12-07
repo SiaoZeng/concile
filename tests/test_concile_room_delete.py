@@ -32,7 +32,7 @@ import concile_server
 from concile.event_log import EventLog, default_seat_configs
 from concile.i18n import t
 from concile.orchestrator import ConcileOrchestrator
-from concile.orchestrator_cancel import RoomDeletionRejected
+from concile.services.runtime import RoomDeletionRejected
 from concile.redaction import normalize_workspace_path
 from concile.turns.effects import AUTOPILOT, ROOM_DELETE, SEAT_TURN, EffectStore
 
@@ -62,13 +62,13 @@ class DeleteHarness:
             default_access_mode="read-only",
         )["room_id"]
         # Checkpoint: the deletion fenced the room, stopped its runs and now waits for idle.
-        orig_wait = self.orch.wait_room_idle
+        orig_wait = self.orch.room_work.wait_room_idle
 
         def _wait_room_idle(room_id: str, timeout: float) -> bool:
             self.gates.mark("delete:waiting_idle")
             return orig_wait(room_id, timeout)
 
-        monkeypatch.setattr(self.orch, "wait_room_idle", _wait_room_idle)
+        monkeypatch.setattr(self.orch.room_work, "wait_room_idle", _wait_room_idle)
 
     def dispatch(self, **args: Any) -> Dict[str, Any]:
         return self.srv._tool_app_dispatch(args)
@@ -120,7 +120,7 @@ def test_delete_room_waits_until_streaming_seat_finished(harness):
     harness.gates.wait_passed("delete:waiting_idle")
     # The seat is still inside its turn: nothing may be deleted yet.
     assert harness.log.get_room(harness.room_id) is not None
-    assert harness.orch.is_room_deleting(harness.room_id)
+    assert harness.orch.room_work.is_room_deleting(harness.room_id)
     assert harness.providers["codex"].cancel_keys, "delete_room must stop the room's runs"
 
     harness.gates.release(GATE)
@@ -131,9 +131,9 @@ def test_delete_room_waits_until_streaming_seat_finished(harness):
     assert reply["structured"]["cleanup_errors"] == []
     assert harness.log.get_room(harness.room_id) is None
     assert harness.log.get_run(run_id) is None  # cascaded only after the run had finished
-    assert not harness.orch.is_room_deleting(harness.room_id)
-    with harness.orch._run_lock:
-        assert run_id not in harness.orch._inflight_runs
+    assert not harness.orch.room_work.is_room_deleting(harness.room_id)
+    with harness.orch.runs.lock:
+        assert run_id not in harness.orch.runs.inflight_runs
 
 
 def test_delete_room_aborts_after_timeout_and_leaves_room_intact(harness):
@@ -147,7 +147,7 @@ def test_delete_room_aborts_after_timeout_and_leaves_room_intact(harness):
     assert reply["text"] == t("dispatch.app.room_delete_busy", "en", room=harness.room_id, seconds="0.3")
     assert harness.log.get_room(harness.room_id) is not None
     assert harness.log.get_run(run_id)["status"] == "running"
-    assert not harness.orch.is_room_deleting(harness.room_id)
+    assert not harness.orch.room_work.is_room_deleting(harness.room_id)
     journal = harness.orch.ledger.get_request(request_id, scope_room_id=harness.room_id)
     assert journal["status"] == "failed"  # refused before any state change, not `outcome_unknown`
 
@@ -156,7 +156,7 @@ def test_delete_room_aborts_after_timeout_and_leaves_room_intact(harness):
     assert not decision.get("is_error"), decision
 
     harness.gates.release(GATE)
-    assert harness.orch.wait_room_idle(harness.room_id, 20.0)
+    assert harness.orch.room_work.wait_room_idle(harness.room_id, 20.0)
     retry = harness.dispatch(action="delete_room", room_id=harness.room_id)
     assert not retry.get("is_error"), retry
     assert harness.log.get_room(harness.room_id) is None
@@ -200,7 +200,7 @@ def test_internal_send_message_rejected_while_room_is_deleting(harness):
     rid = harness.room_id
     request_id = uuid.uuid4().hex
     rejected = t("dispatch.app.room_deleting", "en", room=rid)
-    assert harness.orch.begin_room_deletion(rid)
+    assert harness.orch.room_work.begin_room_deletion(rid)
     try:
         with pytest.raises(RoomDeletionRejected) as err:
             harness.orch.send_message(room_id=rid, prompt="@codex Scheduled check", client_request_id=request_id)
@@ -209,18 +209,18 @@ def test_internal_send_message_rejected_while_room_is_deleting(harness):
         assert harness.log.list_events(rid) == []
         assert harness.orch.ledger.get_request(request_id, scope_room_id=rid) is None
         assert harness.providers["codex"].calls == []
-        assert harness.orch.room_idle_blockers(rid) == []
-        assert harness.orch.wait_room_idle(rid, 0.0)  # the deletion has nothing to wait for
+        assert harness.orch.room_work.room_idle_blockers(rid) == []
+        assert harness.orch.room_work.wait_room_idle(rid, 0.0)  # the deletion has nothing to wait for
     finally:
-        harness.orch.end_room_deletion(rid)
+        harness.orch.room_work.end_room_deletion(rid)
 
     # Without the fence the same internal call registers and runs normally.
     result = harness.orch.send_message(room_id=rid, prompt="@codex Scheduled check")
     harness.gates.wait_reached(GATE)
-    with harness.orch._run_lock:
-        assert result["run_id"] in harness.orch._inflight_runs
+    with harness.orch.runs.lock:
+        assert result["run_id"] in harness.orch.runs.inflight_runs
     harness.gates.release(GATE)
-    assert harness.orch.wait_room_idle(rid, 20.0)
+    assert harness.orch.room_work.wait_room_idle(rid, 20.0)
 
 
 def test_send_message_fenced_after_admission_is_refused_at_run_registration(harness, monkeypatch):
@@ -235,7 +235,7 @@ def test_send_message_fenced_after_admission_is_refused_at_run_registration(harn
 
     def _create_run_then_fence(*args: Any, **kwargs: Any) -> Dict[str, Any]:
         run = orig_create_run(*args, **kwargs)
-        assert harness.orch.begin_room_deletion(rid)  # `delete_room` fences right now
+        assert harness.orch.room_work.begin_room_deletion(rid)  # `delete_room` fences right now
         return run
 
     monkeypatch.setattr(harness.log, "create_run", _create_run_then_fence)
@@ -247,30 +247,30 @@ def test_send_message_fenced_after_admission_is_refused_at_run_registration(harn
         assert len(runs) == 1 and runs[0]["status"] == "cancelled"
         assert runs[0]["seat_states"]["codex"]["status"] == "cancelled"
         assert harness.providers["codex"].calls == []  # no provider turn was ever started
-        assert harness.orch.room_idle_blockers(rid) == []
-        assert harness.orch.wait_room_idle(rid, 0.0)
+        assert harness.orch.room_work.room_idle_blockers(rid) == []
+        assert harness.orch.room_work.wait_room_idle(rid, 0.0)
         assert harness.orch.ledger.get_request(request_id, scope_room_id=rid)["status"] == "failed"
     finally:
-        harness.orch.end_room_deletion(rid)
+        harness.orch.room_work.end_room_deletion(rid)
 
 
 def test_room_work_admission_counts_and_fences(harness):
     rid = harness.room_id
     orch = harness.orch
-    assert orch.wait_room_idle(rid, 0.0)
+    assert orch.room_work.wait_room_idle(rid, 0.0)
     with orch.room_work_admission(rid):
-        assert orch.room_idle_blockers(rid) == ["admitted_calls=1"]
-        assert not orch.wait_room_idle(rid, 0.05)
-    assert orch.room_idle_blockers(rid) == []
-    assert orch.wait_room_idle(rid, 0.0)
+        assert orch.room_work.room_idle_blockers(rid) == ["admitted_calls=1"]
+        assert not orch.room_work.wait_room_idle(rid, 0.05)
+    assert orch.room_work.room_idle_blockers(rid) == []
+    assert orch.room_work.wait_room_idle(rid, 0.0)
 
-    assert orch.begin_room_deletion(rid)
-    assert not orch.begin_room_deletion(rid)
+    assert orch.room_work.begin_room_deletion(rid)
+    assert not orch.room_work.begin_room_deletion(rid)
     with pytest.raises(RoomDeletionRejected):
         with orch.room_work_admission(rid):
             pytest.fail("admission must be refused while the room is deleting")
-    assert orch.room_idle_blockers(rid) == []
-    orch.end_room_deletion(rid)
+    assert orch.room_work.room_idle_blockers(rid) == []
+    orch.room_work.end_room_deletion(rid)
     with orch.room_work_admission(rid):
         pass
 
@@ -286,16 +286,16 @@ def _peer_run(log: EventLog, room_id: str, owner_pid: int) -> str:
 
 def test_wait_room_idle_follows_runs_of_live_peer_processes(harness):
     rid = harness.room_id
-    assert harness.orch.wait_room_idle(rid, 0.0)
+    assert harness.orch.room_work.wait_room_idle(rid, 0.0)
     peer_run = _peer_run(harness.log, rid, os.getppid())
 
     # Stop must not reap a run whose owner process is alive; that process cancels it itself.
     harness.orch.stop_room_run(rid)
     assert harness.log.get_run(peer_run)["status"] == "running"
-    assert not harness.orch.wait_room_idle(rid, 0.2)
+    assert not harness.orch.room_work.wait_room_idle(rid, 0.2)
 
     box: Dict[str, Optional[bool]] = {"idle": None}
-    waiter = threading.Thread(target=lambda: box.update(idle=harness.orch.wait_room_idle(rid, 20.0)), daemon=True)
+    waiter = threading.Thread(target=lambda: box.update(idle=harness.orch.room_work.wait_room_idle(rid, 20.0)), daemon=True)
     started = time.monotonic()
     waiter.start()
     harness.log.finish_run(peer_run, status="cancelled")  # the peer finishes its run
@@ -307,7 +307,7 @@ def test_wait_room_idle_follows_runs_of_live_peer_processes(harness):
 def test_stop_reaps_runs_of_dead_owners_so_the_room_becomes_idle(harness):
     rid = harness.room_id
     orphan = _peer_run(harness.log, rid, DEAD_PID)
-    assert harness.orch.wait_room_idle(rid, 0.0)  # no live writer
+    assert harness.orch.room_work.wait_room_idle(rid, 0.0)  # no live writer
     harness.orch.stop_room_run(rid)
     assert harness.log.get_run(orphan)["status"] != "running"
 
@@ -326,13 +326,13 @@ def test_auto_live_steer_to_a_deleting_room_is_rejected(harness, monkeypatch):
     events_before = len(harness.log.list_events(rid))
 
     # 1. Fenced before the call: refused at admission.
-    assert harness.orch.begin_room_deletion(rid)
+    assert harness.orch.room_work.begin_room_deletion(rid)
     try:
         with pytest.raises(RoomDeletionRejected) as err:
             harness.orch.send_message(room_id=rid, prompt="@codex Focus on the parser")
         assert str(err.value) == rejected
     finally:
-        harness.orch.end_room_deletion(rid)
+        harness.orch.room_work.end_room_deletion(rid)
 
     # 2. Fenced after admission, before the live-steer early return: refused and journaled as failed.
     request_id = uuid.uuid4().hex
@@ -344,7 +344,7 @@ def test_auto_live_steer_to_a_deleting_room_is_rejected(harness, monkeypatch):
         room = orig_get_room(room_id)
         if room_id == rid and fence_on_next_lookup.is_set():
             fence_on_next_lookup.clear()
-            assert harness.orch.begin_room_deletion(rid)
+            assert harness.orch.room_work.begin_room_deletion(rid)
         return room
 
     monkeypatch.setattr(harness.log, "get_room", _get_room_then_fence)
@@ -354,7 +354,7 @@ def test_auto_live_steer_to_a_deleting_room_is_rejected(harness, monkeypatch):
         assert str(err.value) == rejected
         assert harness.orch.ledger.get_request(request_id, scope_room_id=rid)["status"] == "failed"
     finally:
-        harness.orch.end_room_deletion(rid)
+        harness.orch.room_work.end_room_deletion(rid)
     monkeypatch.setattr(harness.log, "get_room", orig_get_room)
 
     assert codex.steers == []
@@ -365,7 +365,7 @@ def test_auto_live_steer_to_a_deleting_room_is_rejected(harness, monkeypatch):
     steered = harness.orch.send_message(room_id=rid, prompt="@codex Focus on the parser")
     assert steered.get("live_steered") is True
     harness.gates.release(GATE)
-    assert harness.orch.wait_room_idle(rid, 20.0)
+    assert harness.orch.room_work.wait_room_idle(rid, 20.0)
 
 
 _CONTINUE = 'Parser drafted.\n[CONCILE_STATUS status=continue reason="write the parser tests next"]'
@@ -394,7 +394,7 @@ class AutopilotDeleteHarness(DeleteHarness):
         self.log = EventLog(db_path=tmp_path / "concile.db")
         self.orch = ConcileOrchestrator(event_log=self.log, **self.providers)
         # No coalescing window: gates alone decide which completions share a batch.
-        self.orch._autopilot_rolling_grace_s = 0.0
+        self.orch.autopilot.rolling_grace_s = 0.0
         self.srv = concile_server.ConcileServer(self.orch)
         self.room_id = self.log.create_room(
             title="Autopilot delete", workspace_path=normalize_workspace_path(str(ws)), seat_configs=seats,
@@ -427,13 +427,13 @@ class AutopilotDeleteHarness(DeleteHarness):
             return ev
 
         monkeypatch.setattr(self.log, "append_event", _append_event)
-        orig_wait = self.orch.wait_room_idle
+        orig_wait = self.orch.room_work.wait_room_idle
 
         def _wait_room_idle(room_id: str, timeout: float) -> bool:
             self.gates.mark("delete:waiting_idle")
             return orig_wait(room_id, timeout)
 
-        monkeypatch.setattr(self.orch, "wait_room_idle", _wait_room_idle)
+        monkeypatch.setattr(self.orch.room_work, "wait_room_idle", _wait_room_idle)
 
     def finish_delete(self, box: Dict[str, Any]) -> Dict[str, Any]:
         reply = self.finish(box)
@@ -444,8 +444,8 @@ class AutopilotDeleteHarness(DeleteHarness):
     def assert_room_gone_without_late_writes(self) -> None:
         rid = self.room_id
         assert self.log.get_room(rid) is None
-        assert self.orch.room_idle_blockers(rid) == []
-        assert not self.orch.is_room_deleting(rid)
+        assert self.orch.room_work.room_idle_blockers(rid) == []
+        assert not self.orch.room_work.is_room_deleting(rid)
         with self.log._read() as conn:
             for table in ("events", "runs"):
                 count = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE room_id = ?", (rid,)).fetchone()[0]
@@ -484,7 +484,7 @@ def test_delete_room_during_rolling_wave_waits_for_open_wave_futures(autopilot_f
     h = autopilot_factory(["codex:hold2", "pi:hold"])
     rid = h.room_id
     _start_rolling_wave_two(h)
-    blockers = h.orch.room_idle_blockers(rid)
+    blockers = h.orch.room_work.room_idle_blockers(rid)
     # Wave 1 @pi and wave 2 @codex hold their seat effects; the coordinator holds its `room.autopilot` effect.
     assert "seat_effects=2" in blockers and "autopilot_effects=1" in blockers, blockers
 
@@ -495,7 +495,7 @@ def test_delete_room_during_rolling_wave_waits_for_open_wave_futures(autopilot_f
     h.gates.wait_passed("codex:returning#2")
     # @pi's wave-1 future is still open: the room must still exist.
     assert h.log.get_room(rid) is not None
-    assert h.orch.is_room_deleting(rid)
+    assert h.orch.room_work.is_room_deleting(rid)
 
     h.gates.release("pi:hold")
     reply = h.finish_delete(box)
@@ -525,7 +525,7 @@ def test_delete_room_barrier_settles_every_effect_of_both_waves_and_the_coordina
     box = h.delete_async()
     h.gates.wait_passed("delete:waiting_idle")
     barrier = h.orch.effects.barrier(rid)
-    assert barrier is not None and barrier["kind"] == ROOM_DELETE and barrier["owner_id"] == h.orch._owner_id
+    assert barrier is not None and barrier["kind"] == ROOM_DELETE and barrier["owner_id"] == h.orch.owner_id
     rejected = t("dispatch.app.room_deleting", "en", room=rid)
     reply = h.dispatch(action="send", room_id=rid, prompt="@codex One more thing")
     assert reply.get("is_error") is True and reply["text"] == rejected, reply
@@ -568,12 +568,12 @@ def test_delete_room_during_rolling_wave_rejects_after_timeout(autopilot_factory
     assert reply.get("is_error") is True
     assert reply["text"] == t("dispatch.app.room_delete_busy", "en", room=rid, seconds="0.3")
     assert h.log.get_room(rid) is not None
-    assert not h.orch.is_room_deleting(rid)
+    assert not h.orch.room_work.is_room_deleting(rid)
 
     h.gates.release("codex:hold2")
     h.gates.release("pi:hold")
-    assert h.orch.wait_room_idle(rid, 20.0)
-    assert h.orch.room_idle_blockers(rid) == []
+    assert h.orch.room_work.wait_room_idle(rid, 20.0)
+    assert h.orch.room_work.room_idle_blockers(rid) == []
     # The aborted deletion stopped the autopilot (`user_stop`); the room stays usable.
     notes = [e for e in h.log.list_events(rid) if (e.get("metadata") or {}).get("reason_code") == "user_stop"]
     assert notes, "the coordinator must end as on a user stop"
@@ -586,7 +586,7 @@ def test_rolling_wave_submitted_after_the_fence_starts_no_seat(autopilot_factory
     codex, pi = h.providers["codex"], h.providers["pi"]
     codex.script("reply", text=_CONTINUE)
     pi.script("reply", text=_DONE.format("documentation complete"), gate="pi:hold")
-    orig_watch = h.orch._ensure_cancel_watcher
+    orig_watch = h.orch.rooms.ensure_cancel_watcher
     registered: List[str] = []
 
     def _registered_then_fence() -> None:
@@ -594,15 +594,15 @@ def test_rolling_wave_submitted_after_the_fence_starts_no_seat(autopilot_factory
         orig_watch()
         registered.append(rid)
         if len(registered) == 2:  # wave 2 (launched by the Autopilot coordinator)
-            assert h.orch.begin_room_deletion(rid)
+            assert h.orch.room_work.begin_room_deletion(rid)
             h.gates.mark("fence:raised")
 
-    monkeypatch.setattr(h.orch, "_ensure_cancel_watcher", _registered_then_fence)
+    monkeypatch.setattr(h.orch.rooms, "ensure_cancel_watcher", _registered_then_fence)
     try:
         h.orch.send_message(room_id=rid, prompt="Build the parser and document it")
         h.gates.wait_passed("fence:raised")
         h.gates.release("pi:hold")
-        assert h.orch.wait_room_idle(rid, 20.0)
+        assert h.orch.room_work.wait_room_idle(rid, 20.0)
 
         assert len(codex.calls) == 1  # wave 2 never started its seat
         rejected = t("dispatch.app.room_deleting", "en", room=rid)
@@ -610,9 +610,9 @@ def test_rolling_wave_submitted_after_the_fence_starts_no_seat(autopilot_factory
                    if (r["seat_states"].get("codex") or {}).get("error") == rejected]
         assert len(refused) == 1 and refused[0]["seat_states"]["codex"]["status"] == "cancelled"
         assert all(r["status"] != "running" for r in h.log.list_runs(rid, limit=10, include_all_running=True))
-        assert h.orch.room_idle_blockers(rid) == []
+        assert h.orch.room_work.room_idle_blockers(rid) == []
     finally:
-        h.orch.end_room_deletion(rid)
+        h.orch.room_work.end_room_deletion(rid)
 
 
 def test_delete_room_while_autopilot_coordinator_is_between_rounds(autopilot_factory):
@@ -624,9 +624,9 @@ def test_delete_room_while_autopilot_coordinator_is_between_rounds(autopilot_fac
     codex.default_text = _DONE.format("parser complete")
     h.orch.send_message(room_id=rid, prompt="Build the parser")
     h.gates.wait_reached(COORD_GATE)
-    blockers = h.orch.room_idle_blockers(rid)
+    blockers = h.orch.room_work.room_idle_blockers(rid)
     assert blockers == ["run_executors=1", "autopilot_effects=1"], blockers
-    assert not h.orch._room_has_live_writer(rid)  # the persisted runs alone look idle
+    assert not h.orch.room_work._room_has_live_writer(rid)  # the persisted runs alone look idle
 
     box = h.delete_async()
     h.gates.wait_passed("delete:waiting_idle")

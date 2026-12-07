@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from concile.i18n import t
 from concile.providers.drivers import MENTION_ALIASES
+from concile.redaction import normalize_seat_handle
 
 _MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,63})")
 
@@ -56,6 +57,26 @@ def parse_mentions(
             raise ValueError(t("dispatch.recipient", locale, seat=tok))
         selected[matches[0]["handle"]] = matches[0]
     return list(selected.values())
+
+
+def strip_leading_target_mentions(text: str, handles: Sequence[str]) -> str:
+    """Remove redundant leading `@handle` prefixes already captured by `handles`."""
+    handle_set = {normalize_seat_handle(h) for h in handles if normalize_seat_handle(h)}
+    if not handle_set:
+        return text.strip()
+    rem = text.strip()
+    while rem.startswith("@"):
+        m = re.match(r"^@([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,63})(?:[:,;]+)?(?:\s+|$)", rem)
+        if not m:
+            break
+        tok = normalize_seat_handle(m.group(1))
+        if tok not in handle_set:
+            break
+        rest = rem[m.end():].lstrip()
+        if not rest:
+            break
+        rem = rest
+    return rem
 
 
 def detect_dissent(entries: Sequence[Dict[str, Any]], *, locale: Optional[str] = None) -> Dict[str, Any]:

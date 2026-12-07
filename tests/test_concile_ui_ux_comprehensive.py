@@ -219,7 +219,7 @@ def _start_isolated_server(
         eff_loc = locale or "en"
         active_room = log.get_room(room_id) if room_id else log.latest_room()
         seats = (active_room or {}).get("seat_configs") or []
-        policies = {c["handle"]: orch._room_seat_policy(active_room, c, eff_loc) for c in seats} if active_room else {}
+        policies = {c["handle"]: orch.scopes.room_seat_policy(active_room, c, eff_loc) for c in seats} if active_room else {}
         cmds = build_capability_catalog(
             locale=eff_loc,
             seat_configs=seats,
@@ -885,7 +885,7 @@ def test_browser_comprehensive_ui_ux_surfaces_end_to_end(tmp_path: Path, monkeyp
 
                 if (ctrl_dir / "seed_banners").exists():
                     (ctrl_dir / "seed_banners").unlink()
-                    pol_hash = orch._compute_seat_policy_hash(rid1, "astra")
+                    pol_hash = orch.scopes.compute_seat_policy_hash(rid1, "astra")
                     # 1. Approval interaction (with live waiter + matching provider_request_id so Approve resolves cleanly)
                     inter_app = orch.ledger.create_interaction(
                         room_id=rid1, seat_handle="astra", kind="approval",
@@ -895,8 +895,8 @@ def test_browser_comprehensive_ui_ux_surfaces_end_to_end(tmp_path: Path, monkeyp
                         ttl_seconds=120.0,
                     )
                     ev_w = threading.Event()
-                    with orch._interaction_waiters_lock:
-                        orch._interaction_waiters[inter_app["interaction_id"]] = (ev_w, {})
+                    with orch.interactions._waiters_lock:
+                        orch.interactions._waiters[inter_app["interaction_id"]] = (ev_w, {})
 
                     # 2. Multi-question user_input interaction (tests F-11c Enter submit + whitespace rejection + F-02 alert coexistence)
                     inter_ui = orch.ledger.create_interaction(
@@ -915,8 +915,8 @@ def test_browser_comprehensive_ui_ux_surfaces_end_to_end(tmp_path: Path, monkeyp
                         ttl_seconds=120.0,
                     )
                     ev_w2 = threading.Event()
-                    with orch._interaction_waiters_lock:
-                        orch._interaction_waiters[inter_ui["interaction_id"]] = (ev_w2, {})
+                    with orch.interactions._waiters_lock:
+                        orch.interactions._waiters[inter_ui["interaction_id"]] = (ev_w2, {})
 
                     # 3. Rewind confirm interaction (git_verified=False -> chat_and_files disabled)
                     evs = log.list_events(rid1, limit=200)
@@ -1507,7 +1507,7 @@ def test_regression_f09_live_steer_capability_matches_adapter_support(tmp_path: 
             title="Steer Cap",
             seat_configs=[{"handle": "oc", "label": "OpenCode", "provider": "opencode", "model": "m1", "effort": "medium", "access_mode": "full-access", "enabled": True}],
         )
-        cat = orch._slash_catalog(room, "", "en", discover=False)
+        cat = orch.catalog.slash_catalog(room, "", "en", discover=False)
         steer = next(e for e in cat if e["name"] == "steer")
         assert steer["seat_capabilities"]["oc"]["available"] is False
     finally:

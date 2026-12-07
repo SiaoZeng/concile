@@ -1882,7 +1882,7 @@ def test_queued_turn_observes_plan_mode_before_provider_send(tmp_path):
     room = log.create_room(workspace_path=str(tmp_path), title="Plan mode",
                            seat_configs=[{"provider": "claude", "handle": "c", "access_mode": "full-access"}])
     rid = room["room_id"]
-    lock = orch._get_seat_lock(rid, "c")
+    lock = orch.seat_locks.get(rid, "c")
     try:
         with lock:
             queued = orch.send_message(room_id=rid, prompt="@c first", wait_seconds=0)

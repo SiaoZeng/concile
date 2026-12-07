@@ -595,8 +595,8 @@ def test_e2e_steer_seat_reconcile_non_daemon_and_eventlog_live_reattach(tmp_path
         # 4e. steer_seat normalizes @pi and routes to Pi adapter.
         pi_seats = [s for s in _make_seats() if s["handle"] == "pi"]
         run = log.create_run(room_id=rid, round_id="rnd_1", mode="chat", prompt_preview="p", seat_configs=pi_seats)
-        with orch._run_lock:
-            orch._active_seats[f"{run['run_id']}:pi"] = {
+        with orch.runs.lock:
+            orch.runs.active_seats[f"{run['run_id']}:pi"] = {
                 "provider": "pi", "run_id": run["run_id"], "room_id": rid, "seat_handle": "pi"
             }
         steered = _call_tool(server, "concile_app_dispatch", {

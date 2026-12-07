@@ -21,7 +21,7 @@ flowchart LR
     HTTP["concile/http_transport.py<br/>(Loopback HTTP/1.1 + Auth)"]
     Worker["concile/worker.py<br/>(Single-owner UDS v2 Worker)"]
     Server["ConcileServer + ServerDispatchMixin"]
-    Orch["ConcileOrchestrator<br/>(7 Acyclic Domain Modules)"]
+    Orch["ConcileOrchestrator<br/>(composition root over 12 services)"]
     Store["EventLog + ExecutionLedger +<br/>WorkflowEngine + Scheduler + Worktrees"]
     DB[("~/.concile/concile.db<br/>SQLite WAL + 5 Hot Indexes")]
     Providers["8 Provider Adapters<br/>(agy, codex, claude, pi, acp, opencode, hermes, hermes_acp)"]
@@ -41,18 +41,42 @@ flowchart LR
 
 ## 2. Backend Module DAG (`concile/` — 42 Strictly Acyclic Python Modules)
 
-Every major subsystem is decomposed into focused, circular-import-free modules behind backward-compatible facades (verified automatically by `test_stage3_acyclic_module_dag_and_facade_budgets`):
+Every major subsystem is decomposed into focused, circular-import-free modules behind backward-compatible facades (verified automatically by `test_stage3_acyclic_module_dag_and_facade_function_budgets` and `test_control_plane_service_coupling`):
 
 | Subsystem | Facade | Focused Modules |
 |---|---|---|
 | **MCP Server & HTTP** | [concile_server.py](../concile_server.py) (`897 LOC`) | [http_transport.py](../concile/http_transport.py) (HTML cache + loopback HTTP/1.1), [server_dispatch.py](../concile/server_dispatch.py) (journaled dispatch & validation), [worker.py](../concile/worker.py) (UDS v2 single-owner process) |
-| **Orchestrator** | [orchestrator.py](../concile/orchestrator.py) (`308 LOC`) | [orchestrator_common.py](../concile/orchestrator_common.py), [orchestrator_catalog.py](../concile/orchestrator_catalog.py), [orchestrator_slash.py](../concile/orchestrator_slash.py), [orchestrator_goals.py](../concile/orchestrator_goals.py), [orchestrator_interactions.py](../concile/orchestrator_interactions.py), [orchestrator_cancel.py](../concile/orchestrator_cancel.py), [orchestrator_turns.py](../concile/orchestrator_turns.py) |
+| **Orchestrator** | [orchestrator.py](../concile/orchestrator.py) (composition root, no base classes) | [services/](../concile/services/) (service map in §2.1), [orchestrator_common.py](../concile/orchestrator_common.py), [turns/](../concile/turns/) (`plan.py`, `waves.py`, `coordinator.py`, `seat_turn.py`) |
 | **Event Log & SQLite** | [event_log.py](../concile/event_log.py) (`346 LOC`) | [db_schema.py](../concile/db_schema.py) (DDL, migrations, composite indexes), [event_log_rooms.py](../concile/event_log_rooms.py), [event_log_runs.py](../concile/event_log_runs.py) (buffered live streaming & context projection) |
 | **Execution Ledger** | [execution_ledger.py](../concile/execution_ledger.py) (`48 LOC`) | [ledger_common.py](../concile/ledger_common.py), [ledger_leases.py](../concile/ledger_leases.py), [ledger_goals.py](../concile/ledger_goals.py), [ledger_interactions.py](../concile/ledger_interactions.py) |
 | **Scheduler** | [scheduler.py](../concile/scheduler.py) (`861 LOC`) | [cron_expr.py](../concile/cron_expr.py), [scheduler_admission.py](../concile/scheduler_admission.py) |
 | **Workspace & Git** | [worktree_manager.py](../concile/worktree_manager.py), [workspace_evidence.py](../concile/workspace_evidence.py) | [git_utils.py](../concile/git_utils.py) (shared Git subprocess & SHA-256 helpers) |
 | **Autopilot, Workflows, Slash, I18N & Security** | — | [autopilot.py](../concile/autopilot.py), [workflows.py](../concile/workflows.py), [slash_commands.py](../concile/slash_commands.py), [catalog_service.py](../concile/catalog_service.py), [attachments.py](../concile/attachments.py), [i18n.py](../concile/i18n.py), [redaction.py](../concile/redaction.py), [proc_utils.py](../concile/proc_utils.py) |
 | **Provider Adapters** | — | [agy_adapter.py](../concile/agy_adapter.py), [codex_adapter.py](../concile/codex_adapter.py), [codex_recovery.py](../concile/codex_recovery.py), [claude_adapter.py](../concile/claude_adapter.py), [pi_adapter.py](../concile/pi_adapter.py), [providers/acp/adapter.py](../concile/providers/acp/adapter.py), [hermes_adapter.py](../concile/hermes_adapter.py) |
+
+
+### 2.1 Control-plane services (`concile/services/`)
+
+`ConcileOrchestrator` (`concile/orchestrator.py`) is the composition root and the facade of the control plane. It builds the shared kernel, constructs each service with its collaborators injected as `typing.Protocol` ports (`services/ports.py`), and delegates every public method to the one service that owns it. A service module imports from `concile.services` only `ports` and `runtime`; only the composition root imports service modules (`tests/test_concile_perf.py::test_control_plane_service_coupling`).
+
+| Service (attribute) | Module | Owns | Ports it provides | Ports it uses |
+|---|---|---|---|---|
+| `InstanceService` (`instances`) | `instances.py` | provider instances, default and instance adapters, model listings, the approval bridge flag | `Instances`, `InstanceCatalog` | `ContinuationSink` (root) |
+| `SeatScopeService` (`scopes`) | `scopes.py` | — (seat workspace/worktree, effective access mode, policy hash, isolation) | `SeatScopes` | `Instances` |
+| `ScheduleService` (`schedules`) | `schedules.py` | — (scheduler policy, budget and dispatch callbacks) | scheduler callbacks | `Instances`, `TurnDispatcher` |
+| `RoomWorkService` (`room_work`) | `rooms.py` | room work counters, room deletion barrier (under `RunRegistry.lock`) | `RoomWork` | — |
+| `AutopilotService` (`autopilot`) | `autopilot.py` | the Autopilot session registry (`_sessions`), rolling grace, `transition_hook`; host of `AutopilotCoordinator` | `Autopilot`, `AutopilotSessions` | `SeatScopes`, `RoomWork`, `WaveOpener` (root) |
+| `RoomControlService` (`rooms`) | `rooms.py` | the cross-process cancel watcher | `RoomControl` (`RoomStopper`, `Steering`) | `Instances`, `RoomWork`, `AutopilotSessions` |
+| `GoalService` (`goals`) | `goals.py` | `reconcile_lock`, `lifecycle_enabled` | `Goals` | `Instances`, `RoomStopper` |
+| `InteractionService` (`interactions`) | `interactions.py` | interaction waiters (`_waiters`, `_waiters_lock`), `ttl_seconds` | `Interactions`, `ContinuationSink` (behind the root) | `Instances`, `SeatScopes`, `Goals`, `RoomStopper`, `AutopilotSessions`, `TurnDispatcher` (root) |
+| `SlashService` (`slash`) | `slash.py` | — (Concile-native slash commands, `/workflow` resume) | `SlashCommands` | `Instances`, `SeatScopes`, `Steering`, `TurnDispatcher` (root) |
+| `CatalogService` (`catalog`) | `catalog.py` | provider catalog caches, skill/agent discovery cache | `SlashCatalog` | `CatalogInstances`, `SeatScopes` |
+| `TurnService` (`turns`) | `turns.py` | — (turn engine; host of `WaveRunner` and `SeatTurn`) | `TurnDispatcher`, `WaveOpener` (behind the root) | `Instances`, `SeatScopes`, `RoomWork`, `RoomControl`, `Autopilot`, `Goals`, `Interactions`, `SlashCommands`, `SlashCatalog` |
+| `LifecycleService` (`lifecycle`) | `lifecycle.py` | the shutdown sequence (`close()`), dispatch recovery | — | `Goals`, `Interactions`, `AutopilotSessions`, `RoomControl` |
+
+Shared kernel (`services/runtime.py`), each piece with one owner: `ShutdownGate` (`closed`; only `LifecycleService.close` writes it), `RunRegistry` (in-flight runs, active seats, cancel events, cancelled runs; its `lock` also guards the Autopilot registry and the room work counters), `Executors` (`coord` and `seat` pools), `SeatLocks`, `LeaseHeartbeat` (one heartbeat thread, the owner-lease slot), plus the boundary errors (`OrchestratorClosedError`, `InstanceRejected`, `InstanceBusyError`, `RoomDeletionRejected`).
+
+The runtime cycles of the former mixins (turns <-> slash: `/workflow` resume dispatches a turn; turns <-> interactions: a resolved interaction resumes a turn and a seat turn requests an interaction; turns <-> autopilot: the coordinator opens further waves) are closed by the upward ports `TurnDispatcher`, `ContinuationSink` and `WaveOpener`, which the composition root implements by delegating to `TurnService` and `InteractionService`. No service module imports its caller, and the import-time graph of `concile/` is acyclic.
 
 ---
 

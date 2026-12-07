@@ -319,16 +319,16 @@ def test_orchestrator_pool_owns_every_instance_adapter_and_closes_through_close_
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(event_log=log)
     try:
-        adapters = orch._all_adapters()
-        assert adapters and all(orch._session_pool.owns(a) for a in adapters)
+        adapters = orch.instances.all_adapters()
+        assert adapters and all(orch.session_pool.owns(a) for a in adapters)
         assert orch.session_pool_metrics()["adapters"] == len(adapters)
-        assert orch._session_pool is orch.agy._pool_binding.pool  # bound, not a private pool
+        assert orch.session_pool is orch.agy._pool_binding.pool  # bound, not a private pool
         retired: List[Any] = []
         victim = adapters[-1]
         real_close = victim.close
         victim.close = lambda: (retired.append(victim), real_close())  # type: ignore[method-assign]
-        orch._close_adapter(victim)  # what `reload_provider_instances` does for a replaced instance
-        assert retired == [victim] and not orch._session_pool.owns(victim)
+        orch.instances._close_adapter(victim)  # what `reload_provider_instances` does for a replaced instance
+        assert retired == [victim] and not orch.session_pool.owns(victim)
     finally:
         orch.close()
         log.close()

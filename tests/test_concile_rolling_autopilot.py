@@ -426,7 +426,7 @@ def test_rolling_complete_peers_advance_while_long_runner_runs_and_late_result_i
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     carbon_entered = threading.Event()
     release_carbon = threading.Event()
@@ -572,7 +572,7 @@ def test_rolling_late_result_arriving_mid_wave2_still_triggers_sync_after_wave2(
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     carbon_entered = threading.Event()
     release_carbon = threading.Event()
@@ -685,7 +685,7 @@ def test_rolling_single_seat_continuation_never_grabs_exclusive_workspace_lease_
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     carbon_entered = threading.Event()
     release_carbon = threading.Event()
@@ -792,7 +792,7 @@ def test_rolling_deferred_handoff_to_busy_long_runner_executes_after_completion(
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     carbon_entered = threading.Event()
     release_carbon = threading.Event()
@@ -877,7 +877,7 @@ def test_rolling_consensus_two_idle_converge_wait_then_sync_with_third(
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     carbon_entered = threading.Event()
     release_carbon = threading.Event()
@@ -988,7 +988,7 @@ def test_rolling_disabled_in_serial_writers_room(tmp_path: Path, monkeypatch: py
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.02
+    orch.autopilot.rolling_grace_s = 0.02
     active_now = [0]
     max_concurrent = [0]
     lock = threading.Lock()
@@ -1039,7 +1039,7 @@ def test_rolling_room_stop_cancels_all_overlapping_waves(
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     carbon_entered = threading.Event()
     agy_w2_entered = threading.Event()
@@ -1133,7 +1133,7 @@ def test_rolling_need_human_waits_for_background_seat_before_emitting_pause_card
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     carbon_entered = threading.Event()
     release_carbon = threading.Event()
@@ -1211,7 +1211,7 @@ def test_rolling_per_seat_stop_lets_other_wave_finish_and_emits_single_user_stop
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     carbon_entered = threading.Event()
     agy_w2_entered = threading.Event()
@@ -1311,7 +1311,7 @@ def test_rolling_superseded_by_new_user_message_never_cancels_active_waves(
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     carbon_entered = threading.Event()
     release_carbon = threading.Event()
@@ -1430,7 +1430,7 @@ def test_ver1_mid_run_serial_writers_toggle_drains_and_runs_wave2_serially_witho
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     carbon_entered = threading.Event()
     release_carbon = threading.Event()
@@ -1551,7 +1551,7 @@ def test_ver2_serial_writers_and_single_writer_ro_preserve_exclusive_workspace_l
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     codex_r2_ws_leased: List[bool] = []
     codex_n = [0]
@@ -1636,7 +1636,7 @@ def test_ver3_toctou_background_finishes_during_eval_never_declares_premature_co
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     carbon_entered = threading.Event()
     release_carbon = threading.Event()
@@ -1724,7 +1724,7 @@ def test_ver4_scoped_run_id_stop_ignores_finished_wave_and_cancels_overlapping_s
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     # --- 4a: Stop already-finished Wave 2 run_id while Wave 1 (`@carbon`) is still running ---
     carbon_entered = threading.Event()
@@ -1892,7 +1892,7 @@ def test_ver5_partial_timeout_after_grace_window_survives_regardless_of_arrival_
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     codex_calls = [0]
 
@@ -1949,7 +1949,7 @@ def test_ver6_pool_submit_failure_never_double_finalizes_or_leaks_wave1_run(
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     finish_counts: Dict[str, int] = {}
     orig_finish = log.finish_run
@@ -1960,7 +1960,7 @@ def test_ver6_pool_submit_failure_never_double_finalizes_or_leaks_wave1_run(
 
     monkeypatch.setattr(log, "finish_run", counting_finish)
 
-    orig_submit = orch._pool.submit
+    orig_submit = orch.executors.seat.submit
     submit_n = [0]
 
     def failing_second_submit(*args: Any, **kwargs: Any) -> Any:
@@ -1969,7 +1969,7 @@ def test_ver6_pool_submit_failure_never_double_finalizes_or_leaks_wave1_run(
             raise RuntimeError("pool exhausted on seat 2")
         return orig_submit(*args, **kwargs)
 
-    monkeypatch.setattr(orch._pool, "submit", failing_second_submit)
+    monkeypatch.setattr(orch.executors.seat, "submit", failing_second_submit)
     monkeypatch.setattr(
         orch.agy,
         "run_acp_turn",
@@ -1993,8 +1993,8 @@ def test_ver6_pool_submit_failure_never_double_finalizes_or_leaks_wave1_run(
         rid = room["room_id"]
         orch.send_message(room_id=rid, prompt="Trigger partial submit fail", wait_seconds=10)
         assert log.list_active_runs(room_id=rid) == [], "Wave 1 run must be finalized even on partial submit failure"
-        with orch._run_lock:
-            assert not orch._inflight_runs
+        with orch.runs.lock:
+            assert not orch.runs.inflight_runs
         assert all(cnt == 1 for cnt in finish_counts.values()), f"Expected single finish_run per run: {finish_counts}"
     finally:
         orch.close()
@@ -2009,7 +2009,7 @@ def test_ver7_deferred_single_idle_discuss_runs_wave2_in_discuss_mode(
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     codex_entered = threading.Event()
     release_codex = threading.Event()
@@ -2098,7 +2098,7 @@ def test_ver9_auto_mode_off_mid_run_drains_silently_without_waiting_note(
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     codex_entered = threading.Event()
     release_codex = threading.Event()
@@ -2220,7 +2220,7 @@ def test_bf1_serial_writers_toggle_between_eval_and_nested_send_never_drops_wave
     (ws / "seed.txt").write_text("seed\n", encoding="utf-8")
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
     toggled = [False]
     agy_n = [0]
     codex_n = [0]
@@ -2306,7 +2306,7 @@ def test_bf2_mid_run_serial_writers_drain_prose_only_never_triggers_false_round1
     (ws / "seed.txt").write_text("seed\n", encoding="utf-8")
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     carbon_entered = threading.Event()
     release_carbon = threading.Event()
@@ -2410,7 +2410,7 @@ def test_bf3_single_writer_plus_active_ro_peer_keeps_exclusive_workspace_lease_o
     (ws / "seed.txt").write_text("seed\n", encoding="utf-8")
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     ro_entered = threading.Event()
     release_ro = threading.Event()
@@ -2498,7 +2498,7 @@ def test_bf4_newly_arrived_after_batch1_workspace_edit_preserves_progress_withou
     (ws / "seed.txt").write_text("seed\n", encoding="utf-8")
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     carbon_r2_entered = threading.Event()
     release_carbon_r2 = threading.Event()
@@ -2637,7 +2637,7 @@ def test_bf4_wait_inflight_preserves_deferred_ws_changed_without_false_stagnatio
     (ws / "seed.txt").write_text("seed\n", encoding="utf-8")
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     carbon_r2_entered = threading.Event()
     release_carbon_r2 = threading.Event()
@@ -2736,7 +2736,7 @@ def test_bf5_cross_process_cancel_watcher_cancels_sibling_wave_as_cancelled_not_
     (ws / "seed.txt").write_text("seed\n", encoding="utf-8")
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     wave1_codex_entered = threading.Event()
     wave2_agy_entered = threading.Event()
@@ -2756,7 +2756,7 @@ def test_bf5_cross_process_cancel_watcher_cancels_sibling_wave_as_cancelled_not_
             }
         wave2_agy_entered.set()
         for _ in range(200):
-            if orch._cancelled_runs:
+            if orch.runs.cancelled_runs:
                 raise TurnCancelledError("wave2 cancelled")
             time.sleep(0.02)
         return {"response": "unreachable", "thread_id": "a-bf5", "transport": "agy_acp_stdio", "model": "gemini-4-neon"}
@@ -2825,7 +2825,7 @@ def test_bf6_done_to_peer_deferred_handoff_survives_12plus_events_and_sync_auto_
     (ws / "seed.txt").write_text("seed\n", encoding="utf-8")
     log = EventLog(tmp_path / "concile.db")
     orch = ConcileOrchestrator(log)
-    orch._autopilot_rolling_grace_s = 0.05
+    orch.autopilot.rolling_grace_s = 0.05
 
     carbon_entered = threading.Event()
     release_carbon = threading.Event()

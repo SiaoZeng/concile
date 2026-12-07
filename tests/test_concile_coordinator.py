@@ -27,7 +27,7 @@ for _p in (ROOT, ROOT / "tests"):
 
 from concile.event_log import EventLog
 from concile.orchestrator import ConcileOrchestrator
-from concile.orchestrator_turns import OrchestratorTurnMixin
+from concile.services.turns import TurnService
 from concile.redaction import normalize_workspace_path
 from concile.turns.coordinator import Transition
 
@@ -85,8 +85,8 @@ def test_twenty_autopilot_sessions_progress_through_one_coordinator_worker(env):
     providers["codex"] = codex = _BarrierProvider("codex", gates, barrier)
     log = EventLog(db_path=tmp_path / "concile.db")
     orch = ConcileOrchestrator(event_log=log, **providers)
-    orch._coord_pool.shutdown(wait=True)
-    orch._coord_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="concile-coord-t6")
+    orch.executors.coord.shutdown(wait=True)
+    orch.executors.coord = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="concile-coord-t6")
     rooms: List[str] = []
     for i in range(n_rooms):
         ws = tmp_path / f"ws{i}"
@@ -119,8 +119,8 @@ def test_twenty_autopilot_sessions_progress_through_one_coordinator_worker(env):
             summary = results[rid]["autopilot"]
             assert (summary["stop_reason"], summary["rounds"]) == ("quorum_done", 2), (rid, summary)
             assert log.list_active_runs(room_id=rid) == []
-        assert not orch._autopilot_sessions
-        assert orch._coord_pool._max_workers == 1
+        assert not orch.autopilot._sessions
+        assert orch.executors.coord._max_workers == 1
     finally:
         barrier.abort()
         orch.close()
@@ -165,7 +165,7 @@ def test_sync_session_launches_its_rounds_without_reentering_send_message(env):
                              "thread": threading.current_thread().name, "kind": info["kind"]})
 
     orch.send_message = _send  # type: ignore[method-assign]
-    orch._autopilot_transition_hook = _hook
+    orch.autopilot.transition_hook = _hook
     try:
         out = orch.send_message(room_id=room_id, prompt="@codex Build the compiler", wait_seconds=SEND_WAIT)
         assert out["autopilot"]["stop_reason"] == "max_rounds"
@@ -175,7 +175,7 @@ def test_sync_session_launches_its_rounds_without_reentering_send_message(env):
         assert launches[0]["depth"] == launches[1]["depth"]
         assert all(launch["thread"].startswith("concile-chat") for launch in launches)
         assert all(launch["kind"] == "parallel" for launch in launches)
-        private = [p for p in inspect.signature(OrchestratorTurnMixin.send_message).parameters if p.startswith("_")]
+        private = [p for p in inspect.signature(TurnService.send_message).parameters if p.startswith("_")]
         assert private == []  # no `_autopilot_*`, `_rolling_detach`, `_inline_execute`, `_results_sink`
     finally:
         orch.close()
@@ -206,7 +206,7 @@ def test_a_stop_racing_a_supersession_ends_the_session_as_stopped_in_both_loops(
         providers[h].default_text = "Step.\n" + _STATUS.format("continue", f"{h} continues with the next step")
     log = EventLog(db_path=tmp_path / "concile.db")
     orch = ConcileOrchestrator(event_log=log, **providers)
-    orch._autopilot_rolling_grace_s = 0.0
+    orch.autopilot.rolling_grace_s = 0.0
     room_id = _session_room(tmp_path, log, handles)
     policies: List[str] = []
 
@@ -223,7 +223,7 @@ def test_a_stop_racing_a_supersession_ends_the_session_as_stopped_in_both_loops(
 
             coord._decide = _decide_then_race
 
-    orch._autopilot_transition_hook = _hook
+    orch.autopilot.transition_hook = _hook
     try:
         prompt = " ".join(f"@{h}" for h in handles) + " Build the compiler"
         out = orch.send_message(room_id=room_id, prompt=prompt, wait_seconds=SEND_WAIT)
@@ -248,7 +248,7 @@ def test_a_failed_wave_launch_writes_the_same_terminal_note_in_both_loops(env, h
         providers[h].default_text = "Step.\n" + _STATUS.format("continue", f"{h} continues with the next step")
     log = EventLog(db_path=tmp_path / "concile.db")
     orch = ConcileOrchestrator(event_log=log, **providers)
-    orch._autopilot_rolling_grace_s = 0.0
+    orch.autopilot.rolling_grace_s = 0.0
     room_id = _session_room(tmp_path, log, handles)
     policies: List[str] = []
 
@@ -259,8 +259,8 @@ def test_a_failed_wave_launch_writes_the_same_terminal_note_in_both_loops(env, h
     def _no_wave(_coord: Any, _launch: Any) -> Any:
         raise RuntimeError("no capacity for the next wave")
 
-    orch._autopilot_transition_hook = _hook
-    monkeypatch.setattr(orch, "_launch_autopilot_wave", _no_wave)
+    orch.autopilot.transition_hook = _hook
+    monkeypatch.setattr(orch.autopilot, "launch_autopilot_wave", _no_wave)
     try:
         prompt = " ".join(f"@{h}" for h in handles) + " Build the compiler"
         out = orch.send_message(room_id=room_id, prompt=prompt, wait_seconds=SEND_WAIT)

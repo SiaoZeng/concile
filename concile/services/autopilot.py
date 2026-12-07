@@ -1,0 +1,215 @@
+"""Autopilot sessions (`AutopilotService`, plan task 4D, delta sota-1.2 row 4D).
+
+The service owns the session registry (room -> live `AutopilotSession`s, guarded by `RunRegistry.lock`) and
+is the host of every `turns/coordinator.AutopilotCoordinator` (`AutopilotHost` there): it creates a session's
+coordinator for the root wave the turn engine opened, launches each further wave the coordinator decides
+(through the `WaveOpener` port, never through `send_message`) and ends the session (unlist, settle its
+`room.autopilot` effect, release the room executor). Stop, shutdown and provider continuations reach the
+sessions through the `AutopilotSessions` port.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from concile.autopilot import DEFAULT_ROLLING_GRACE_S
+from concile.event_log_rooms import RoomNotFoundError
+from concile.i18n import t
+from concile.log import get_logger
+from concile.services.ports import RoomWork, SeatScopes, WaveOpener
+from concile.services.runtime import Executors, RunRegistry, ShutdownGate, effective_locale, settle_effect
+from concile.turns.coordinator import AutopilotCoordinator, WaveLaunch
+from concile.turns.effects import RoomDeletionRejected, autopilot_outcome
+from concile.turns.plan import SendCommand, route_send
+from concile.turns.waves import AutopilotSession, WaveRunner, WaveSpec
+
+logger = get_logger(__name__)
+
+
+class AutopilotService:
+    """Autopilot session registry and the host of the event-driven Autopilot coordinators."""
+
+    def __init__(self, log: Any, *, scheduler: Any, effects: Any, runs: RunRegistry, gate: ShutdownGate,
+                 executors: Executors, scopes: SeatScopes, room_work: RoomWork, waves: WaveOpener) -> None:
+        self.log = log
+        self.scheduler = scheduler
+        self.effects = effects
+        self._runs = runs
+        self._gate = gate
+        self._executors = executors
+        self._scopes = scopes
+        self._room_work = room_work
+        self._waves = waves
+        self._sessions: Dict[str, List[AutopilotSession]] = {}  # under `runs.lock`
+        # Grace window override in seconds (None: `CONCILE_AUTOPILOT_ROLLING_GRACE_S`, else the default).
+        self.rolling_grace_s: Optional[float] = None
+        # Test observation of coordinator transitions: `hook(coordinator, transition, info)`.
+        self.transition_hook: Optional[Callable[[Any, Any, Dict[str, Any]], None]] = None
+
+    # ------------------------------------------------------------------ coordinator host (`AutopilotHost`)
+
+    @property
+    def run_lock(self) -> Any:
+        return self._runs.lock
+
+    @property
+    def coord_pool(self) -> Any:
+        return self._executors.coord
+
+    @property
+    def closed(self) -> bool:
+        return self._gate.closed
+
+    def shutting_down(self) -> bool:
+        """True once `close()` started or the worker drains; Autopilot then stops with reason `shutdown`."""
+        admission = getattr(self.scheduler, "admission", None)
+        return bool(self._gate.closed or (admission is not None and admission.is_draining()))
+
+    def seat_execution_scope(self, room: Dict[str, Any], seat: Dict[str, Any]) -> Tuple[str, str]:
+        return self._scopes.seat_execution_scope(room, seat)
+
+    def resolve_rolling_grace_s(self) -> float:
+        """Return coalesce grace window (seconds) before rolling idle Autopilot peers past a slow seat."""
+        override = self.rolling_grace_s
+        if override is not None:
+            try:
+                return max(0.0, float(override))
+            except (TypeError, ValueError):
+                return DEFAULT_ROLLING_GRACE_S
+        raw = str(os.environ.get("CONCILE_AUTOPILOT_ROLLING_GRACE_S") or "").strip()
+        if raw:
+            try:
+                return max(0.0, float(raw))
+            except ValueError:
+                return DEFAULT_ROLLING_GRACE_S
+        return DEFAULT_ROLLING_GRACE_S
+
+    def launch_autopilot_wave(self, coordinator: AutopilotCoordinator, launch: WaveLaunch) -> WaveRunner:
+        """Open and start the next wave of an Autopilot session (the coordinator's decision; no user message)."""
+        self._gate.raise_if_closed()  # `close()` admits no further wave
+        room_id = coordinator.room_id
+        with self._room_work.room_work_admission(room_id):
+            room = self.log.get_room(room_id)
+            if room is None:
+                raise RoomNotFoundError(t("room.not_found", effective_locale(self.log), room=room_id))
+            cmd = SendCommand(
+                prompt="", mode=launch.mode, explicit_targets=launch.targets, timeout=coordinator.timeout,
+                auto_mode=coordinator.auto_mode, autopilot_round=launch.round_num,
+                autopilot_max_rounds=coordinator.max_rounds, continues_autopilot=True,
+                serial_writers_override=launch.serial_writers,
+            )
+            route = route_send(cmd, None, room["seat_configs"], locale=effective_locale(self.log))
+            locale = effective_locale(self.log)
+            if not route.targets:
+                raise ValueError(t("error.no_active_seats", locale))
+            if self._room_work.is_room_deleting(room_id):
+                raise RoomDeletionRejected(t("dispatch.app.room_deleting", locale, room=room_id))
+            wave = self._waves.open_wave(WaveSpec(
+                room=room, room_id=room_id, locale=locale, cmd=cmd, route=route, targets=list(route.targets),
+                request=("", room_id), ap_session=coordinator.session, round_id=launch.round_id,
+                prompt_override=launch.prompt_override, in_flight=launch.in_flight,
+                late_results=launch.late_results, stream=launch.stream,
+            ))
+            coordinator.start_wave(wave)
+        return wave
+
+    def end_autopilot_session(self, coordinator: AutopilotCoordinator) -> None:
+        """The coordinator reached DONE: unlist the session, settle its effect, release the root run."""
+        ctx = coordinator.root.ctx
+        try:
+            with self._runs.lock:
+                self.unlist_locked(ctx.room_id, coordinator.session)
+            status, error = autopilot_outcome(coordinator.summary.stop_reason,
+                                              stopped=coordinator.session.cancel_ev.is_set(),
+                                              aborted=coordinator.aborted)
+            settle_effect(self.effects, ctx.admission_effect_id, status, error)
+            ctx.done_ev.set()
+        finally:
+            self._room_work.release_room_executor(ctx.room_id)
+
+    # ------------------------------------------------------------------ session registry (turn engine)
+
+    def coordinator_for(self, wave: WaveRunner, *, timeout: Optional[int], explicit_auto_mode: bool) -> AutopilotCoordinator:
+        """The coordinator of the session whose root wave `wave` is (started by the turn engine's dispatch job)."""
+        return AutopilotCoordinator(self, wave, timeout=timeout, explicit_auto_mode=explicit_auto_mode)
+
+    def sibling_multi_autopilot(self, room_id: str, targets: Sequence[Dict[str, Any]]) -> bool:
+        """Whether a live multi-seat Autopilot session runs seats of the room outside `targets`.
+
+        A 1-seat session must not start beside it (split-brain `quorum_done`); `plan_round` decides.
+        """
+        tgt_set = {c["handle"] for c in targets}
+        with self._runs.lock:
+            return any(
+                len(prev.participants) > 1
+                and not prev.cancel_ev.is_set()
+                and not prev.superseded_ev.is_set()
+                and any(
+                    info.get("room_id") == room_id and info.get("seat_handle") not in tgt_set
+                    for info in self._runs.active_seats.values()
+                )
+                for prev in self._sessions.get(room_id, ())
+            )
+
+    def supersede_and_list_locked(self, room_id: str, session: AutopilotSession) -> List[Callable[[], None]]:
+        """List a new session root; mark the room's older sessions superseded. Returns their wakers to call
+        outside the lock. Caller holds `runs.lock`."""
+        wakers: List[Callable[[], None]] = []
+        # Mark prior autopilot sessions as superseded (never `cancel_ev`!) so active
+        # turns finish cleanly without spurious `turn/interrupt` or false `user_stop`.
+        for prev_ap in self._sessions.get(room_id, ()):
+            prev_ap.superseded_ev.set()
+            if prev_ap.wakeup_cb is not None:
+                wakers.append(prev_ap.wakeup_cb)
+        self._sessions.setdefault(room_id, []).append(session)
+        return wakers
+
+    def unlist_locked(self, room_id: str, session: AutopilotSession) -> None:
+        """Remove an ended or never-started session. Caller holds `runs.lock`."""
+        ap_list = self._sessions.get(room_id)
+        if ap_list and session in ap_list:
+            ap_list.remove(session)
+        if ap_list is not None and not ap_list:
+            self._sessions.pop(room_id, None)
+
+    # ------------------------------------------------------------------ `AutopilotSessions` (stop, shutdown, continuations)
+
+    def sessions_locked(self, room_id: str) -> Sequence[AutopilotSession]:
+        """The room's listed sessions (oldest first). Caller holds `runs.lock`."""
+        return self._sessions.get(room_id, ())
+
+    def all_sessions_locked(self) -> List[AutopilotSession]:
+        """Every listed session of this process. Caller holds `runs.lock`."""
+        return [entry for entries in self._sessions.values() for entry in entries]
+
+    def running_session(self, room_id: str) -> Tuple[Optional[AutopilotSession], str]:
+        """The room's live session (neither stopped nor superseded) and its current run id, if any."""
+        with self._runs.lock:
+            for entry in reversed(self._sessions.get(room_id) or ()):
+                if entry.cancel_ev.is_set() or entry.superseded_ev.is_set():
+                    continue
+                return entry, entry.run_id
+        return None, ""
+
+    def note_late_continuation(self, session: AutopilotSession, handle: str) -> None:
+        """A continuation of `handle` reached the room: every other participant's next turn lists it."""
+        with self._runs.lock:
+            pending = session.late_continuations
+            for peer in session.participants:
+                if peer != handle:
+                    sources = pending.setdefault(peer, [])
+                    if handle not in sources:
+                        sources.append(handle)
+
+    def take_late_continuations(self, session: Optional[AutopilotSession], handle: str) -> List[str]:
+        """Pop the seats whose continuation reached the room since `handle`'s last Autopilot turn.
+
+        Consumed once per receiving seat when its next Autopilot turn builds its instruction, where
+        they join the wave's `late_result_handles` (see `InteractionService.handle_provider_continuation`).
+        """
+        if session is None:
+            return []
+        with self._runs.lock:
+            sources = session.late_continuations.pop(handle, [])
+        return [h for h in sources if h != handle]

@@ -1,9 +1,10 @@
-"""Durable /goal control and startup goal reconciliation."""
+"""Durable /goal control and startup goal reconciliation (`GoalService`, plan task 4D)."""
 
 from __future__ import annotations
 
 import contextlib
 import os
+import threading
 import time
 import uuid
 from typing import Any, Dict, List, Optional
@@ -24,60 +25,46 @@ from concile.execution_ledger import (
     session_lease_key,
 )
 from concile.i18n import t
-from concile.redaction import normalize_seat_handle, redact_text
-from concile.workspace_evidence import capture_workspace_anchor, compare_anchors
+from concile.ledger_common import check_goal_budget_exhausted, map_codex_goal_status
 from concile.log import get_logger
 from concile.providers import registry
 from concile.providers.registry import Instance
+from concile.redaction import normalize_seat_handle, redact_text
+from concile.services.ports import Instances, RoomStopper
+from concile.services.runtime import RunRegistry, effective_locale
+from concile.workspace_evidence import capture_workspace_anchor, compare_anchors
 
 logger = get_logger(__name__)
 
-class OrchestratorGoalMixin:
-    """Durable /goal control, Codex daemon observation/reattach, and startup goal reconciliation."""
 
-    @staticmethod
-    def _map_codex_goal_status(raw_status: str) -> str:
-        norm = str(raw_status or "").strip().lower()
-        mapping = {
-            "active": "active",
-            "paused": "paused",
-            "blocked": "blocked",
-            "usagelimited": "usage_limited",
-            "usage_limited": "usage_limited",
-            "budgetlimited": "budget_limited",
-            "budget_limited": "budget_limited",
-            "complete": "completed",
-            "completed": "completed",
-        }
-        return mapping.get(norm, "")
+class GoalService:
+    """Durable /goal control, native goal observation/reattach, lease reclaim checks and goal reconciliation."""
 
-    @staticmethod
-    def _check_goal_budget_exhausted(goal: Dict[str, Any]) -> tuple[bool, str]:
-        bt = goal.get("budget_tokens")
-        if bt is not None and int(goal.get("used_tokens") or 0) >= int(bt):
-            return True, f"tokens {int(goal.get('used_tokens') or 0)}/{int(bt)}"
-        bu = goal.get("budget_usd")
-        if bu is not None and float(goal.get("used_usd") or 0.0) >= float(bu):
-            return True, f"usd {float(goal.get('used_usd') or 0.0):.2f}/{float(bu):.2f}"
-        bs = goal.get("budget_seconds")
-        if bs is not None and int(goal.get("used_seconds") or 0) >= int(bs):
-            return True, f"time {int(goal.get('used_seconds') or 0)}s/{int(bs)}s"
-        return False, ""
+    def __init__(self, log: Any, *, ledger: Any, runs: RunRegistry, owner_id: str, instances: Instances,
+                 rooms: RoomStopper, lifecycle_enabled: bool) -> None:
+        self.log = log
+        self.ledger = ledger
+        self._runs = runs
+        self._owner_id = owner_id
+        self._instances = instances
+        self._rooms = rooms
+        self.lifecycle_enabled = bool(lifecycle_enabled)  # durable `/goal` lifecycle (create, control, resume)
+        self.reconcile_lock = threading.RLock()  # serializes reconciliation and the orchestrator's close()
 
-    def _wait_for_seat_idle(self, room_id: str, seat_handle: str, *, timeout: float = 1.5) -> bool:
+    def wait_for_seat_idle(self, room_id: str, seat_handle: str, *, timeout: float = 1.5) -> bool:
         """Wait briefly for an active local seat turn to reach terminal state after Stop (I10)."""
         run_key = f"{room_id}:{normalize_seat_handle(seat_handle)}"
         deadline = time.monotonic() + max(0.05, float(timeout))
         while True:
-            with self._run_lock:
-                active = self._active_seats.get(run_key)
+            with self._runs.lock:
+                active = self._runs.active_seats.get(run_key)
             if active is None:
                 return True
             if time.monotonic() >= deadline:
                 return False
             time.sleep(0.04)
 
-    def _can_safely_reclaim_expired_lease(self, key: str) -> bool:
+    def can_safely_reclaim_expired_lease(self, key: str) -> bool:
         """Allow reclaiming an expired non-goal lease ONLY when prior owner PID is dead and no open run/attempt exists (I6)."""
         cur = self.ledger.get_lease(key)
         if cur is None or float(cur["expires_at"]) > time.time():
@@ -91,55 +78,55 @@ class OrchestratorGoalMixin:
             return False
         run_id = str(cur.get("run_id") or "")
         if run_id:
-            with self._run_lock:
-                if run_id in self._inflight_runs:
+            with self._runs.lock:
+                if run_id in self._runs.inflight_runs:
                     return False
             run_row = self.log.get_run(run_id)
             if run_row is not None and run_row.get("status") == "running":
                 return False
         return True
 
-    def _session_instance(self, seat):
+    def session_instance(self, seat):
         # Only a profile CLI (`seat_profiles`) uses the seat's profile; other seats share one backend per instance.
-        if self._seat_has(seat, lambda caps: caps.seat_profiles):
+        if self._instances.seat_has(seat, lambda caps: caps.seat_profiles):
             return seat.get("profile") or "default"
-        return "default" if registry.is_default_instance(self._seat_instance_id(seat)) else self._seat_instance_id(seat)
+        return "default" if registry.is_default_instance(self._instances.seat_instance_id(seat)) else self._instances.seat_instance_id(seat)
 
-    def _thread_goal_api(self, name: str) -> Any:
+    def thread_goal_api(self, name: str) -> Any:
         """Adapter of the instance `name` when it keeps native thread-bound goals (`native_goal == "thread_api"`)."""
-        inst = self._instance(str(name or ""))
+        inst = self._instances.instance(str(name or ""))
         return inst.adapter if isinstance(inst, Instance) and inst.capabilities.native_goal == "thread_api" else None
 
-    def _goal_resumes_natively(self, provider: str) -> bool:
+    def goal_resumes_natively(self, provider: str) -> bool:
         """The goal's provider keeps native goal state (`native_goal != "none"`), so `/goal resume` continues it."""
-        inst = self._instance(provider)
+        inst = self._instances.instance(provider)
         return isinstance(inst, Instance) and inst.capabilities.native_goal != "none"
 
     def _default_thread_goal_api(self) -> Any:
-        inst = next(iter(self._default_instances_with(lambda caps: caps.native_goal == "thread_api")), None)
+        inst = next(iter(self._instances.default_instances_with(lambda caps: caps.native_goal == "thread_api")), None)
         return inst.adapter if inst is not None else None
 
     def _goal_budget_locked(self, seat: Dict[str, Any]) -> bool:
         """A durable goal without native goal state runs as one long native command: no budget change while active."""
-        caps = self._seat_caps(seat)
+        caps = self._instances.seat_caps(seat)
         return caps is not None and caps.durable_goal and caps.native_goal == "none"
 
-    def _seat_thread_goal_api(self, seat: Dict[str, Any]) -> Any:
-        inst = self._seat_instance(seat)
+    def seat_thread_goal_api(self, seat: Dict[str, Any]) -> Any:
+        inst = self._instances.seat_instance(seat)
         return inst.adapter if isinstance(inst, Instance) and inst.capabilities.native_goal == "thread_api" else None
 
     @contextlib.contextmanager
-    def _goal_control_fences(self, goal, seat, thread_id, *, allow_active=False):
+    def goal_control_fences(self, goal, seat, thread_id, *, allow_active=False):
         if allow_active:
-            with self._run_lock:
-                active = self._active_seats.get(f"{goal['room_id']}:{seat['handle']}")
+            with self._runs.lock:
+                active = self._runs.active_seats.get(f"{goal['room_id']}:{seat['handle']}")
             if active is not None and active.get("control_lock") is not None:
                 with active["control_lock"]:
                     seat_key = seat_lease_key(goal["room_id"], seat["handle"])
                     seat_lease = self.ledger.get_lease(seat_key)
                     if seat_lease and seat_lease["run_id"] == active["run_id"] and seat_lease["owner_id"] == self._owner_id:
                         attempt = self.ledger.get_attempt(seat_lease["attempt_id"]) if seat_lease["attempt_id"] else None
-                        session_key = session_lease_key(goal["provider"], self._session_instance(seat), thread_id) if thread_id else ""
+                        session_key = session_lease_key(goal["provider"], self.session_instance(seat), thread_id) if thread_id else ""
                         session = self.ledger.get_lease(session_key) if session_key else None
                         if (not attempt or attempt["goal_id"] != goal["goal_id"] or not session
                                 or session["run_id"] != active["run_id"] or session["owner_id"] != self._owner_id):
@@ -159,7 +146,7 @@ class OrchestratorGoalMixin:
             reservations.append(self.ledger.acquire_seat_lease(**scope))
             if thread_id:
                 reservations.append(self.ledger.bind_session_lease(
-                    provider=goal["provider"], profile_or_instance=self._session_instance(seat),
+                    provider=goal["provider"], profile_or_instance=self.session_instance(seat),
                     external_thread_id=thread_id, **scope,
                 ))
             yield (reservations[0]["lease_key"], owner, reservations[0]["generation"])
@@ -188,10 +175,10 @@ class OrchestratorGoalMixin:
                          and type(native.get("createdAt")) is int and native["createdAt"] == generation)
         return same_goal
 
-    def _observe_codex_goal_status(self, goal: Dict[str, Any]) -> Dict[str, Any]:
+    def observe_codex_goal_status(self, goal: Dict[str, Any]) -> Dict[str, Any]:
         """Apply a read-only provider sample to its bound goal and ledger revision."""
         tid = goal["external_thread_id"]
-        if ((goal_api := self._thread_goal_api(goal["provider"])) is None or not tid or goal["status"] in TERMINAL_GOAL_STATUSES
+        if ((goal_api := self.thread_goal_api(goal["provider"])) is None or not tid or goal["status"] in TERMINAL_GOAL_STATUSES
                 or goal["status"] in {"clear_requested", "pause_requested", "needs_reconcile"}):
             return goal
         try:
@@ -201,7 +188,7 @@ class OrchestratorGoalMixin:
             return self.ledger.get_goal(goal["goal_id"]) or goal
         if not isinstance(native, dict):
             return self.ledger.get_goal(goal["goal_id"]) or goal
-        mapped = self._map_codex_goal_status(str(native.get("status") or ""))
+        mapped = map_codex_goal_status(str(native.get("status") or ""))
         if mapped and self._same_codex_goal(goal, native):
             used_tokens, used_seconds = native.get("tokensUsed"), native.get("timeUsedSeconds")
             tok_delta = max(0, used_tokens - goal["used_tokens"]) if type(used_tokens) is int else 0
@@ -224,7 +211,7 @@ class OrchestratorGoalMixin:
                     logger.debug("goal changed concurrently while sampling its Codex status", exc_info=True)  # A concurrent writer owns the newer revision.
         return self.ledger.get_goal(goal["goal_id"]) or goal
 
-    def _handle_goal_control(
+    def handle_goal_control(
         self,
         *,
         room_id: str,
@@ -234,7 +221,7 @@ class OrchestratorGoalMixin:
         client_request_id: str = "",
     ) -> Dict[str, Any]:
         handle = target_seat["handle"]
-        goal_api = self._seat_thread_goal_api(target_seat)  # native thread-bound goals (`native_goal == "thread_api"`)
+        goal_api = self.seat_thread_goal_api(target_seat)  # native thread-bound goals (`native_goal == "thread_api"`)
         action = parsed_slash.action
         sess = self.log.get_seat_session(room_id, handle) or {}
         open_goal = self.ledger.get_active_seat_goal(room_id, handle)
@@ -250,7 +237,7 @@ class OrchestratorGoalMixin:
 
         if action == "status":
             if goal_api is not None:
-                open_goal = self._observe_codex_goal_status(open_goal)
+                open_goal = self.observe_codex_goal_status(open_goal)
             observed = open_goal.get("native_observation") or open_goal
             note = t(
                 "goal.status_note",
@@ -285,7 +272,7 @@ class OrchestratorGoalMixin:
         if open_goal["status"] == "needs_reconcile":
             raise ValueError(t("goal.needs_reconcile", run_locale, goal_id=gid))
         if tid:
-            bound = self.ledger.get_lease(session_lease_key(str(target_seat.get("provider") or ""), self._session_instance(target_seat), tid))
+            bound = self.ledger.get_lease(session_lease_key(str(target_seat.get("provider") or ""), self.session_instance(target_seat), tid))
             if bound and (bound["room_id"], bound["seat_handle"]) != (room_id, handle):
                 raise LeaseConflictError("Goal control conflicts with another seat's session lease.")
 
@@ -298,7 +285,7 @@ class OrchestratorGoalMixin:
             bu = bud.get("usd")
             bs = bud.get("seconds")
             set_goal_fn = getattr(goal_api, "set_goal", None)
-            with self._goal_control_fences(open_goal, target_seat, tid, allow_active=goal_api is not None) as fence:
+            with self.goal_control_fences(open_goal, target_seat, tid, allow_active=goal_api is not None) as fence:
                 if goal_api is not None and tid and bt is not None:
                     if not callable(set_goal_fn):
                         raise ValueError("Provider does not support token budget updates.")
@@ -307,7 +294,7 @@ class OrchestratorGoalMixin:
                     gid, budget_tokens=bt, budget_usd=bu, budget_seconds=bs, fence=fence,
                 )
             if updated["status"] == "budget_limited":
-                exhausted, _ = self._check_goal_budget_exhausted(updated)
+                exhausted, _ = check_goal_budget_exhausted(updated)
                 if not exhausted:
                     updated = self.ledger.transition_goal(gid, status="paused")
             detail = ", ".join(f"{k}={v}" for k, v in bud.items())
@@ -332,13 +319,13 @@ class OrchestratorGoalMixin:
 
         if action == "pause":
             self.ledger.transition_goal(gid, status="pause_requested", expected_revision=open_goal["revision"])
-            self.stop_room_run(room_id, seat_handles=[handle])
-            stopped_ok = self._wait_for_seat_idle(room_id, handle, timeout=1.5)
+            self._rooms.stop_room_run(room_id, seat_handles=[handle])
+            stopped_ok = self.wait_for_seat_idle(room_id, handle, timeout=1.5)
             if not stopped_ok:
                 raise RuntimeError(
                     f"Goal `{gid}` pause requested, but active turn for @{handle} has not stopped yet (status remains `pause_requested`)."
                 )
-            with self._goal_control_fences(open_goal, target_seat, tid) as fence:
+            with self.goal_control_fences(open_goal, target_seat, tid) as fence:
                 if goal_api is not None and tid:
                     set_goal_fn = getattr(goal_api, "set_goal", None)
                     if not callable(set_goal_fn):
@@ -366,14 +353,14 @@ class OrchestratorGoalMixin:
 
         if action == "clear":
             self.ledger.transition_goal(gid, status="clear_requested", expected_revision=open_goal["revision"])
-            self.stop_room_run(room_id, seat_handles=[handle])
-            stopped_ok = self._wait_for_seat_idle(room_id, handle, timeout=1.5)
+            self._rooms.stop_room_run(room_id, seat_handles=[handle])
+            stopped_ok = self.wait_for_seat_idle(room_id, handle, timeout=1.5)
             if not stopped_ok:
                 # I10: Never mark `cancelled` while active turn termination is unconfirmed!
                 raise RuntimeError(
                     f"Goal `{gid}` clear requested, but active turn for @{handle} is still running (status remains `clear_requested`)."
                 )
-            with self._goal_control_fences(open_goal, target_seat, tid) as fence:
+            with self.goal_control_fences(open_goal, target_seat, tid) as fence:
                 if goal_api is not None and tid:
                     clear_goal_fn = getattr(goal_api, "clear_goal", None)
                     if not callable(clear_goal_fn):
@@ -383,7 +370,7 @@ class OrchestratorGoalMixin:
                         )
                     prior = self.ledger.latest_attempt(gid)
                     if (prior and prior["status"] == "outcome_unknown"
-                            and not self._prior_turn_stopped(self._probe_codex_readonly(tid, prior, goal_api=goal_api), prior)):
+                            and not self.prior_turn_stopped(self.probe_codex_readonly(tid, prior, goal_api=goal_api), prior)):
                         raise LeaseConflictError("Cannot clear before the previous provider turn has stopped.")
                     # If clear RPC fails or loses ACK, goal stays visibly `clear_requested` (P0-A1 / I10)!
                     clear_goal_fn(tid)
@@ -410,7 +397,7 @@ class OrchestratorGoalMixin:
 
         raise ValueError(f"Unsupported goal control action: {action!r}")
 
-    def _ensure_reconcile_interaction(
+    def ensure_reconcile_interaction(
         self,
         *,
         room_id: str,
@@ -475,7 +462,7 @@ class OrchestratorGoalMixin:
             ttl_seconds=86_400.0,
         )
 
-    def _probe_codex_readonly(self, thread_id: str, attempt=None, *, goal_api: Any = None) -> Dict[str, Any]:
+    def probe_codex_readonly(self, thread_id: str, attempt=None, *, goal_api: Any = None) -> Dict[str, Any]:
         """Stage-1 read-only thread-goal probes (`thread/read`, `thread/goal/get`, `thread/turns/list`) on `goal_api`."""
         out: Dict[str, Any] = {"probed": False, "turns_observed": False, "goal_observed": False, "thread": None,
                                "goal": None, "turns": [], "active_turn_id": "", "latest_turn_status": "", "error": ""}
@@ -538,7 +525,7 @@ class OrchestratorGoalMixin:
         return out
 
     @staticmethod
-    def _prior_turn_stopped(probe, attempt):
+    def prior_turn_stopped(probe, attempt):
         if not probe.get("turns_observed") or probe.get("error"):
             return False
         turns = probe.get("turns") or []
@@ -550,8 +537,8 @@ class OrchestratorGoalMixin:
         prior_turn = str((attempt or {}).get("external_turn_id") or "")
         return not prior_turn or any(turn.get("id") == prior_turn for turn in turns)
 
-    def recover_before_dispatch(self) -> None:
-        """An owner must finish startup recovery before exposing mutating entry points."""
+    def recover(self) -> None:
+        """Goal part of start-up recovery (`LifecycleService.recover_before_dispatch`): stale interactions, dedup, goals."""
         self.ledger.cancel_interactive_interactions()
         self.ledger.cleanup_expired_dedup()
         self.reconcile_goals()
@@ -561,14 +548,14 @@ class OrchestratorGoalMixin:
 
         Never blindly replays mutating turns, falls back to `codex exec`, or switches providers.
         """
-        with self._reconcile_lock:
+        with self.reconcile_lock:
             return self._reconcile_goals(room_id, auto_reap)
 
     def _reconcile_goals(self, room_id, auto_reap):
         reaped_runs = self.log.reap_orphaned_runs() if auto_reap else 0
         open_goals = self.ledger.list_open_goals(room_id=room_id, statuses=DRAIN_BLOCKING_GOAL_STATUSES)
         reconciled: List[Dict[str, Any]] = []
-        run_locale = self._effective_locale()
+        run_locale = effective_locale(self.log)
 
         for goal in open_goals:
             gid = goal["goal_id"]
@@ -578,8 +565,8 @@ class OrchestratorGoalMixin:
             att_run_id = str((att or {}).get("run_id") or "")
 
             # Skip goals currently running in THIS live worker process.
-            with self._run_lock:
-                if att_run_id and att_run_id in self._inflight_runs:
+            with self._runs.lock:
+                if att_run_id and att_run_id in self._runs.inflight_runs:
                     continue
 
             # If a peer live PID still owns the run row, do not interfere!
@@ -594,9 +581,9 @@ class OrchestratorGoalMixin:
 
             # 1) Interrupted control requests (`clear_requested` / `pause_requested`)
             if status == "clear_requested":
-                probe = self._probe_codex_readonly(tid, att, goal_api=self._thread_goal_api(goal.get("provider"))) if self._thread_goal_api(goal.get("provider")) is not None and tid else {"probed": False}
+                probe = self.probe_codex_readonly(tid, att, goal_api=self.thread_goal_api(goal.get("provider"))) if self.thread_goal_api(goal.get("provider")) is not None and tid else {"probed": False}
                 if (probe.get("goal_observed") and not probe.get("error") and probe.get("goal") is None
-                        and (not att or self._prior_turn_stopped(probe, att))):
+                        and (not att or self.prior_turn_stopped(probe, att))):
                     if self.ledger.record_orphan_observation(
                             goal, att, status="cancelled", report={"stage": 3, "control": "clear_confirmed",
                                                                   "reconciled_at": time.time()}):
@@ -607,11 +594,11 @@ class OrchestratorGoalMixin:
                 continue
 
             if status == "pause_requested":
-                probe = self._probe_codex_readonly(tid, att, goal_api=self._thread_goal_api(goal.get("provider"))) if self._thread_goal_api(goal.get("provider")) is not None and tid else {"probed": False}
+                probe = self.probe_codex_readonly(tid, att, goal_api=self.thread_goal_api(goal.get("provider"))) if self.thread_goal_api(goal.get("provider")) is not None and tid else {"probed": False}
                 p_goal = probe.get("goal") if isinstance(probe.get("goal"), dict) else None
                 if (p_goal and str(p_goal.get("status") or "").strip().lower() == "paused"
                         and not probe.get("error") and self._same_codex_goal(goal, p_goal)
-                        and (not att or self._prior_turn_stopped(probe, att))):
+                        and (not att or self.prior_turn_stopped(probe, att))):
                     if self.ledger.record_orphan_observation(
                             goal, att, status="paused", report={"stage": 3, "control": "pause_confirmed",
                                                                "reconciled_at": time.time()}):
@@ -629,7 +616,7 @@ class OrchestratorGoalMixin:
             after_anchor = capture_workspace_anchor(str(before_anchor.get("workspace_path") or workspace), prior_anchor=before_anchor or None)
             effects = (att or {}).get("external_effects") or {}
             diff = compare_anchors(before_anchor, after_anchor, external_effects=effects)
-            probe = self._probe_codex_readonly(tid, att, goal_api=self._thread_goal_api(goal.get("provider"))) if self._thread_goal_api(goal.get("provider")) is not None and tid else {"probed": False}
+            probe = self.probe_codex_readonly(tid, att, goal_api=self.thread_goal_api(goal.get("provider"))) if self.thread_goal_api(goal.get("provider")) is not None and tid else {"probed": False}
 
             # Stage 3: Proven clean pre-mutation stop / proven strict read-only completion.
             # I11 Recheck: NEVER infer read-only protection from the room's configured `access_mode` or
@@ -735,7 +722,7 @@ class OrchestratorGoalMixin:
             )
             if not updated_goal:
                 continue
-            inter = self._ensure_reconcile_interaction(
+            inter = self.ensure_reconcile_interaction(
                 room_id=rid,
                 goal=updated_goal,
                 attempt=att,

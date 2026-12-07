@@ -1004,7 +1004,7 @@ def test_custom_generic_acp_instance_runs_end_to_end(tmp_path, monkeypatch):
             config={"flavor": "generic", "command": str(fake), "args": ["--acp", "--quiet"]},
             env=[{"name": "FAKE_ACP_MODE", "value": "minimal_no_load"}, {"name": "FAKE_ACP_ARGV", "value": str(argv_file)},
                  {"name": "FAKE_ACP_LOG", "value": str(rpc_log)}])
-        inst = orch._instance("my-agent")
+        inst = orch.instances.instance("my-agent")
         assert isinstance(inst, Instance) and isinstance(inst.driver, AcpProviderDriver)
         assert isinstance(inst.adapter, AcpAdapter) and inst.adapter.flavor.name == "generic"
         assert inst.capabilities.post_settle_continuation is False and inst.capabilities.transport == "acp"

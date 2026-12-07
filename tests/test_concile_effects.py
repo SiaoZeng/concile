@@ -405,9 +405,9 @@ def test_seat_turns_and_the_autopilot_coordinator_record_their_effects(tmp_path,
         assert sorted((r["kind"], r["seat_handle"], r["status"], r["process_bound"]) for r in rows) == [
             (fx.SEAT_TURN, "codex", "done", 1), (fx.SEAT_TURN, "pi", "done", 1)]
         assert {json.loads(r["payload_json"])["run_id"] for r in rows} == {out["run_id"]}
-        assert all(r["owner_id"] == orch._owner_id and r["finished_at"] >= r["claimed_at"] for r in rows)
+        assert all(r["owner_id"] == orch.owner_id and r["finished_at"] >= r["claimed_at"] for r in rows)
         # The owner's process lease exists while it claims (and is released on close).
-        assert orch.ledger.get_lease(f"owner:{orch._owner_id}")["owner_id"] == orch._owner_id
+        assert orch.ledger.get_lease(f"owner:{orch.owner_id}")["owner_id"] == orch.owner_id
     finally:
         gates.abort()
         for p in providers.values():
@@ -415,6 +415,6 @@ def test_seat_turns_and_the_autopilot_coordinator_record_their_effects(tmp_path,
         orch.close()
     with log._read() as conn:
         assert conn.execute("SELECT COUNT(*) FROM effects WHERE status IN ('pending', 'running')").fetchone()[0] == 0
-        lease = conn.execute("SELECT owner_id FROM seat_leases WHERE lease_key = ?", (f"owner:{orch._owner_id}",)).fetchone()
+        lease = conn.execute("SELECT owner_id FROM seat_leases WHERE lease_key = ?", (f"owner:{orch.owner_id}",)).fetchone()
         assert lease is None or lease["owner_id"] == ""
     log.close()

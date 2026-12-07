@@ -533,7 +533,7 @@ def test_matrix_trailing_mentions_effort_single_seat_guards_goal_hint_and_agy_re
         g_agy = orch.ledger.create_goal(room_id=rid, seat_handle="antigravity", provider="antigravity", objective="Long AGY task")
         att_agy = orch.ledger.create_attempt(goal_id=g_agy["goal_id"], run_id="run_agy_rec", seat_handle="antigravity", status="outcome_unknown")
         orch.ledger.transition_goal(g_agy["goal_id"], status="needs_reconcile")
-        inter = orch._ensure_reconcile_interaction(
+        inter = orch.goals.ensure_reconcile_interaction(
             room_id=rid,
             goal=orch.ledger.get_goal(g_agy["goal_id"]),
             attempt=att_agy,

@@ -27,7 +27,7 @@ from concile.agy_adapter import AgyAdapter
 from concile.event_log import EventLog
 from concile.log import ROOT_LOGGER_NAME
 from concile.orchestrator import ConcileOrchestrator
-from concile.orchestrator_interactions import elicitation_form_content, render_elicitation_params
+from concile.services.interactions import elicitation_form_content, render_elicitation_params
 from concile.redaction import normalize_workspace_path
 
 from replay.fake_popen import ReplayProcessFactory
@@ -195,7 +195,7 @@ class _Orch:
 
     def bridge(self, handle: str, **kwargs: Any) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
         def _on_interaction(req: Dict[str, Any]) -> Dict[str, Any]:
-            return self.orch._request_provider_interaction(room_id=self.room_id, run_id="", goal_id="",
+            return self.orch.interactions.request_provider_interaction(room_id=self.room_id, run_id="", goal_id="",
                                                            seat_handle=handle, req_info=req, **kwargs)
         return _on_interaction
 
@@ -775,7 +775,7 @@ def test_continuation_during_autopilot_session_is_fed_in_as_late_result(orch_fac
     thread.start()
     try:
         h.gates.wait_passed("opencode:entered#1")
-        ap_session = h.orch._autopilot_sessions[h.room_id][-1]
+        ap_session = h.orch.autopilot._sessions[h.room_id][-1]
         ap_run_id = ap_session.run_id
         ev = h.orch.handle_provider_continuation({
             "run_key": f"{h.room_id}:hermes", "session_id": "ses_hm_09", "transport": "acp_stdio:hermes_acp",

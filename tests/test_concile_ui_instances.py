@@ -446,9 +446,9 @@ def test_browser_instance_ui_list_secret_refs_and_seat_choice(tmp_path: Path, mo
     # The shared harness stubs `get_catalog` (no provider CLI, no workspace scan): add the real instance part
     # and a loaded provider fingerprint, so `catalog_revision` moves with the instances as in production.
     stub_catalog = orch.get_catalog
-    monkeypatch.setattr(orch, "get_catalog", lambda **kw: {**stub_catalog(**kw), **orch.instance_catalog(),
+    monkeypatch.setattr(orch, "get_catalog", lambda **kw: {**stub_catalog(**kw), **orch.instances.instance_catalog(),
                                                            "catalogRevision": orch.catalog_revision()})
-    monkeypatch.setattr(orch, "_catalog_version", "stub-providers")
+    monkeypatch.setattr(orch.catalog, "_catalog_version", "stub-providers")
     try:
         ref_env = [{"name": "OPENAI_API_KEY", "ref": "env:UI3I_PRESENT_SECRET"}]
         orch.save_provider_instance(instance_id="pi-work", driver="pi", label="Pi work", env=ref_env)
@@ -463,7 +463,7 @@ def test_browser_instance_ui_list_secret_refs_and_seat_choice(tmp_path: Path, mo
                 "created_at, updated_at) VALUES ('pi-legacy', 'pi', 'Pi legacy', '{}', ?, 1, ?, ?)",
                 (json.dumps([{"name": "PI_HOME", "value": "/opt/pi"}, {"name": "PI_PROXY", "value": LEGACY_SECRET}]),
                  time.time(), time.time()))
-        orch.reload_provider_instances()
+        orch.instances.reload_provider_instances()
         room = log.create_room(
             title="Instance UI Room",
             workspace_path=str(tmp_path / "workspace"),
@@ -501,7 +501,7 @@ def test_browser_instance_ui_list_secret_refs_and_seat_choice(tmp_path: Path, mo
             {"name": "PI_HOME", "value": "/opt/pi"}, {"name": "PI_PROXY", "ref": "env:UI3I_PRESENT_SECRET"}]
         assert by_id["local-llm"]["config"]["connect_timeout_s"] == 3.0
         assert by_id["local-llm"]["models_reason_code"] == "models_unavailable"
-        stored = json.dumps(orch._instance_store.rows())
+        stored = json.dumps(orch.instances._instance_store.rows())
         assert LEGACY_SECRET not in stored and "<REDACTED>" not in stored
         assert PLAIN_SECRET not in json.dumps(log.list_rooms(limit=10))
         # Only the five mutations were journaled; loading and re-rendering the panel journals nothing (the

@@ -578,8 +578,8 @@ def test_seat_turn_through_the_orchestrator_with_an_instance_saved_by_dispatch(o
          "access_mode": "full-access", "enabled": True}])
     (seat,) = room["seat_configs"]
     assert seat["provider"] == DRIVER and seat["instance"] == "local-llm" and seat["enabled"]
-    assert isinstance(orch._seat_instance(seat), Instance)
-    policy = orch._seat_access_policy(seat, "full-access", locale="de")
+    assert isinstance(orch.instances.seat_instance(seat), Instance)
+    policy = orch.instances.seat_access_policy(seat, "full-access", locale="de")
     assert policy["effective_access_mode"] == "read-only" and not policy["blocked"]
     assert policy["reason"] == t("http_provider.read_only_only", "de")
 
@@ -603,7 +603,7 @@ def test_seat_turn_through_the_orchestrator_with_an_instance_saved_by_dispatch(o
 
     # A seat of this driver on an instance of another driver is refused (fail closed).
     other = dict(seat, instance="pi")
-    assert isinstance(orch._seat_instance(other), Unavailable)
+    assert isinstance(orch.instances.seat_instance(other), Unavailable)
 
 
 
@@ -660,7 +660,7 @@ def test_catalog_revision_never_covers_a_change_its_payload_missed(orch_rig, mon
     orch.save_provider_instance(instance_id="local-llm", driver=DRIVER,
                                 config={"base_url": fake.base_url, "api_key_ref": f"env:{_SECRET_ENV}"})
     release = threading.Event()
-    real_store, real_snapshot = orch._store_instance_models, orch._instance_catalog_snapshot
+    real_store, real_snapshot = orch.instances._store_instance_models, orch.instances.instance_catalog_snapshot
 
     def store_when_released(inst: Any, fut: Any) -> None:
         assert release.wait(10.0)
@@ -672,8 +672,8 @@ def test_catalog_revision_never_covers_a_change_its_payload_missed(orch_rig, mon
         _instance_item(orch, "local-llm", lambda i: "models" in i)  # ... which lands mid-assembly
         return snapshot
 
-    monkeypatch.setattr(orch, "_store_instance_models", store_when_released)
-    monkeypatch.setattr(orch, "_instance_catalog_snapshot", instance_catalog_then_listing_lands)
+    monkeypatch.setattr(orch.instances, "_store_instance_models", store_when_released)
+    monkeypatch.setattr(orch.instances, "instance_catalog_snapshot", instance_catalog_then_listing_lands)
     cat = orch.get_catalog()
     listed = next(i for i in cat["providerInstances"] if i["instance_id"] == "local-llm")
     assert "models" not in listed, "precondition: the payload was read before the listing landed"

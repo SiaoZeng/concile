@@ -359,7 +359,7 @@ class ConcileServer(ServerDispatchMixin):
 
     def _tool_app_dispatch(self, args: Dict[str, Any]) -> Dict[str, Any]:
         args = dict(args)
-        locale = self.orch._effective_locale()
+        locale = self.orch.effective_locale()
         action = str(args.get("action") or "").strip().lower()
         if not action:
             raise ValueError(t("dispatch.app.action_required", locale))

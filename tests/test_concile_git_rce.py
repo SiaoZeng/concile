@@ -509,7 +509,7 @@ def test_filter_driver_name_that_cannot_be_overridden_fails_closed(tmp_path):
 
 
 def test_slash_diff_runs_through_the_hardened_facade(tmp_path):
-    assert "subprocess" not in (REPO_ROOT / "concile" / "orchestrator_slash.py").read_text(encoding="utf-8")
+    assert "subprocess" not in (REPO_ROOT / "concile" / "services" / "slash.py").read_text(encoding="utf-8")
     repo = tmp_path / "repo"
     _init_repo(repo)
     marker_dir = _poison_repo(repo, tmp_path)

@@ -1,7 +1,7 @@
 """Waves: one run of a round, executed and settled without a waiting thread (plan task 4C, part b).
 
 A wave is one run: the seats a round (or one Autopilot step) targets, their results, the run record and its
-request journal entry. `OrchestratorTurnMixin._open_wave` plans the round (`turns/plan.plan_round`) and opens
+request journal entry. `TurnService.open_wave` (`concile/services/turns.py`) plans the round (`turns/plan.plan_round`) and opens
 the run; `WaveRunner` executes it in one of four shapes (`WaveKind`):
 
 * `PARALLEL`: every seat is its own seat-pool job; the job of the last seat to return settles the wave.
@@ -14,9 +14,9 @@ the run; `WaveRunner` executes it in one of four shapes (`WaveKind`):
 Settling a batch wave (every kind but `STREAMING`) finalizes the run (`finalize`: run status, dissent,
 request journal, in-flight registration) and then calls `on_settled`. No thread waits for a wave: whoever
 finishes the last seat settles it. `InflightRun` is the process-local state of a running run
-(`_inflight_runs[run_id]`): Stop, queued notes and shutdown read and write it under `serial_lock` / the
-orchestrator's `_run_lock`. `AutopilotSession` is the registry entry of a running Autopilot session
-(`_autopilot_sessions[room_id]`): Stop, supersession, shutdown and provider continuations reach the session
+(`RunRegistry.inflight_runs[run_id]`): Stop, queued notes and shutdown read and write it under `serial_lock` /
+the run registry's `lock`. `AutopilotSession` is the registry entry of a running Autopilot session
+(`AutopilotService`): Stop, supersession, shutdown and provider continuations reach the session
 (and its `AutopilotCoordinator`, `turns/coordinator.py`) through it.
 """
 
@@ -76,10 +76,10 @@ class InflightRun:
 
 @dataclass(eq=False)
 class AutopilotSession:
-    """A running Autopilot session (`_autopilot_sessions[room_id]`); identity semantics.
+    """A running Autopilot session (listed by `AutopilotService` per room); identity semantics.
 
     `run_id` is the session's newest live run, `run_ids` every live run (its waves); a run leaves the set
-    when it is finalized. Mutable fields are read and written under the orchestrator's `_run_lock`.
+    when it is finalized. Mutable fields are read and written under the run registry's `lock`.
     """
 
     cancel_ev: threading.Event  # Stop / shutdown: the session ends after its waves drained
@@ -94,7 +94,7 @@ class AutopilotSession:
 
 @dataclass(eq=False)
 class WaveSpec:
-    """A wave to open: the resolved command before its run exists (`OrchestratorTurnMixin._open_wave`).
+    """A wave to open: the resolved command before its run exists (`TurnService.open_wave`).
 
     `send_message` fills it from the user's message (slash command, attachments, goals); the Autopilot
     coordinator from its decision (`continues_autopilot`: prompt override, in-flight and late peers).
@@ -250,8 +250,8 @@ Settled = Callable[["WaveRunner"], None]
 class WaveRunner:
     """Executes one wave (one run) and settles it; see the module docstring for the four shapes.
 
-    `host` is the orchestrator (`_execute_workflow_turn`, `log`, `ledger`, `workflows`, the seat pool `_pool`,
-    the run registries under `_run_lock`); every seat runs as a `turns/seat_turn.SeatTurn` on it.
+    `host` is the `TurnService` (`execute_workflow_turn`, `log`, `ledger`, `workflows`, the seat pool
+    `executors.seat`, the run registry `runs`); every seat runs as a `turns/seat_turn.SeatTurn` on it.
     """
 
     def __init__(self, host: Any, ctx: WaveContext, kind: WaveKind, *, session_root: bool = False) -> None:
@@ -289,7 +289,7 @@ class WaveRunner:
             return
         if self.kind is WaveKind.SERIAL:
             try:
-                fut = self.host._pool.submit(self._serial_job)
+                fut = self.host.executors.seat.submit(self._serial_job)
             except Exception as exc:
                 self._record_unsubmitted(self.ctx.targets, exc)
                 self.finalize()
@@ -302,7 +302,7 @@ class WaveRunner:
         submitted = 0
         try:
             for cfg in self.ctx.targets:
-                fut = self.host._pool.submit(job, cfg)
+                fut = self.host.executors.seat.submit(job, cfg)
                 submitted += 1
                 # Runs whether the seat ran, raised or was dropped from the queue by `close()`.
                 fut.add_done_callback(functools.partial(done, cfg))
@@ -456,7 +456,7 @@ class WaveRunner:
         workflow_error: Optional[str] = None
         try:
             wf = host.workflows.drive(ctx.active_workflow_id, ctx.run_id,
-                                      functools.partial(host._execute_workflow_turn, ctx),
+                                      functools.partial(host.execute_workflow_turn, ctx),
                                       verifier_seat=ctx.workflow_verifier, verify_only=ctx.workflow_verify_only)
             workflow_status = wf["status"]
         except Exception as exc:
@@ -600,15 +600,16 @@ class WaveRunner:
 
     def _unregister(self) -> None:
         ctx, host = self.ctx, self.host
-        with host._run_lock:
-            evs = host._room_cancel_events.get(ctx.room_id)
+        runs = host.runs
+        with runs.lock:
+            evs = runs.room_cancel_events.get(ctx.room_id)
             if evs and ctx.cancel_ev in evs:
                 evs.remove(ctx.cancel_ev)
             if evs is not None and not evs:
-                host._room_cancel_events.pop(ctx.room_id, None)
-            host._inflight_runs.pop(ctx.run_id, None)
-            host._run_events.pop(ctx.run_id, None)
-            host._cancelled_runs.discard(ctx.run_id)
+                runs.room_cancel_events.pop(ctx.room_id, None)
+            runs.inflight_runs.pop(ctx.run_id, None)
+            runs.run_events.pop(ctx.run_id, None)
+            runs.cancelled_runs.discard(ctx.run_id)
             session = ctx.ap_session
             if session is not None:
                 session.run_ids.discard(ctx.run_id)

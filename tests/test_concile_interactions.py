@@ -349,7 +349,7 @@ def test_interaction_single_use_wrong_decision_foreign_scope_and_expiry(tmp_path
         room_b = log.create_room(title="Room B", workspace_path=str(tmp_path))
         rid_a = room_a["room_id"]
         rid_b = room_b["room_id"]
-        pol_hash = orch._compute_seat_policy_hash(rid_a, "codex")
+        pol_hash = orch.scopes.compute_seat_policy_hash(rid_a, "codex")
 
         inter = ledger.create_interaction(
             room_id=rid_a,
@@ -366,7 +366,7 @@ def test_interaction_single_use_wrong_decision_foreign_scope_and_expiry(tmp_path
             ttl_seconds=60.0,
         )
         iid = inter["interaction_id"]
-        orch._interaction_waiters[iid] = (threading.Event(), {})
+        orch.interactions._waiters[iid] = (threading.Event(), {})
 
         # 1a. Foreign room_id rejected at ledger, orchestrator, and server layers
         with pytest.raises(PermissionError):
@@ -473,7 +473,7 @@ def test_interaction_single_use_wrong_decision_foreign_scope_and_expiry(tmp_path
             ttl_seconds=0.02,
         )
         for exp in (exp_orch, exp_srv):
-            orch._interaction_waiters[exp["interaction_id"]] = (threading.Event(), {})
+            orch.interactions._waiters[exp["interaction_id"]] = (threading.Event(), {})
         time.sleep(0.06)
 
         with pytest.raises(InteractionExpiredError):
@@ -1051,7 +1051,7 @@ def test_fail_closed_rollback_cancels_open_interactions_wakes_waiters_and_blocks
         rid = room["room_id"]
 
         # Pre-rollback baseline: Claude workspace-edit is active and enforceable
-        pre_claude_pol = orch.resolve_seat_access_policy("claude", "workspace-edit")
+        pre_claude_pol = orch.instances.resolve_seat_access_policy("claude", "workspace-edit")
         assert pre_claude_pol["effective_access_mode"] == "workspace-edit"
         assert pre_claude_pol["blocked"] is False
         assert pre_claude_pol["enforceable"] is True
@@ -1068,7 +1068,7 @@ def test_fail_closed_rollback_cancels_open_interactions_wakes_waiters_and_blocks
         user_input_result: List[Dict[str, Any]] = []
 
         def _wait_user_input() -> None:
-            res = orch._request_provider_interaction(
+            res = orch.interactions.request_provider_interaction(
                 room_id=rid,
                 run_id=d_codex["run_id"],
                 goal_id="",
@@ -1101,7 +1101,7 @@ def test_fail_closed_rollback_cancels_open_interactions_wakes_waiters_and_blocks
         pending_ids = {it["interaction_id"] for it in both_pending}
 
         # Execute fail-closed rollback
-        rollback_report = orch.set_interactive_approvals_enabled(False)
+        rollback_report = orch.interactions.set_interactive_approvals_enabled(False)
         assert rollback_report["enabled"] is False
         assert pending_ids.issubset(set(rollback_report["cancelled_interactions"]))
 
@@ -1125,7 +1125,7 @@ def test_fail_closed_rollback_cancels_open_interactions_wakes_waiters_and_blocks
         assert orch.ledger.list_pending_interactions(rid) == []
 
         # New provider interaction requests while rolled back immediately fail closed without DB insert
-        immediate = orch._request_provider_interaction(
+        immediate = orch.interactions.request_provider_interaction(
             room_id=rid,
             run_id=d_codex["run_id"],
             goal_id="",
@@ -1148,7 +1148,7 @@ def test_fail_closed_rollback_cancels_open_interactions_wakes_waiters_and_blocks
         assert orch.ledger.get_interaction(stray["interaction_id"])["status"] == "cancelled"
 
         # After rollback, Claude `workspace-edit` reverts to `effective_access_mode="unavailable"`, `blocked=True`
-        post_claude_pol = orch.resolve_seat_access_policy("claude", "workspace-edit")
+        post_claude_pol = orch.instances.resolve_seat_access_policy("claude", "workspace-edit")
         assert post_claude_pol["effective_access_mode"] == "unavailable"
         assert post_claude_pol["blocked"] is True
         assert post_claude_pol["enforceable"] is False
@@ -1164,9 +1164,9 @@ def test_fail_closed_rollback_cancels_open_interactions_wakes_waiters_and_blocks
         assert not spawn_marker.exists()
 
         # Re-enabling restores Claude `workspace-edit`
-        re_enabled = orch.set_interactive_approvals_enabled(True)
+        re_enabled = orch.interactions.set_interactive_approvals_enabled(True)
         assert re_enabled["enabled"] is True
-        restored_pol = orch.resolve_seat_access_policy("claude", "workspace-edit")
+        restored_pol = orch.instances.resolve_seat_access_policy("claude", "workspace-edit")
         assert restored_pol["effective_access_mode"] == "workspace-edit"
         assert restored_pol["blocked"] is False
     finally:
@@ -1254,7 +1254,7 @@ def test_pending_approval_rechecks_enabled_seat_and_directory_scope(tmp_path, ch
         replies = []
         run = log.create_run(room_id=rid, round_id="round", mode="chat", prompt_preview="review",
                              seat_configs=[cfg for cfg in room["seat_configs"] if cfg["handle"] == seat])
-        thread = threading.Thread(target=lambda: replies.append(orch._request_provider_interaction(
+        thread = threading.Thread(target=lambda: replies.append(orch.interactions.request_provider_interaction(
             room_id=rid, seat_handle=seat, goal_id="", run_id=run["run_id"],
             req_info={"provider": "codex", "kind": "approval", "provider_request_id": "request"})))
         thread.start()
@@ -1288,13 +1288,13 @@ def test_orphaned_approval_and_missing_access_selection_fail_closed(tmp_path):
         initial = log.get_room(rid)["seat_configs"]
         assert _rpc_tool(srv, "concile_app_dispatch", {"room_id": rid, "action": "set_access_all"})["isError"]
         assert log.get_room(rid)["seat_configs"] == initial
-        assert orch.resolve_seat_access_policy("codex", "workspace-edit")["blocked"]
+        assert orch.instances.resolve_seat_access_policy("codex", "workspace-edit")["blocked"]
         for bridge in (True, False):
             driver = CodexAdapter(codex_bin="/bin/false", approval_bridge_enabled=bridge)
             with pytest.raises(PermissionError):
                 driver.run_turn("noop", access_mode="workspace-edit", workspace_path=str(tmp_path))
         orphan = orch.ledger.create_interaction(room_id=rid, seat_handle="codex", kind="approval", payload={},
-                                               scope={"policy_hash": orch._compute_seat_policy_hash(rid, "codex")})
+                                               scope={"policy_hash": orch.scopes.compute_seat_policy_hash(rid, "codex")})
         with pytest.raises(StaleInteractionError):
             orch.resolve_interaction(rid, orphan["interaction_id"], decision="approve")
         assert orch.ledger.get_interaction(orphan["interaction_id"])["status"] == "cancelled"
