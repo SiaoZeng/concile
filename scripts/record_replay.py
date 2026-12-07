@@ -65,6 +65,7 @@ from __future__ import annotations
 import argparse
 import copy
 import getpass
+import importlib
 import json
 import os
 import re
@@ -111,6 +112,9 @@ MODULE_BY_PROVIDER = {
     "agy": "concile.agy_adapter", "hermes": "concile.hermes_adapter",
     **{p: "concile.providers.acp.adapter" for p in ACP_PROVIDERS},
 }
+# Modules besides the adapter's own that signal provider process groups: the shared one-shot `ProcessTable`
+# sends the Stop of every stream-json CLI (claude, hermes, agy) since task 3G.
+SIGNAL_MODULES = ("concile.providers.transport.oneshot",)
 
 EXIT_SCENARIO_FAILED = 3
 EXIT_LEAK_AUDIT = 4
@@ -768,7 +772,10 @@ def finalize_transcript(header: Mapping[str, Any], entries: Sequence[Mapping[str
     out_header.pop("type", None)
     tolerate_redundant_outbound(out_header, out_entries, provider)
     metadata = dict(out_header.get("metadata") or {})
-    metadata["minimized"] = applied
+    # A `--reprocess`ed transcript keeps the counts of its earlier minimization passes.
+    prior = metadata.get("minimized") if isinstance(metadata.get("minimized"), dict) else {}
+    metadata["minimized"] = {rule: int(prior.get(rule, 0)) + int(applied.get(rule, 0))
+                             for rule in sorted(set(prior) | set(applied))}
     if driver is not None:
         metadata["driver"] = dict(driver)
     out_header["metadata"] = metadata
@@ -961,14 +968,18 @@ class Recorder:
 
     def install(self, module: types.ModuleType) -> None:
         module.subprocess = RecordingSubprocessModule(self)  # type: ignore[attr-defined]
-        real_terminate_tree = getattr(module, "terminate_tree", None)
-        if callable(real_terminate_tree):
-            # terminate_tree signals the process GROUP via os.killpg, which bypasses the Popen object.
-            def _terminate_tree(proc: Any, *args: Any, **kwargs: Any) -> Any:
+        for target in (module, *(importlib.import_module(name) for name in SIGNAL_MODULES)):
+            real_terminate_tree = getattr(target, "terminate_tree", None)
+            if not callable(real_terminate_tree):
+                continue
+            # terminate_tree signals the process GROUP via os.killpg, which bypasses the Popen object: without
+            # this hook a Stop the CLI survives (it prints its interrupted result) is lost from the transcript.
+            def _terminate_tree(proc: Any, *args: Any, _real: Callable[..., Any] = real_terminate_tree,
+                                **kwargs: Any) -> Any:
                 self.note_signal(proc, "SIGTERM")
-                return real_terminate_tree(proc, *args, **kwargs)
+                return _real(proc, *args, **kwargs)
 
-            module.terminate_tree = _terminate_tree  # type: ignore[attr-defined]
+            target.terminate_tree = _terminate_tree  # type: ignore[attr-defined]
 
     def wait_all(self, timeout: float = 30.0) -> None:
         for proc, rec in zip(self.processes, self.recordings):
@@ -1147,7 +1158,7 @@ def reprocess(in_path: Path, *, summary: Mapping[str, Any], driver: Mapping[str,
             raise ValueError(f"--expect-signal-after must be within 1..{len(entries) - 1}")
         entries.insert(expect_signal_after, {
             "type": "expect_signal", "signal": "SIGTERM",
-            "note": "inserted by --reprocess: recorded before the recorder captured signals"})
+            "note": "inserted by --reprocess: the recorder did not capture this Stop signal"})
     return finalize_transcript(header, entries, provider=str(header["provider"]), audit=audit,
                                source=out_source, summary=scrub.value(dict(summary)), driver=scrub.value(dict(driver)))
 
@@ -1390,8 +1401,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     driver = driver_params(args.scenario, prompt=args.prompt, model=args.model, access_mode=args.access_mode,
                            steer_text=args.steer_text, provider_options=_provider_options(args))
     linger = args.linger if args.linger is not None else (20.0 if args.scenario == "hermes_continuation" else 0.0)
-
-    import importlib
 
     module = importlib.import_module(MODULE_BY_PROVIDER[args.provider])
     recorder = Recorder(provider=args.provider, scenario=args.scenario, workspace=workspace_str,

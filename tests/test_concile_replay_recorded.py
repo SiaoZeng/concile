@@ -30,10 +30,11 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
+import signal
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import pytest
 
@@ -45,7 +46,7 @@ for _p in (ROOT, ROOT / "tests"):
 from concile.redaction import normalize_workspace_path
 
 from replay.fake_popen import ReplayProcessFactory
-from replay.gates import GateTimeout
+from replay.gates import GateTimeout, ReplayGates
 from replay.harness import isolate_env, make_stub_bin
 from replay.transcript import (
     RECORDED_PENDING_DIR,
@@ -116,7 +117,16 @@ def _settle(factory: ReplayProcessFactory, label: str) -> None:
         raise AssertionError(f"{exc}\nreplay problems:\n- {problems}") from exc
 
 
-def _replay(path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str, Any]:
+StopPin = Callable[[Callable[[str], bool], ReplayProcessFactory], Callable[[str], bool]]
+
+
+def _replay(path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, hold_after: Optional[int] = None,
+            pin_stop: Optional[StopPin] = None) -> Dict[str, Any]:
+    """Replay one recording through the scenario driver.
+
+    `hold_after` (1-based entry number) holds the first ``emit_inbound`` after that entry until the
+    scenario's Stop returned; `pin_stop(cancel, factory)` returns the Stop the scenario driver calls.
+    """
     isolate_env(monkeypatch, tmp_path)
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -124,13 +134,31 @@ def _replay(path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict
     group = load_recorded_group(path)
     primary = group[0]
     label = _label_last_inbound(primary)
-    factory = ReplayProcessFactory(group, placeholders={"<workspace>": workspace})
+    gates = ReplayGates()
+    held = None
+    if hold_after is not None:
+        entry = next(e for e in primary.entries[hold_after:] if e["type"] == "emit_inbound")
+        held = entry.setdefault("label", "replay:held_until_stop")
+        gates.add_gate(held)
+    factory = ReplayProcessFactory(group, gates=gates, placeholders={"<workspace>": workspace})
     factory.install(monkeypatch, importlib.import_module(rr.MODULE_BY_PROVIDER[primary.provider]))
     binary = make_stub_bin(tmp_path / "bin", rr.BINARY_BY_PROVIDER[primary.provider])
     driver = primary.header["metadata"]["driver"]
     started = time.monotonic()
     try:
         adapter = rr.build_adapter(primary.provider, binary, data_dir=tmp_path / "data")
+        if pin_stop is not None:
+            adapter.cancel = pin_stop(adapter.cancel, factory)
+        if held is not None:
+            stop = adapter.cancel
+
+            def _stop_then_release(key: str, _stop: Callable[[str], bool] = stop, _held: str = held) -> bool:
+                try:
+                    return _stop(key)
+                finally:
+                    gates.release(_held)
+
+            adapter.cancel = _stop_then_release
         summary = rr.run_scenario(
             adapter, primary.provider, primary.scenario,
             prompt=driver["prompt"].replace("<workspace>", workspace), workspace=workspace,
@@ -197,6 +225,94 @@ def test_recorded_fixture_replays_through_scenario_driver(path: Path, tmp_path: 
         # adapter if it launches the CLI exactly as recorded (flags, model, permissions, prompt).
         assert out["argv"] == [tr.header["argv"][1:] for tr in group]
     assert out["elapsed"] < MAX_FIXTURE_SECONDS, f"{path.name}: replay took {out['elapsed']:.2f}s"
+
+
+# --------------------------------------------------------------------------- Stop interleavings (one-shot CLIs)
+
+# One process per turn, stopped by a signal (`ProcessTable.cancel`): the 1-based entry of the first
+# streamed text delta, after which the scenario driver sends Stop.
+ONE_SHOT_STOP_AFTER_ENTRY = {"agy": 5, "claude": 7, "hermes": 7}
+
+
+def _cancel_recording(provider: str) -> Path:
+    return next(p for p in RECORDED if p.parent.name == provider and p.stem == "cancel_during_streaming")
+
+
+def test_one_shot_stop_trigger_table_matches_the_recordings():
+    for provider, number in ONE_SHOT_STOP_AFTER_ENTRY.items():
+        primary = load_recorded_group(_cancel_recording(provider))[0]
+        assert primary.protocol == "stream-json", provider
+        entry = primary.entries[number - 1]
+        assert entry["type"] == "emit_inbound" and '"text' in json.dumps(entry.get("frame")), (provider, entry)
+
+
+@pytest.mark.parametrize("provider", sorted(ONE_SHOT_STOP_AFTER_ENTRY))
+def test_one_shot_stop_after_the_cli_went_quiet_is_a_cancellation(provider: str, tmp_path: Path,
+                                                                    monkeypatch: pytest.MonkeyPatch):
+    # Pinned "slow Stop" (the load-dependent flake): Stop reaches the adapter only once the fake CLI can do
+    # nothing more by itself. A recording whose CLI printed its interrupted result without having
+    # received the Stop (no `expect_signal`) exits first here, and Stop then finds no process.
+    def _late(cancel: Callable[[str], bool], factory: ReplayProcessFactory) -> Callable[[str], bool]:
+        def _cancel(key: str) -> bool:
+            factory.wait_spawned(1, timeout=GUARD_TIMEOUT).wait_quiescent(GUARD_TIMEOUT)
+            return cancel(key)
+        return _cancel
+
+    out = _replay(_cancel_recording(provider), tmp_path, monkeypatch, pin_stop=_late)
+    assert out["summary"] == out["expected"]
+
+
+@pytest.mark.parametrize("provider", sorted(ONE_SHOT_STOP_AFTER_ENTRY))
+def test_one_shot_stop_before_the_cli_wrote_its_next_frame_is_a_cancellation(provider: str, tmp_path: Path,
+                                                                             monkeypatch: pytest.MonkeyPatch):
+    # Pinned "fast Stop": the CLI's next inbound frame is held until the Stop returned.
+    out = _replay(_cancel_recording(provider), tmp_path, monkeypatch,
+                  hold_after=ONE_SHOT_STOP_AFTER_ENTRY[provider])
+    assert out["summary"] == out["expected"]
+
+
+def test_recorder_captures_the_stop_signal_of_a_one_shot_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # The Stop of every stream-json CLI is `ProcessTable.cancel` -> `terminate_tree` in the shared one-shot
+    # transport (task 3G), and os.killpg bypasses `Popen.send_signal`. Unless the recorder hooks that module,
+    # a Stop the CLI survives is missing from the transcript, whose replay then lets the CLI print its
+    # interrupted result before the Stop arrives (the agy re-recording that made cancel replays flaky).
+    from concile.providers.transport import oneshot
+
+    isolate_env(monkeypatch, tmp_path)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    workspace = normalize_workspace_path(str(ws))
+    source = load_recorded_group(_cancel_recording("claude"))  # the CLI survives SIGTERM (`expect_signal`)
+    factory = ReplayProcessFactory(source, placeholders={"<workspace>": workspace})
+    module = importlib.import_module(rr.MODULE_BY_PROVIDER["claude"])
+
+    def _killpg(proc: Any, *_args: Any, **_kwargs: Any) -> bool:
+        type(proc).send_signal(proc, signal.SIGTERM)  # like os.killpg: past the Popen object's send_signal
+        return True
+
+    # Registered before `install()` replaces them, so monkeypatch restores the real attributes afterwards.
+    monkeypatch.setattr(oneshot, "terminate_tree", _killpg)
+    monkeypatch.setattr(module, "subprocess", module.subprocess)
+    binary = make_stub_bin(tmp_path / "bin", "claude")
+    recorder = rr.Recorder(provider="claude", scenario="cancel_during_streaming", workspace=workspace,
+                           home=str(tmp_path / "home"), binaries=[binary], popen_impl=factory.popen_class)
+    recorder.install(module)
+    driver = source[0].header["metadata"]["driver"]
+    try:
+        summary = rr.run_scenario(rr.build_adapter("claude", binary, data_dir=tmp_path / "data"), "claude",
+                                  "cancel_during_streaming", prompt=driver["prompt"], workspace=workspace,
+                                  model=driver["model"], access_mode=driver["access_mode"], timeout=GUARD_TIMEOUT,
+                                  steer_text=driver["steer_text"])
+        recorder.wait_all()
+        factory.assert_complete()
+    finally:
+        factory.close()
+    assert summary == source[0].summary
+    _header, entries = recorder.build(recorder.recordings[0])
+    types = [e["type"] for e in entries]
+    assert types.count("expect_signal") == 1
+    assert entries[types.index("expect_signal")] == {"type": "expect_signal", "signal": "SIGTERM"}
+    assert "emit_inbound" in types[types.index("expect_signal"):]
 
 
 # --------------------------------------------------------------------------- native AGY ACP recorder path
