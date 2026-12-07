@@ -18,9 +18,14 @@ its `room.autopilot` effect settles (`turns.effects.autopilot_outcome`: `cancell
 `failed` after a seat failure or a coordinator error, else `done`), the root run's `done_ev` is set and the room
 executor is released.
 
-`LoopPolicy` keeps the two differences between a rolling session (streaming waves of a multi-seat parallel
-session) and a synchronous one (single-seat and serial sessions, batch waves) that are part of their behavior
-(`ROLLING`, `ROUND`); every other step is the same for both (plan task 4C-d unified the rest).
+`LoopPolicy` keeps the one difference between a rolling session (streaming waves of a multi-seat parallel
+session) and a synchronous one (single-seat and serial sessions, batch waves) that is part of their behavior
+(`ROLLING`, `ROUND`); every other step is the same for both (plan task 4C-d unified the rest; decision E-7
+removed the early room check, so `auto_mode=off` lets both evaluate the running round and show its note).
+
+Stop report (decision E-6): a seat the Stop reached that still delivers its answer stays `completed` and its
+answer is kept; the `user_stop` note and the summary then list it apart from the seats the Stop ended
+(`stop_report`: `stopped`, `finished`).
 
 Tests observe the transitions through `AutopilotService.transition_hook(coordinator, Transition, info)`.
 """
@@ -76,22 +81,16 @@ class Transition(enum.Enum):
 
 @dataclass(frozen=True)
 class LoopPolicy:
-    """The differences between a rolling and a synchronous Autopilot session (see the module docstring)."""
+    """The difference between a rolling and a synchronous Autopilot session (see the module docstring)."""
 
-    # Intended: the wave kind. Streaming waves book their seats one by one (a session advances while slower
-    # peers still run), so a stop or supersession drains the running seats at the top of every step and a
-    # coalescing grace window applies; batch waves settle as a whole before the coordinator evaluates them.
+    # The wave kind. Streaming waves book their seats one by one (a session advances while slower peers still
+    # run), so a stop or supersession drains the running seats at the top of every step and a coalescing grace
+    # window applies; batch waves settle as a whole before the coordinator evaluates them.
     stream_seats: bool
-    # Kept pending a product decision (4C-d report): a deleted room or `auto_mode=off` ends a rolling session
-    # before its evaluation, so no `waiting_inflight` note and no terminal note of the last batch (need_human,
-    # seat_error, quorum, ...) is written after the user switched Autopilot off. A synchronous session evaluates
-    # the batch first and stops on the switch only when it would continue (`_advance`): its terminal note still
-    # appears. Unifying either way changes which note the user sees.
-    early_room_check: bool
 
 
-ROLLING = LoopPolicy(stream_seats=True, early_room_check=True)
-ROUND = LoopPolicy(stream_seats=False, early_room_check=False)
+ROLLING = LoopPolicy(stream_seats=True)
+ROUND = LoopPolicy(stream_seats=False)
 
 
 @dataclass
@@ -104,10 +103,16 @@ class AutopilotSummary:
     max_rounds: int
     stop_reason: str = ""
     final_run_id: str = ""
+    # `user_stop` only, when a seat finished its answer despite the Stop: {"stopped": [...], "finished": [...]}.
+    stop_report: Optional[Dict[str, List[str]]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"mode": self.mode, "active": self.active, "rounds": self.rounds, "max_rounds": self.max_rounds,
-                "stop_reason": self.stop_reason, "final_run_id": self.final_run_id}
+        out: Dict[str, Any] = {"mode": self.mode, "active": self.active, "rounds": self.rounds,
+                               "max_rounds": self.max_rounds, "stop_reason": self.stop_reason,
+                               "final_run_id": self.final_run_id}
+        if self.stop_report is not None:
+            out["stop_report"] = {key: list(handles) for key, handles in self.stop_report.items()}
+        return out
 
 
 class Progress(NamedTuple):
@@ -165,6 +170,8 @@ class CoordinatorState:
     wave_had_ok: Dict[str, bool] = field(default_factory=dict)
     pending_terminal: Optional[Dict[str, Any]] = None
     pending_terminal_ws_cap: bool = False
+    stopped_seats: List[str] = field(default_factory=list)  # the Stop ended their turn (E-6)
+    finished_after_stop: List[str] = field(default_factory=list)  # the Stop reached them; they still answered
     deferred: Progress = Progress()
     last_wait_key: Tuple[str, ...] = ()
     prev_anchors: Dict[str, Dict[str, Any]] = field(default_factory=dict)
@@ -452,6 +459,7 @@ class AutopilotCoordinator:
                 self.phase = Phase.DRAINING
                 self._hook(Transition.DRAIN, in_flight=in_flight)
             return
+        self._track_stop_outcomes(drained)
         if any(c.result.get("status") == "cancelled" or bool(c.result.get("user_stopped")) for c in drained):
             user_stopped, superseded = True, False
         self.summary.rounds = st.round
@@ -467,21 +475,22 @@ class AutopilotCoordinator:
             term, ws_cap = st.pending_terminal, st.pending_terminal_ws_cap
         self.summary.stop_reason = term["reason_code"]
         self._finalize_ready()
-        self._emit_terminal_note(term, ws_cap)
+        self._emit_terminal_note(self._with_stop_report(term), ws_cap)
         self._end()
 
     # ------------------------------------------------------------------ evaluation
 
     def _evaluate(self, batch: List[SeatCompletion], inflight_turns: Dict[str, str]) -> bool:
         """The single stop/progress evaluation of a batch of finished seats (`evaluate_autopilot_round`)."""
-        st, pol = self.state, self.policy
+        st = self.state
+        self._track_stop_outcomes(batch)
         inflight_now = list(inflight_turns.keys())
         live_room = self.host.log.get_room(self.room_id)
-        if pol.early_room_check:
-            # Honor a deleted room / mid-run `auto_mode="off"` before a `waiting_inflight` note or another wave.
-            _explicit, auto_off = self._stop_flags(live_room)
-            if live_room is None or auto_off:
-                return self._terminal(self._flag_stop(auto_off), False)
+        if live_room is None:
+            # A deleted room has nowhere to take a note or another wave: end without evaluating the round.
+            return self._terminal(self._flag_stop(False), False)
+        # `auto_mode=off` is honored only where the session would continue (`_advance`): the running round is
+        # still evaluated and its terminal note (need_human, quorum, seat_error, ...) shown (E-7).
         self._filter_participants(live_room)
         late_arrivals_now, batch_wave_rids = self._absorb(batch, inflight_turns)
         cur_results = [c.result for c in batch]
@@ -779,9 +788,7 @@ class AutopilotCoordinator:
             "round": self.state.round,
         }, what="external-artifacts hint")
 
-    def _filter_participants(self, live_room: Optional[Dict[str, Any]]) -> None:
-        if live_room is None:
-            return
+    def _filter_participants(self, live_room: Dict[str, Any]) -> None:
         live_enabled_now = [c["handle"] for c in live_room["seat_configs"] if c.get("enabled")]
         if live_enabled_now:
             self.state.room_enabled = live_enabled_now
@@ -835,9 +842,39 @@ class AutopilotCoordinator:
         self.summary.rounds = st.round
         self.summary.stop_reason = decision["reason_code"]
         self.summary.final_run_id = st.final_run_id
-        self._emit_terminal_note(decision, ws_cap)
+        self._emit_terminal_note(self._with_stop_report(decision), ws_cap)
         self._end()
         return False
+
+    def _track_stop_outcomes(self, completions: Sequence[SeatCompletion]) -> None:
+        """Book which seats the Stop ended and which still delivered their answer after it (E-6)."""
+        st = self.state
+        for completion in completions:
+            res = completion.result
+            if res.get("status") == "cancelled" or res.get("user_stopped"):
+                booked = st.stopped_seats
+            elif res.get("ok") and res.get("stop_requested"):
+                booked = st.finished_after_stop
+            else:
+                continue
+            if completion.handle not in booked:
+                booked.append(completion.handle)
+
+    def _with_stop_report(self, decision: Dict[str, Any]) -> Dict[str, Any]:
+        """A `user_stop` note names the seats that finished their answer despite the Stop apart from the
+        stopped ones; without such a seat "Stopped by user." is already exact and stays as it is."""
+        st = self.state
+        if decision.get("reason_code") != "user_stop" or not decision.get("reason_text") or not st.finished_after_stop:
+            return decision
+        report = {"stopped": list(st.stopped_seats), "finished": list(st.finished_after_stop)}
+        finished = ", ".join(f"@{h}" for h in report["finished"])
+        if report["stopped"]:
+            text = t("autopilot.stop.user_split", self.locale,
+                     stopped=", ".join(f"@{h}" for h in report["stopped"]), finished=finished)
+        else:
+            text = t("autopilot.stop.user_finished", self.locale, finished=finished)
+        self.summary.stop_report = report
+        return {**decision, "reason_text": text, "stop_report": report}
 
     def _superseded_stop(self) -> bool:
         if self._running():
@@ -860,6 +897,7 @@ class AutopilotCoordinator:
             "autopilot": True, "autopilot_event": decision["action"], "reason_code": decision["reason_code"],
             "auto_mode": self.auto_mode, "round": self.state.round, "workspace_scan_capped": ws_cap,
             "resumable": decision["action"] == "stop_andon" and decision["reason_code"] not in ("auto_off", "need_human"),
+            **({"stop_report": decision["stop_report"]} if decision.get("stop_report") else {}),
         }, what="terminal note")
 
     def _note(self, content: str, metadata: Dict[str, Any], *, what: str, **kwargs: Any) -> None:

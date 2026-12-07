@@ -116,7 +116,15 @@
         "max_rounds": 5,
         "mode": "complete",
         "rounds": 2,
-        "stop_reason": "user_stop"
+        "stop_reason": "user_stop",
+        "stop_report": {
+          "finished": [
+            "pi"
+          ],
+          "stopped": [
+            "codex"
+          ]
+        }
       },
       "question_event_id": "<evt#1>",
       "round_id": "<rnd#1>",
@@ -253,7 +261,7 @@
     },
     {
       "author_seat": "user",
-      "content": "[Autopilot] Stopped by user.",
+      "content": "[Autopilot] Stopped by user. Stopped: @codex. Finished their answer despite the stop (answer kept): @pi.",
       "event_id": "<evt#6>",
       "kind": "system_note",
       "metadata": {
@@ -263,6 +271,14 @@
         "reason_code": "user_stop",
         "resumable": true,
         "round": 2,
+        "stop_report": {
+          "finished": [
+            "pi"
+          ],
+          "stopped": [
+            "codex"
+          ]
+        },
         "workspace_scan_capped": false
       },
       "round_id": "",
