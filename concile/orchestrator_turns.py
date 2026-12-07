@@ -66,6 +66,7 @@ from concile.turns.waves import (
 )
 from concile.workflows import WorkflowError
 from concile.workspace_evidence import capture_workspace_anchor
+from concile.worktree_manager import WorktreeError
 from concile.log import get_logger
 
 logger = get_logger(__name__)
@@ -832,7 +833,10 @@ class OrchestratorTurnMixin:
         if native_reject is not None:
             self._reject_send(spec.request, ValueError(native_reject.message))
         # P0-A3 & D3: Fail-closed dispatch guard when EVERY targeted seat has an unavailable/blocked access policy.
-        seat_scopes = {cfg["handle"]: self._seat_execution_scope(room, cfg) for cfg in targets}
+        try:
+            seat_scopes = {cfg["handle"]: self._seat_execution_scope(room, cfg) for cfg in targets}
+        except (ValueError, WorktreeError, OSError) as no_scope:  # e.g. a broken worktree: nothing dispatched yet
+            self._reject_send(spec.request, no_scope)
         dispatch_policy_hashes = {
             cfg["handle"]: self._compute_seat_policy_hash(room_id, cfg["handle"], room=room) for cfg in targets}
         target_policies = {
