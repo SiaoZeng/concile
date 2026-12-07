@@ -201,3 +201,42 @@ assert.deepEqual(ui.diffNotifications(s1, s2).map((n) => [n.kind, n.roomId, n.ro
 const s3 = ui.selectNotifyState(base({ currentRoom: room('r2', 'Beta'), activeRuns: [] }));
 assert.deepEqual(ui.diffNotifications(s2, s3), []);
 """)
+
+
+def test_cost_aggregation_per_seat_and_instance_from_normalized_usage():
+    _run("export { aggregateUsage } from './src/costs.ts';", r"""
+const reply = (seq, seat, provider, usage, cost, extra = {}) => ({
+  seq, event_id: `e${seq}`, room_id: 'r', round_id: 'x', author_seat: seat, kind: 'proposal', target_seats: [],
+  content: '', created_at: seq,
+  metadata: { run_id: 'run', provider, ...(usage ? { usage } : {}), cost_reported: cost !== null,
+              ...(cost !== null ? { cost_usd: cost } : {}), ...extra },
+});
+const seats = [
+  { handle: 'opus', provider: 'claude', instance: 'claude-work' },
+  { handle: 'astra', provider: 'codex' },
+];
+const events = [
+  { seq: 1, author_seat: 'user', kind: 'question', metadata: {}, content: '' },
+  reply(2, 'opus', 'claude', { input_tokens: 100, output_tokens: 20, total_tokens: 120 }, 0.5),
+  reply(3, 'opus', 'claude', { input_tokens: 10, output_tokens: 5 }, 0.25),          // total derived
+  reply(4, 'astra', 'codex', { input_tokens: 1000, output_tokens: 200, total_tokens: 1200 }, null),  // unpriced
+  reply(5, 'gone', 'pi', { total_tokens: 7 }, 0.01),                                 // removed seat
+  { ...reply(6, 'opus', 'claude', { total_tokens: 99 }, 9), metadata: { usage: { total_tokens: 99 } } },  // no run
+  { ...reply(7, 'opus', 'claude', null, 1), kind: 'system_note' },
+  reply(8, 'astra', 'codex', { input_tokens: -5, output_tokens: 'NaN' }, -3, {}),     // garbage clamps to 0
+];
+const s = ui.aggregateUsage(events, seats);
+const row = (rows, key) => rows.find((r) => r.key === key);
+assert.deepEqual(row(s.bySeat, 'opus'),
+  { key: 'opus', turns: 2, inputTokens: 110, outputTokens: 25, totalTokens: 135, costUsd: 0.75, unpricedTurns: 0 });
+assert.deepEqual(row(s.bySeat, 'astra'),
+  { key: 'astra', turns: 2, inputTokens: 1000, outputTokens: 200, totalTokens: 1200, costUsd: 0, unpricedTurns: 1 });
+assert.equal(row(s.bySeat, 'gone').costUsd, 0.01);
+assert.deepEqual(s.byInstance.map((r) => r.key), ['claude-work', 'pi', 'codex']);   // by cost, then tokens
+assert.equal(row(s.byInstance, 'codex').turns, 2);
+assert.equal(s.total.turns, 5);
+assert.equal(s.total.totalTokens, 135 + 1200 + 7);
+assert.equal(Math.round(s.total.costUsd * 100), 76);
+assert.equal(s.total.unpricedTurns, 1);
+assert.equal(s.eventsScanned, events.length);
+""")

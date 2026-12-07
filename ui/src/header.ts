@@ -1,5 +1,6 @@
 import { getLocale, LOCALE_OPTIONS, normalizeLocale, setLocale, t, type Locale } from './i18n';
 import { D, H, S, ST } from './state';
+import { openCostDashboard } from './costs';
 import { browserNotificationsOn, toggleBrowserNotifications } from './notify';
 import { confirmDialog, mk } from './utils';
 
@@ -251,7 +252,14 @@ export function updateHeader(): void {
     });
   };
 
-  headerRight.append(accSeg, laySeg, cfgBtn, bell, langSel);
+  const costsBtn = mk('button', 'icon-btn costs-btn', '¤');
+  costsBtn.id = 'concile-costs-btn'; // stable across header re-renders (dialog focus return)
+  costsBtn.title = t('costs.open');
+  costsBtn.setAttribute('aria-label', t('costs.open'));
+  costsBtn.setAttribute('aria-haspopup', 'dialog');
+  costsBtn.onclick = openCostDashboard;
+
+  headerRight.append(accSeg, laySeg, cfgBtn, costsBtn, bell, langSel);
   D.elHeader.append(toggleSide, titleInput, wsWrap, headerRight);
 }
 

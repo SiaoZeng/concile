@@ -2,8 +2,8 @@
 
 Checks landmark/widget roles (navigation, main, log, live region, listbox/combobox, dialog, menu) and the
 keyboard paths: arrow keys in the room list, Ctrl+K search dialog with focus entry and return, the room menu
-(arrows, Escape back to its trigger) and an export started from the keyboard whose download equals the
-server's document. Never touches `~/.concile` (tmp DB, ephemeral port); no provider turns run.
+(arrows, Escape back to its trigger), an export started from the keyboard whose download equals the server's
+document, and the tabs of the cost dashboard. Never touches `~/.concile` (tmp DB, ephemeral port); no provider turns run.
 """
 
 from __future__ import annotations
@@ -127,6 +127,29 @@ const downloadPath = process.argv[4];
   const [download] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), page.keyboard.press('Enter')]);
   await download.saveAs(downloadPath);
 
+  // 7. Cost dashboard: a dialog with WAI-ARIA tabs (roving tabindex, arrows), focus back on the header button.
+  await page.locator('#concile-costs-btn').focus();
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('dialog.costs-dialog[open] [role="tablist"]', { timeout: 5000 });
+  const tabState = () => page.evaluate(() => {
+    const tabs = [...document.querySelectorAll('dialog.costs-dialog [role="tab"]')];
+    const panel = document.querySelector('dialog.costs-dialog [role="tabpanel"]');
+    return { selected: tabs.findIndex((b) => b.getAttribute('aria-selected') === 'true'),
+             tabbable: tabs.filter((b) => b.tabIndex === 0).length,
+             labelled: panel.getAttribute('aria-labelledby') === tabs.find((b) => b.getAttribute('aria-selected') === 'true').id,
+             rows: panel.querySelectorAll('tbody tr').length,
+             focusIsTab: document.activeElement?.getAttribute('role') === 'tab' };
+  });
+  await page.locator('dialog.costs-dialog [role="tab"][aria-selected="true"]').focus();
+  let ts = await tabState();
+  assert.deepEqual([ts.selected, ts.tabbable, ts.labelled, ts.rows], [0, 1, true, 2], JSON.stringify(ts));
+  await page.keyboard.press('ArrowRight');
+  ts = await tabState();
+  assert.deepEqual([ts.selected, ts.tabbable, ts.labelled, ts.focusIsTab, ts.rows], [1, 1, true, true, 2], JSON.stringify(ts));
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('dialog.costs-dialog'));
+  assert.equal(await page.evaluate(() => document.activeElement?.id), 'concile-costs-btn');
+
   assert.equal(pageErrors.length, 0, `page errors: ${pageErrors.join('; ')}`);
   await browser.close();
   console.log(JSON.stringify({ ok: 'A11Y_SMOKE_OK', roomId, filename: download.suggestedFilename() }));
@@ -147,7 +170,12 @@ def test_a11y_roles_and_keyboard_paths_in_the_built_ui(tmp_path: Path, monkeypat
         room = log.create_room(title="5E a11y room", workspace_path=ws)
         for rid in (other["room_id"], room["room_id"]):
             log.append_event(rid, author_seat="user", kind="question", content="find the needle in this chat")
-            log.append_event(rid, author_seat="codex", kind="proposal", content="A reply with a needle, too.")
+            log.append_event(rid, author_seat="codex", kind="proposal", content="A reply with a needle, too.",
+                             metadata={"run_id": "5e-run", "provider": "codex", "cost_reported": True, "cost_usd": 0.02,
+                                       "usage": {"input_tokens": 50, "output_tokens": 7, "total_tokens": 57}})
+            log.append_event(rid, author_seat="claude", kind="critique", content="Second seat.",
+                             metadata={"run_id": "5e-run", "provider": "claude", "cost_reported": False,
+                                       "usage": {"input_tokens": 5, "output_tokens": 1, "total_tokens": 6}})
         cap = srv.session_manager.mint_capability()["capability"]
         driver = tmp_path / "5e_a11y_driver.cjs"
         driver.write_text(_DRIVER, encoding="utf-8")
