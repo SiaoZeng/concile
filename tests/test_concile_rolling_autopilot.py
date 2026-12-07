@@ -2091,10 +2091,12 @@ def test_ver7_deferred_single_idle_discuss_runs_wave2_in_discuss_mode(
         log.close()
 
 
-def test_ver9_auto_mode_off_mid_run_drains_silently_without_waiting_note(
+def test_ver9_auto_mode_off_mid_run_still_evaluates_the_running_round(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """VER-9: Turning `auto_mode="off"` mid-run drains silently without emitting `waiting_inflight` or `quorum_done`."""
+    """VER-9, decision E-7: `auto_mode="off"` mid-run ends the rolling session after its running round, which is
+    still evaluated like in the synchronous loop: @agy's early `done` waits for @codex, and the round's terminal
+    `quorum_done` note appears; no further round starts. (Before E-7 the rolling loop drained silently.)"""
     ws = tmp_path / "ws"
     ws.mkdir()
     log = EventLog(tmp_path / "concile.db")
@@ -2151,13 +2153,15 @@ def test_ver9_auto_mode_off_mid_run_drains_silently_without_waiting_note(
         release_codex.set()
         t.join(timeout=10.0)
         assert not t.is_alive()
-        assert res_box["autopilot"]["stop_reason"] == "auto_off"
+        assert res_box["autopilot"]["stop_reason"] == "quorum_done"
+        assert res_box["autopilot"]["rounds"] == 1
         evs = log.list_events(rid, limit=30)
-        ap_notes = [
-            e for e in evs
+        ap_codes = [
+            (e.get("metadata") or {}).get("reason_code") for e in evs
             if e.get("kind") == "system_note" and (e.get("metadata") or {}).get("autopilot")
         ]
-        assert ap_notes == [], f"Expected silent drain after auto_mode=off, got: {ap_notes}"
+        assert ap_codes and ap_codes[-1] == "quorum_done", ap_codes
+        assert set(ap_codes[:-1]) <= {"waiting_inflight"}, ap_codes
     finally:
         release_codex.set()
         orch.close()

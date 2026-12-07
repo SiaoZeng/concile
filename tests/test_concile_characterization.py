@@ -642,7 +642,8 @@ def test_autopilot_handoff_then_discuss_serial(harness_factory):
 
 def test_autopilot_user_stop_mid_rolling_wave(harness_factory):
     """Stop while wave 2 (@codex, streaming) runs and wave 1 @pi is still in flight: the coordinator drains
-    both waves, then ends with `user_stop`."""
+    both waves, then ends with `user_stop`. @pi still delivers its answer after the Stop: it stays `completed`
+    and the stop report lists it apart from the stopped @codex (decision E-6)."""
     h = harness_factory(gates=["pi:hold"], auto_mode="complete", auto_max_rounds=5)
     h.orch.autopilot.rolling_grace_s = 0.0
     codex, pi = h.providers["codex"], h.providers["pi"]
@@ -657,6 +658,7 @@ def test_autopilot_user_stop_mid_rolling_wave(harness_factory):
     out = h.finish(box)
     assert sorted(stopped["stopped"]) == ["codex", "pi"]
     assert out["autopilot"]["stop_reason"] == "user_stop"
+    assert out["autopilot"]["stop_report"] == {"stopped": ["codex"], "finished": ["pi"]}
     compare_golden("send_message_autopilot_user_stop_mid_wave", _autopilot_snapshot(h, [out]))
 
 

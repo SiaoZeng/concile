@@ -42,7 +42,10 @@ fake process (`fake_popen.FakePopen`) executes strictly in order:
     EOF is ignored). ``code`` (int, default 0) is the exit status for ``self``/``stdin_eof``;
     ``signal`` (e.g. ``"SIGTERM"``) makes a ``self`` exit look like death-by-signal, and for
     ``trigger: signal`` restricts which signal is accepted. A signal always yields
-    ``returncode == -signum`` like `subprocess.Popen`.
+    ``returncode == -signum`` like `subprocess.Popen`. With ``trigger: signal``, the
+    ``emit_inbound`` entries directly before it were read by Concile before it sent that signal (the
+    recorder writes ``expect_signal`` otherwise): an earlier signal is applied only after they were
+    emitted, like output that was already in the pipe.
 
 Every record may carry ``note`` (human-readable comment; ignored by the driver).
 

@@ -10,8 +10,10 @@ sequenced with `threading.Event` gates; no test sleeps.
 from __future__ import annotations
 
 import json
+import queue
 import sys
 import threading
+import types
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -33,7 +35,7 @@ from concile.pi_adapter import PiAdapter
 from concile.redaction import TurnCancelledError, TurnExecutionError, normalize_workspace_path
 
 from replay.fake_popen import ReplayProcessFactory
-from replay.gates import ReplayGates, join_thread
+from replay.gates import DEFAULT_TIMEOUT, ReplayGates, join_thread
 from replay.harness import CallbackRecorder, isolate_env, make_stub_bin
 from replay.transcript import (
     TranscriptError,
@@ -442,6 +444,62 @@ def test_agy_simple_turn_replay(tmp_path, replay_env, workspace):
     assert proc.argv[1:3] == ["--input-format", "stream-json"] and proc.argv[-1] == "--disable-slash-commands"
     # Model resolution shells out to `agy models` via subprocess.run (unscripted -> fallback catalog).
     assert any(call[1:] == ["models"] for call in factory.run_calls)
+
+
+def _agy_warm_stop_transcript() -> str:
+    """AGY 1.5.25 answers the Stop's SIGTERM with an ERROR "interrupted" result (see recorded/agy)."""
+    cid = "conv_agy_warm_stop"
+    lines = [
+        {"type": "transcript_start", "format": 1, "provider": "agy", "protocol": "stream-json",
+         "scenario": "warm_stop", "version": "hand-authored", "stdin_framing": "lines"},
+        {"type": "expect_outbound", "frame": {"event": "user", "message": {"role": "user", "content": "Count"}}},
+        {"type": "emit_inbound", "frame": {"event": "init", "conversation_id": cid}},
+        {"type": "emit_inbound", "frame": {"event": "step_update", "step_update": {
+            "conversation_id": cid, "step_index": 1, "step_type": "agent_response", "text_delta": "1\n2\n"}}},
+        {"type": "expect_signal", "signal": "SIGTERM"},
+        {"type": "emit_inbound", "stream": "stderr", "raw": "error: interrupted"},
+        {"type": "emit_inbound", "frame": {"event": "result", "result": {
+            "conversation_id": cid, "status": "ERROR", "response": "1\n2\n", "error": "interrupted"}}},
+        {"type": "runtime_exit", "trigger": "stdin_eof", "code": 1},
+    ]
+    return "\n".join(json.dumps(x) for x in lines) + "\n"
+
+
+def test_agy_warm_stop_answered_by_an_interrupted_result_is_a_cancellation(tmp_path, monkeypatch, workspace):
+    # Pinned interleaving: the warm loop passed its Stop check and waits for the next line when Stop lands;
+    # the CLI's reply to the SIGTERM is an ERROR result. Stop requested before the turn's end was
+    # classified must win over that result (it was reported as "agy exited/interrupted" failure).
+    isolate_env(monkeypatch, tmp_path)
+    factory = ReplayProcessFactory([parse_transcript(_agy_warm_stop_transcript(), source="agy_warm_stop")],
+                                   placeholders={"<workspace>": str(workspace)})
+    factory.install(monkeypatch, agy_adapter)
+    adapter = AgyAdapter(agy_bin=_bin(tmp_path, "agy"), brain_root=tmp_path / "agy_brain")
+    run_key = "room_replay:antigravity"
+    armed = threading.Event()
+    stop: Dict[str, bool] = {}
+
+    class _StopWhileWaiting(queue.Queue):  # the warm slot's stdout line queue
+        def get(self, block: bool = True, timeout: Any = None) -> Any:
+            if armed.is_set() and "action" not in stop:
+                stop["action"] = adapter.cancel(run_key)
+                with self.not_empty:  # the CLI's answer to the SIGTERM is the next line (guard only)
+                    assert self.not_empty.wait_for(self._qsize, timeout=DEFAULT_TIMEOUT)
+            return super().get(block, timeout)
+
+    pinned_queue = types.ModuleType("queue")
+    pinned_queue.__dict__.update({k: v for k, v in vars(queue).items() if not k.startswith("__")})
+    pinned_queue.Queue = _StopWhileWaiting  # type: ignore[attr-defined]
+    monkeypatch.setattr(agy_adapter, "queue", pinned_queue)
+    try:
+        with pytest.raises(TurnCancelledError) as caught:
+            adapter.run_warm_turn("Count", session_key="room_replay:antigravity", run_key=run_key,
+                                  workspace_path=str(workspace), access_mode="full-access", timeout=60,
+                                  idle_timeout=60, on_delta=lambda full, _chunk: armed.set() if full else None)
+    finally:
+        adapter.close()
+    assert stop == {"action": True}
+    assert caught.value.partial_text.startswith("1\n2") and caught.value.thread_id == "conv_agy_warm_stop"
+    factory.assert_complete()
 
 
 def _agy_native_acp(tmp_path: Path) -> AgyAdapter:

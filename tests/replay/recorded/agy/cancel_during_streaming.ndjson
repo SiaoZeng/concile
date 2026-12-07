@@ -4,6 +4,7 @@
 {"type": "emit_inbound", "frame": {"event": "init", "conversation_id": "2c6f3731-0833-4ba1-9cb8-e1a8dba78903", "init": {"model": "gemini-4-neon-high", "cwd": "<workspace>", "tools": ["run_command", "view_file", "write_to_file"], "permission_mode": "always-proceed"}}}
 {"type": "emit_inbound", "frame": {"event": "step_update", "step_update": {"conversation_id": "2c6f3731-0833-4ba1-9cb8-e1a8dba78903", "step_index": 0, "state": "DONE", "step_type": "user_input"}}}
 {"type": "emit_inbound", "frame": {"event": "step_update", "step_update": {"conversation_id": "2c6f3731-0833-4ba1-9cb8-e1a8dba78903", "step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "1\n2\n3\n4\n5\n"}}}
+{"type": "expect_signal", "signal": "SIGTERM", "note": "inserted by --reprocess: the recorder did not capture this Stop signal"}
 {"type": "emit_inbound", "stream": "stderr", "raw": "error: interrupted"}
 {"type": "emit_inbound", "frame": {"event": "result", "result": {"conversation_id": "2c6f3731-0833-4ba1-9cb8-e1a8dba78903", "status": "ERROR", "response": "1\n2\n3\n4\n5\n", "error": "interrupted", "duration_seconds": 5.000779, "num_turns": 1, "usage": {"input_tokens": 16666, "output_tokens": 76, "thinking_tokens": 66, "cache_read_tokens": 0, "total_tokens": 16742}, "finished_reason": "interrupted"}}}
 {"type": "runtime_exit", "trigger": "stdin_eof", "code": 1}
