@@ -1362,7 +1362,7 @@ console.log('OK');
     assert "OK" in proc.stdout
 
 
-def test_stage3_acyclic_module_dag_and_facade_budgets():
+def test_stage3_acyclic_module_dag_and_facade_function_budgets():
     import ast
     import re
 
@@ -1404,12 +1404,22 @@ def test_stage3_acyclic_module_dag_and_facade_budgets():
         ts_graph[p.stem] = sorted(set(re.findall(r"from\s+['\"]\.\/([^'\"]+)['\"]", txt)))
     _assert_acyclic(ts_graph, "ui/src/*.ts")
 
-    # 3. Facade modules stay decomposed (prevent silent re-monolithization)
+    # 3. Facades stay decomposed (prevent silent re-monolithization). The UI entry keeps its line cap; the
+    #    Python facades and the control-plane services hold the G-arch function budget instead of a file cap:
+    #    no function over `MAX_FUNCTION_LOC` unless it is a ratcheted `OVER_BUDGET_FUNCTIONS` entry, whose
+    #    budget `test_concile_arch::test_function_loc_budget` enforces.
     assert len((repo_root / "ui" / "src" / "main.ts").read_text(encoding="utf-8").splitlines()) < 300
-    assert len((repo_root / "concile" / "orchestrator.py").read_text(encoding="utf-8").splitlines()) < 350
-    assert len((repo_root / "concile" / "event_log.py").read_text(encoding="utf-8").splitlines()) < 450
-    assert len((repo_root / "concile" / "execution_ledger.py").read_text(encoding="utf-8").splitlines()) < 100
-    assert len((repo_root / "concile_server.py").read_text(encoding="utf-8").splitlines()) < 950
+    from test_concile_arch import MAX_FUNCTION_LOC, OVER_BUDGET_FUNCTIONS, arch_report
+
+    facades = [repo_root / "concile" / name for name in ("orchestrator.py", "event_log.py", "execution_ledger.py")]
+    facades += [repo_root / "concile_server.py", *sorted((repo_root / "concile" / "services").glob("*.py"))]
+    over = {
+        f"{fn['file']}::{fn['function']}": fn["loc"]
+        for path in facades
+        for fn in arch_report.function_sizes(path, repo_root)
+        if fn["loc"] > MAX_FUNCTION_LOC and f"{fn['file']}::{fn['function']}" not in OVER_BUDGET_FUNCTIONS
+    }
+    assert not over, f"facade/service functions over {MAX_FUNCTION_LOC} LOC (split them): {over}"
 
     # 4. Gate 3 regression test: optimisticRoomPatch works at runtime with zero unbound `...currentRoom` spreads
     dist_html = (repo_root / "ui" / "dist" / "concile.html").read_text(encoding="utf-8")
@@ -1471,3 +1481,144 @@ console.log('OPTIMISTIC_OK');
     )
     assert proc.returncode == 0, f"optimisticRoomPatch test failed:\n{proc.stdout}\n{proc.stderr}"
     assert "OPTIMISTIC_OK" in proc.stdout
+
+
+# --------------------------------------------------------------------------- control-plane coupling (4D)
+
+_CONTROL_PLANE = ("concile.orchestrator", "concile.server_dispatch", "concile.services", "concile.turns")
+_SERVICE_KERNEL = {"concile.services", "concile.services.ports", "concile.services.runtime"}
+
+
+def _import_time_nodes(tree):
+    """Every node that runs at import time (function bodies are deferred; class bodies and blocks are not)."""
+    import ast
+
+    todo = list(ast.iter_child_nodes(tree))
+    while todo:
+        node = todo.pop()
+        yield node
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            todo.extend(ast.iter_child_nodes(node))
+
+
+def _concile_import_graph(repo_root: Path, *, import_time_only: bool) -> dict:
+    """Full-module import graph of `concile/` (`import_time_only`: module-level imports, no deferred ones)."""
+    import ast
+
+    files = {}
+    for p in (repo_root / "concile").rglob("*.py"):
+        parts = p.relative_to(repo_root).with_suffix("").parts
+        files[".".join(parts[:-1] if parts[-1] == "__init__" else parts)] = p
+    graph = {}
+    for name, path in files.items():
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        package = name if path.name == "__init__.py" else name.rpartition(".")[0]
+        deps = set()
+        for node in (_import_time_nodes(tree) if import_time_only else ast.walk(tree)):
+            if isinstance(node, ast.ImportFrom):
+                base = package.split(".")[: len(package.split(".")) - node.level + 1] if node.level else []
+                mod = ".".join(base + [node.module]) if node.module and base else (node.module or ".".join(base))
+                for alias in node.names:
+                    if f"{mod}.{alias.name}" in files:
+                        deps.add(f"{mod}.{alias.name}")
+                    elif mod in files:
+                        deps.add(mod)
+            elif isinstance(node, ast.Import):
+                deps.update(alias.name for alias in node.names if alias.name in files)
+        deps.discard(name)
+        graph[name] = deps
+    return graph
+
+
+def _import_cycles(graph: dict) -> list:
+    """Strongly connected components with more than one module (Tarjan, iterative)."""
+    index, low, on_stack, stack, cycles, counter = {}, {}, set(), [], [], [0]
+    for root in graph:
+        if root in index:
+            continue
+        work = [(root, iter(sorted(graph[root])))]
+        index[root] = low[root] = counter[0]
+        counter[0] += 1
+        stack.append(root)
+        on_stack.add(root)
+        while work:
+            node, it = work[-1]
+            nxt = next(it, None)
+            if nxt is not None:
+                if nxt not in index:
+                    index[nxt] = low[nxt] = counter[0]
+                    counter[0] += 1
+                    stack.append(nxt)
+                    on_stack.add(nxt)
+                    work.append((nxt, iter(sorted(graph.get(nxt, ())))))
+                elif nxt in on_stack:
+                    low[node] = min(low[node], index[nxt])
+                continue
+            work.pop()
+            if work:
+                low[work[-1][0]] = min(low[work[-1][0]], low[node])
+            if low[node] == index[node]:
+                comp = []
+                while True:
+                    member = stack.pop()
+                    on_stack.discard(member)
+                    comp.append(member)
+                    if member == node:
+                        break
+                if len(comp) > 1:
+                    cycles.append(sorted(comp))
+    return cycles
+
+
+def test_control_plane_service_coupling():
+    """4D: the orchestrator is a composition root over services that meet only through ports.
+
+    * a service module imports from `concile.services` only `ports` and `runtime` (never another service);
+    * outside `concile/services/`, only the composition root `concile/orchestrator.py` imports a service module;
+    * the import-time module graph of `concile/` is acyclic, and no import cycle (deferred imports included)
+      touches a control-plane module (orchestrator, server dispatch, services, turns);
+    * `ConcileOrchestrator` has no mixin bases, and each service provides its port with the port's signatures.
+    """
+    import inspect
+
+    from concile.services import autopilot, catalog, goals, instances, interactions, ports, rooms, scopes, slash
+    from concile.services import turns as turn_service
+
+    repo_root = Path(__file__).resolve().parents[1]
+    graph = _concile_import_graph(repo_root, import_time_only=False)
+    services = {m for m in graph if m.startswith("concile.services.") and m not in _SERVICE_KERNEL}
+    assert {"concile.services.turns", "concile.services.autopilot", "concile.services.slash"} <= services
+    for mod in sorted(services | _SERVICE_KERNEL):
+        foreign = sorted(d for d in graph[mod] if d.startswith("concile.services") and d not in _SERVICE_KERNEL)
+        assert not foreign, f"{mod} imports service modules {foreign}; name the collaborator by a port instead"
+    importers = sorted(m for m, deps in graph.items() if deps & services and not m.startswith("concile.services"))
+    assert importers == ["concile.orchestrator"], f"only the composition root wires services: {importers}"
+
+    assert _import_cycles(_concile_import_graph(repo_root, import_time_only=True)) == []
+    control_cycles = [c for c in _import_cycles(graph) if any(m.startswith(_CONTROL_PLANE) for m in c)]
+    assert control_cycles == [], f"import cycles through the control plane: {control_cycles}"
+
+    assert ConcileOrchestrator.__mro__ == (ConcileOrchestrator, object)
+    assert not list((repo_root / "concile").glob("orchestrator_*mixin*.py"))
+    provided = [
+        (ports.TurnDispatcher, ConcileOrchestrator), (ports.ContinuationSink, ConcileOrchestrator),
+        (ports.WaveOpener, ConcileOrchestrator), (ports.CatalogInstances, instances.InstanceService),
+        (ports.SeatScopes, scopes.SeatScopeService), (ports.RoomWork, rooms.RoomWorkService),
+        (ports.RoomControl, rooms.RoomControlService), (ports.Autopilot, autopilot.AutopilotService),
+        (ports.Goals, goals.GoalService), (ports.Interactions, interactions.InteractionService),
+        (ports.SlashCommands, slash.SlashService), (ports.SlashCatalog, catalog.CatalogService),
+        (ports.WaveOpener, turn_service.TurnService),
+    ]
+    for port, impl in provided:
+        for name, member in inspect.getmembers(port):
+            if name.startswith("_"):
+                continue
+            assert hasattr(impl, name), f"{impl.__name__} lacks {port.__name__}.{name}"
+            if inspect.isfunction(member):
+                want = [(p.name, p.kind) for p in inspect.signature(member).parameters.values() if p.name != "self"]
+                got = [(p.name, p.kind) for p in inspect.signature(getattr(impl, name)).parameters.values()
+                       if p.name != "self"]  # a staticmethod provides a port method too
+                assert got == want, f"{impl.__name__}.{name}{got} does not match {port.__name__}.{name}{want}"
+        source = inspect.getsource(impl)
+        for attr in {a for klass in port.__mro__ for a in vars(klass).get("__annotations__", {})}:
+            assert re.search(rf"self\.{attr}\b\s*(:[^=]*)?=", source), f"{impl.__name__} lacks {port.__name__}.{attr}"
