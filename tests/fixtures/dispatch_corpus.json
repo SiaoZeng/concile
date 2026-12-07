@@ -1,0 +1,3619 @@
+{
+ "description": "Task 4E compatibility corpus of `concile_app_dispatch` payloads: every payload the test suite sent through the pre-4E server (captured at the validator, `source: tests`) and one payload per UI call site in ui/src (`source: ui/...`). `legacy_validated` is the pre-4E validator's verdict.",
+ "entries": [
+  {
+   "source": "tests",
+   "action": "upload_attachment",
+   "args": {
+    "action": "upload_attachment",
+    "room_id": "room_0a1b2c3d",
+    "filename": "limit.png",
+    "mime_type": "image/png",
+    "base64_data": "aGVsbG8gY29ycHVz"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "Read my files",
+    "attachment_ids": [
+     "att_c05f814890"
+    ],
+    "targets": [
+     "author"
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "Read my files",
+    "attachment_ids": [
+     "att_af67555f31",
+     "att_42390ab3f8"
+    ],
+    "targets": [
+     "author",
+     "peer"
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "Read my files",
+    "attachment_ids": [
+     "att_af67555f31",
+     "att_42390ab3f8"
+    ],
+    "targets": [
+     "author"
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "Read my files",
+    "attachment_ids": [
+     "att_92b4aa9ba6"
+    ],
+    "targets": [
+     "author"
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "Read my files",
+    "attachment_ids": [
+     "att_bf09ccabad",
+     "att_fceb450584"
+    ],
+    "targets": [
+     "author",
+     "peer"
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "Read my files",
+    "attachment_ids": [
+     "att_bf09ccabad",
+     "att_fceb450584"
+    ],
+    "targets": [
+     "author"
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "upload_attachment",
+   "args": {
+    "action": "upload_attachment",
+    "room_id": "room_0a1b2c3d",
+    "mime_type": "text/plain",
+    "base64_data": "aGVsbG8gYXVkaXQgYXR0YWNobWVudA=="
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "copy_room",
+   "args": {
+    "action": "copy_room",
+    "room_id": "room_0a1b2c3d",
+    "copy_mode": "room_id"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "stop_run",
+   "args": {
+    "action": "stop_run",
+    "room_id": "room_0a1b2c3d",
+    "targets": [
+     "   "
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "reject",
+   "note": "refused by the pre-4E handler with the same message; now by the validator before any write (journaled failed)"
+  },
+  {
+   "source": "tests",
+   "action": "delete_room",
+   "args": {
+    "action": "delete_room"
+   },
+   "legacy_validated": true,
+   "expect": "reject",
+   "note": "refused by the pre-4E handler with the same message; now by the validator before any write (journaled failed)"
+  },
+  {
+   "source": "tests",
+   "action": "worktree_action",
+   "args": {
+    "action": "worktree_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "create",
+    "seat_handle": "@codex"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "delete_room",
+   "args": {
+    "action": "delete_room",
+    "room_id": "room_0a1b2c3d"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "worktree_action",
+   "args": {
+    "action": "worktree_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "prune"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "workflow_action",
+   "args": {
+    "action": "workflow_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "bogus_sub"
+   },
+   "legacy_validated": true,
+   "expect": "reject",
+   "note": "refused by the pre-4E handler with the same message; now by the validator before any write (journaled failed)"
+  },
+  {
+   "source": "tests",
+   "action": "schedule_action",
+   "args": {
+    "action": "schedule_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "pause",
+    "payload": {
+     "schedule_id": "sched_nonexistent"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "schedule_action",
+   "args": {
+    "action": "schedule_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "resume",
+    "payload": {
+     "schedule_id": "sched_nonexistent"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "schedule_action",
+   "args": {
+    "action": "schedule_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "create",
+    "payload": {
+     "seat_handle": "codex",
+     "kind": "once",
+     "expr": 0,
+     "prompt": "run once"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "/fork Audit Fork"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "steer_seat",
+   "args": {
+    "action": "steer_seat",
+    "room_id": "room_0a1b2c3d",
+    "seat_handle": "@pi",
+    "run_id": "run_fd49a4cb41",
+    "prompt": "focus on tests"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "analyze both",
+    "wait_seconds": 0
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "stop_run",
+   "args": {
+    "action": "stop_run",
+    "room_id": "room_0a1b2c3d",
+    "run_id": ""
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "second round",
+    "wait_seconds": 0
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "stop_run",
+   "args": {
+    "action": "stop_run",
+    "room_id": "room_0a1b2c3d",
+    "run_id": "run_be004d7683",
+    "seat_handle": "codex"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "stop_run",
+   "args": {
+    "action": "stop_run",
+    "room_id": "room_0a1b2c3d",
+    "run_id": "run_59e3963069"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "/goal clear extra words"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "set_locale",
+   "args": {
+    "action": "set_locale",
+    "locale": "tw"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "create_room",
+   "args": {
+    "action": "create_room"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "set_locale",
+   "args": {
+    "action": "set_locale",
+    "locale": "klingon"
+   },
+   "legacy_validated": false,
+   "expect": "reject"
+  },
+  {
+   "source": "tests",
+   "action": "set_locale",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "set_locale",
+    "locale": "en"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "worktree_action",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "worktree_action",
+    "subaction": "list"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "workflow_action",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "workflow_action",
+    "subaction": "list"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "schedule_action",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "schedule_action",
+    "subaction": "list"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "upload_attachment",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "upload_attachment",
+    "text": "fixture",
+    "filename": "note.txt"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "upload_attachment",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "upload_attachment",
+    "base64_data": "%%%"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "worktree_action",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "worktree_action",
+    "subaction": "create",
+    "seat_handle": "reviewer",
+    "payload": {}
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "worktree_action",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "worktree_action",
+    "subaction": "preview_patch",
+    "seat_handle": "reviewer",
+    "payload": {}
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "worktree_action",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "worktree_action",
+    "subaction": "apply_patch",
+    "seat_handle": "reviewer",
+    "payload": {
+     "expected_base_commit": "07e1d911f6cc945c1174f66a48cd016db73acff1",
+     "expected_patch_sha256": "315736a6eee95fc9a3f9a653b4742b092b9e493b246cb2fde4b0c6adcf18735a"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "set_locale",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "set_locale",
+    "locale": "de"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "worktree_action",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "worktree_action",
+    "subaction": "apply_patch",
+    "seat_handle": "reviewer",
+    "payload": {
+     "expected_base_commit": "c5b6174e0e689d06bed41647d746299e171396f9",
+     "expected_patch_sha256": "315736a6eee95fc9a3f9a653b4742b092b9e493b246cb2fde4b0c6adcf18735a"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "set_locale",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "set_locale",
+    "locale": "zh-TW"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "worktree_action",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "worktree_action",
+    "subaction": "apply_patch",
+    "seat_handle": "reviewer",
+    "payload": {
+     "expected_base_commit": "3f8c89ae1e820390498fffd4c054451a9434b538",
+     "expected_patch_sha256": "315736a6eee95fc9a3f9a653b4742b092b9e493b246cb2fde4b0c6adcf18735a"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "set_locale",
+   "args": {
+    "action": "set_locale",
+    "locale": "zh-TW"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "set_locale",
+   "args": {
+    "action": "set_locale",
+    "locale": "en"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "set_locale",
+   "args": {
+    "action": "set_locale",
+    "locale": "de"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "list"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "save",
+    "instance_id": "oc-work",
+    "driver": "acp",
+    "label": "OpenCode work",
+    "config": {
+     "flavor": "opencode"
+    },
+    "env": [
+     {
+      "name": "OPENROUTER_API_KEY",
+      "ref": "env:TEST_INSTANCE_OR_SECRET"
+     }
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "enable",
+    "instance_id": "oc-work",
+    "enabled": false
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "delete",
+    "instance_id": "oc-work"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "save",
+    "instance_id": "leaky",
+    "driver": "acp",
+    "config": {
+     "flavor": "opencode"
+    },
+    "env": [
+     {
+      "name": "MY_API_KEY",
+      "value": "sk-test-instance-0123456789abcdef"
+     }
+    ]
+   },
+   "legacy_validated": false,
+   "expect": "reject"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "rename"
+   },
+   "legacy_validated": false,
+   "expect": "reject"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "delete",
+    "instance_id": "Bad Id"
+   },
+   "legacy_validated": false,
+   "expect": "reject"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "save",
+    "instance_id": "x1",
+    "driver": "nope"
+   },
+   "legacy_validated": false,
+   "expect": "reject"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "enable",
+    "instance_id": "pi",
+    "enabled": "yes"
+   },
+   "legacy_validated": false,
+   "expect": "reject"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "delete",
+    "instance_id": "pi-fast"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "delete",
+    "instance_id": "ghost"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "save",
+    "instance_id": "pi-lit",
+    "driver": "pi",
+    "env": [
+     {
+      "name": "PI_PROXY",
+      "value": "sk-legacy-0123456789abcdefABCDEF0123"
+     }
+    ]
+   },
+   "legacy_validated": false,
+   "expect": "reject"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_267cae056c",
+    "decision": "approve"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_267cae056c",
+    "seat_handle": "claude",
+    "decision": "approve"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_267cae056c",
+    "decision": "full-access"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_267cae056c",
+    "seat_handle": "codex",
+    "decision": "approve",
+    "expected_provider_request_id": "req_single_1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_267cae056c",
+    "decision": "deny"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_ec3dec6d65",
+    "decision": "approve"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "@codex Run checks and deploy",
+    "targets": [
+     "codex"
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_4f769ef032",
+    "decision": "approve"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_ee95fade4d",
+    "decision": "submit",
+    "answers": {
+     "target_env": "staging"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_204d51b891",
+    "decision": "submit",
+    "answers": {
+     "release_tag": "v2.4.0"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "send",
+    "prompt": "@codex /grill-me Release",
+    "targets": [
+     "codex"
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "resolve_interaction",
+    "interaction_id": "int_871240335d",
+    "decision": "submit",
+    "answers": {
+     "env": "stage"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "resolve_interaction",
+    "interaction_id": "int_871240335d",
+    "decision": "submit",
+    "answers": {
+     "env": "stage",
+     "region": "north"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "send",
+    "prompt": "@codex Continue",
+    "targets": [
+     "codex"
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "resolve_interaction",
+    "interaction_id": "int_4015335d43",
+    "decision": "cancel"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "create_room",
+   "args": {
+    "action": "create_room",
+    "title": "Fresh C1 Room",
+    "workspace": "/tmp/4e-corpus/test_default_room_per_seat_wor0"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "create_room",
+   "args": {
+    "action": "create_room",
+    "title": "WS Edit Room",
+    "workspace": "/tmp/4e-corpus/test_default_room_per_seat_wor0",
+    "access_mode": "workspace-edit"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "create_room",
+   "args": {
+    "action": "create_room",
+    "title": "RO Room",
+    "workspace": "/tmp/4e-corpus/test_default_room_per_seat_wor0",
+    "access_mode": "read-only"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "set_access_all",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "set_access_all"
+   },
+   "legacy_validated": false,
+   "expect": "reject"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "save",
+    "instance_id": "local-llm",
+    "driver": "openai_http",
+    "label": "Local LLM",
+    "config": {
+     "base_url": "http://127.0.0.1:59237/v1",
+     "api_key_ref": "env:CONCILE_TEST_HTTP_KEY_REF",
+     "default_model": "local-model"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "save",
+    "instance_id": "leaky",
+    "driver": "openai_http",
+    "config": {
+     "base_url": "http://127.0.0.1:59237/v1",
+     "api_key_ref": "sk-literal-0123456789abcdef"
+    }
+   },
+   "legacy_validated": false,
+   "expect": "reject"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "save",
+    "instance_id": "lan",
+    "driver": "openai_http",
+    "config": {
+     "base_url": "http://10.1.2.3:8000/v1"
+    }
+   },
+   "legacy_validated": false,
+   "expect": "reject"
+  },
+  {
+   "source": "tests",
+   "action": "upload_attachment",
+   "args": {
+    "action": "upload_attachment",
+    "room_id": "room_0a1b2c3d",
+    "filename": "pixel.png",
+    "mime_type": "image/png",
+    "base64_data": "aGVsbG8gY29ycHVz"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "upload_attachment",
+   "args": {
+    "action": "upload_attachment",
+    "room_id": "room_0a1b2c3d",
+    "filename": "memo.txt",
+    "text": "Plain text attachment"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "upload_attachment",
+   "args": {
+    "action": "upload_attachment",
+    "room_id": "room_0a1b2c3d",
+    "file_path": "/tmp/4e-corpus/notes.md"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "delete_attachment",
+   "args": {
+    "action": "delete_attachment",
+    "room_id": "room_0a1b2c3d",
+    "attachment_id": "att_14243e6a0e"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "worktree_action",
+   "args": {
+    "action": "worktree_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "create",
+    "seat_handle": "codex"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "worktree_action",
+   "args": {
+    "action": "worktree_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "preview_patch",
+    "seat_handle": "codex"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "worktree_action",
+   "args": {
+    "action": "worktree_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "apply_patch",
+    "seat_handle": "codex",
+    "payload": {
+     "expected_base_commit": "5d1ad544cdab77417c844eff6f77c6cebc231cf0",
+     "expected_patch_sha256": "7d4e4b7e3e9ea9d5f2d2d6a696d2cb88554657d70c4f06cf1c921478341ed8f8"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "workflow_action",
+   "args": {
+    "action": "workflow_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "create",
+    "payload": {
+     "kind": "teamwork",
+     "objective": "Ship verified workflow API",
+     "acceptance_criteria": "All integration tests pass",
+     "builder_seat": "codex",
+     "verifier_seat": "claude"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "workflow_action",
+   "args": {
+    "action": "workflow_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "export",
+    "payload": {
+     "workflow_id": "wf_080581b399"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "schedule_action",
+   "args": {
+    "action": "schedule_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "create",
+    "seat_handle": "codex",
+    "payload": {
+     "kind": "once",
+     "expr": "180s",
+     "prompt": "Check release health"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "schedule_action",
+   "args": {
+    "action": "schedule_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "pause",
+    "payload": {
+     "schedule_id": "sch_ff6157a69e"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "schedule_action",
+   "args": {
+    "action": "schedule_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "resume",
+    "payload": {
+     "schedule_id": "sch_ff6157a69e"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "schedule_action",
+   "args": {
+    "action": "schedule_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "delete",
+    "payload": {
+     "schedule_id": "sch_ff6157a69e"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "workflow_action",
+   "args": {
+    "action": "workflow_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "create",
+    "payload": {
+     "kind": "teamwork",
+     "objective": "Ship verified workflow API",
+     "acceptance_criteria": "All integration tests pass",
+     "builder_seat": "antigravity",
+     "verifier_seat": "claude"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "workflow_action",
+   "args": {
+    "action": "workflow_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "create_handover",
+    "payload": {
+     "workflow_id": "wf_64f6a74b8b",
+     "goal_id": "goal_f630117f23",
+     "source_seat": "antigravity",
+     "target_seat": "codex",
+     "diff_ref": {
+      "summary": "2 files changed"
+     },
+     "test_evidence": {
+      "command": "pytest -q",
+      "passed": true
+     },
+     "workspace_payload": {
+      "sealed_note": "CONFIDENTIAL_BEFORE_CONFIRM"
+     }
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "workflow_action",
+   "args": {
+    "action": "workflow_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "get",
+    "payload": {
+     "workflow_id": "wf_64f6a74b8b"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "decision": "approve",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_1dc1bf2c10"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_1dc1bf2c10",
+    "decision": "approve",
+    "expected_goal_revision": 1,
+    "expected_policy_hash": "8d500774784df6fd93222afb"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "workflow_action",
+   "args": {
+    "action": "workflow_action",
+    "subaction": "resume",
+    "room_id": "room_0a1b2c3d",
+    "wait_seconds": 5,
+    "payload": {
+     "workflow_id": "wf_64f6a74b8b"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "workflow_action",
+   "args": {
+    "action": "workflow_action",
+    "subaction": "resume",
+    "room_id": "room_0a1b2c3d",
+    "wait_seconds": 5,
+    "payload": {
+     "workflow_id": "wf_0724efed58"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "workflow_action",
+   "args": {
+    "action": "workflow_action",
+    "subaction": "start",
+    "room_id": "room_0a1b2c3d",
+    "wait_seconds": 5,
+    "payload": {
+     "kind": "research",
+     "objective": "Inspect again",
+     "goal_id": "goal_365bfcbb6c",
+     "acceptance_criteria": "Inspect proof",
+     "builder_seat": "builder",
+     "verifier_seat": "checker",
+     "steps": [
+      {
+       "name": "inspect"
+      }
+     ]
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_4a7205c639",
+    "decision": "discard_goal",
+    "expected_goal_revision": 4,
+    "expected_attempt_id": "att_3d2f3712f4",
+    "expected_workspace_anchor_hash": "de7d6d1fdca1116b840f89b7ff21e533625b80727fa284502d31f8bc48984328"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "@codex long job"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_73a4d74e5e",
+    "decision": "discard_goal",
+    "expected_goal_revision": 2,
+    "expected_workspace_anchor_hash": "6ada99d3e98541cb1db4d24d024ee00ba161f7ba91aa7384e9a325b869d52734"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_499162ca3f",
+    "decision": "resume_from_checkpoint",
+    "resume_now": false,
+    "expected_goal_revision": 2,
+    "expected_workspace_anchor_hash": "c14989f025ed29a9f51a766a7c04993a70522f101d95cdb6b6ca72b4648dee91"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_f7e738ce29",
+    "decision": "resume_from_checkpoint",
+    "resume_now": true,
+    "expected_goal_revision": 2,
+    "expected_workspace_anchor_hash": "5c533006a2d8aa314bc0ceefda0db58cbbe73b26715b068b144728d2a6356e4a"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "create_room",
+   "args": {
+    "action": "create_room",
+    "title": "Only once"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "create_room",
+   "args": {
+    "action": "create_room",
+    "title": "Access",
+    "workspace": ""
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "send",
+    "prompt": "@codex are you there?"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "record_decision",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "record_decision",
+    "prompt": "Ship it"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_room",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "update_room",
+    "title": "Renamed"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_seats",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "update_seats",
+    "seat_configs": [
+     {
+      "handle": "codex",
+      "provider": "codex",
+      "enabled": true
+     }
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "set_access_all",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "set_access_all",
+    "access_mode": "full-access"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "copy_room",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "copy_room"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "stop_run",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "stop_run"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "record_decision",
+   "args": {
+    "action": "record_decision",
+    "room_id": "room_ghost",
+    "prompt": "Hello"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "copy_room",
+   "args": {
+    "action": "copy_room",
+    "room_id": "room_missing"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "record_decision",
+   "args": {
+    "action": "record_decision",
+    "prompt": "Default room"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "@codex Summarize the plan"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "record_decision",
+   "args": {
+    "action": "record_decision",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "Keep the room"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "send",
+    "prompt": "@codex One more thing"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "steer_seat",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "steer_seat",
+    "prompt": "Focus on tests",
+    "seat_handle": "codex"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "schedule_action",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "schedule_action",
+    "subaction": "create",
+    "payload": {
+     "seat_handle": "codex",
+     "kind": "once",
+     "expr": "2099-01-01T00:00:00Z",
+     "prompt": "later"
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "@codex Refactor the module"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "send",
+    "prompt": "/tasks"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_seats",
+   "args": {
+    "action": "update_seats",
+    "room_id": "room_0a1b2c3d",
+    "seat_configs": [
+     {
+      "handle": "antigravity",
+      "label": "Antigravity",
+      "provider": "antigravity",
+      "instance": "antigravity",
+      "model": "gemini-4-neon",
+      "effort": "medium",
+      "access_mode": "read-only",
+      "plan_mode": false,
+      "profile": "",
+      "enabled": true
+     },
+     {
+      "handle": "codex",
+      "label": "ChatGPT / Codex",
+      "provider": "codex",
+      "instance": "codex",
+      "model": "gpt-6.2-sol",
+      "effort": "medium",
+      "access_mode": "read-only",
+      "plan_mode": false,
+      "profile": "",
+      "enabled": true
+     },
+     {
+      "handle": "claude",
+      "label": "Claude Code",
+      "provider": "claude",
+      "instance": "claude",
+      "model": "opus",
+      "effort": "medium",
+      "access_mode": "read-only",
+      "plan_mode": false,
+      "profile": "",
+      "enabled": false
+     },
+     {
+      "handle": "hermes",
+      "label": "Hermes",
+      "provider": "hermes",
+      "instance": "hermes",
+      "model": "",
+      "effort": "medium",
+      "access_mode": "full-access",
+      "plan_mode": false,
+      "profile": "default",
+      "enabled": true
+     }
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "@Neon prüfe das Modul"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "Wie machen wir weiter?"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "set_room_flags",
+   "args": {
+    "action": "set_room_flags",
+    "room_id": "room_0a1b2c3d",
+    "pinned": true,
+    "unread": true
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "copy_room",
+   "args": {
+    "action": "copy_room",
+    "room_id": "room_0a1b2c3d",
+    "copy_mode": "markdown"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "fork_room",
+   "args": {
+    "action": "fork_room",
+    "room_id": "room_0a1b2c3d",
+    "layout": "split"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "set_room_flags",
+   "args": {
+    "action": "set_room_flags",
+    "room_id": "room_0a1b2c3d",
+    "archived": true
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "create_room",
+   "args": {
+    "action": "create_room",
+    "title": "Turbo Default Room",
+    "workspace": "/tmp/4e-corpus/test_effective_access_policies0"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "create_room",
+   "args": {
+    "action": "create_room",
+    "title": "Safe RO Room",
+    "workspace": "/tmp/4e-corpus/test_effective_access_policies0",
+    "access_mode": "read-only"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "send",
+    "prompt": "@code remember the blue cup"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "send",
+    "prompt": "wait for peer test"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "discuss",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "discuss",
+    "prompt": ""
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "send",
+    "prompt": "/discuss"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "send",
+    "prompt": "unknown writer test"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "send",
+    "prompt": "@nobody hello"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "send",
+    "prompt": "hello",
+    "targets": [
+     "nobody"
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "send",
+    "prompt": "run both"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "stop_run",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "stop_run",
+    "seat_handle": "code"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "send",
+    "prompt": "run both again"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "steer_seat",
+   "args": {
+    "action": "steer_seat",
+    "room_id": "room_0a1b2c3d",
+    "seat_handle": "codex",
+    "prompt": "adjust"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "create_room",
+   "args": {
+    "action": "create_room",
+    "title": "E2E API Room",
+    "workspace": "/tmp/4e-corpus/workspace",
+    "layout": "stream"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_seats",
+   "args": {
+    "action": "update_seats",
+    "room_id": "room_0a1b2c3d",
+    "seat_configs": [
+     {
+      "handle": "neon",
+      "label": "Gemini 4 Neon",
+      "provider": "antigravity",
+      "model": "gemini-4-neon",
+      "effort": "medium",
+      "access_mode": "turbo",
+      "enabled": true
+     },
+     {
+      "handle": "astra",
+      "label": "GPT-6.2-Astra",
+      "provider": "codex",
+      "model": "gpt-6.2-astra",
+      "effort": "medium",
+      "access_mode": "full-access",
+      "enabled": true
+     }
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_room",
+   "args": {
+    "action": "update_room",
+    "room_id": "room_0a1b2c3d",
+    "auto_mode": "complete",
+    "auto_max_rounds": 5
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "@astra /btw What did @neon decide?"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "@astra Start multi-round task"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "Continue cleanly from the last completed step and execute the remaining tasks."
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_seats",
+   "args": {
+    "action": "update_seats",
+    "room_id": "room_0a1b2c3d",
+    "seat_configs": [
+     {
+      "handle": "carbon",
+      "label": "Gemini 4 Carbon",
+      "provider": "antigravity",
+      "instance": "antigravity",
+      "model": "gemini-4-carbon",
+      "effort": "medium",
+      "access_mode": "turbo",
+      "plan_mode": false,
+      "profile": "",
+      "enabled": true,
+      "custom_handle": false,
+      "hermes_provider": ""
+     },
+     {
+      "handle": "astra",
+      "label": "GPT-6.2-Astra",
+      "provider": "codex",
+      "instance": "codex",
+      "model": "gpt-6.2-astra",
+      "effort": "medium",
+      "access_mode": "full-access",
+      "plan_mode": false,
+      "profile": "",
+      "enabled": true
+     }
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_seats",
+   "args": {
+    "action": "update_seats",
+    "room_id": "room_0a1b2c3d",
+    "seat_configs": [
+     {
+      "handle": "planner",
+      "label": "planner",
+      "provider": "antigravity",
+      "instance": "antigravity",
+      "model": "gemini-4-carbon",
+      "effort": "medium",
+      "access_mode": "turbo",
+      "plan_mode": false,
+      "profile": "",
+      "enabled": true,
+      "custom_handle": true
+     },
+     {
+      "handle": "astra",
+      "label": "GPT-6.2-Astra",
+      "provider": "codex",
+      "instance": "codex",
+      "model": "gpt-6.2-astra",
+      "effort": "medium",
+      "access_mode": "full-access",
+      "plan_mode": false,
+      "profile": "",
+      "enabled": true
+     }
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_seats",
+   "args": {
+    "action": "update_seats",
+    "room_id": "room_0a1b2c3d",
+    "seat_configs": [
+     {
+      "handle": "carbon",
+      "label": "Gemini 4 Carbon",
+      "provider": "antigravity",
+      "instance": "antigravity",
+      "model": "gemini-4-carbon",
+      "effort": "medium",
+      "access_mode": "turbo",
+      "plan_mode": false,
+      "profile": "",
+      "enabled": true,
+      "custom_handle": false
+     },
+     {
+      "handle": "astra",
+      "label": "GPT-6.2-Astra",
+      "provider": "codex",
+      "instance": "codex",
+      "model": "gpt-6.2-astra",
+      "effort": "medium",
+      "access_mode": "full-access",
+      "plan_mode": false,
+      "profile": "",
+      "enabled": true
+     }
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_seats",
+   "args": {
+    "action": "update_seats",
+    "room_id": "room_0a1b2c3d",
+    "seat_configs": [
+     {
+      "handle": "neon",
+      "label": "Gemini 4 Neon",
+      "provider": "antigravity",
+      "instance": "antigravity",
+      "model": "gemini-4-neon",
+      "effort": "medium",
+      "access_mode": "turbo",
+      "plan_mode": false,
+      "profile": "",
+      "enabled": true,
+      "custom_handle": false,
+      "hermes_provider": ""
+     },
+     {
+      "handle": "astra",
+      "label": "GPT-6.2-Astra",
+      "provider": "codex",
+      "instance": "codex",
+      "model": "gpt-6.2-astra",
+      "effort": "medium",
+      "access_mode": "full-access",
+      "plan_mode": false,
+      "profile": "",
+      "enabled": true
+     }
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_room",
+   "args": {
+    "action": "update_room",
+    "room_id": "room_0a1b2c3d",
+    "auto_mode": "complete"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "@astra /btw What did @neon change?"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_room",
+   "args": {
+    "action": "update_room",
+    "room_id": "room_0a1b2c3d",
+    "auto_mode": "off"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_room",
+   "args": {
+    "action": "update_room",
+    "room_id": "room_0a1b2c3d",
+    "serial_writers": true
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "HOLD_SERIAL_TURN verify queued note"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "steer_seat",
+   "args": {
+    "action": "steer_seat",
+    "room_id": "room_0a1b2c3d",
+    "seat_handle": "astra",
+    "run_id": "run_35858e1a08",
+    "prompt": "Focus on lock safety"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "@astra STAGNATE_NOW"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "@astra /btw Quick check while paused"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "@neon MATH_TEST"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "save",
+    "instance_id": "pi-legacy",
+    "driver": "pi",
+    "label": "Pi legacy",
+    "enabled": true,
+    "config": {},
+    "env": [
+     {
+      "name": "PI_HOME",
+      "value": "/opt/pi"
+     },
+     {
+      "name": "PI_PROXY",
+      "ref": "env:UI3I_PRESENT_SECRET"
+     }
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "save",
+    "instance_id": "pi-new",
+    "driver": "pi",
+    "label": "Pi new",
+    "enabled": true,
+    "config": {},
+    "env": [
+     {
+      "name": "OPENAI_API_KEY",
+      "ref": "env:UI3I_PRESENT_SECRET"
+     }
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "save",
+    "instance_id": "local-llm",
+    "driver": "openai_http",
+    "label": "",
+    "enabled": true,
+    "config": {
+     "base_url": "http://127.0.0.1:9/v1",
+     "allow_insecure_http": false,
+     "connect_timeout_s": 3
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "enable",
+    "instance_id": "pi-off",
+    "enabled": true
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_seats",
+   "args": {
+    "action": "update_seats",
+    "room_id": "room_0a1b2c3d",
+    "seat_configs": [
+     {
+      "handle": "neon",
+      "label": "Neon",
+      "provider": "antigravity",
+      "instance": "antigravity",
+      "model": "gemini-4-neon",
+      "effort": "medium",
+      "access_mode": "turbo",
+      "plan_mode": false,
+      "profile": "",
+      "enabled": true
+     },
+     {
+      "handle": "pi",
+      "label": "Pi",
+      "provider": "pi",
+      "instance": "pi-work",
+      "model": "",
+      "effort": "medium",
+      "access_mode": "full-access",
+      "plan_mode": false,
+      "profile": "",
+      "enabled": true
+     }
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "delete",
+    "instance_id": "pi-new"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "create_room",
+   "args": {
+    "action": "create_room",
+    "title": "Room One",
+    "workspace": "/tmp/4e-corpus/workspace",
+    "layout": "stream"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "create_room",
+   "args": {
+    "action": "create_room",
+    "title": "Room Two",
+    "workspace": "/tmp/4e-corpus/workspace",
+    "layout": "split"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_room",
+   "args": {
+    "action": "update_room",
+    "room_id": "room_0a1b2c3d",
+    "title": "Room One Renamed",
+    "layout": "split",
+    "serial_writers": true,
+    "mcp_profile": "full",
+    "auto_mode": "consensus",
+    "auto_max_rounds": 20,
+    "auto_compact": false
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "record_decision",
+   "args": {
+    "action": "record_decision",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "@neon: Ship v2 schema"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "copy_room",
+   "args": {
+    "action": "copy_room",
+    "room_id": "room_0a1b2c3d",
+    "copy_mode": "workspace"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "fork_room",
+   "args": {
+    "action": "fork_room",
+    "room_id": "room_0a1b2c3d",
+    "layout": "stream"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "upload_attachment",
+   "args": {
+    "action": "upload_attachment",
+    "room_id": "room_0a1b2c3d",
+    "filename": "notes.txt",
+    "mime_type": "text/plain",
+    "base64_data": "aGVsbG8gYXR0YWNobWVudAo="
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "upload_attachment",
+   "args": {
+    "action": "upload_attachment",
+    "room_id": "room_0a1b2c3d",
+    "filename": "evil.html",
+    "mime_type": "text/html",
+    "base64_data": "PHNjcmlwdD54PC9zY3JpcHQ+"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "delete_attachment",
+   "args": {
+    "action": "delete_attachment",
+    "room_id": "room_0a1b2c3d",
+    "attachment_id": "att_0cdc9ca03c"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_room",
+   "args": {
+    "action": "update_room",
+    "room_id": "room_0a1b2c3d",
+    "title": "Primary UX Edited"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_room",
+   "args": {
+    "action": "update_room",
+    "room_id": "room_0a1b2c3d",
+    "layout": "split"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_room",
+   "args": {
+    "action": "update_room",
+    "room_id": "room_0a1b2c3d",
+    "layout": "stream"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_seats",
+   "args": {
+    "action": "update_seats",
+    "room_id": "room_0a1b2c3d",
+    "seat_configs": [
+     {
+      "handle": "neon",
+      "label": "Gemini 4 Neon",
+      "provider": "antigravity",
+      "instance": "antigravity",
+      "model": "gemini-4-neon",
+      "effort": "medium",
+      "access_mode": "turbo",
+      "plan_mode": false,
+      "profile": "",
+      "enabled": true
+     },
+     {
+      "handle": "astra",
+      "label": "GPT-6.2-Astra",
+      "provider": "codex",
+      "instance": "codex",
+      "model": "gpt-6.2-astra",
+      "effort": "medium",
+      "access_mode": "full-access",
+      "plan_mode": false,
+      "profile": "",
+      "enabled": true
+     },
+     {
+      "handle": "claude-opus-4-6",
+      "label": "Claude Opus 4.6",
+      "provider": "claude",
+      "model": "claude-opus-4-6",
+      "effort": "medium",
+      "access_mode": "full-access",
+      "profile": "",
+      "enabled": true
+     }
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_seats",
+   "args": {
+    "action": "update_seats",
+    "room_id": "room_0a1b2c3d",
+    "seat_configs": [
+     {
+      "handle": "neon",
+      "label": "Gemini 4 Neon",
+      "provider": "antigravity",
+      "instance": "antigravity",
+      "model": "gemini-4-neon",
+      "effort": "medium",
+      "access_mode": "turbo",
+      "plan_mode": false,
+      "profile": "",
+      "enabled": true
+     },
+     {
+      "handle": "astra",
+      "label": "GPT-6.2-Astra",
+      "provider": "codex",
+      "instance": "codex",
+      "model": "gpt-6.2-astra",
+      "effort": "medium",
+      "access_mode": "full-access",
+      "plan_mode": false,
+      "profile": "",
+      "enabled": true
+     }
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_seats",
+   "args": {
+    "action": "update_seats",
+    "room_id": "room_0a1b2c3d",
+    "seat_configs": [
+     {
+      "handle": "neon",
+      "label": "Gemini 4 Neon",
+      "provider": "antigravity",
+      "instance": "antigravity",
+      "model": "gemini-4-neon",
+      "effort": "medium",
+      "access_mode": "turbo",
+      "plan_mode": false,
+      "profile": "",
+      "enabled": true
+     },
+     {
+      "handle": "astra",
+      "label": "GPT-6.2-Astra",
+      "provider": "codex",
+      "instance": "codex",
+      "model": "gpt-6.2-astra",
+      "effort": "medium",
+      "access_mode": "read-only",
+      "plan_mode": false,
+      "profile": "",
+      "enabled": true
+     }
+    ]
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_room",
+   "args": {
+    "action": "update_room",
+    "room_id": "room_0a1b2c3d",
+    "mcp_profile": "full"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "set_room_flags",
+   "args": {
+    "action": "set_room_flags",
+    "room_id": "room_0a1b2c3d",
+    "unread": true
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "set_room_flags",
+   "args": {
+    "action": "set_room_flags",
+    "room_id": "room_0a1b2c3d",
+    "unread": false
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "set_room_flags",
+   "args": {
+    "action": "set_room_flags",
+    "room_id": "room_0a1b2c3d",
+    "pinned": true
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "upload_attachment",
+   "args": {
+    "action": "upload_attachment",
+    "room_id": "room_0a1b2c3d",
+    "filename": "sample.json",
+    "mime_type": "application/json",
+    "base64_data": "eyJuYW1lIjogImEgJiBiIn0="
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "delete_attachment",
+   "args": {
+    "action": "delete_attachment",
+    "room_id": "room_0a1b2c3d",
+    "attachment_id": "att_3b750e10d5"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "@neon Show summary"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "record_decision",
+   "args": {
+    "action": "record_decision",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "@neon: ## Summary | Metric | Value | | :--- | ---: | | Latency | 42ms | See [main.ts](file:///tmp/main.ts) and ![chart](https://example.com/plot.png)."
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_f3410fbd9e",
+    "seat_handle": "astra",
+    "decision": "approve",
+    "expected_policy_hash": "a9fa029a59555108de4014c6",
+    "expected_provider_request_id": "req-app-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_ba66a8a6e0",
+    "seat_handle": "astra",
+    "decision": "submit",
+    "expected_policy_hash": "a9fa029a59555108de4014c6",
+    "expected_provider_request_id": "req-ui-1",
+    "answers": {
+     "q1": {
+      "answers": [
+       "Canary"
+      ]
+     },
+     "q2": {
+      "answers": [
+       "Ship v2"
+      ]
+     }
+    }
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_f478fafa9f",
+    "decision": "cancel"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "@antigravity slow job"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "send",
+    "prompt": "Existing submission"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "resolve_interaction",
+    "interaction_id": "approval",
+    "decision": "deny"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "discuss",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "discuss"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "resolve_interaction",
+    "resume_now": true,
+    "interaction_id": "reconcile",
+    "decision": "resume_from_checkpoint"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "update_room",
+   "args": {
+    "workspace": "/tmp/4e-corpus/new",
+    "room_id": "room_0a1b2c3d",
+    "action": "update_room"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "set_locale",
+   "args": {
+    "action": "set_locale",
+    "locale": "xx"
+   },
+   "legacy_validated": false,
+   "expect": "reject"
+  },
+  {
+   "source": "tests",
+   "action": "record_decision",
+   "args": {
+    "action": "record_decision",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "persisted"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "send",
+    "prompt": "@codex summarize workspace"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "room_id": "room_0a1b2c3d",
+    "action": "send",
+    "prompt": "@codex /goal summarize workspace"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "record_decision",
+   "args": {
+    "action": "record_decision",
+    "prompt": "Accepted before drain"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "copy_room",
+   "args": {
+    "action": "copy_room",
+    "room_id": "new_room"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "@codex detached run"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_e6d9b4c976",
+    "decision": "resume_from_checkpoint",
+    "resume_now": true,
+    "expected_goal_revision": 4,
+    "expected_attempt_id": "att_4cd8136b41",
+    "expected_workspace_anchor_hash": "9f768378dcc0e98ae9e86c024e2a4fd97d0fd5ee4ca70c96cfe5e930b9738b0f"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_b69350e426",
+    "decision": "resume_from_checkpoint",
+    "resume_now": true,
+    "expected_goal_revision": 4,
+    "expected_attempt_id": "att_04224c5edd",
+    "expected_workspace_anchor_hash": "6e36c94b3bf87318ef1dab71a0c91987423b00bca9b0c9934545943111dd096b"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "tests",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_3145bb8ccb",
+    "decision": "resume_from_checkpoint",
+    "resume_now": true,
+    "expected_goal_revision": 4,
+    "expected_attempt_id": "att_51ed54283e",
+    "expected_workspace_anchor_hash": "da5b79b60a56ea4ee13f1d9ca98dfedb52bb100b26d42c1ed44c3b6e529be163"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/header.ts:11",
+   "action": "set_locale",
+   "args": {
+    "action": "set_locale",
+    "locale": "zh-TW",
+    "room_id": "room_0a1b2c3d",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/header.ts:11",
+   "action": "set_locale",
+   "args": {
+    "action": "set_locale",
+    "locale": "de",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/header.ts:60",
+   "action": "update_room",
+   "args": {
+    "action": "update_room",
+    "room_id": "room_0a1b2c3d",
+    "title": "Renamed",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/header.ts:84",
+   "action": "update_room",
+   "args": {
+    "action": "update_room",
+    "room_id": "room_0a1b2c3d",
+    "workspace": "/tmp/4e-corpus/ws",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/header.ts:187",
+   "action": "set_access_all",
+   "args": {
+    "action": "set_access_all",
+    "room_id": "room_0a1b2c3d",
+    "access_mode": "workspace-edit",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/composer.ts:35",
+   "action": "upload_attachment",
+   "args": {
+    "action": "upload_attachment",
+    "room_id": "room_0a1b2c3d",
+    "filename": "notes.md",
+    "mime_type": "text/markdown",
+    "base64_data": "aGVsbG8=",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/composer.ts:35",
+   "action": "upload_attachment",
+   "args": {
+    "action": "upload_attachment",
+    "room_id": "room_0a1b2c3d",
+    "base64_data": "",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/composer.ts:117",
+   "action": "delete_attachment",
+   "args": {
+    "action": "delete_attachment",
+    "room_id": "room_0a1b2c3d",
+    "attachment_id": "att_0123abcd",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/composer.ts:448",
+   "action": "update_room",
+   "args": {
+    "action": "update_room",
+    "room_id": "room_0a1b2c3d",
+    "auto_mode": "consensus",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/composer.ts:468",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "@codex /compact",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/banners.ts:212",
+   "action": "worktree_action",
+   "args": {
+    "action": "worktree_action",
+    "subaction": "apply_patch",
+    "room_id": "room_0a1b2c3d",
+    "seat_handle": "codex",
+    "payload": {
+     "expected_base_commit": "abc123",
+     "expected_patch_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    },
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/banners.ts:459",
+   "action": "workflow_action",
+   "args": {
+    "action": "workflow_action",
+    "subaction": "verify",
+    "room_id": "room_0a1b2c3d",
+    "payload": {
+     "workflow_id": "wf_0123abcd",
+     "verifier_seat": "claude"
+    },
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/banners.ts:459",
+   "action": "workflow_action",
+   "args": {
+    "action": "workflow_action",
+    "subaction": "resume",
+    "room_id": "room_0a1b2c3d",
+    "payload": {
+     "workflow_id": "wf_0123abcd"
+    },
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/banners.ts:487",
+   "action": "worktree_action",
+   "args": {
+    "action": "worktree_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "preview_patch",
+    "seat_handle": "codex",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/banners.ts:530",
+   "action": "worktree_action",
+   "args": {
+    "action": "worktree_action",
+    "room_id": "room_0a1b2c3d",
+    "subaction": "prune",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/banners.ts:574",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_0123abcd",
+    "seat_handle": "codex",
+    "decision": "approve",
+    "expected_policy_hash": "ph_1",
+    "expected_provider_request_id": "req-7",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/banners.ts:575",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_0123abcd",
+    "seat_handle": null,
+    "decision": "deny",
+    "expected_policy_hash": null,
+    "expected_provider_request_id": null,
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/banners.ts:646",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_0123abcd",
+    "seat_handle": "claude",
+    "decision": "submit",
+    "expected_policy_hash": "ph_1",
+    "expected_provider_request_id": "req-7",
+    "answers": {
+     "q1": "yes",
+     "q2": [
+      "a",
+      "b"
+     ]
+    },
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/banners.ts:697",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_0123abcd",
+    "decision": "confirm_chat_and_files",
+    "expected_workspace_anchor_hash": "wah_1",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/banners.ts:751",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_0123abcd",
+    "seat_handle": "codex",
+    "decision": "approve",
+    "expected_goal_revision": 3,
+    "expected_policy_hash": "ph_2",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/banners.ts:777",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_0123abcd",
+    "decision": "resume_from_checkpoint",
+    "resume_now": true,
+    "expected_goal_revision": 2,
+    "expected_attempt_id": "att-1",
+    "expected_workspace_anchor_hash": "wah_2",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/banners.ts:777",
+   "action": "resolve_interaction",
+   "args": {
+    "action": "resolve_interaction",
+    "room_id": "room_0a1b2c3d",
+    "interaction_id": "int_0123abcd",
+    "decision": "discard_goal",
+    "resume_now": false,
+    "expected_goal_revision": null,
+    "expected_attempt_id": null,
+    "expected_workspace_anchor_hash": null,
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/actions.ts:34",
+   "action": "create_room",
+   "args": {
+    "action": "create_room",
+    "title": "ws Concile",
+    "workspace": "/tmp/4e-corpus/ws",
+    "layout": "stream",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/actions.ts:34",
+   "action": "create_room",
+   "args": {
+    "action": "create_room",
+    "title": "New multi-chat",
+    "workspace": "",
+    "layout": "split",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/actions.ts:51",
+   "action": "copy_room",
+   "args": {
+    "action": "copy_room",
+    "room_id": "room_0a1b2c3d",
+    "copy_mode": "last_round",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/actions.ts:96",
+   "action": "set_room_flags",
+   "args": {
+    "action": "set_room_flags",
+    "room_id": "room_0a1b2c3d",
+    "archived": true,
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/actions.ts:96",
+   "action": "set_room_flags",
+   "args": {
+    "action": "set_room_flags",
+    "room_id": "room_0a1b2c3d",
+    "pinned": false,
+    "unread": true,
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/actions.ts:106",
+   "action": "update_room",
+   "args": {
+    "action": "update_room",
+    "room_id": "room_0a1b2c3d",
+    "layout": "split",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/actions.ts:125",
+   "action": "stop_run",
+   "args": {
+    "action": "stop_run",
+    "room_id": "room_0a1b2c3d",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/actions.ts:541",
+   "action": "request_status",
+   "args": {
+    "action": "request_status",
+    "room_id": "room_0a1b2c3d",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/actions.ts:607",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "list",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/actions.ts:607",
+   "action": "instance_action",
+   "args": {
+    "action": "instance_action",
+    "subaction": "enable",
+    "instance_id": "pi-fast",
+    "enabled": false,
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/actions.ts:617",
+   "action": "update_seats",
+   "args": {
+    "action": "update_seats",
+    "room_id": "room_0a1b2c3d",
+    "seat_configs": [
+     {
+      "handle": "codex",
+      "provider": "codex",
+      "label": "Codex",
+      "model": "",
+      "effort": "medium",
+      "access_mode": "workspace-edit",
+      "enabled": true,
+      "instance": "codex"
+     }
+    ],
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/actions.ts:664",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "@codex review this",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/actions.ts:664",
+   "action": "send",
+   "args": {
+    "action": "send",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "see attachment",
+    "attachment_ids": [
+     "att_0123abcd",
+     "att_4567ef01"
+    ],
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/actions.ts:727",
+   "action": "discuss",
+   "args": {
+    "action": "discuss",
+    "room_id": "room_0a1b2c3d",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/live_zone.ts:75",
+   "action": "stop_run",
+   "args": {
+    "action": "stop_run",
+    "room_id": "room_0a1b2c3d",
+    "run_id": "run_0123abcd",
+    "seat_handle": "pi",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/live_zone.ts:75",
+   "action": "stop_run",
+   "args": {
+    "action": "stop_run",
+    "room_id": "room_0a1b2c3d",
+    "run_id": null,
+    "seat_handle": "pi",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/live_zone.ts:186",
+   "action": "steer_seat",
+   "args": {
+    "action": "steer_seat",
+    "room_id": "room_0a1b2c3d",
+    "seat_handle": "codex",
+    "run_id": "run_0123abcd",
+    "prompt": "focus on tests",
+    "expected_turn_id": "turn-9",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/live_zone.ts:186",
+   "action": "steer_seat",
+   "args": {
+    "action": "steer_seat",
+    "room_id": "room_0a1b2c3d",
+    "seat_handle": "pi",
+    "run_id": null,
+    "prompt": "queued note",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/provider_panel.ts:805",
+   "action": "update_room",
+   "args": {
+    "action": "update_room",
+    "room_id": "room_0a1b2c3d",
+    "serial_writers": true,
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/provider_panel.ts:827",
+   "action": "update_room",
+   "args": {
+    "action": "update_room",
+    "room_id": "room_0a1b2c3d",
+    "mcp_profile": "full",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/provider_panel.ts:845",
+   "action": "update_room",
+   "args": {
+    "action": "update_room",
+    "room_id": "room_0a1b2c3d",
+    "auto_compact": false,
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/provider_panel.ts:868",
+   "action": "update_room",
+   "args": {
+    "action": "update_room",
+    "room_id": "room_0a1b2c3d",
+    "auto_max_rounds": 20,
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/transcript.ts:283",
+   "action": "record_decision",
+   "args": {
+    "action": "record_decision",
+    "room_id": "room_0a1b2c3d",
+    "prompt": "Ship it.",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/sidebar.ts:118",
+   "action": "fork_room",
+   "args": {
+    "action": "fork_room",
+    "room_id": "room_0a1b2c3d",
+    "layout": "stream",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/sidebar.ts:216",
+   "action": "delete_room",
+   "args": {
+    "action": "delete_room",
+    "room_id": "room_0a1b2c3d",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/sidebar.ts:278",
+   "action": "update_room",
+   "args": {
+    "action": "update_room",
+    "room_id": "room_0a1b2c3d",
+    "title": "Sidebar rename",
+    "client_request_id": "4e-ui-req-1"
+   },
+   "legacy_validated": true,
+   "expect": "accept"
+  }
+ ]
+}

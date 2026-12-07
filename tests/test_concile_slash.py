@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from concile.dispatch_models import SendRequest
 from concile.codex_adapter import CodexAppServerClient
 from concile.event_log import EventLog
 from concile.orchestrator import ConcileOrchestrator
@@ -136,7 +137,7 @@ def test_orchestrator_goal_single_owner_guard_and_control_rejection_before_mutat
 
         # 1. Invalid syntax -> rejected BEFORE event or provider call!
         with pytest.raises(ValueError):
-            orch.send_message(room_id=room["room_id"], prompt="@codex /goal clear extra words")
+            orch.send_message(SendRequest(room_id=room["room_id"], prompt="@codex /goal clear extra words"))
         assert log.list_events(room["room_id"]) == []
         assert calls == {"agy": 0, "codex": 0}
 
@@ -144,11 +145,11 @@ def test_orchestrator_goal_single_owner_guard_and_control_rejection_before_mutat
         orch.goals.lifecycle_enabled = False
         for ctrl in ("@codex /goal", "@codex /goal status", "@codex /goal pause", "@codex /goal resume", "@codex /goal clear", "@codex /goal budget tokens=50k"):
             with pytest.raises(ValueError, match="blocked|gesperrt|封鎖"):
-                orch.send_message(room_id=room["room_id"], prompt=ctrl)
+                orch.send_message(SendRequest(room_id=room["room_id"], prompt=ctrl))
         # 3. Unsupported provider for goal control -> explicit unsupported-provider error without mutation!
         for ctrl in ("@antigravity /goal clear", "@antigravity /goal status", "@antigravity /goal pause"):
             with pytest.raises(ValueError, match="antigravity"):
-                orch.send_message(room_id=room["room_id"], prompt=ctrl)
+                orch.send_message(SendRequest(room_id=room["room_id"], prompt=ctrl))
         assert log.list_events(room["room_id"]) == []
         assert calls == {"agy": 0, "codex": 0}
 
@@ -156,7 +157,7 @@ def test_orchestrator_goal_single_owner_guard_and_control_rejection_before_mutat
         orch.goals.lifecycle_enabled = True
         seats_w = [dict(s, access_mode=("turbo" if s["handle"] == "antigravity" else "full-access"), enabled=(s["handle"] in ("antigravity", "codex"))) for s in room["seat_configs"]]
         log.ensure_room(room_id=room["room_id"], seat_configs=seats_w)
-        multi_res = orch.send_message(room_id=room["room_id"], prompt="/goal Verifiziere alle Tests", wait_seconds=5)
+        multi_res = orch.send_message(SendRequest(room_id=room["room_id"], prompt="/goal Verifiziere alle Tests", wait_seconds=5))
         assert multi_res["run"]["status"] == "completed"
         assert set(multi_res["targets"]) == {"antigravity", "codex"}
         assert set((multi_res.get("goal_ids") or {}).keys()) == {"antigravity", "codex"}
@@ -213,11 +214,11 @@ def test_orchestrator_passes_native_goal_to_agy_and_codex_with_extended_timeout(
         seats = [dict(s, access_mode="full-access", enabled=(s["handle"] in ("antigravity", "codex"))) for s in room["seat_configs"]]
         log.ensure_room(room_id=room["room_id"], seat_configs=seats)
 
-        res_agy = orch.send_message(
+        res_agy = orch.send_message(SendRequest(
             room_id=room["room_id"],
             prompt="@antigravity /goal Verifiziere alle Tests und optimiere den Router",
             wait_seconds=10,
-        )
+        ))
         assert res_agy["run_id"]
         # I8 / D4: Native AGY slash passes ONLY validated native command (no raw history in scanned field).
         assert captured["agy"]["prompt"] == "/goal Verifiziere alle Tests und optimiere den Router"
@@ -225,11 +226,11 @@ def test_orchestrator_passes_native_goal_to_agy_and_codex_with_extended_timeout(
         assert captured["agy"]["timeout"] == 28800
         assert captured["agy"]["idle_timeout"] == 0
 
-        res_cdx = orch.send_message(
+        res_cdx = orch.send_message(SendRequest(
             room_id=room["room_id"],
             prompt="@codex /goal Verifiziere alle Tests und optimiere den Router",
             wait_seconds=10,
-        )
+        ))
         assert res_cdx["run_id"]
         assert captured["codex"]["slash_command"]["name"] == "goal"
         assert captured["codex"]["slash_command"]["action"] == "start"
@@ -239,9 +240,9 @@ def test_orchestrator_passes_native_goal_to_agy_and_codex_with_extended_timeout(
         assert captured["codex"]["idle_timeout"] == 0
 
         # `/stop` returns cleanly without adding a chat message
-        stop_res = orch.send_message(room_id=room["room_id"], prompt="/stop")
+        stop_res = orch.send_message(SendRequest(room_id=room["room_id"], prompt="/stop"))
         assert stop_res["run_id"] == ""
-        stop_one = orch.send_message(room_id=room["room_id"], prompt="/stop @codex")
+        stop_one = orch.send_message(SendRequest(room_id=room["room_id"], prompt="/stop @codex"))
         assert stop_one["run_id"] == ""
         assert stop_one["targets"] == ["codex"]
     finally:
@@ -425,14 +426,14 @@ def test_orchestrator_durable_codex_goal_lifecycle_controls_budget_double_resume
 
         # 1. Crash right after on_session_bound BEFORE first delta -> external_thread_id persisted, last_projected_seq stays 0!
         codex.crash_first_after_bind = True
-        r_crash = orch.send_message(room_id=rid, prompt="@codex regular hello", wait_seconds=5)
+        r_crash = orch.send_message(SendRequest(room_id=rid, prompt="@codex regular hello", wait_seconds=5))
         assert log.get_run(r_crash["run_id"])["status"] == "error"
         sess_after_crash = log.get_seat_session(rid, "codex")
         assert sess_after_crash is not None and sess_after_crash["external_thread_id"] == "thr_life_1"
         assert sess_after_crash["last_projected_seq"] == 0  # did NOT skip undelivered messages!
 
         # 2. Start durable `/goal`: D4 ensures goal objective comes ONLY from user action, peer injection stays user data!
-        r_goal = orch.send_message(room_id=rid, prompt="@codex /goal Ship verified parser", wait_seconds=5)
+        r_goal = orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal Ship verified parser", wait_seconds=5))
         goal_id = r_goal.get("goal_id")
         assert goal_id
         goal = orch.ledger.get_goal(goal_id)
@@ -446,7 +447,7 @@ def test_orchestrator_durable_codex_goal_lifecycle_controls_budget_double_resume
 
         # 3. `/goal status` reads via thread/goal/get WITHOUT starting an LLM turn!
         turns_before = len(codex.turn_calls)
-        st_res = orch.send_message(room_id=rid, prompt="@codex /goal status")
+        st_res = orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal status"))
         assert st_res["run_id"] == ""
         assert len(codex.turn_calls) == turns_before
         assert any(m == "thread/goal/get" for m, _ in codex.control_rpcs)
@@ -454,19 +455,19 @@ def test_orchestrator_durable_codex_goal_lifecycle_controls_budget_double_resume
 
         # 4. Implicit overwrite of open goal MUST be rejected!
         with pytest.raises(ValueError, match="active|open|existiert|已存在"):
-            orch.send_message(room_id=rid, prompt="@codex /goal Overwrite silently")
+            orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal Overwrite silently"))
 
         # 5. `/goal budget tokens=100k` updates goal budget without LLM turn
-        bud_res = orch.send_message(room_id=rid, prompt="@codex /goal budget tokens=100k")
+        bud_res = orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal budget tokens=100k"))
         assert bud_res["run_id"] == ""
         assert bud_res["goal"]["budget_tokens"] == 100_000
 
         # 6. `/goal pause` transitions cleanly without LLM turn
-        pause_res = orch.send_message(room_id=rid, prompt="@codex /goal pause")
+        pause_res = orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal pause"))
         assert pause_res["goal"]["status"] == "paused"
 
         # 7. `/goal resume` resumes on the SAME goal_id (attempt 2, cumulative tokens 60k + 60k = 120k >= 100k budget!)
-        res_res = orch.send_message(room_id=rid, prompt=f"@codex /goal resume {goal_id}", wait_seconds=5)
+        res_res = orch.send_message(SendRequest(room_id=rid, prompt=f"@codex /goal resume {goal_id}", wait_seconds=5))
         assert res_res["goal_id"] == goal_id
         g_after_res = orch.ledger.get_goal(goal_id)
         assert g_after_res["used_tokens"] >= 120_000
@@ -475,18 +476,18 @@ def test_orchestrator_durable_codex_goal_lifecycle_controls_budget_double_resume
         # Resuming again when budget is exhausted MUST fail cleanly without extra turn!
         turns_before_lim = len(codex.turn_calls)
         with pytest.raises(ValueError, match="budget|Budget|預算"):
-            orch.send_message(room_id=rid, prompt="@codex /goal resume")
+            orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal resume"))
         assert len(codex.turn_calls) == turns_before_lim
 
         # 8. `/goal clear` when RPC fails keeps goal visible as `clear_requested`!
         codex.clear_should_fail = True
         with pytest.raises(RuntimeError, match="clear"):
-            orch.send_message(room_id=rid, prompt="@codex /goal clear")
+            orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal clear"))
         assert orch.ledger.get_goal(goal_id)["status"] == "clear_requested"
 
         # Confirmed `/goal clear` transitions goal to `cancelled` while keeping full audit history!
         codex.clear_should_fail = False
-        clr_res = orch.send_message(room_id=rid, prompt="@codex /goal clear")
+        clr_res = orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal clear"))
         assert clr_res["goal"]["status"] == "cancelled"
         assert len(orch.ledger.list_attempts(goal_id)) >= 2
     finally:
@@ -540,7 +541,7 @@ def test_sol_review_i1_i2_i3_goal_leading_mentions_budget_bounds_and_agy_escape(
     try:
         # 1a. Unaddressed `/goal Cite @antigravity in the report` MUST NOT narrow seat selection to @antigravity
         #     (mentions after `/goal` stay literal objective data; BOTH seats receive the full objective).
-        multi = orch.send_message(room_id=rid, prompt="/goal Cite @antigravity in the report", wait_seconds=5)
+        multi = orch.send_message(SendRequest(room_id=rid, prompt="/goal Cite @antigravity in the report", wait_seconds=5))
         assert set(multi["targets"]) == {"antigravity", "codex"}
         assert len(dispatched_seats) == 2
         by_tag = {tag: (prompt, sc) for tag, prompt, sc in dispatched_seats}
@@ -549,7 +550,7 @@ def test_sol_review_i1_i2_i3_goal_leading_mentions_budget_bounds_and_agy_escape(
         dispatched_seats.clear()
 
         # 1b. Explicitly addressed `@codex /goal Cite @antigravity in the report` routes ONLY to @codex!
-        res = orch.send_message(room_id=rid, prompt="@codex /goal Cite @antigravity in the report", wait_seconds=5)
+        res = orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal Cite @antigravity in the report", wait_seconds=5))
         assert res["targets"] == ["codex"]
         assert len(dispatched_seats) == 1 and dispatched_seats[0][0] == "codex"
         assert dispatched_seats[0][2]["arg"] == "Cite @antigravity in the report"
@@ -557,7 +558,7 @@ def test_sol_review_i1_i2_i3_goal_leading_mentions_budget_bounds_and_agy_escape(
         # 3b. Escaped `/goal -- clear old cache files` addressed to @antigravity blocks pre-event!
         ev_cnt = len(log.list_events(rid))
         with pytest.raises(ValueError, match="not supported|nicht unterstützt|不支援"):
-            orch.send_message(room_id=rid, prompt="@antigravity /goal -- clear old cache files", wait_seconds=1)
+            orch.send_message(SendRequest(room_id=rid, prompt="@antigravity /goal -- clear old cache files", wait_seconds=1))
         assert len(log.list_events(rid)) == ev_cnt
     finally:
         orch.close()

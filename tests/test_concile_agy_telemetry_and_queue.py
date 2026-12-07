@@ -16,6 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from concile.dispatch_models import SendRequest
 from concile.agy_adapter import (
     AgyAdapter,
     _AgyBrainMonitor,
@@ -361,12 +362,12 @@ def test_targeted_message_and_steer_attach_to_queued_seat_without_lease_collisio
     rid = room["room_id"]
     try:
         # Start a multi-seat serial turn where @antigravity runs first and @hermes + @claude are queued.
-        first = orch.send_message(room_id=rid, prompt="Initial task for all seats", wait_seconds=0)
+        first = orch.send_message(SendRequest(room_id=rid, prompt="Initial task for all seats", wait_seconds=0))
         run_id = first["run_id"]
         assert started.wait(timeout=5.0), "First serial seat did not start"
 
         # 1) User sends a targeted follow-up `@hermes ...` while @antigravity holds the workspace lease.
-        follow = orch.send_message(room_id=rid, prompt="@hermes bitte maximal 1 subagent spawnen", wait_seconds=0)
+        follow = orch.send_message(SendRequest(room_id=rid, prompt="@hermes bitte maximal 1 subagent spawnen", wait_seconds=0))
         assert follow.get("queued_guidance") is True
         assert follow["run_id"] == run_id
         assert follow["targets"] == ["hermes"]
@@ -446,7 +447,7 @@ def test_queued_note_delivers_to_isolated_claude_goal_and_rejects_embedded_agy_s
     )
     rid = room["room_id"]
     try:
-        res = orch.send_message(room_id=rid, prompt="/goal Run full verification suite", wait_seconds=0)
+        res = orch.send_message(SendRequest(room_id=rid, prompt="/goal Run full verification suite", wait_seconds=0))
         run_id = res["run_id"]
         assert started.wait(timeout=5.0), "First /goal seat did not start"
 

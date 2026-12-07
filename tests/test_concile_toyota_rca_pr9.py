@@ -16,6 +16,7 @@ from typing import Any, Dict, List
 
 import pytest
 
+from concile.dispatch_models import SendRequest
 from concile.autopilot import (
     evaluate_autopilot_round,
     should_auto_compact,
@@ -121,14 +122,14 @@ def test_auto_live_steer_in_active_2seat_autopilot_prevents_interrupt_and_contin
 
         main_res: Dict[str, Any] = {}
         t_main = threading.Thread(
-            target=lambda: main_res.update(orch.send_message(room_id=rid, prompt="Research Qwen4", wait_seconds=20)),
+            target=lambda: main_res.update(orch.send_message(SendRequest(room_id=rid, prompt="Research Qwen4", wait_seconds=20))),
             daemon=True,
         )
         t_main.start()
         assert codex_entered.wait(timeout=5.0)
 
         # User sends `@codex nutze max 2 subagents` in main composer while @codex is running!
-        nudge = orch.send_message(room_id=rid, prompt="@codex nutze max 2 subagents", wait_seconds=5)
+        nudge = orch.send_message(SendRequest(room_id=rid, prompt="@codex nutze max 2 subagents", wait_seconds=5))
         assert nudge.get("live_steered") is True
         assert steered_texts == ["nutze max 2 subagents"]
 
@@ -212,7 +213,7 @@ def test_fallback_single_seat_message_never_kills_codex_steals_lease_or_emits_fa
         rid = room["room_id"]
 
         t_main = threading.Thread(
-            target=lambda: orch.send_message(room_id=rid, prompt="Start task", wait_seconds=20),
+            target=lambda: orch.send_message(SendRequest(room_id=rid, prompt="Start task", wait_seconds=20)),
             daemon=True,
         )
         t_main.start()
@@ -221,7 +222,7 @@ def test_fallback_single_seat_message_never_kills_codex_steals_lease_or_emits_fa
         # Launch fallback targeted `@codex` run while both seats are active
         side_box: Dict[str, Any] = {}
         t_side = threading.Thread(
-            target=lambda: side_box.update(orch.send_message(room_id=rid, prompt="@codex extra check", wait_seconds=15)),
+            target=lambda: side_box.update(orch.send_message(SendRequest(room_id=rid, prompt="@codex extra check", wait_seconds=15))),
             daemon=True,
         )
         t_side.start()

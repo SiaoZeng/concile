@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import concile_server
+from concile.dispatch_models import SendRequest
 from concile.event_log import EventLog
 from concile.event_log_rooms import RoomNotFoundError
 from concile.i18n import t
@@ -150,7 +151,7 @@ def test_ensure_room_must_exist_never_inserts(env):
 
 def test_send_message_to_unknown_room_is_a_localized_not_found(env):
     with pytest.raises(RoomNotFoundError) as err:
-        env.orch.send_message(room_id="room_gone", prompt="@codex hi")
+        env.orch.send_message(SendRequest(room_id="room_gone", prompt="@codex hi"))
     assert isinstance(err.value, ValueError)
     assert str(err.value) == t("room.not_found", "en", room="room_gone")
     assert env.log.get_room("room_gone") is None

@@ -14,6 +14,7 @@ from typing import Any, Dict, Iterator, List, Optional
 import pytest
 
 import concile_server
+from concile.dispatch_models import SendRequest
 from concile import log as log_mod
 from concile.codex_adapter import CodexAppServerClient
 from concile.event_log import EventLog
@@ -879,7 +880,7 @@ def test_autopilot_anchor_capture_failure_is_a_warning_and_the_round_still_settl
     try:
         room = log.create_room(title="AnchorFault", workspace_path=str(ws), seat_configs=seats,
                                default_access_mode="full-access", auto_mode="complete", auto_max_rounds=3)
-        out = orch.send_message(room_id=room["room_id"], prompt="do it", wait_seconds=20)
+        out = orch.send_message(SendRequest(room_id=room["room_id"], prompt="do it", wait_seconds=20))
 
         warnings = [r for r in capture_concile_log.records
                     if r.name == "concile.turns.coordinator" and r.levelno == logging.WARNING]

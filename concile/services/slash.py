@@ -8,6 +8,7 @@ import shlex
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+from concile.dispatch_models import SendRequest
 from concile.event_log import VALID_ACCESS_MODES
 from concile.git_utils import DIFF_SAFETY_OPTIONS, run_git
 from concile.i18n import t
@@ -626,6 +627,8 @@ class SlashService:
         room = self.log.get_room(room_id)
         if not handles or not handles.issubset({cfg["handle"] for cfg in room["seat_configs"] if cfg["enabled"]}):
             raise WorkflowError("Workflow requires enabled seats for its remaining roles.")
-        return self._dispatcher.send_message(room_id=room_id, prompt="", explicit_targets=sorted(handles),
-                                 workflow_id=workflow_id, workflow_verifier=verifier, workflow_verify_only=verify_only,
-                                 wait_seconds=wait_seconds, reserved_request=reserved_request)
+        return self._dispatcher.send_message(SendRequest(
+            room_id=room_id, prompt="", explicit_targets=sorted(handles), workflow_id=workflow_id,
+            workflow_verifier=verifier, workflow_verify_only=verify_only, wait_seconds=wait_seconds,
+            reserved_request=reserved_request,
+        ))

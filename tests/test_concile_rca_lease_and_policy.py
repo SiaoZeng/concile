@@ -19,6 +19,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import concile_server
+from concile.dispatch_models import SendRequest
 from concile.agy_adapter import resolve_agy_access_policy
 from concile.event_log import EventLog
 from concile.orchestrator import ConcileOrchestrator
@@ -132,7 +133,7 @@ def test_n4_terminal_usage_limit_goal_releases_workspace_lease_and_never_deadloc
         room2 = log.create_room(title="Fresh Handover Room", workspace_path=str(ws))
         rid1, rid2 = room1["room_id"], room2["room_id"]
 
-        res_goal = orch.send_message(room_id=rid1, prompt="@codex /goal build feature X", wait_seconds=5)
+        res_goal = orch.send_message(SendRequest(room_id=rid1, prompt="@codex /goal build feature X", wait_seconds=5))
         assert res_goal["run"]["status"] == "error"
         assert res_goal["run"]["seat_states"]["codex"].get("outcome_unknown") is not True
 
@@ -152,14 +153,14 @@ def test_n4_terminal_usage_limit_goal_releases_workspace_lease_and_never_deadloc
         assert ws_lease is None or not ws_lease.get("owner_id")
 
         # Peer @antigravity in Room 1 AND fresh Room 2 on the same workspace both succeed immediately!
-        r_agy_same = orch.send_message(room_id=rid1, prompt="@antigravity verify state", wait_seconds=5)
+        r_agy_same = orch.send_message(SendRequest(room_id=rid1, prompt="@antigravity verify state", wait_seconds=5))
         assert r_agy_same["run"]["status"] == "completed"
-        r_agy_new = orch.send_message(room_id=rid2, prompt="@antigravity continue handover", wait_seconds=5)
+        r_agy_new = orch.send_message(SendRequest(room_id=rid2, prompt="@antigravity continue handover", wait_seconds=5))
         assert r_agy_new["run"]["status"] == "completed"
 
         # Once quota resets, `/goal resume` on @codex resumes the `usage_limited` goal cleanly.
         codex.mode = "ok"
-        r_resume = orch.send_message(room_id=rid1, prompt="@codex /goal resume", wait_seconds=5)
+        r_resume = orch.send_message(SendRequest(room_id=rid1, prompt="@codex /goal resume", wait_seconds=5))
         assert r_resume["run"]["status"] == "completed"
     finally:
         orch.close()
@@ -188,7 +189,7 @@ def test_n4_and_n7_genuine_crash_blocks_single_and_parallel_symmetrically_and_su
         room3 = log.create_room(title="Unrelated Repo Room", workspace_path=str(other_ws))
         rid1, rid2, rid3 = room1["room_id"], room2["room_id"], room3["room_id"]
 
-        res_crash = orch.send_message(room_id=rid1, prompt="@codex /goal migrate db", wait_seconds=5)
+        res_crash = orch.send_message(SendRequest(room_id=rid1, prompt="@codex /goal migrate db", wait_seconds=5))
         assert res_crash["run"]["status"] == "error"
         assert res_crash["run"]["seat_states"]["codex"].get("outcome_unknown") is True
 
@@ -198,11 +199,11 @@ def test_n4_and_n7_genuine_crash_blocks_single_and_parallel_symmetrically_and_su
 
         # 0. Even BEFORE the 45s TTL expires (second 0), BOTH single-seat and parallel writers in Room 2
         #    surface the enriched awaiting-recovery error instead of a misleading "active run" conflict!
-        r_pre_single = orch.send_message(room_id=rid2, prompt="@antigravity immediate check", wait_seconds=5)
+        r_pre_single = orch.send_message(SendRequest(room_id=rid2, prompt="@antigravity immediate check", wait_seconds=5))
         assert r_pre_single["run"]["status"] == "error"
         pre_s_err = r_pre_single["run"]["seat_states"]["antigravity"]["error"]
         assert "Broken Goal Room" in pre_s_err and goal_id in pre_s_err and "@codex" in pre_s_err
-        r_pre_par = orch.send_message(room_id=rid2, prompt="immediate parallel check", explicit_targets=["antigravity", "hermes"], wait_seconds=5)
+        r_pre_par = orch.send_message(SendRequest(room_id=rid2, prompt="immediate parallel check", explicit_targets=["antigravity", "hermes"], wait_seconds=5))
         assert r_pre_par["run"]["status"] == "error"
         for h in ("antigravity", "hermes"):
             pre_p_err = r_pre_par["run"]["seat_states"][h]["error"]
@@ -214,7 +215,7 @@ def test_n4_and_n7_genuine_crash_blocks_single_and_parallel_symmetrically_and_su
             conn.execute("UPDATE seat_leases SET expires_at = ? WHERE lease_key = ?", (time.time() - 10.0, ws_key))
 
         # 1. Single-seat writer in Room 2 fails closed with enriched human-readable context!
-        r_single = orch.send_message(room_id=rid2, prompt="@antigravity edit something", wait_seconds=5)
+        r_single = orch.send_message(SendRequest(room_id=rid2, prompt="@antigravity edit something", wait_seconds=5))
         assert r_single["run"]["status"] == "error"
         single_err = r_single["run"]["seat_states"]["antigravity"]["error"]
         assert "workspace:" in single_err
@@ -224,7 +225,7 @@ def test_n4_and_n7_genuine_crash_blocks_single_and_parallel_symmetrically_and_su
         assert goal_id in single_err
 
         # 2. Parallel shared writers in Room 2 ALSO fail closed symmetrically (no silent bypass)!
-        r_parallel = orch.send_message(room_id=rid2, prompt="both agents please update files", explicit_targets=["antigravity", "hermes"], wait_seconds=5)
+        r_parallel = orch.send_message(SendRequest(room_id=rid2, prompt="both agents please update files", explicit_targets=["antigravity", "hermes"], wait_seconds=5))
         assert r_parallel["run"]["status"] == "error"
         for h in ("antigravity", "hermes"):
             p_err = r_parallel["run"]["seat_states"][h]["error"]
@@ -261,7 +262,7 @@ def test_n4_and_n7_genuine_crash_blocks_single_and_parallel_symmetrically_and_su
         snap2_after = _rpc(srv, "concile_app_state", {"room_id": rid2})
         assert snap2_after["workspace_recovery_interactions"] == []
 
-        r_unlocked = orch.send_message(room_id=rid2, prompt="@antigravity now unlocked", wait_seconds=5)
+        r_unlocked = orch.send_message(SendRequest(room_id=rid2, prompt="@antigravity now unlocked", wait_seconds=5))
         assert r_unlocked["run"]["status"] == "completed"
     finally:
         orch.close()
@@ -347,11 +348,11 @@ def test_p0_usage_limit_regex_no_false_positives_and_paused_goal_survives_worksp
             objective="Preserve me across workspace contention", status="paused",
             expected_workspace=str(ws),
         )
-        orch.send_message(room_id=rid1, prompt="@codex /goal hold workspace", wait_seconds=5)
+        orch.send_message(SendRequest(room_id=rid1, prompt="@codex /goal hold workspace", wait_seconds=5))
 
         # Attempting `/goal resume` in Room 2 hits workspace lock contention; Room 2's goal MUST remain `paused`!
         codex.mode = "ok"
-        res_contended = orch.send_message(room_id=rid2, prompt="@codex /goal resume", wait_seconds=5)
+        res_contended = orch.send_message(SendRequest(room_id=rid2, prompt="@codex /goal resume", wait_seconds=5))
         assert res_contended["run"]["status"] == "error"
         refreshed = orch.ledger.get_goal(paused_g["goal_id"])
         assert refreshed is not None and refreshed["status"] == "paused", refreshed
@@ -367,7 +368,7 @@ def test_p0_usage_limit_regex_no_false_positives_and_paused_goal_survives_worksp
                 {"handle": "antigravity", "label": "AGY", "provider": "antigravity", "model": "gemini-4-neon", "effort": "medium", "access_mode": "read-only", "profile": "", "enabled": True},
             ],
         )
-        res_wf = orch.send_message(room_id=ro_room["room_id"], prompt="/teamwork inspect README.md", wait_seconds=5)
+        res_wf = orch.send_message(SendRequest(room_id=ro_room["room_id"], prompt="/teamwork inspect README.md", wait_seconds=5))
         assert res_wf["run"]["status"] == "completed", res_wf["run"]
         wf = orch.workflows.get_workflow(res_wf["workflow_id"])
         assert wf is not None and wf["verifier_seat"] == "claude"

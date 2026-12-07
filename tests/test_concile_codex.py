@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from concile.dispatch_models import SendRequest
 from concile.codex_adapter import CodexAdapter, CodexAppServerClient, map_access_to_sandbox
 
 
@@ -566,11 +567,11 @@ def test_supervised_exec_requires_prebound_session_and_committed_send(tmp_path, 
 
     monkeypatch.setattr(subprocess, "run", run_cli)
     try:
-        fresh = orch.send_message(room_id=rid, prompt="@codex first", wait_seconds=3)
+        fresh = orch.send_message(SendRequest(room_id=rid, prompt="@codex first", wait_seconds=3))
         assert log.get_run(fresh["run_id"])["status"] == "error"
         assert not launches
         log.upsert_seat_session(rid, "codex", external_thread_id="thread_fixture", transport="codex_app_server_stdio")
-        resumed = orch.send_message(room_id=rid, prompt="@codex next", wait_seconds=3)
+        resumed = orch.send_message(SendRequest(room_id=rid, prompt="@codex next", wait_seconds=3))
         assert log.get_run(resumed["run_id"])["status"] == "completed"
         assert len(launches) == 1
     finally:
@@ -871,7 +872,7 @@ def test_codex_timeout_env_defaults_and_monotonic_terminal_status_guard(tmp_path
         monkeypatch.delenv("CONCILE_IDLE_TIMEOUT", raising=False)
         orch = ConcileOrchestrator(event_log=log, codex=_SpyProgressCodex())
         try:
-            res_def = orch.send_message(room_id=rid, prompt="@codex deep research", wait_seconds=5)
+            res_def = orch.send_message(SendRequest(room_id=rid, prompt="@codex deep research", wait_seconds=5))
             assert res_def["run"]["status"] == "completed"
             assert captured[-1]["timeout"] == 3600
             assert captured[-1]["idle_timeout"] == 0
@@ -880,7 +881,7 @@ def test_codex_timeout_env_defaults_and_monotonic_terminal_status_guard(tmp_path
             # Optional positive env caps still impose finite idle & total ceilings
             monkeypatch.setenv("CONCILE_TURN_MAX_TIMEOUT", "7200")
             monkeypatch.setenv("CONCILE_IDLE_TIMEOUT", "900")
-            res_cap = orch.send_message(room_id=rid, prompt="@codex capped run", wait_seconds=5)
+            res_cap = orch.send_message(SendRequest(room_id=rid, prompt="@codex capped run", wait_seconds=5))
             assert res_cap["run"]["status"] == "completed"
             assert captured[-1]["idle_timeout"] == 900
             assert captured[-1]["max_timeout"] == 7200
@@ -888,7 +889,7 @@ def test_codex_timeout_env_defaults_and_monotonic_terminal_status_guard(tmp_path
             monkeypatch.delenv("CONCILE_IDLE_TIMEOUT", raising=False)
 
             # Explicit short timeout MUST NOT silently auto-extend!
-            res_exp = orch.send_message(room_id=rid, prompt="@codex quick check", timeout=45, wait_seconds=5)
+            res_exp = orch.send_message(SendRequest(room_id=rid, prompt="@codex quick check", timeout=45, wait_seconds=5))
             assert res_exp["run"]["status"] == "completed"
             assert captured[-1]["timeout"] == 45
             assert captured[-1]["idle_timeout"] == 45

@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import concile_server as srv
+from concile.dispatch_models import SendRequest
 from concile.event_log import EventLog
 from concile.orchestrator import ConcileOrchestrator
 from concile.slash_commands import (
@@ -234,7 +235,7 @@ def test_matrix_all_builtin_commands_across_all_8_harnesses_registry_parity(tmp_
         assert cmds1["steer"]["seat_capabilities"]["acp"]["available"] is False
         assert cmds1["steer"]["seat_capabilities"]["hermes_acp"]["available"] is False
         with pytest.raises(ValueError, match="unavailable|steer"):
-            orch1.send_message(room_id=rid1, prompt="@acp /steer focus")
+            orch1.send_message(SendRequest(room_id=rid1, prompt="@acp /steer focus"))
     finally:
         orch1.close()
         log1.close()
@@ -245,10 +246,10 @@ def test_matrix_all_builtin_commands_across_all_8_harnesses_registry_parity(tmp_
         cmds2 = {c["name"]: c for c in orch2.get_catalog(room_id=rid2)["slashCommands"]}
         assert cmds2["steer"]["seat_capabilities"]["acp"]["available"] is True
         assert cmds2["steer"]["seat_capabilities"]["hermes_acp"]["available"] is True
-        res_acp = orch2.send_message(room_id=rid2, prompt="@acp /steer check edge cases")
+        res_acp = orch2.send_message(SendRequest(room_id=rid2, prompt="@acp /steer check edge cases"))
         assert res_acp["steer"]["ok"] is True
         assert stubs2["acp"].steer_calls[-1]["text"] == "check edge cases"
-        res_hacp = orch2.send_message(room_id=rid2, prompt="@hermes_acp /steer check security")
+        res_hacp = orch2.send_message(SendRequest(room_id=rid2, prompt="@hermes_acp /steer check security"))
         assert res_hacp["steer"]["ok"] is True
         assert stubs2["hermes_acp"].steer_calls[-1]["text"] == "check security"
     finally:
@@ -274,7 +275,7 @@ def test_matrix_dynamic_workspace_skills_all_8_harnesses_and_collision_safety(tm
         assert "deep-audit" in cmds
         for p in ALL_8_HARNESSES:
             assert cmds["deep-audit"]["seat_capabilities"][p]["available"] is True, f"Workspace skill unavailable on {p}"
-            out = orch.send_message(room_id=rid, prompt=f"@{p} /deep-audit inspect module", wait_seconds=5)
+            out = orch.send_message(SendRequest(room_id=rid, prompt=f"@{p} /deep-audit inspect module", wait_seconds=5))
             assert out["run"]["status"] == "completed", f"Skill failed on {p}: {out['run']}"
             assert "Check every invariant." in stubs[p].turn_calls[-1]["prompt"]
     finally:
@@ -314,7 +315,7 @@ def test_matrix_two_seat_writer_room_non_workflow_slash_commands_serialize_clean
         ):
             before_agy = len(stubs["antigravity"].turn_calls)
             before_cdx = len(stubs["codex"].turn_calls)
-            res = orch.send_message(room_id=rid, prompt=raw, wait_seconds=5)
+            res = orch.send_message(SendRequest(room_id=rid, prompt=raw, wait_seconds=5))
             assert res["run"]["status"] == "completed", f"{raw!r} failed in 2-seat writer room: {res['run']}"
             assert len(stubs["antigravity"].turn_calls) == before_agy + 1
             assert len(stubs["codex"].turn_calls) == before_cdx + 1
@@ -340,7 +341,7 @@ def test_matrix_workflows_all_7_kinds_across_all_8_harnesses_single_and_multi_se
         for p in ALL_8_HARNESSES:
             rid = log.create_room(title=f"WF-{p}", workspace_path=str(ws), seat_configs=[_seat_cfg(p)])["room_id"]
             for kind in WORKFLOW_KINDS:
-                out = orch.send_message(room_id=rid, prompt=f"@{p} /{kind} check proof.txt", wait_seconds=5)
+                out = orch.send_message(SendRequest(room_id=rid, prompt=f"@{p} /{kind} check proof.txt", wait_seconds=5))
                 assert out["run"]["status"] == "completed", f"@{p} /{kind} failed: {out['run']}"
                 wf = orch.workflows.get_workflow(out["workflow_id"])
                 # D4 invariant: single-seat workflow completes all builder steps and awaits an independent verifier
@@ -366,7 +367,7 @@ def test_matrix_workflows_all_7_kinds_across_all_8_harnesses_single_and_multi_se
                 _seat_cfg("codex", access_mode="full-access"),
             ],
         )["room_id"]
-        res_smart = orch2.send_message(room_id=rid2, prompt="/teamwork audit proof.txt", wait_seconds=5)
+        res_smart = orch2.send_message(SendRequest(room_id=rid2, prompt="/teamwork audit proof.txt", wait_seconds=5))
         assert res_smart["run"]["status"] == "completed"
         wf_smart = orch2.workflows.get_workflow(res_smart["workflow_id"])
         assert wf_smart["verifier_seat"] == "claude"
@@ -384,7 +385,7 @@ def test_matrix_workflows_all_7_kinds_across_all_8_harnesses_single_and_multi_se
             ],
         )["room_id"]
         for kind in WORKFLOW_KINDS:
-            res_collab = orch2.send_message(room_id=rid_noro, prompt=f"/{kind} check proof.txt", wait_seconds=5)
+            res_collab = orch2.send_message(SendRequest(room_id=rid_noro, prompt=f"/{kind} check proof.txt", wait_seconds=5))
             assert res_collab["run"]["status"] == "completed", f"collab /{kind} failed: {res_collab['run']}"
             wf_c = orch2.workflows.get_workflow(res_collab["workflow_id"])
             assert wf_c is not None and wf_c["status"] == "verifying"
@@ -405,7 +406,7 @@ def test_matrix_workflows_all_7_kinds_across_all_8_harnesses_single_and_multi_se
                 _seat_cfg("claude", access_mode="read-only"),
             ],
         )["room_id"]
-        res_bad = orch3.send_message(room_id=rid3, prompt="/research audit proof", wait_seconds=5)
+        res_bad = orch3.send_message(SendRequest(room_id=rid3, prompt="/research audit proof", wait_seconds=5))
         assert res_bad["run"]["status"] == "error"
         notes = [e["content"] for e in log3.list_events(rid3) if e["kind"] == "system_note"]
         assert any("structured workflow result" in n for n in notes)
@@ -443,49 +444,49 @@ def test_matrix_trailing_mentions_effort_single_seat_guards_goal_hint_and_agy_re
         assert parse_slash_command("/plan @claude off").action == "plan_off"
         assert parse_slash_command("/plan build auth for @claude").action == "run"
 
-        orch.send_message(room_id=rid, prompt="/plan on @claude")
+        orch.send_message(SendRequest(room_id=rid, prompt="/plan on @claude"))
         assert next(s for s in log.get_room(rid)["seat_configs"] if s["handle"] == "claude")["plan_mode"] is True
-        orch.send_message(room_id=rid, prompt="/plan @claude off")
+        orch.send_message(SendRequest(room_id=rid, prompt="/plan @claude off"))
         assert next(s for s in log.get_room(rid)["seat_configs"] if s["handle"] == "claude")["plan_mode"] is False
         assert not stubs["claude"].turn_calls
 
         # 5b. Trailing @mention stripped from `/steer`, `/fork`, and `/add-dir`
-        orch.send_message(room_id=rid, prompt="/steer @codex focus on parser")
+        orch.send_message(SendRequest(room_id=rid, prompt="/steer @codex focus on parser"))
         assert stubs["codex"].steer_calls[-1]["text"] == "focus on parser"
 
-        fork_res = orch.send_message(room_id=rid, prompt="/fork @codex Clean Title")
+        fork_res = orch.send_message(SendRequest(room_id=rid, prompt="/fork @codex Clean Title"))
         assert fork_res["forked_room"]["title"] == "Clean Title"
 
-        dir_res = orch.send_message(room_id=rid, prompt=f"/add-dir @codex {extra_dir}")
+        dir_res = orch.send_message(SendRequest(room_id=rid, prompt=f"/add-dir @codex {extra_dir}"))
         assert str(extra_dir.resolve()) in dir_res["extra_dirs"]
 
         # 5c. `/effort` supports Pi `off`/`minimal` and Codex `ultra`
-        orch.send_message(room_id=rid, prompt="@pi /effort off")
+        orch.send_message(SendRequest(room_id=rid, prompt="@pi /effort off"))
         assert next(s for s in log.get_room(rid)["seat_configs"] if s["handle"] == "pi")["effort"] == "off"
-        orch.send_message(room_id=rid, prompt="@pi /effort minimal")
+        orch.send_message(SendRequest(room_id=rid, prompt="@pi /effort minimal"))
         assert next(s for s in log.get_room(rid)["seat_configs"] if s["handle"] == "pi")["effort"] == "minimal"
-        orch.send_message(room_id=rid, prompt="@codex /effort ultra")
+        orch.send_message(SendRequest(room_id=rid, prompt="@codex /effort ultra"))
         assert next(s for s in log.get_room(rid)["seat_configs"] if s["handle"] == "codex")["effort"] == "ultra"
 
         # 5d. Multi-seat `/effort`, `/model`, `/schedule once|cron`, and `/worktree diff` work without @mention!
-        orch.send_message(room_id=rid, prompt="/effort high")
+        orch.send_message(SendRequest(room_id=rid, prompt="/effort high"))
         assert all(s["effort"] == "high" for s in log.get_room(rid)["seat_configs"] if s["enabled"])
-        mod_out = orch.send_message(room_id=rid, prompt="/model")
+        mod_out = orch.send_message(SendRequest(room_id=rid, prompt="/model"))
         assert "@codex=" in mod_out["model"] and "@antigravity=" in mod_out["model"]
 
-        sched_once = orch.send_message(room_id=rid, prompt="/schedule once 5m check tests")
+        sched_once = orch.send_message(SendRequest(room_id=rid, prompt="/schedule once 5m check tests"))
         assert len(sched_once["schedules"]) == 4
         assert {s["seat_handle"] for s in sched_once["schedules"]} == {"antigravity", "codex", "claude", "pi"}
-        sched_cron = orch.send_message(room_id=rid, prompt='/schedule cron "0 * * * *" check tests')
+        sched_cron = orch.send_message(SendRequest(room_id=rid, prompt='/schedule cron "0 * * * *" check tests'))
         assert len(sched_cron["schedules"]) == 4
 
-        wt_diff_empty = orch.send_message(room_id=rid, prompt="/worktree diff")
+        wt_diff_empty = orch.send_message(SendRequest(room_id=rid, prompt="/worktree diff"))
         assert wt_diff_empty["room_id"] == rid
         # With 2+ worktrees active, `/worktree apply` requires @seat disambiguation
-        orch.send_message(room_id=rid, prompt="/worktree create")
+        orch.send_message(SendRequest(room_id=rid, prompt="/worktree create"))
         with pytest.raises(ValueError, match="@"):
-            orch.send_message(room_id=rid, prompt="/worktree apply abc def")
-        wt_diff_multi = orch.send_message(room_id=rid, prompt="/worktree diff")
+            orch.send_message(SendRequest(room_id=rid, prompt="/worktree apply abc def"))
+        wt_diff_multi = orch.send_message(SendRequest(room_id=rid, prompt="/worktree diff"))
         assert set((wt_diff_multi.get("previews") or {}).keys()) == {"antigravity", "codex", "claude", "pi"}
 
         # 5e. Multi-seat consensus `/goal` in a shared-workspace 2-seat room (@antigravity + @codex):
@@ -511,18 +512,18 @@ def test_matrix_trailing_mentions_effort_single_seat_guards_goal_hint_and_agy_re
                     _seat_cfg("codex", access_mode="full-access"),
                 ],
             )["room_id"]
-            g_out = orch_g.send_message(room_id=rid_g, prompt="/goal Align architecture and verify tests", wait_seconds=5)
+            g_out = orch_g.send_message(SendRequest(room_id=rid_g, prompt="/goal Align architecture and verify tests", wait_seconds=5))
             assert g_out["run"]["status"] == "completed", g_out["run"]
             assert set(g_out["targets"]) == {"antigravity", "codex"}
             assert set((g_out.get("goal_ids") or {}).keys()) == {"antigravity", "codex"}
             # Both seats ran `/goal` cleanly in serial mode, AGY's reply is persisted in room events,
             # and in the follow-up discuss round Codex receives AGY's contribution for consensus!
             assert any("AGY_CONSENSUS_CONTRIBUTION" in e["content"] for e in log_g.list_events(rid_g))
-            disc = orch_g.send_message(room_id=rid_g, prompt="Synthesize consensus", mode="discuss", wait_seconds=5)
+            disc = orch_g.send_message(SendRequest(room_id=rid_g, prompt="Synthesize consensus", mode="discuss", wait_seconds=5))
             assert disc["run"]["status"] == "completed"
             assert "AGY_CONSENSUS_CONTRIBUTION" in stubs_g["codex"].turn_calls[-1]["prompt"]
             # Multi-seat `/goal status` returns both seats' durable goals without error
-            st_out = orch_g.send_message(room_id=rid_g, prompt="/goal status")
+            st_out = orch_g.send_message(SendRequest(room_id=rid_g, prompt="/goal status"))
             assert set(st_out["goals"].keys()) == {"antigravity", "codex"}
             assert all(g["status"] == "completed" for g in st_out["goals"].values())
         finally:
@@ -589,17 +590,17 @@ def test_matrix_all_concile_control_inspection_discovery_commands_in_8_seat_room
             "/mode full-access",
             "/fork EightHarnessFork",
         ):
-            out = orch.send_message(room_id=rid, prompt=cmd)
+            out = orch.send_message(SendRequest(room_id=rid, prompt=cmd))
             assert out["room_id"], f"Command {cmd} failed in 8-seat room"
 
         # Single-seat inspection/config commands work on EVERY single harness
         for p in ALL_8_HARNESSES:
-            m_out = orch.send_message(room_id=rid, prompt=f"@{p} /model")
+            m_out = orch.send_message(SendRequest(room_id=rid, prompt=f"@{p} /model"))
             assert f"@{p}=" in log.list_events(rid)[-1]["content"]
             assert m_out["targets"] == [p]
-            e_out = orch.send_message(room_id=rid, prompt=f"@{p} /effort medium")
+            e_out = orch.send_message(SendRequest(room_id=rid, prompt=f"@{p} /effort medium"))
             assert e_out["effort"] == "medium"
-            s_out = orch.send_message(room_id=rid, prompt=f"@{p} /schedule once 10m ping {p}")
+            s_out = orch.send_message(SendRequest(room_id=rid, prompt=f"@{p} /schedule once 10m ping {p}"))
             assert s_out["schedule"]["seat_handle"] == p
     finally:
         orch.close()

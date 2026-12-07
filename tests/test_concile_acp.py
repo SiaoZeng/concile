@@ -14,6 +14,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import concile
+from concile.dispatch_models import SendRequest
 from concile.providers.acp.adapter import (
     ACP_PROTOCOL_VERSION,
     AcpAdapter,
@@ -1012,7 +1013,7 @@ def test_custom_generic_acp_instance_runs_end_to_end(tmp_path, monkeypatch):
         room = log.create_room(title="Custom ACP", workspace_path=str(workspace), seat_configs=[
             {"handle": "mine", "label": "Mine", "provider": "acp", "instance": "my-agent", "model": "",
              "effort": "medium", "access_mode": "full-access", "enabled": True}])
-        out = orch.send_message(room_id=room["room_id"], prompt="@mine hello custom agent", wait_seconds=30)
+        out = orch.send_message(SendRequest(room_id=room["room_id"], prompt="@mine hello custom agent", wait_seconds=30))
         deadline = time.monotonic() + 15
         while log.get_run(out["run_id"])["status"] == "running" and time.monotonic() < deadline:
             time.sleep(0.05)

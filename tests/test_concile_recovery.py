@@ -15,6 +15,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import concile_server
+from concile.dispatch_models import SendRequest
 from concile.event_log import EventLog
 from concile.execution_ledger import (
     ExecutionLedger,
@@ -319,7 +320,7 @@ def test_scenario_c_worker_kill_after_file_mutation_blocks_replay_and_binds_reco
 
         # `/goal resume` MUST be blocked while `needs_reconcile`!
         with pytest.raises(ValueError, match="reconcil|Recovery|恢復"):
-            orch.send_message(room_id=rid, prompt="@codex /goal resume", wait_seconds=1)
+            orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal resume", wait_seconds=1))
         assert codex.run_turn_calls == 0
 
         # Deduplicated `reconcile_confirm` pending interaction created and exposed in snapshot
@@ -489,7 +490,7 @@ def test_scenario_d_transport_drop_after_mutating_send_creates_reconcile_interac
 
     orch = ConcileOrchestrator(event_log=log, codex=_DroppingCodex())
     try:
-        disp = orch.send_message(room_id=rid, prompt="@codex /goal apply refactor", wait_seconds=5)
+        disp = orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal apply refactor", wait_seconds=5))
         _wait_run_done(log, disp["run_id"])
         g = orch.ledger.get_goal(disp["goal_id"])
         assert g is not None and g["status"] == "needs_reconcile"
@@ -499,7 +500,7 @@ def test_scenario_d_transport_drop_after_mutating_send_creates_reconcile_interac
         other = log.create_room(title="Second room", workspace_path=str(repo), seat_configs=room["seat_configs"])
         log.upsert_seat_session(other["room_id"], "codex", external_thread_id="thr_d1")
         for target in (rid, other["room_id"]):
-            chat = orch.send_message(room_id=target, prompt="@codex hello", wait_seconds=5)
+            chat = orch.send_message(SendRequest(room_id=target, prompt="@codex hello", wait_seconds=5))
             assert chat["run"]["status"] == "error"
         assert observed == [disp["run_id"]]
         with pytest.raises(LeaseConflictError, match="terminal"):
@@ -596,11 +597,11 @@ def test_scenario_e_cross_room_shared_session_blocked_by_fencing_lease(tmp_path)
     log2 = EventLog(db_path=db_path)
     orch2 = ConcileOrchestrator(event_log=log2, codex=_Host2Codex())
     try:
-        r1 = orch1.send_message(room_id=room1["room_id"], prompt="@codex run from host 1", wait_seconds=0)
+        r1 = orch1.send_message(SendRequest(room_id=room1["room_id"], prompt="@codex run from host 1", wait_seconds=0))
         assert started1.wait(3)
 
         # Host 2 targeting room2 (which references the SAME `thr_shared_e`) MUST be blocked by stage-2 session lease!
-        r2 = orch2.send_message(room_id=room2["room_id"], prompt="@codex run from host 2", wait_seconds=5)
+        r2 = orch2.send_message(SendRequest(room_id=room2["room_id"], prompt="@codex run from host 2", wait_seconds=5))
         fin2 = _wait_run_done(log2, r2["run_id"])
         assert fin2["status"] == "error"
         assert "lease" in fin2["seat_states"]["codex"]["error"].lower()
@@ -751,7 +752,7 @@ def test_goal_control_never_mutates_session_leased_in_another_room(tmp_path, con
                                       profile_or_instance="default", external_thread_id="shared",
                                       owner_id="another", owner_pid=os.getpid(), ttl_seconds=60)
         try:
-            dispatch = orch.send_message(room_id=rid, prompt="@codex /goal " + control, wait_seconds=4)
+            dispatch = orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal " + control, wait_seconds=4))
         except LeaseConflictError:
             pass
         else:
@@ -814,7 +815,7 @@ def test_stop_before_lease_closes_reserved_attempt_and_releases_goal_owner(tmp_p
     lock = orch.seat_locks.get(rid, "codex")
     lock.acquire()
     try:
-        queued = orch.send_message(room_id=rid, prompt="@codex /goal finish queued work")
+        queued = orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal finish queued work"))
         orch.stop_room_run(rid, seat_handles=["codex"])
         assert _wait_run_done(log, queued["run_id"])["status"] == "cancelled"
         assert orch.ledger.latest_attempt(queued["goal_id"])["status"] == "cancelled"
@@ -842,13 +843,13 @@ def test_interrupt_after_send_requires_reconcile_even_with_clean_workspace(tmp_p
 
     orch = ConcileOrchestrator(event_log=log, codex=Interrupted())
     try:
-        result = orch.send_message(room_id=rid, prompt="@codex /goal update report", wait_seconds=5)
+        result = orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal update report", wait_seconds=5))
         assert result["run"]["status"] == "error"
         assert result["run"]["seat_states"]["codex"]["status"] == "interrupted"
         assert orch.ledger.latest_attempt(result["goal_id"])["status"] == "outcome_unknown"
         assert orch.ledger.get_goal(result["goal_id"])["status"] == "needs_reconcile"
         with pytest.raises(ValueError):
-            orch.send_message(room_id=rid, prompt="@codex /goal resume")
+            orch.send_message(SendRequest(room_id=rid, prompt="@codex /goal resume"))
     finally:
         orch.close()
         log.close()

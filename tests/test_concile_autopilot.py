@@ -9,6 +9,7 @@ from typing import Any, Dict, List
 
 import pytest
 
+from concile.dispatch_models import SendRequest
 from concile.autopilot import (
     evaluate_autopilot_round,
     explicit_stop_decision,
@@ -132,7 +133,7 @@ def test_autopilot_consensus_runs_until_agreement(tmp_path: Path, monkeypatch: p
         monkeypatch.setattr(orch.agy, "run_turn", fake_agy)
         monkeypatch.setattr(orch.codex, "run_turn", fake_codex)
 
-        res = orch.send_message(room_id=rid, prompt="Choose architecture A or B", wait_seconds=15)
+        res = orch.send_message(SendRequest(room_id=rid, prompt="Choose architecture A or B", wait_seconds=15))
         assert len(agy_calls) == 2
         assert len(codex_calls) == 2
         assert res["autopilot"]["rounds"] == 2
@@ -213,7 +214,7 @@ def test_autopilot_complete_work_blocker_discuss_selective_continuation_and_quor
         monkeypatch.setattr(orch.agy, "run_turn", fake_agy)
         monkeypatch.setattr(orch.codex, "run_turn", fake_codex)
 
-        res = orch.send_message(room_id=rid, prompt="Continue until H-Net is ready", wait_seconds=15)
+        res = orch.send_message(SendRequest(room_id=rid, prompt="Continue until H-Net is ready", wait_seconds=15))
         assert res["autopilot"]["rounds"] == 3
         assert res["autopilot"]["stop_reason"] == "quorum_done"
         # AGY ran R1 + R2 (blocker discuss) and was NOT redundantly invoked in R3 after saying `done`
@@ -256,7 +257,7 @@ def test_autopilot_stagnation_need_human_and_usage_limit_andon_stops(
         monkeypatch.setattr(orch.agy, "run_turn", idle_seat)
         monkeypatch.setattr(orch.codex, "run_turn", idle_seat)
 
-        res_stag = orch.send_message(room_id=r_stag["room_id"], prompt="Work on it", wait_seconds=15)
+        res_stag = orch.send_message(SendRequest(room_id=r_stag["room_id"], prompt="Work on it", wait_seconds=15))
         assert res_stag["autopilot"]["stop_reason"] == "stagnation"
         assert res_stag["autopilot"]["rounds"] == 2
 
@@ -271,7 +272,7 @@ def test_autopilot_stagnation_need_human_and_usage_limit_andon_stops(
 
         monkeypatch.setattr(orch.agy, "run_warm_turn", ask_human)
         monkeypatch.setattr(orch.agy, "run_turn", ask_human)
-        res_human = orch.send_message(room_id=r_stag["room_id"], prompt="Prepare release", wait_seconds=15)
+        res_human = orch.send_message(SendRequest(room_id=r_stag["room_id"], prompt="Prepare release", wait_seconds=15))
         assert res_human["autopilot"]["stop_reason"] == "need_human"
         assert res_human["autopilot"]["rounds"] == 1
 
@@ -282,7 +283,7 @@ def test_autopilot_stagnation_need_human_and_usage_limit_andon_stops(
         monkeypatch.setattr(orch.codex, "run_turn", rate_limited)
         monkeypatch.setattr(orch.agy, "run_warm_turn", idle_seat)
         monkeypatch.setattr(orch.agy, "run_turn", idle_seat)
-        res_lim = orch.send_message(room_id=r_stag["room_id"], prompt="Keep going", wait_seconds=15)
+        res_lim = orch.send_message(SendRequest(room_id=r_stag["room_id"], prompt="Keep going", wait_seconds=15))
         assert res_lim["autopilot"]["stop_reason"] == "usage_limit"
         assert res_lim["autopilot"]["rounds"] == 1
     finally:
@@ -319,7 +320,7 @@ def test_autopilot_stop_button_prevents_next_round(tmp_path: Path, monkeypatch: 
             }
 
         monkeypatch.setattr(orch.codex, "run_turn", slow_codex)
-        out = orch.send_message(room_id=rid, prompt="Run autopilot", wait_seconds=0)
+        out = orch.send_message(SendRequest(room_id=rid, prompt="Run autopilot", wait_seconds=0))
         assert entered.wait(timeout=5.0)
         orch.stop_room_run(rid)
         release.set()
@@ -363,7 +364,7 @@ def test_autopilot_off_stays_single_round(tmp_path: Path, monkeypatch: pytest.Mo
         monkeypatch.setattr(orch.agy, "run_turn", fake_turn)
         monkeypatch.setattr(orch.codex, "run_turn", fake_turn)
 
-        res = orch.send_message(room_id=room["room_id"], prompt="Quick question", wait_seconds=10)
+        res = orch.send_message(SendRequest(room_id=room["room_id"], prompt="Quick question", wait_seconds=10))
         assert "autopilot" not in res
         assert len(seen_prompts) == 2  # Exactly 1 round across 2 seats
         assert all("CONCILE_STATUS" not in p for p in seen_prompts)
@@ -445,7 +446,7 @@ def test_auto_compact_triggers_for_codex_and_agy_and_respects_baseline_and_toggl
         assert orch.instances.seat_instance(_two_seat_configs()[0]).capabilities.native_compact is True
 
         # Turn 1: BOTH seats must auto-compact before answering!
-        orch.send_message(room_id=rid, prompt="Continue H-Net", wait_seconds=10)
+        orch.send_message(SendRequest(room_id=rid, prompt="Continue H-Net", wait_seconds=10))
         assert codex_compacts[0] == 1
         assert agy_compacts[0] == 1
 
@@ -455,7 +456,7 @@ def test_auto_compact_triggers_for_codex_and_agy_and_respects_baseline_and_toggl
         assert agy_sess["last_usage"].get("compact_baseline", {}).get("total_tokens") == 9_955_114
 
         # Turn 2: Post-compact delta is tiny (245k for AGY, 16% for Codex) -> MUST NOT re-compact!
-        orch.send_message(room_id=rid, prompt="Next tiny check", wait_seconds=10)
+        orch.send_message(SendRequest(room_id=rid, prompt="Next tiny check", wait_seconds=10))
         assert codex_compacts[0] == 1
         assert agy_compacts[0] == 1
 
@@ -470,7 +471,7 @@ def test_auto_compact_triggers_for_codex_and_agy_and_respects_baseline_and_toggl
                 "modelContextWindow": 258_400,
             },
         )
-        orch.send_message(room_id=rid, prompt="Do not auto-compact", wait_seconds=10)
+        orch.send_message(SendRequest(room_id=rid, prompt="Do not auto-compact", wait_seconds=10))
         assert codex_compacts[0] == 1
     finally:
         orch.close()
@@ -535,7 +536,7 @@ def test_autopilot_done_plus_discuss_stagnates_instead_of_looping_to_max_rounds(
         monkeypatch.setattr(orch.agy, "run_turn", agy_always_done)
         monkeypatch.setattr(orch.codex, "run_turn", codex_always_discuss)
 
-        res = orch.send_message(room_id=rid, prompt="Resolve task", wait_seconds=15)
+        res = orch.send_message(SendRequest(room_id=rid, prompt="Resolve task", wait_seconds=15))
         assert res["autopilot"]["stop_reason"] == "stagnation"
         assert res["autopilot"]["rounds"] <= 3
     finally:
@@ -626,7 +627,7 @@ def test_auto_compact_cooldown_and_failure_semantics(
         monkeypatch.setattr(orch.codex, "run_turn", fake_codex)
         monkeypatch.setattr(orch.agy, "run_acp_turn", fake_agy_acp)
 
-        orch.send_message(room_id=rid, prompt="Turn 1", wait_seconds=10)
+        orch.send_message(SendRequest(room_id=rid, prompt="Turn 1", wait_seconds=10))
         assert compact_attempts == {"codex": 1, "antigravity": 1}
 
         c_sess = log.get_seat_session(rid, "codex")
@@ -639,7 +640,7 @@ def test_auto_compact_cooldown_and_failure_semantics(
         assert a_sess["last_usage"].get("compact_failed_at", 0) > 0
 
         # Turn 2 immediately within cooldown must NOT re-attempt compact.
-        orch.send_message(room_id=rid, prompt="Turn 2", wait_seconds=10)
+        orch.send_message(SendRequest(room_id=rid, prompt="Turn 2", wait_seconds=10))
         assert compact_attempts == {"codex": 1, "antigravity": 1}
     finally:
         orch.close()
@@ -675,7 +676,7 @@ def _run_manual_compact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seat: D
         monkeypatch.setattr(orch.codex, "run_turn", fake)
         for cls in (AntigravitySeatSession, CodexSeatSession):
             monkeypatch.setattr(cls, "reset_warm_session", lambda self, run_key: seen["resets"].append(run_key))
-        res = orch.send_message(room_id=rid, prompt="/compact focus on decisions", wait_seconds=10)
+        res = orch.send_message(SendRequest(room_id=rid, prompt="/compact focus on decisions", wait_seconds=10))
         assert res["run"]["status"] == "completed", res["run"]
         seen["usage"] = log.get_seat_session(rid, handle)["last_usage"]
         return seen
@@ -745,7 +746,7 @@ def test_auto_compact_skips_stream_json_agy_seats(tmp_path: Path, monkeypatch: p
 
         monkeypatch.setattr(orch.agy, "run_turn", fake_agy)
         monkeypatch.setattr(orch.agy, "run_warm_turn", fake_agy)
-        orch.send_message(room_id=rid, prompt="Keep going", wait_seconds=10)
+        orch.send_message(SendRequest(room_id=rid, prompt="Keep going", wait_seconds=10))
         assert prompts and "/compact" not in prompts
         usage = log.get_seat_session(rid, "antigravity")["last_usage"]
         assert "compact_baseline" not in usage and "compact_failed_at" not in usage
@@ -789,7 +790,7 @@ def test_auto_compact_skips_non_native_providers_and_propagates_stale_lease(
             return {"response": "Should not run", "thread_id": "codex-fence-1", "transport": "codex_mock", "model": "gpt-6.2-astra"}
 
         monkeypatch.setattr(orch.codex, "run_turn", fake_codex)
-        res = orch.send_message(room_id=rid, prompt="Run guarded turn", wait_seconds=10)
+        res = orch.send_message(SendRequest(room_id=rid, prompt="Run guarded turn", wait_seconds=10))
         assert main_turn_called[0] is False
         assert res["run"]["seat_states"]["codex"]["status"] == "error"
         assert "lost fence during compact" in res["run"]["seat_states"]["codex"]["error"]
@@ -841,7 +842,7 @@ def test_autopilot_explicit_mention_scoping_and_handoff_expansion(
         monkeypatch.setattr(orch.agy, "run_turn", fake_agy)
         monkeypatch.setattr(orch.codex, "run_turn", fake_codex_solo)
 
-        res_solo = orch.send_message(room_id=rid, prompt="@codex fix typo", wait_seconds=15)
+        res_solo = orch.send_message(SendRequest(room_id=rid, prompt="@codex fix typo", wait_seconds=15))
         assert res_solo["autopilot"]["rounds"] == 1
         assert res_solo["autopilot"]["stop_reason"] == "quorum_done"
         assert codex_calls[0] == 1
@@ -858,7 +859,7 @@ def test_autopilot_explicit_mention_scoping_and_handoff_expansion(
             }
 
         monkeypatch.setattr(orch.codex, "run_turn", fake_codex_handoff)
-        res_ho = orch.send_message(room_id=rid, prompt="@codex apply patch", wait_seconds=15)
+        res_ho = orch.send_message(SendRequest(room_id=rid, prompt="@codex apply patch", wait_seconds=15))
         assert res_ho["autopilot"]["rounds"] == 2
         assert res_ho["autopilot"]["stop_reason"] == "quorum_done"
         assert agy_calls[0] == 1
@@ -914,7 +915,7 @@ def test_autopilot_per_seat_stop_and_unrelated_run_id_stop(
         monkeypatch.setattr(orch.agy, "run_turn", fake_agy)
         monkeypatch.setattr(orch.codex, "run_turn", fake_codex)
 
-        orch.send_message(room_id=rid, prompt="Start work", wait_seconds=0)
+        orch.send_message(SendRequest(room_id=rid, prompt="Start work", wait_seconds=0))
         assert codex_entered.wait(timeout=5.0)
         # Unrelated run_id must NOT stop our active autopilot session.
         orch.stop_room_run(rid, run_id="run_unrelated_999")
@@ -1035,7 +1036,7 @@ def test_autopilot_worktree_edits_count_as_progress(
             }
 
         monkeypatch.setattr(orch.codex, "run_turn", fake_codex)
-        res = orch.send_message(room_id=rid, prompt="Do 4 worktree steps", wait_seconds=15)
+        res = orch.send_message(SendRequest(room_id=rid, prompt="Do 4 worktree steps", wait_seconds=15))
         assert res["autopilot"]["rounds"] == 4
         assert res["autopilot"]["stop_reason"] == "quorum_done"
     finally:
@@ -1095,7 +1096,7 @@ def test_codex_no_cumulative_fallthrough_session_reset_and_trailing_strip(
             }
 
         monkeypatch.setattr(orch.codex, "run_turn", fake_codex)
-        orch.send_message(room_id=rid, prompt="Recover session", wait_seconds=10)
+        orch.send_message(SendRequest(room_id=rid, prompt="Recover session", wait_seconds=10))
         assert attempts[0] == 2
         fresh_sess = log.get_seat_session(rid, "codex")
         assert fresh_sess is not None
@@ -1368,11 +1369,11 @@ def test_autopilot_artifact_progress_and_btw_leading_mention_scoping(
         monkeypatch.setattr(orch.codex, "run_turn", fake_codex)
 
         # 1. `/btw` with leading `@codex` and body mention `@antigravity` targets ONLY `@codex` and tags reply metadata!
-        btw_res = orch.send_message(
+        btw_res = orch.send_message(SendRequest(
             room_id=rid,
             prompt="@codex /btw What did @antigravity change?",
             wait_seconds=10,
-        )
+        ))
         assert btw_res["targets"] == ["codex"]
         assert len(agy_calls) == 0
         assert len(codex_calls) == 1
@@ -1381,11 +1382,11 @@ def test_autopilot_artifact_progress_and_btw_leading_mention_scoping(
         codex_calls.clear()
 
         # 2. Autopilot in overflow repo detects real file progress in `zzz_out/` across 4 rounds -> quorum_done!
-        res = orch.send_message(
+        res = orch.send_message(SendRequest(
             room_id=rid,
             prompt="@codex Generate 4 overflow reports",
             wait_seconds=20,
-        )
+        ))
         assert res["autopilot"]["rounds"] == 4
         assert res["autopilot"]["stop_reason"] == "quorum_done"
     finally:
@@ -1488,7 +1489,7 @@ def test_btw_skips_workspace_write_lease_and_enforces_readonly_where_supported(
             # 1. `@codex /btw Stand?` must NOT start an unfenced writer while another run holds the lease.
             ro_policy = orch.instances.resolve_seat_access_policy("codex", "read-only")
             assert bool(ro_policy["blocked"]) is (not codex_read_only_enforceable)
-            res_codex = orch.send_message(room_id=rid, prompt="@codex /btw Stand?", wait_seconds=10)
+            res_codex = orch.send_message(SendRequest(room_id=rid, prompt="@codex /btw Stand?", wait_seconds=10))
             assert res_codex["targets"] == ["codex"]
             codex_state = ((res_codex.get("run") or {}).get("seat_states") or {}).get("codex") or {}
             if codex_read_only_enforceable:
@@ -1510,7 +1511,7 @@ def test_btw_skips_workspace_write_lease_and_enforces_readonly_where_supported(
             assert still_held["generation"] == held_lease["generation"]
 
             # 2. `@antigravity /btw ...` (seat configured as `turbo`) MUST automatically downgrade to `read-only`!
-            res_agy = orch.send_message(room_id=rid, prompt="@antigravity /btw Status?", wait_seconds=10)
+            res_agy = orch.send_message(SendRequest(room_id=rid, prompt="@antigravity /btw Status?", wait_seconds=10))
             assert res_agy["targets"] == ["antigravity"]
             assert agy_modes == ["read-only"]
             agy_evs = [e for e in log.list_events(rid, limit=20) if e["author_seat"] == "antigravity"]
@@ -1678,24 +1679,24 @@ def test_all_six_harnesses_support_unlimited_progress_timeout_and_agy_warm_exten
             ("oc_s", "opencode"),
             ("pi_s", "pi"),
         ):
-            orch.send_message(room_id=rid, prompt=f"@{handle} run unlimited check", wait_seconds=10)
+            orch.send_message(SendRequest(room_id=rid, prompt=f"@{handle} run unlimited check", wait_seconds=10))
             assert captured[prov][-1]["timeout"] == 3600
             assert captured[prov][-1]["idle_timeout"] == 0
             assert captured[prov][-1]["max_timeout"] == 0
             # Explicit short timeout must NOT auto-extend
-            orch.send_message(room_id=rid, prompt=f"@{handle} quick check", timeout=30, wait_seconds=10)
+            orch.send_message(SendRequest(room_id=rid, prompt=f"@{handle} quick check", timeout=30, wait_seconds=10))
             assert captured[prov][-1]["timeout"] == 30
             assert captured[prov][-1]["idle_timeout"] == 30
             assert "max_timeout" not in captured[prov][-1]
 
         # Positive CONCILE_IDLE_TIMEOUT env override re-enables finite freeze guard cleanly.
         monkeypatch.setenv("CONCILE_IDLE_TIMEOUT", "900")
-        orch.send_message(room_id=rid, prompt="@codex_s finite idle check", wait_seconds=10)
+        orch.send_message(SendRequest(room_id=rid, prompt="@codex_s finite idle check", wait_seconds=10))
         assert captured["codex"][-1]["idle_timeout"] == 900
         monkeypatch.delenv("CONCILE_IDLE_TIMEOUT", raising=False)
 
         # `/goal` without explicit budget also runs fully unlimited (`timeout=28800, idle_timeout=0, max_timeout=0`).
-        orch.send_message(room_id=rid, prompt="@agy_s /goal keep iterating until verified", wait_seconds=10)
+        orch.send_message(SendRequest(room_id=rid, prompt="@agy_s /goal keep iterating until verified", wait_seconds=10))
         assert captured["antigravity"][-1]["timeout"] == 28800
         assert captured["antigravity"][-1]["idle_timeout"] == 0
         assert captured["antigravity"][-1]["max_timeout"] == 0
@@ -1790,7 +1791,7 @@ def test_autopilot_distinguishes_seat_timeout_from_user_stop_and_survives_partia
         monkeypatch.setattr(orch.agy, "run_turn", all_timeout)
         monkeypatch.setattr(orch.codex, "run_turn", all_timeout)
 
-        res1 = orch.send_message(room_id=rid, prompt="Run heavy benchmark", wait_seconds=15)
+        res1 = orch.send_message(SendRequest(room_id=rid, prompt="Run heavy benchmark", wait_seconds=15))
         assert res1["autopilot"]["stop_reason"] == "seat_timeout"
         evs1 = log.list_events(rid, limit=30)
         stop_notes1 = [e for e in evs1 if e["kind"] == "system_note" and e["metadata"].get("autopilot_event") == "stop_andon"]
@@ -1836,7 +1837,7 @@ def test_autopilot_distinguishes_seat_timeout_from_user_stop_and_survives_partia
         monkeypatch.setattr(orch.agy, "run_turn", fake_agy_partial)
         monkeypatch.setattr(orch.codex, "run_turn", fake_codex_partial)
 
-        res2 = orch.send_message(room_id=rid, prompt="Continue multi-seat job", wait_seconds=15)
+        res2 = orch.send_message(SendRequest(room_id=rid, prompt="Continue multi-seat job", wait_seconds=15))
         assert res2["autopilot"]["rounds"] == 2
         assert res2["autopilot"]["stop_reason"] == "quorum_done"
         assert agy_n[0] == 2

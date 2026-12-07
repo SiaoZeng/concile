@@ -67,7 +67,6 @@ OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
     "concile/http_transport.py::make_http_server": 271,
     "concile/ledger_leases.py::LedgerLeaseMixin._acquire_lease_key": 172,
     "concile/scheduler.py::ConcileScheduler._dispatch_claim": 230,
-    "concile/server_dispatch.py::ServerDispatchMixin._execute_room_action": 430,
     "concile/services/goals.py::GoalService.handle_goal_control": 185,
     "concile/services/goals.py::GoalService._reconcile_goals": 208,
     "concile/services/interactions.py::InteractionService.resolve_interaction": 352,

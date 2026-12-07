@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import concile_server
+from concile.dispatch_models import SendRequest
 from concile.event_log import EventLog
 from concile.orchestrator import ConcileOrchestrator
 
@@ -329,9 +330,9 @@ def test_per_seat_serialization_timeout_session_preserve_and_resume_full_rebuild
         rid = room["room_id"]
 
         # 1. Dispatch TWO overlapping turns to `@antigravity` -> MUST serialize (no concurrent `--resume` race!).
-        r1 = orch.send_message(room_id=rid, prompt="@antigravity Erster Auftrag mit Kontext-Marker-ALPHA")
+        r1 = orch.send_message(SendRequest(room_id=rid, prompt="@antigravity Erster Auftrag mit Kontext-Marker-ALPHA"))
         time.sleep(0.05)
-        r2 = orch.send_message(room_id=rid, prompt="@antigravity Zweiter Auftrag")
+        r2 = orch.send_message(SendRequest(room_id=rid, prompt="@antigravity Zweiter Auftrag"))
 
         # Snapshot while running exposes active_runs.
         snap_mid = orch.get_snapshot(rid)
@@ -346,7 +347,7 @@ def test_per_seat_serialization_timeout_session_preserve_and_resume_full_rebuild
 
         # 2. Timeout MUST preserve `agy_session_orig` untouched (no silent blank session!).
         agy.mode = "timeout"
-        r3 = orch.send_message(room_id=rid, prompt="@antigravity Langer Testlauf")
+        r3 = orch.send_message(SendRequest(room_id=rid, prompt="@antigravity Langer Testlauf"))
         _, run3 = _wait_run(srv, rid, r3["run_id"])
         assert run3["status"] == "error"
         assert log.get_seat_session(rid, "antigravity")["external_thread_id"] == "agy_session_orig"
@@ -354,7 +355,7 @@ def test_per_seat_serialization_timeout_session_preserve_and_resume_full_rebuild
         # 3. True SessionResumeError triggers full-history rebuild (`Kontext-Marker-ALPHA` included!).
         agy.mode = "resume_lost"
         agy.fail_resume_once = True
-        r4 = orch.send_message(room_id=rid, prompt="@antigravity ja bitte")
+        r4 = orch.send_message(SendRequest(room_id=rid, prompt="@antigravity ja bitte"))
         _, run4 = _wait_run(srv, rid, r4["run_id"])
         assert run4["status"] == "completed"
         rebuilt_call = agy.calls[-1]
@@ -409,7 +410,7 @@ def test_group_run_distinguishes_partial_error_and_cancelled_and_preserves_parti
         log.ensure_room(room_id=rid, seat_configs=seats)
 
         # 1. Mixed group run: antigravity succeeds, codex fails after partial text -> run.status == "partial_error"
-        res1 = orch.send_message(room_id=rid, prompt="Analyze both", wait_seconds=10)
+        res1 = orch.send_message(SendRequest(room_id=rid, prompt="Analyze both", wait_seconds=10))
         run1 = log.get_run(res1["run_id"])
         assert run1["status"] == "partial_error"
         assert run1["seat_states"]["antigravity"]["status"] == "completed"
@@ -433,7 +434,7 @@ def test_group_run_distinguishes_partial_error_and_cancelled_and_preserves_parti
         # A provider can report cancellation without a Stop from this room.
         agy.mode = "cancel"
         codex.mode = "cancel"
-        res2 = orch.send_message(room_id=rid, prompt="Cancel both", wait_seconds=10)
+        res2 = orch.send_message(SendRequest(room_id=rid, prompt="Cancel both", wait_seconds=10))
         run2 = log.get_run(res2["run_id"])
         assert run2["status"] == "error"
         assert run2["seat_states"]["antigravity"]["status"] == "interrupted"
@@ -514,12 +515,12 @@ def test_effective_access_policies_new_room_defaults_preserve_existing_and_block
 
         # 3. Dispatching directly to blocked @hermes in the read-only room fails BEFORE event append or adapter call!
         with pytest.raises(ValueError, match="unavailable|nicht verfügbar|無法使用|blocked|blockiert|封鎖"):
-            orch.send_message(room_id=ro_room["room_id"], prompt="@hermes read the repo")
+            orch.send_message(SendRequest(room_id=ro_room["room_id"], prompt="@hermes read the repo"))
         assert log.list_events(ro_room["room_id"]) == []
         assert hermes_calls[0] == 0
 
         # 4. Existing full-access room STILL allows Hermes to run cleanly
-        res_ok = orch.send_message(room_id=existing["room_id"], prompt="@hermes hello", wait_seconds=5)
+        res_ok = orch.send_message(SendRequest(room_id=existing["room_id"], prompt="@hermes hello", wait_seconds=5))
         assert log.get_run(res_ok["run_id"])["status"] == "completed"
         assert hermes_calls[0] == 1
     finally:
@@ -560,7 +561,7 @@ def test_stop_intent_must_match_room_run_and_seat_and_a_known_terminal_interrupt
             release.clear()
             codex.unknown = scope == "unknown"
             request = "test-stop-" + scope
-            run = orch.send_message(room_id=rid, prompt="@codex Draft", client_request_id=request)
+            run = orch.send_message(SendRequest(room_id=rid, prompt="@codex Draft", client_request_id=request))
             run_id = run["run_id"]
             assert started.wait(5)
             orch.stop_room_run(other if scope == "room" else rid,
@@ -649,11 +650,11 @@ def test_targeted_stop_cancels_only_selected_seat_including_queue_and_cross_proc
         owner_log.ensure_room(room_id=rid, seat_configs=seats)
 
         # Start group run with both antigravity and codex running
-        r1 = owner.send_message(room_id=rid, prompt="Run both seats")
+        r1 = owner.send_message(SendRequest(room_id=rid, prompt="Run both seats"))
         assert agy.started.wait(3) and codex.started.wait(3)
 
         # Queue a second turn specifically on @codex
-        r2 = owner.send_message(room_id=rid, prompt="@codex queued follow-up")
+        r2 = owner.send_message(SendRequest(room_id=rid, prompt="@codex queued follow-up"))
         time.sleep(0.15)
 
         # Cross-process targeted stop of ONLY @codex via peer process (`stop_room_run(..., seat_handles=["codex"])`)

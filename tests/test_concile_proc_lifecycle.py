@@ -34,6 +34,7 @@ for _p in (ROOT, ROOT / "tests"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from concile.dispatch_models import SendRequest
 from concile import agy_adapter, claude_adapter, hermes_adapter, proc_utils
 from concile.event_log import EventLog
 from concile.log import ROOT_LOGGER_NAME
@@ -623,7 +624,7 @@ def test_close_rejects_new_work_and_is_idempotent(close_harness, monkeypatch):
     h.orch.close()
     assert h.order == ["scheduler.stop"], "second close() must be a no-op"
     with pytest.raises(OrchestratorClosedError, match="draining"):
-        h.orch.send_message(room_id=h.room_id, prompt="@codex hello")
+        h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@codex hello"))
     with pytest.raises(OrchestratorClosedError):
         h.orch.steer_seat(h.room_id, "focus", seat_handle="codex")
     assert not h.providers["codex"].calls
@@ -645,7 +646,7 @@ def test_close_interrupts_running_seat_and_queued_seat_never_starts(close_harnes
     h.record(monkeypatch, h.providers["codex"], "close", "adapter.close:codex")
     h.record(monkeypatch, h.orch.ledger, "release_owner_leases", "release_leases")
 
-    out = h.orch.send_message(room_id=h.room_id, prompt="@codex @pi Write a long report", wait_seconds=0)
+    out = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@codex @pi Write a long report", wait_seconds=0))
     h.gates.wait_passed("codex:streaming")
     assert not h.gates.passed("pi:entered")
     started = time.monotonic()
@@ -770,12 +771,12 @@ def test_close_during_autopilot_rolling_wave_starts_no_wave_after_adapter_close(
             title="Queued", workspace_path=normalize_workspace_path(str(ws)),
             seat_configs=[_seat("claude", "claude", "claude-opus-5")], default_access_mode="read-only",
         )["room_id"]
-        orch.send_message(room_id=room_a, prompt="Build it in parallel", wait_seconds=0)
+        orch.send_message(SendRequest(room_id=room_a, prompt="Build it in parallel", wait_seconds=0))
         gates.wait_passed("pi:entered#1")
         gates.wait_passed("codex:entered#2")  # rolling wave 2 started while @pi still runs wave 1
         assert orch.autopilot._sessions.get(room_a)
         orch.executors.coord.submit(wait_event, release_blocker, "release of the coordinator-pool blocker")
-        queued = orch.send_message(room_id=room_b, prompt="@claude hello", wait_seconds=0)
+        queued = orch.send_message(SendRequest(room_id=room_b, prompt="@claude hello", wait_seconds=0))
         assert not gates.passed("claude:entered#1")
 
         orch.close(timeout=0.5, pool_timeout=0.5)
@@ -783,7 +784,7 @@ def test_close_during_autopilot_rolling_wave_starts_no_wave_after_adapter_close(
         close_at = next(i for i, step in enumerate(order) if step.startswith("adapter.close:"))
         assert "codex" in "".join(providers["codex"].cancel_keys), "the live wave-2 turn was not interrupted"
         with pytest.raises(OrchestratorClosedError):
-            orch.send_message(room_id=room_a, prompt="more", wait_seconds=0)
+            orch.send_message(SendRequest(room_id=room_a, prompt="more", wait_seconds=0))
 
         # The unresponsive turn returns only now; the coordinator wakes up and must stop, not roll on.
         release_pi.set()
@@ -884,7 +885,7 @@ class _QueuedWaveScenario:
 
     def close_with_queued_wave(self) -> "concurrent.futures.Future[Any]":
         """Start the session, wait until @codex's wave 2 is queued, close; return the dropped future."""
-        out = self.orch.send_message(room_id=self.room_id, prompt="Build it in parallel", wait_seconds=0)
+        out = self.orch.send_message(SendRequest(room_id=self.room_id, prompt="Build it in parallel", wait_seconds=0))
         self.root_run_id = out["run_id"]
         # Set only when the coordinator loop returns (the root run is not a detached wave).
         self.coordinator_done = self.orch.runs.run_events[self.root_run_id]

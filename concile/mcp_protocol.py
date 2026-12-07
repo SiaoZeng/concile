@@ -10,8 +10,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Sequence
 
 from concile import __version__
-from concile.providers.drivers import DRIVER_SPECS
-from concile.server_dispatch import DISPATCH_ACTIONS, _MAX_WORKFLOW_WAIT_SECONDS
+from concile.dispatch_models import dispatch_input_schema
 
 SERVER_NAME = "concile"
 SERVER_TITLE = "Concile"
@@ -137,76 +136,8 @@ TOOLS: List[Dict[str, Any]] = [
         "name": "concile_app_dispatch",
         "title": "Concile UI Action",
         "description": "App-only endpoint for sending group/@mention chat messages, updating provider/model/thinking/workspace settings, and room management.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": DISPATCH_ACTIONS},
-                "room_id": {"type": "string"},
-                "title": {"type": "string"},
-                "workspace": {"type": "string"},
-                "layout": {"type": "string", "enum": ["stream", "split"]},
-                "access_mode": {"type": "string", "enum": ["read-only", "workspace-edit", "full-access", "turbo"]},
-                "serial_writers": {"type": "boolean"},
-                "mcp_profile": {"type": "string", "enum": ["lean", "full"]},
-                "auto_mode": {"type": "string", "enum": ["off", "consensus", "complete"]},
-                "auto_max_rounds": {"type": "integer", "minimum": 1, "maximum": 50},
-                "auto_compact": {"type": "boolean"},
-                "locale": {"type": "string"},
-                "pinned": {"type": "boolean"},
-                "unread": {"type": "boolean"},
-                "archived": {"type": "boolean"},
-                "copy_mode": {"type": "string", "enum": ["markdown", "last_round", "room_id", "workspace"]},
-                "prompt": {"type": "string"},
-                "targets": {"type": "array", "items": {"type": "string"}},
-                "seat_handle": {"type": "string"},
-                "run_id": {"type": "string"},
-                "expected_turn_id": {"type": "string"},
-                "client_request_id": {"type": "string"},
-                "interaction_id": {"type": "string"},
-                "decision": {"type": "string"},
-                "resume_now": {"type": "boolean"},
-                "answers": {"type": "object"},
-                "text": {"type": "string"},
-                "expected_goal_revision": {"type": "integer"},
-                "expected_attempt_id": {"type": "string"},
-                "expected_workspace_anchor_hash": {"type": "string"},
-                "expected_policy_hash": {"type": "string"},
-                "expected_provider_request_id": {"type": "string"},
-                "seat_configs": {"type": "array", "items": {"type": "object"}},
-                "filename": {"type": "string"},
-                "mime_type": {"type": "string"},
-                "base64_data": {"type": "string"},
-                "file_path": {"type": "string"},
-                "attachment_id": {"type": "string"},
-                "attachment_ids": {"type": "array", "items": {"type": "string"}},
-                "subaction": {"type": "string"},
-                "payload": {"type": "object"},
-                # `instance_action` (subaction list | save | delete | enable): provider instances.
-                "instance_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,47}$"},
-                "driver": {"type": "string", "enum": sorted(DRIVER_SPECS)},
-                "label": {"type": "string", "maxLength": 60},
-                "config": {"type": "object"},
-                "env": {
-                    "type": "array",
-                    "maxItems": 64,
-                    "description": "Env overlay; secret-like names, and literal values that look like a secret, must use "
-                                   "`ref` (env:NAME or keychain:SERVICE:ACCOUNT).",
-                    "items": {
-                        "type": "object",
-                        "properties": {"name": {"type": "string"}, "value": {"type": "string"}, "ref": {"type": "string"}},
-                        "required": ["name"],
-                        "additionalProperties": False,
-                    },
-                },
-                "enabled": {"type": "boolean"},
-                "wait_seconds": {
-                    "type": "integer",
-                    "description": f"Wait up to {_MAX_WORKFLOW_WAIT_SECONDS} seconds for a started, resumed or verifying workflow.",
-                },
-            },
-            "required": ["action"],
-            "additionalProperties": False,
-        },
+        # Derived from the request dataclasses the server parses every dispatch into (one source, plan 4E).
+        "inputSchema": dispatch_input_schema(),
         "outputSchema": _OBJECT_OUTPUT,
         "annotations": {
             "readOnlyHint": False,

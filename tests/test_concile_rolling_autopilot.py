@@ -11,6 +11,7 @@ from typing import Any, Dict, List
 
 import pytest
 
+from concile.dispatch_models import SendRequest
 from concile.turns import coordinator as coordinator_mod
 from concile.autopilot import build_autopilot_instruction, evaluate_autopilot_round
 from concile.event_log import EventLog
@@ -521,7 +522,7 @@ def test_rolling_complete_peers_advance_while_long_runner_runs_and_late_result_i
 
         res_box: Dict[str, Any] = {}
         t_main = threading.Thread(
-            target=lambda: res_box.update(orch.send_message(room_id=rid, prompt="Evaluate new ASF paper", wait_seconds=20)),
+            target=lambda: res_box.update(orch.send_message(SendRequest(room_id=rid, prompt="Evaluate new ASF paper", wait_seconds=20))),
             daemon=True,
         )
         t_main.start()
@@ -644,7 +645,7 @@ def test_rolling_late_result_arriving_mid_wave2_still_triggers_sync_after_wave2(
         rid = room["room_id"]
         res_box: Dict[str, Any] = {}
         t_main = threading.Thread(
-            target=lambda: res_box.update(orch.send_message(room_id=rid, prompt="Work in parallel", wait_seconds=20)),
+            target=lambda: res_box.update(orch.send_message(SendRequest(room_id=rid, prompt="Work in parallel", wait_seconds=20))),
             daemon=True,
         )
         t_main.start()
@@ -759,7 +760,7 @@ def test_rolling_single_seat_continuation_never_grabs_exclusive_workspace_lease_
         rid = room["room_id"]
         res_box: Dict[str, Any] = {}
         t_main = threading.Thread(
-            target=lambda: res_box.update(orch.send_message(room_id=rid, prompt="Parallel job", wait_seconds=20)),
+            target=lambda: res_box.update(orch.send_message(SendRequest(room_id=rid, prompt="Parallel job", wait_seconds=20))),
             daemon=True,
         )
         t_main.start()
@@ -841,7 +842,7 @@ def test_rolling_deferred_handoff_to_busy_long_runner_executes_after_completion(
         rid = room["room_id"]
         res_box: Dict[str, Any] = {}
         t_main = threading.Thread(
-            target=lambda: res_box.update(orch.send_message(room_id=rid, prompt="Start handoff test", wait_seconds=15)),
+            target=lambda: res_box.update(orch.send_message(SendRequest(room_id=rid, prompt="Start handoff test", wait_seconds=15))),
             daemon=True,
         )
         t_main.start()
@@ -951,7 +952,7 @@ def test_rolling_consensus_two_idle_converge_wait_then_sync_with_third(
         rid = room["room_id"]
         res_box: Dict[str, Any] = {}
         t_main = threading.Thread(
-            target=lambda: res_box.update(orch.send_message(room_id=rid, prompt="Pick A or B", wait_seconds=20)),
+            target=lambda: res_box.update(orch.send_message(SendRequest(room_id=rid, prompt="Pick A or B", wait_seconds=20))),
             daemon=True,
         )
         t_main.start()
@@ -1024,7 +1025,7 @@ def test_rolling_disabled_in_serial_writers_room(tmp_path: Path, monkeypatch: py
             auto_max_rounds=4,
             serial_writers=True,
         )
-        res = orch.send_message(room_id=room["room_id"], prompt="Serial work", wait_seconds=15)
+        res = orch.send_message(SendRequest(room_id=room["room_id"], prompt="Serial work", wait_seconds=15))
         assert res["autopilot"]["stop_reason"] == "quorum_done"
         assert max_concurrent[0] == 1
     finally:
@@ -1099,7 +1100,7 @@ def test_rolling_room_stop_cancels_all_overlapping_waves(
         rid = room["room_id"]
         res_box: Dict[str, Any] = {}
         t_main = threading.Thread(
-            target=lambda: res_box.update(orch.send_message(room_id=rid, prompt="Run both", wait_seconds=15)),
+            target=lambda: res_box.update(orch.send_message(SendRequest(room_id=rid, prompt="Run both", wait_seconds=15))),
             daemon=True,
         )
         t_main.start()
@@ -1175,7 +1176,7 @@ def test_rolling_need_human_waits_for_background_seat_before_emitting_pause_card
         rid = room["room_id"]
         res_box: Dict[str, Any] = {}
         t_main = threading.Thread(
-            target=lambda: res_box.update(orch.send_message(room_id=rid, prompt="Deploy check", wait_seconds=15)),
+            target=lambda: res_box.update(orch.send_message(SendRequest(room_id=rid, prompt="Deploy check", wait_seconds=15))),
             daemon=True,
         )
         t_main.start()
@@ -1275,7 +1276,7 @@ def test_rolling_per_seat_stop_lets_other_wave_finish_and_emits_single_user_stop
         rid = room["room_id"]
         res_box: Dict[str, Any] = {}
         t_main = threading.Thread(
-            target=lambda: res_box.update(orch.send_message(room_id=rid, prompt="Start parallel", wait_seconds=15)),
+            target=lambda: res_box.update(orch.send_message(SendRequest(room_id=rid, prompt="Start parallel", wait_seconds=15))),
             daemon=True,
         )
         t_main.start()
@@ -1385,7 +1386,7 @@ def test_rolling_superseded_by_new_user_message_never_cancels_active_waves(
         rid = room["room_id"]
         res_old: Dict[str, Any] = {}
         t_old = threading.Thread(
-            target=lambda: res_old.update(orch.send_message(room_id=rid, prompt="Old task", wait_seconds=20)),
+            target=lambda: res_old.update(orch.send_message(SendRequest(room_id=rid, prompt="Old task", wait_seconds=20))),
             daemon=True,
         )
         t_old.start()
@@ -1397,7 +1398,7 @@ def test_rolling_superseded_by_new_user_message_never_cancels_active_waves(
         res_new: Dict[str, Any] = {}
         t_new = threading.Thread(
             target=lambda: res_new.update(
-                orch.send_message(room_id=rid, prompt="@antigravity @codex Switch to new task", wait_seconds=20)
+                orch.send_message(SendRequest(room_id=rid, prompt="@antigravity @codex Switch to new task", wait_seconds=20))
             ),
             daemon=True,
         )
@@ -1518,7 +1519,7 @@ def test_ver1_mid_run_serial_writers_toggle_drains_and_runs_wave2_serially_witho
         rid = room["room_id"]
         res_box: Dict[str, Any] = {}
         t_main = threading.Thread(
-            target=lambda: res_box.update(orch.send_message(room_id=rid, prompt="Start parallel", wait_seconds=20)),
+            target=lambda: res_box.update(orch.send_message(SendRequest(room_id=rid, prompt="Start parallel", wait_seconds=20))),
             daemon=True,
         )
         t_main.start()
@@ -1600,7 +1601,7 @@ def test_ver2_serial_writers_and_single_writer_ro_preserve_exclusive_workspace_l
             auto_max_rounds=4,
             serial_writers=True,
         )
-        res1 = orch.send_message(room_id=r_ser["room_id"], prompt="Serial fence check", wait_seconds=15)
+        res1 = orch.send_message(SendRequest(room_id=r_ser["room_id"], prompt="Serial fence check", wait_seconds=15))
         assert res1["autopilot"]["stop_reason"] == "quorum_done"
         assert codex_r2_ws_leased == [True], "serial_writers=True Round 2 writer MUST hold exclusive workspace lease"
 
@@ -1620,7 +1621,7 @@ def test_ver2_serial_writers_and_single_writer_ro_preserve_exclusive_workspace_l
             auto_max_rounds=4,
             serial_writers=False,
         )
-        res2 = orch.send_message(room_id=r_ro["room_id"], prompt="Single writer fence check", wait_seconds=15)
+        res2 = orch.send_message(SendRequest(room_id=r_ro["room_id"], prompt="Single writer fence check", wait_seconds=15))
         assert res2["autopilot"]["stop_reason"] == "quorum_done"
         assert codex_r2_ws_leased == [True], "1-writer + 1-RO Round 2 writer MUST hold exclusive workspace lease"
     finally:
@@ -1706,7 +1707,7 @@ def test_ver3_toctou_background_finishes_during_eval_never_declares_premature_co
             auto_mode="consensus",
             auto_max_rounds=5,
         )
-        res = orch.send_message(room_id=room["room_id"], prompt="Reach 3-way consensus", wait_seconds=15)
+        res = orch.send_message(SendRequest(room_id=room["room_id"], prompt="Reach 3-way consensus", wait_seconds=15))
         assert res["autopilot"]["stop_reason"] == "quorum_consensus"
         assert counts["carbon"] >= 2, f"Carbon MUST participate in discuss round before quorum_consensus: {counts}"
         assert counts["agy"] >= 2 and counts["codex"] >= 2
@@ -1774,7 +1775,7 @@ def test_ver4_scoped_run_id_stop_ignores_finished_wave_and_cancels_overlapping_s
         rid_a = r4a["room_id"]
         res_4a: Dict[str, Any] = {}
         t_4a = threading.Thread(
-            target=lambda: res_4a.update(orch.send_message(room_id=rid_a, prompt="Test 4a", wait_seconds=15)),
+            target=lambda: res_4a.update(orch.send_message(SendRequest(room_id=rid_a, prompt="Test 4a", wait_seconds=15))),
             daemon=True,
         )
         t_4a.start()
@@ -1855,7 +1856,7 @@ def test_ver4_scoped_run_id_stop_ignores_finished_wave_and_cancels_overlapping_s
         rid_b = r4b["room_id"]
         res_4b: Dict[str, Any] = {}
         t_4b = threading.Thread(
-            target=lambda: res_4b.update(orch.send_message(room_id=rid_b, prompt="Test 4b", wait_seconds=15)),
+            target=lambda: res_4b.update(orch.send_message(SendRequest(room_id=rid_b, prompt="Test 4b", wait_seconds=15))),
             daemon=True,
         )
         t_4b.start()
@@ -1932,7 +1933,7 @@ def test_ver5_partial_timeout_after_grace_window_survives_regardless_of_arrival_
             auto_mode="complete",
             auto_max_rounds=5,
         )
-        res = orch.send_message(room_id=room["room_id"], prompt="Partial timeout test", wait_seconds=15)
+        res = orch.send_message(SendRequest(room_id=room["room_id"], prompt="Partial timeout test", wait_seconds=15))
         assert res["autopilot"]["stop_reason"] == "quorum_done"
         assert codex_calls[0] == 2
         assert log.list_active_runs(room_id=room["room_id"]) == []
@@ -1991,7 +1992,7 @@ def test_ver6_pool_submit_failure_never_double_finalizes_or_leaks_wave1_run(
             auto_max_rounds=4,
         )
         rid = room["room_id"]
-        orch.send_message(room_id=rid, prompt="Trigger partial submit fail", wait_seconds=10)
+        orch.send_message(SendRequest(room_id=rid, prompt="Trigger partial submit fail", wait_seconds=10))
         assert log.list_active_runs(room_id=rid) == [], "Wave 1 run must be finalized even on partial submit failure"
         with orch.runs.lock:
             assert not orch.runs.inflight_runs
@@ -2067,7 +2068,7 @@ def test_ver7_deferred_single_idle_discuss_runs_wave2_in_discuss_mode(
         rid = room["room_id"]
         res_box: Dict[str, Any] = {}
         t = threading.Thread(
-            target=lambda: res_box.update(orch.send_message(room_id=rid, prompt="Discuss blocker", wait_seconds=15)),
+            target=lambda: res_box.update(orch.send_message(SendRequest(room_id=rid, prompt="Discuss blocker", wait_seconds=15))),
             daemon=True,
         )
         t.start()
@@ -2140,7 +2141,7 @@ def test_ver9_auto_mode_off_mid_run_drains_silently_without_waiting_note(
         rid = room["room_id"]
         res_box: Dict[str, Any] = {}
         t = threading.Thread(
-            target=lambda: res_box.update(orch.send_message(room_id=rid, prompt="Start then turn off", wait_seconds=15)),
+            target=lambda: res_box.update(orch.send_message(SendRequest(room_id=rid, prompt="Start then turn off", wait_seconds=15))),
             daemon=True,
         )
         t.start()
@@ -2287,7 +2288,7 @@ def test_bf1_serial_writers_toggle_between_eval_and_nested_send_never_drops_wave
             return res
 
         monkeypatch.setattr(log, "append_event", hook_append)
-        out = orch.send_message(room_id=rid, prompt="Trigger BF-1 toggle window", wait_seconds=15)
+        out = orch.send_message(SendRequest(room_id=rid, prompt="Trigger BF-1 toggle window", wait_seconds=15))
         assert toggled[0] is True
         assert agy_n[0] == 2 and codex_n[0] == 2
         assert out["autopilot"]["stop_reason"] == "quorum_done"
@@ -2382,7 +2383,7 @@ def test_bf2_mid_run_serial_writers_drain_prose_only_never_triggers_false_round1
         rid = room["room_id"]
         res_box: Dict[str, Any] = {}
         t = threading.Thread(
-            target=lambda: res_box.update(orch.send_message(room_id=rid, prompt="Analyze first", wait_seconds=15)),
+            target=lambda: res_box.update(orch.send_message(SendRequest(room_id=rid, prompt="Analyze first", wait_seconds=15))),
             daemon=True,
         )
         t.start()
@@ -2473,7 +2474,7 @@ def test_bf3_single_writer_plus_active_ro_peer_keeps_exclusive_workspace_lease_o
         rid = room["room_id"]
         res_box: Dict[str, Any] = {}
         t = threading.Thread(
-            target=lambda: res_box.update(orch.send_message(room_id=rid, prompt="Write while RO reads", wait_seconds=15)),
+            target=lambda: res_box.update(orch.send_message(SendRequest(room_id=rid, prompt="Write while RO reads", wait_seconds=15))),
             daemon=True,
         )
         t.start()
@@ -2615,7 +2616,7 @@ def test_bf4_newly_arrived_after_batch1_workspace_edit_preserves_progress_withou
             auto_max_rounds=6,
         )
         rid = room["room_id"]
-        out = orch.send_message(room_id=rid, prompt="Edit after prose round", wait_seconds=15)
+        out = orch.send_message(SendRequest(room_id=rid, prompt="Edit after prose round", wait_seconds=15))
         assert injected_race[0] is True
         assert batch2_eval_observed == [{"workspace_changed": True, "no_progress_streak_out": 0}], (
             f"Batch 2 after newly_arrived MUST observe deferred workspace_changed=True and reset streak to 0: {batch2_eval_observed}"
@@ -2706,7 +2707,7 @@ def test_bf4_wait_inflight_preserves_deferred_ws_changed_without_false_stagnatio
         rid = room["room_id"]
         res_box: Dict[str, Any] = {}
         t = threading.Thread(
-            target=lambda: res_box.update(orch.send_message(room_id=rid, prompt="Wait inflight progress", wait_seconds=15)),
+            target=lambda: res_box.update(orch.send_message(SendRequest(room_id=rid, prompt="Wait inflight progress", wait_seconds=15))),
             daemon=True,
         )
         t.start()
@@ -2789,7 +2790,7 @@ def test_bf5_cross_process_cancel_watcher_cancels_sibling_wave_as_cancelled_not_
         rid = room["room_id"]
         res_box: Dict[str, Any] = {}
         t = threading.Thread(
-            target=lambda: res_box.update(orch.send_message(room_id=rid, prompt="Start cross-process cancel test", wait_seconds=15)),
+            target=lambda: res_box.update(orch.send_message(SendRequest(room_id=rid, prompt="Start cross-process cancel test", wait_seconds=15))),
             daemon=True,
         )
         t.start()
@@ -2879,7 +2880,7 @@ def test_bf6_done_to_peer_deferred_handoff_survives_12plus_events_and_sync_auto_
         rid = room["room_id"]
         res_box: Dict[str, Any] = {}
         t = threading.Thread(
-            target=lambda: res_box.update(orch.send_message(room_id=rid, prompt="Build and hand off", wait_seconds=15)),
+            target=lambda: res_box.update(orch.send_message(SendRequest(room_id=rid, prompt="Build and hand off", wait_seconds=15))),
             daemon=True,
         )
         t.start()
@@ -2931,7 +2932,7 @@ def test_bf6_done_to_peer_deferred_handoff_survives_12plus_events_and_sync_auto_
 
         monkeypatch.setattr(orch.agy, "run_acp_turn", fake_sync_agy)
         monkeypatch.setattr(orch.codex, "run_turn", fake_sync_codex)
-        sync_out = orch.send_message(room_id=srid, prompt="Sync turn off mid-run", wait_seconds=15)
+        sync_out = orch.send_message(SendRequest(room_id=srid, prompt="Sync turn off mid-run", wait_seconds=15))
         assert sync_out["autopilot"]["stop_reason"] == "auto_off"
 
         # Also verify `stop_room_run` returns `stopped_run_ids` (UX-5 backend contract).

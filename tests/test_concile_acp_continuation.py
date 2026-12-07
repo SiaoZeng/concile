@@ -21,6 +21,7 @@ for _p in (ROOT, ROOT / "tests"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from concile.dispatch_models import SendRequest
 from concile.providers.acp import adapter as acp_adapter
 from concile.providers.acp.adapter import AcpAdapter, elicitation_result_from_response
 from concile.agy_adapter import AgyAdapter
@@ -539,8 +540,8 @@ def test_orchestrated_turn_continuation_lands_as_seat_reply(replay, orch_factory
     adapter = AcpAdapter("hermes_acp")
     h = orch_factory(hermes_acp=adapter)
     try:
-        out = h.orch.send_message(room_id=h.room_id, prompt="@hermes Index the docs in the background",
-                                  wait_seconds=60)
+        out = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@hermes Index the docs in the background",
+                                  wait_seconds=60))
         assert out.get("run_id")
         gates.release("late_update")
         gates.wait_passed("barrier_reply")
@@ -669,7 +670,7 @@ def test_agy_native_acp_orchestrated_continuation_lands_as_seat_reply(replay, or
     room_id = h.log.create_room(title="ACP 1Ha agy", workspace_path=str(workspace),
                                 seat_configs=[dict(_seat("agy", "antigravity"), model="gemini-4-neon")])["room_id"]
     try:
-        out = h.orch.send_message(room_id=room_id, prompt="@agy Build in the background", wait_seconds=60)
+        out = h.orch.send_message(SendRequest(room_id=room_id, prompt="@agy Build in the background", wait_seconds=60))
         assert out.get("run_id") and out["run"]["seat_states"]["agy"]["status"] == "completed", out["run"]
         gates.release("late_update")
         gates.wait_passed("barrier_reply")
@@ -765,9 +766,9 @@ def test_continuation_during_autopilot_session_is_fed_in_as_late_result(orch_fac
 
     def _send() -> None:
         try:
-            box["result"] = h.orch.send_message(room_id=h.room_id, prompt="Ship the feature",
+            box["result"] = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="Ship the feature",
                                                 explicit_targets=["opencode"], auto_mode="complete",
-                                                wait_seconds=60)
+                                                wait_seconds=60))
         except BaseException as exc:  # noqa: BLE001 - re-raised in the test thread
             box["error"] = exc
 

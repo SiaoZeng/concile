@@ -29,6 +29,7 @@ for _p in (ROOT, ROOT / "tests"):
         sys.path.insert(0, str(_p))
 
 import concile_server
+from concile.dispatch_models import SendRequest
 from concile.event_log import EventLog, default_seat_configs
 from concile.i18n import t
 from concile.orchestrator import ConcileOrchestrator
@@ -203,7 +204,7 @@ def test_internal_send_message_rejected_while_room_is_deleting(harness):
     assert harness.orch.room_work.begin_room_deletion(rid)
     try:
         with pytest.raises(RoomDeletionRejected) as err:
-            harness.orch.send_message(room_id=rid, prompt="@codex Scheduled check", client_request_id=request_id)
+            harness.orch.send_message(SendRequest(room_id=rid, prompt="@codex Scheduled check", client_request_id=request_id))
         assert str(err.value) == rejected
         assert harness.log.list_runs(rid, limit=10, include_all_running=True) == []
         assert harness.log.list_events(rid) == []
@@ -215,7 +216,7 @@ def test_internal_send_message_rejected_while_room_is_deleting(harness):
         harness.orch.room_work.end_room_deletion(rid)
 
     # Without the fence the same internal call registers and runs normally.
-    result = harness.orch.send_message(room_id=rid, prompt="@codex Scheduled check")
+    result = harness.orch.send_message(SendRequest(room_id=rid, prompt="@codex Scheduled check"))
     harness.gates.wait_reached(GATE)
     with harness.orch.runs.lock:
         assert result["run_id"] in harness.orch.runs.inflight_runs
@@ -241,7 +242,7 @@ def test_send_message_fenced_after_admission_is_refused_at_run_registration(harn
     monkeypatch.setattr(harness.log, "create_run", _create_run_then_fence)
     try:
         with pytest.raises(RoomDeletionRejected) as err:
-            harness.orch.send_message(room_id=rid, prompt="@codex Scheduled check", client_request_id=request_id)
+            harness.orch.send_message(SendRequest(room_id=rid, prompt="@codex Scheduled check", client_request_id=request_id))
         assert str(err.value) == t("dispatch.app.room_deleting", "en", room=rid)
         runs = harness.log.list_runs(rid, limit=10, include_all_running=True)
         assert len(runs) == 1 and runs[0]["status"] == "cancelled"
@@ -329,7 +330,7 @@ def test_auto_live_steer_to_a_deleting_room_is_rejected(harness, monkeypatch):
     assert harness.orch.room_work.begin_room_deletion(rid)
     try:
         with pytest.raises(RoomDeletionRejected) as err:
-            harness.orch.send_message(room_id=rid, prompt="@codex Focus on the parser")
+            harness.orch.send_message(SendRequest(room_id=rid, prompt="@codex Focus on the parser"))
         assert str(err.value) == rejected
     finally:
         harness.orch.room_work.end_room_deletion(rid)
@@ -350,7 +351,7 @@ def test_auto_live_steer_to_a_deleting_room_is_rejected(harness, monkeypatch):
     monkeypatch.setattr(harness.log, "get_room", _get_room_then_fence)
     try:
         with pytest.raises(RoomDeletionRejected) as err:
-            harness.orch.send_message(room_id=rid, prompt="@codex Focus on the parser", client_request_id=request_id)
+            harness.orch.send_message(SendRequest(room_id=rid, prompt="@codex Focus on the parser", client_request_id=request_id))
         assert str(err.value) == rejected
         assert harness.orch.ledger.get_request(request_id, scope_room_id=rid)["status"] == "failed"
     finally:
@@ -362,7 +363,7 @@ def test_auto_live_steer_to_a_deleting_room_is_rejected(harness, monkeypatch):
     assert len(harness.log.list_runs(rid, limit=10, include_all_running=True)) == 1
 
     # Without the fence the same follow-up is live-steered into the running turn.
-    steered = harness.orch.send_message(room_id=rid, prompt="@codex Focus on the parser")
+    steered = harness.orch.send_message(SendRequest(room_id=rid, prompt="@codex Focus on the parser"))
     assert steered.get("live_steered") is True
     harness.gates.release(GATE)
     assert harness.orch.room_work.wait_room_idle(rid, 20.0)
@@ -474,7 +475,7 @@ def _start_rolling_wave_two(h: AutopilotDeleteHarness) -> None:
     codex.script("reply", text=_CONTINUE)
     codex.script("reply", text=_DONE.format("parser and tests complete"), gate="codex:hold2")
     pi.script("reply", text=_DONE.format("documentation complete"), gate="pi:hold")
-    out = h.orch.send_message(room_id=h.room_id, prompt="Build the parser and document it")
+    out = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="Build the parser and document it"))
     assert out["autopilot"]["active"] is True
     h.gates.wait_reached("codex:hold2")
     h.gates.wait_reached("pi:hold")
@@ -599,7 +600,7 @@ def test_rolling_wave_submitted_after_the_fence_starts_no_seat(autopilot_factory
 
     monkeypatch.setattr(h.orch.rooms, "ensure_cancel_watcher", _registered_then_fence)
     try:
-        h.orch.send_message(room_id=rid, prompt="Build the parser and document it")
+        h.orch.send_message(SendRequest(room_id=rid, prompt="Build the parser and document it"))
         h.gates.wait_passed("fence:raised")
         h.gates.release("pi:hold")
         assert h.orch.room_work.wait_room_idle(rid, 20.0)
@@ -622,7 +623,7 @@ def test_delete_room_while_autopilot_coordinator_is_between_rounds(autopilot_fac
     codex = h.providers["codex"]
     codex.script("reply", text=_CONTINUE)
     codex.default_text = _DONE.format("parser complete")
-    h.orch.send_message(room_id=rid, prompt="Build the parser")
+    h.orch.send_message(SendRequest(room_id=rid, prompt="Build the parser"))
     h.gates.wait_reached(COORD_GATE)
     blockers = h.orch.room_work.room_idle_blockers(rid)
     assert blockers == ["run_executors=1", "autopilot_effects=1"], blockers

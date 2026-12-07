@@ -11,6 +11,7 @@ from typing import Any, Dict
 
 import pytest
 
+from concile.dispatch_models import SendRequest
 from concile.event_log import EventLog
 from concile.execution_ledger import ExecutionLedger, session_lease_key
 from concile.orchestrator import ConcileOrchestrator
@@ -239,12 +240,12 @@ def test_bind_run_session_aborts_on_lost_writer_fence(tmp_path: Path, monkeypatc
             }
 
         monkeypatch.setattr(orch.codex, "run_turn", _fake_codex_run)
-        res = orch.send_message(
+        res = orch.send_message(SendRequest(
             room_id=rid,
             prompt="edit file",
             explicit_targets=["codex"],
             wait_seconds=10.0,
-        )
+        ))
         assert stolen_count[0] == 1
         run = log.get_run(res["run_id"])
         assert run is not None
