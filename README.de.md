@@ -5,7 +5,7 @@
 **Eigenständiger Multi-Provider-KI-Gruppenchat & Konsens-Arbeitsbereich**  
 für **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop** und **Hermes Desktop / CLI**
 
-[![Version](https://img.shields.io/badge/Version-1.2.0-1A73E8)](#)
+[![Version](https://img.shields.io/badge/Version-1.3.0-1A73E8)](#)
 [![Lizenz: MIT](https://img.shields.io/badge/Lizenz-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20nur%20Stdlib-3776AB)](#)
 [![Protokoll](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
