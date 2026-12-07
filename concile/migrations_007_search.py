@@ -23,15 +23,24 @@ Design:
 * **Without FTS5** (or with SQLite < 3.43, which lacks `contentless_delete`) the migration logs a warning, creates
   nothing and still completes; `concile/search.py` reports "search unavailable" and creates the index
   (`ensure_search_index`) the first time search runs on a SQLite build that has it.
+* **Opened later by such a runtime** (a database migrated on a capable SQLite, then opened by a Python whose SQLite
+  lacks FTS5 or `contentless_delete`; `MIN_SQLITE_VERSION` allows 3.35): every events insert, update and delete
+  runs an index trigger that runtime cannot execute ("no such module" / "unrecognized option"). On every open
+  (`db_schema.migrate_database`) `disable_unloadable_search_index` therefore drops the three triggers in one
+  transaction (logged; no data loss, the index is derived). The `events_fts` table itself stays: dropping a virtual
+  table needs its module, and SQLite builds in defensive mode forbid editing the schema table. Without its triggers
+  nothing reads or writes it, search answers "search unavailable", and the first search on a capable runtime finds
+  the incomplete index (`search_index_state` = `partial`), drops it and rebuilds and backfills it.
 
 Self-contained on purpose: `db_schema` imports this module, so it must not import `db_schema`.
 """
 
 from __future__ import annotations
 
+import functools
 import sqlite3
 import time
-from typing import Iterable, Tuple
+from typing import Callable, Iterable, Tuple
 
 from concile.log import get_logger
 from concile.redaction import redact_text
@@ -58,11 +67,13 @@ END"""),
 END"""),
 )
 
+SEARCH_TRIGGER_NAMES: Tuple[str, ...] = tuple(name for name, _ in SEARCH_TRIGGERS)
+
 _BACKFILL_BATCH = 500
 
 
-def fts5_supported() -> bool:
-    """Whether this SQLite build can hold the index (FTS5 with `contentless_delete` and the trigram tokenizer)."""
+@functools.lru_cache(maxsize=1)
+def _probe_fts5() -> bool:
     probe = sqlite3.connect(":memory:")
     try:
         probe.execute(SEARCH_TABLE_DDL)
@@ -74,9 +85,75 @@ def fts5_supported() -> bool:
         probe.close()
 
 
+def fts5_supported() -> bool:
+    """Whether this SQLite build can hold the index (FTS5 with `contentless_delete` and the trigram tokenizer).
+
+    Probed once per process (the linked SQLite cannot change), since every database open asks.
+    """
+    return _probe_fts5()
+
+
 def search_index_exists(conn: sqlite3.Connection) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
                         (SEARCH_TABLE,)).fetchone() is not None
+
+
+def _present_search_objects(conn: sqlite3.Connection) -> Tuple[str, ...]:
+    names = (SEARCH_TABLE,) + SEARCH_TRIGGER_NAMES
+    rows = conn.execute(f"SELECT name FROM sqlite_master WHERE name IN ({', '.join('?' for _ in names)})", names)
+    present = {row[0] for row in rows}
+    return tuple(name for name in names if name in present)
+
+
+def search_index_state(conn: sqlite3.Connection) -> str:
+    """`complete` (table and all three triggers), `absent` (none of them) or `partial` (anything else, e.g. the
+    table left behind by a runtime that could not load it and dropped its triggers)."""
+    present = _present_search_objects(conn)
+    if not present:
+        return "absent"
+    return "complete" if len(present) == 1 + len(SEARCH_TRIGGER_NAMES) else "partial"
+
+
+def drop_search_index(conn: sqlite3.Connection) -> None:
+    """Drop the triggers and the index (caller holds a write transaction; needs a runtime that loads FTS5)."""
+    for name in SEARCH_TRIGGER_NAMES:
+        conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+    conn.execute(f"DROP TABLE IF EXISTS {SEARCH_TABLE}")
+
+
+def disable_unloadable_search_index(connect: Callable[[], sqlite3.Connection]) -> Tuple[str, ...]:
+    """On a runtime that cannot load the index, drop its triggers so event writes keep working; the dropped names.
+
+    Does nothing (and opens no connection) on a capable runtime. `connect` returns an autocommit connection to the
+    database; the triggers are dropped in one `BEGIN IMMEDIATE` transaction. The index table stays (see the module
+    docstring); a capable runtime rebuilds the index on its first search (`search.ensure_search_index`).
+    """
+    if fts5_supported():
+        return ()
+    conn = connect()
+    try:
+        triggers = tuple(name for name in _present_search_objects(conn) if name in SEARCH_TRIGGER_NAMES)
+        if not triggers:
+            return ()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            triggers = tuple(name for name in _present_search_objects(conn) if name in SEARCH_TRIGGER_NAMES)
+            for name in triggers:
+                conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+    if triggers:
+        logger.warning(
+            "SQLite %s cannot load the full-text index %s (needs FTS5 with contentless_delete, SQLite >= 3.43): "
+            "dropped its triggers %s so messages, rewinds and deletions keep working; search is unavailable until "
+            "Concile runs on a SQLite build with it, which then rebuilds the index.",
+            sqlite3.sqlite_version, SEARCH_TABLE, ", ".join(triggers))
+    return triggers
 
 
 def _backfill_rows(conn: sqlite3.Connection) -> Iterable[Tuple[int, str, str, str]]:
