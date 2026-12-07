@@ -57,6 +57,7 @@ from concile.redaction import (
     redact_nested,
     redact_text,
 )
+from concile.turns.coordinator import AutopilotSession
 from concile.turns.plan import (
     ROUTE_STOP,
     SESSION_CONTINUE,
@@ -83,6 +84,7 @@ from concile.slash_commands import (
     seat_execution_kind,
     validate_slash_dispatch,
 )
+from concile.turns.waves import InflightRun
 from concile.workflows import WorkflowError
 from concile.workspace_evidence import (
     capture_artifact_fingerprint,
@@ -285,9 +287,9 @@ class OrchestratorTurnMixin:
         tgt_set = {c["handle"] for c in targets}
         with self._run_lock:
             return any(
-                len(prev.get("participants") or ()) > 1
-                and not prev["cancel_ev"].is_set()
-                and not (prev.get("superseded_ev") is not None and prev["superseded_ev"].is_set())
+                len(prev.participants) > 1
+                and not prev.cancel_ev.is_set()
+                and not prev.superseded_ev.is_set()
                 and any(
                     info.get("room_id") == room_id and info.get("seat_handle") not in tgt_set
                     for info in self._active_seats.values()
@@ -957,23 +959,18 @@ class OrchestratorTurnMixin:
         autopilot_active = plan.autopilot.active
         ap_max_rounds = plan.autopilot.max_rounds
         all_enabled_handles = [c["handle"] for c in seat_configs if c.get("enabled")]
-        ap_session: Optional[Dict[str, Any]] = None
+        ap_session: Optional[AutopilotSession] = None
         ap_cancel_ev: Optional[threading.Event] = None
         ap_superseded_ev: Optional[threading.Event] = None
         if plan.autopilot.session == SESSION_CONTINUE:
             ap_session = _autopilot_session
-            ap_cancel_ev = ap_session["cancel_ev"]
-            ap_superseded_ev = ap_session.get("superseded_ev")
+            ap_cancel_ev = ap_session.cancel_ev
+            ap_superseded_ev = ap_session.superseded_ev
         elif plan.autopilot.session == SESSION_START:
             ap_cancel_ev = threading.Event()
             ap_superseded_ev = threading.Event()
-            ap_session = {
-                "cancel_ev": ap_cancel_ev,
-                "superseded_ev": ap_superseded_ev,
-                "run_id": "",
-                "run_ids": set(),
-                "participants": [c["handle"] for c in targets],
-            }
+            ap_session = AutopilotSession(cancel_ev=ap_cancel_ev, superseded_ev=ap_superseded_ev,
+                                          participants=[c["handle"] for c in targets])
         ap_summary: Dict[str, Any] = {
             "mode": effective_auto_mode,
             "active": autopilot_active,
@@ -1074,20 +1071,13 @@ class OrchestratorTurnMixin:
         serial_cancelled_seats: Set[str] = set()
         pending_guidance: Dict[str, List[Dict[str, Any]]] = {}
         agy_native_slash_handles: Set[str] = set(plan.native_slash_handles)
-        inflight_entry: Dict[str, Any] = {
-            "room_id": room_id,
-            "cancel_ev": cancel_ev,
-            "seat_cancel_evs": seat_cancel_evs,
-            "cancelled_seats": set(),
-            "serial_lock": serial_lock,
-            "pending_serial_seats": pending_serial_seats,
-            "unstarted_seats": unstarted_seats,
-            "serial_cancelled_seats": serial_cancelled_seats,
-            "pending_guidance": pending_guidance,
-            "serial_current_seat": targets[0]["handle"] if (serial_chat and targets) else "",
-            "native_slash_handles": agy_native_slash_handles,
-            "locale": run_locale,
-        }
+        inflight_entry = InflightRun(
+            room_id=room_id, cancel_ev=cancel_ev, seat_cancel_evs=seat_cancel_evs, locale=run_locale,
+            serial_lock=serial_lock, pending_serial_seats=pending_serial_seats, unstarted_seats=unstarted_seats,
+            serial_cancelled_seats=serial_cancelled_seats, pending_guidance=pending_guidance,
+            native_slash_handles=agy_native_slash_handles,
+            serial_current_seat=targets[0]["handle"] if (serial_chat and targets) else "",
+        )
         superseded_wakers: List[Any] = []
         # A barrier raised after `create_run` refuses the run before registration. One raised later still holds:
         # every seat claims its `seat.turn.start` effect, which a room under its barrier refuses (Anhang C.2).
@@ -1101,20 +1091,15 @@ class OrchestratorTurnMixin:
                         # Mark prior autopilot sessions as superseded (never `cancel_ev`!) so active
                         # turns finish cleanly without spurious `turn/interrupt` or false `user_stop`.
                         for prev_ap in self._autopilot_sessions.get(room_id, ()):
-                            sup_ev = prev_ap.get("superseded_ev")
-                            if sup_ev is not None:
-                                sup_ev.set()
-                            else:
-                                prev_ap["cancel_ev"].set()
-                            cb = prev_ap.get("wakeup_cb")
-                            if callable(cb):
-                                superseded_wakers.append(cb)
-                        ap_session["run_id"] = run_id
-                        ap_session.setdefault("run_ids", set()).add(run_id)
+                            prev_ap.superseded_ev.set()
+                            if prev_ap.wakeup_cb is not None:
+                                superseded_wakers.append(prev_ap.wakeup_cb)
+                        ap_session.run_id = run_id
+                        ap_session.run_ids.add(run_id)
                         self._autopilot_sessions.setdefault(room_id, []).append(ap_session)
                     else:
-                        ap_session["run_id"] = run_id
-                        ap_session.setdefault("run_ids", set()).add(run_id)
+                        ap_session.run_id = run_id
+                        ap_session.run_ids.add(run_id)
                 self._inflight_runs[run_id] = inflight_entry
         if room_deleting:
             # Nothing was started: close the persisted run and its reserved attempts so the deletion
@@ -1395,7 +1380,7 @@ class OrchestratorTurnMixin:
                                 )
                             rolling_multi_seat_ap = bool(
                                 ap_session is not None
-                                and ap_session.get("rolling_multi_writer") is True
+                                and ap_session.rolling_multi_writer
                             )
                             share_workspace_with_room_peers = parallel_shared_writers or (
                                 (sibling_peer_active or rolling_multi_seat_ap)
@@ -2476,11 +2461,9 @@ class OrchestratorTurnMixin:
                         self._run_events.pop(run_id, None)
                         self._cancelled_runs.discard(run_id)
                         if ap_session is not None:
-                            rids_set = ap_session.get("run_ids")
-                            if isinstance(rids_set, set):
-                                rids_set.discard(run_id)
-                                if ap_session.get("run_id") == run_id:
-                                    ap_session["run_id"] = next(iter(rids_set), "")
+                            ap_session.run_ids.discard(run_id)
+                            if ap_session.run_id == run_id:
+                                ap_session.run_id = next(iter(ap_session.run_ids), "")
                     if _results_sink is not None:
                         with res_lock:
                             _results_sink.extend(results)
@@ -2691,8 +2674,8 @@ class OrchestratorTurnMixin:
 
                     if ap_session is not None:
                         with self._run_lock:
-                            ap_session["wakeup_cb"] = _wake_coord
-                            ap_session["rolling_multi_writer"] = bool(len(writers) > 1 and not strict_serial)
+                            ap_session.wakeup_cb = _wake_coord
+                            ap_session.rolling_multi_writer = bool(len(writers) > 1 and not strict_serial)
 
                     detach_ctx: Dict[str, Any] = {
                         "cond": state_cond,
@@ -3198,7 +3181,7 @@ class OrchestratorTurnMixin:
                             live_serial_now = bool(live_room.get("serial_writers", False))
                             if live_serial_now and ap_session is not None:
                                 with self._run_lock:
-                                    ap_session["rolling_multi_writer"] = False
+                                    ap_session.rolling_multi_writer = False
                             if live_serial_now and live_inflight:
                                 no_progress_streak = min(prev_no_progress_streak, no_progress_streak)
                                 stance_key = prev_stance_key_snap
@@ -3235,7 +3218,7 @@ class OrchestratorTurnMixin:
 
                             ap_participants = list(dict.fromkeys(ap_participants + next_targets))
                             if ap_session is not None:
-                                ap_session["participants"] = list(ap_participants)
+                                ap_session.participants = list(ap_participants)
                             if effective_auto_mode == "complete":
                                 live_seat_map = {c["handle"]: c for c in live_room["seat_configs"]}
                                 for h in next_targets:
@@ -3425,7 +3408,7 @@ class OrchestratorTurnMixin:
                                         unstarted_seats.discard(handle)
                                     seat_queued_notes = list(pending_guidance.pop(handle, ()))
                                     if not pre_cancelled:
-                                        inflight_entry["serial_current_seat"] = handle
+                                        inflight_entry.serial_current_seat = handle
                                 if pre_cancelled:
                                     err_text = t("error.cancelled_queued", run_locale)
                                     self.log.coalescer.update_seat(
@@ -3732,7 +3715,7 @@ class OrchestratorTurnMixin:
 
                             ap_participants = list(dict.fromkeys(ap_participants + next_targets))
                             if ap_session is not None:
-                                ap_session["participants"] = list(ap_participants)
+                                ap_session.participants = list(ap_participants)
                             if effective_auto_mode == "complete":
                                 live_seat_map = {c["handle"]: c for c in live_room["seat_configs"]}
                                 for h in next_targets:

@@ -42,6 +42,7 @@ from concile.orchestrator import ConcileOrchestrator
 from concile.providers.transport import rpc_connection
 from concile.providers.transport.rpc_connection import RpcConnectionClosed
 from concile.scheduler import ConcileScheduler
+from concile.turns.waves import InflightRun
 from concile.worker import WorkerError, WorkerServer, _rotate_worker_log
 from replay.fake_popen import ReplayProcessFactory
 from replay.harness import isolate_env, make_stub_bin
@@ -834,7 +835,8 @@ def test_cancel_watcher_logs_a_failing_cancel_lookup_and_keeps_watching(
         monkeypatch.setattr(orch.log, "cancel_requested_runs", _failing_lookup)
         monkeypatch.setattr(cancel_mod.time, "sleep", lambda _s: None)
         with orch._run_lock:
-            orch._inflight_runs["run_watch_test"] = {"cancelled_seats": set()}
+            orch._inflight_runs["run_watch_test"] = InflightRun(
+                room_id="room_watch_test", cancel_ev=threading.Event(), seat_cancel_evs={}, locale="en")
         orch._cancel_watch_loop()
         assert len(calls) == 3, "a failing lookup must not stop the watcher"
         records = [r for r in capture_concile_log.records if "cancel watcher could not read cancel requests" in r.getMessage()]

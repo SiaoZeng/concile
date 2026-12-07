@@ -920,7 +920,7 @@ def test_autopilot_per_seat_stop_and_unrelated_run_id_stop(
         orch.stop_room_run(rid, run_id="run_unrelated_999")
         with orch._run_lock:
             sessions = orch._autopilot_sessions.get(rid, [])
-            assert len(sessions) == 1 and not sessions[0]["cancel_ev"].is_set()
+            assert len(sessions) == 1 and not sessions[0].cancel_ev.is_set()
 
         # Per-seat stop on @codex must halt autopilot with user_stop instead of waking @codex in Round 2!
         orch.stop_room_run(rid, seat_handles=["codex"])

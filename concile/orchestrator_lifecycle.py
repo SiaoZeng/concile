@@ -143,14 +143,13 @@ class OrchestratorLifecycleMixin:
         wakers: List[Callable[[], Any]] = []
         with self._run_lock:
             for info in self._inflight_runs.values():
-                for ev in [info["cancel_ev"], *(info.get("seat_cancel_evs") or {}).values()]:
+                for ev in [info.cancel_ev, *info.seat_cancel_evs.values()]:
                     ev.set()
             for entries in self._autopilot_sessions.values():
                 for entry in entries:
-                    entry["cancel_ev"].set()
-                    cb = entry.get("wakeup_cb")
-                    if callable(cb):
-                        wakers.append(cb)
+                    entry.cancel_ev.set()
+                    if entry.wakeup_cb is not None:
+                        wakers.append(entry.wakeup_cb)
             active = [(key, info) for key, info in self._active_seats.items() if id(info) not in interrupted]
         for cb in wakers:
             self._shutdown_step("Autopilot coordinator wakeup", cb)

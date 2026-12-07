@@ -18,6 +18,7 @@ from concile.redaction import normalize_seat_handle, redact_text
 from concile.slash_commands import find_embedded_agy_slash
 from concile.log import RateLimiter, get_logger
 from concile.turns.effects import AUTOPILOT, SEAT_TURN, RoomDeletionRejected
+from concile.turns.waves import InflightRun
 
 logger = get_logger(__name__)
 _LOG_LIMITER = RateLimiter(30.0)
@@ -131,44 +132,37 @@ class OrchestratorCancelMixin:
             candidates = [
                 (rid_cand, info)
                 for rid_cand, info in reversed(list(self._inflight_runs.items()))
-                if info.get("room_id") == room_id and (not run_id or rid_cand == run_id)
+                if info.room_id == room_id and (not run_id or rid_cand == run_id)
             ]
 
         matched_run_id = ""
-        matched_info: Optional[Dict[str, Any]] = None
+        matched_info: Optional[InflightRun] = None
         note_items: List[Dict[str, Any]] = []
         note_counts: Dict[str, int] = {}
         waiting_for = ""
         eff_locale = locale or self._effective_locale()
 
         for rid_cand, info in candidates:
-            s_lock = info.get("serial_lock")
-            pending = info.get("unstarted_seats") if allow_any_unstarted else info.get("pending_serial_seats")
-            cancelled = info.get("serial_cancelled_seats") or set()
-            cancelled_seats = info.get("cancelled_seats") or set()
-            cancel_ev = info.get("cancel_ev")
-            seat_cancel_evs = info.get("seat_cancel_evs") or {}
-            if s_lock is None or pending is None:
+            pending = info.unstarted_seats if allow_any_unstarted else info.pending_serial_seats
+            seat_cancel_evs = info.seat_cancel_evs
+            if info.cancel_ev.is_set():
                 continue
-            if cancel_ev is not None and cancel_ev.is_set():
-                continue
-            with s_lock:
+            with info.serial_lock:
                 if not all(
                     h in pending
-                    and h not in cancelled
-                    and h not in cancelled_seats
+                    and h not in info.serial_cancelled_seats
+                    and h not in info.cancelled_seats
                     and not (seat_cancel_evs.get(h) is not None and seat_cancel_evs[h].is_set())
                     for h in handles
                 ):
                     continue
-                agy_native = info.get("native_slash_handles") or set()
-                if any(h in agy_native for h in handles):
+                if any(h in info.native_slash_handles for h in handles):
                     embedded = find_embedded_agy_slash(clean)
                     if embedded:
                         raise ValueError(
                             f"Embedded slash token `{embedded}` cannot be attached to a queued native Antigravity slash turn."
                         )
-                pending_guidance = info.setdefault("pending_guidance", {})
+                pending_guidance = info.pending_guidance
                 pub_ev = threading.Event()
                 for h in handles:
                     item: Dict[str, Any] = {
@@ -180,8 +174,8 @@ class OrchestratorCancelMixin:
                     pending_guidance.setdefault(h, []).append(item)
                     note_items.append(item)
                     note_counts[h] = len(pending_guidance[h])
-                waiting_for = str(info.get("serial_current_seat") or "").strip()
-                eff_locale = str(info.get("locale") or eff_locale)
+                waiting_for = str(info.serial_current_seat or "").strip()
+                eff_locale = str(info.locale or eff_locale)
                 matched_run_id = rid_cand
                 matched_info = info
                 break
@@ -190,7 +184,7 @@ class OrchestratorCancelMixin:
             return None
 
         recips = ", ".join("@" + h for h in handles)
-        s_lock = matched_info.get("serial_lock")
+        s_lock = matched_info.serial_lock
         ev: Optional[Dict[str, Any]] = None
         try:
             ev = self.log.append_event(
@@ -208,20 +202,18 @@ class OrchestratorCancelMixin:
                 },
             )
             ev_seq = int(ev.get("seq") or 0)
-            if s_lock is not None:
-                with s_lock:
-                    for item in note_items:
-                        item["seq"] = ev_seq
+            with s_lock:
+                for item in note_items:
+                    item["seq"] = ev_seq
         except Exception:
-            if s_lock is not None:
-                with s_lock:
-                    pg = matched_info.get("pending_guidance") or {}
-                    for h in handles:
-                        lst = pg.get(h)
-                        if lst:
-                            pg[h] = [it for it in lst if it not in note_items]
-                    for item in note_items:
-                        item["failed"] = True
+            with s_lock:
+                pg = matched_info.pending_guidance
+                for h in handles:
+                    lst = pg.get(h)
+                    if lst:
+                        pg[h] = [it for it in lst if it not in note_items]
+                for item in note_items:
+                    item["failed"] = True
             raise
         finally:
             if note_items:
@@ -229,25 +221,20 @@ class OrchestratorCancelMixin:
 
         assert ev is not None
         ev_seq = int(ev.get("seq") or 0)
-        if s_lock is not None:
-            with s_lock:
-                still_pending = (
-                    matched_info.get("unstarted_seats")
-                    if allow_any_unstarted
-                    else matched_info.get("pending_serial_seats")
-                ) or set()
-                waiting_now = str(matched_info.get("serial_current_seat") or waiting_for).strip()
-                updates: List[tuple] = []
-                for h in handles:
-                    if h in still_pending:
-                        cnt = len((matched_info.get("pending_guidance") or {}).get(h) or ()) or note_counts.get(h, 1)
-                        if waiting_now and waiting_now != h:
-                            act = t("status.queued_serial_peer_noted", eff_locale, seat="@" + waiting_now, count=cnt)
-                        else:
-                            act = t("status.queued_noted", eff_locale, count=cnt)
-                        updates.append((h, act))
-            for h, act in updates:
-                self.log.coalescer.update_seat(matched_run_id, h, {"activity": act}, only_if_status="queued")
+        with s_lock:
+            still_pending = matched_info.unstarted_seats if allow_any_unstarted else matched_info.pending_serial_seats
+            waiting_now = str(matched_info.serial_current_seat or waiting_for).strip()
+            updates: List[tuple] = []
+            for h in handles:
+                if h in still_pending:
+                    cnt = len(matched_info.pending_guidance.get(h) or ()) or note_counts.get(h, 1)
+                    if waiting_now and waiting_now != h:
+                        act = t("status.queued_serial_peer_noted", eff_locale, seat="@" + waiting_now, count=cnt)
+                    else:
+                        act = t("status.queued_noted", eff_locale, count=cnt)
+                    updates.append((h, act))
+        for h, act in updates:
+            self.log.coalescer.update_seat(matched_run_id, h, {"activity": act}, only_if_status="queued")
 
         return {
             "queued": True,
@@ -389,7 +376,7 @@ class OrchestratorCancelMixin:
         wakers: List[Any] = []
         effective_run_ids: Set[str] = set(run_ids)
         persisted_rids: Set[str] = set(run_ids)
-        targets: Dict[str, Dict[str, Any]] = {}
+        targets: Dict[str, InflightRun] = {}
         active: Dict[str, Dict[str, Any]] = {}
         serial_targets: List[Any] = []
         for attempt in range(4):
@@ -397,11 +384,7 @@ class OrchestratorCancelMixin:
             with self._run_lock:
                 if norm_seats is None and effective_run_ids:
                     for entry in self._autopilot_sessions.get(room_id, ()):
-                        raw_rids = entry.get("run_ids")
-                        if isinstance(raw_rids, set):
-                            entry_rids = set(raw_rids)
-                        else:
-                            entry_rids = {entry["run_id"]} if entry.get("run_id") else set()
+                        entry_rids = set(entry.run_ids)
                         if entry_rids & effective_run_ids:
                             effective_run_ids.update(entry_rids)
                             to_persist.update(r for r in entry_rids if r and r not in persisted_rids)
@@ -410,32 +393,26 @@ class OrchestratorCancelMixin:
                 else:
                     if norm_seats is None and effective_run_ids:
                         for entry in self._autopilot_sessions.get(room_id, ()):
-                            raw_rids = entry.get("run_ids")
-                            if isinstance(raw_rids, set):
-                                entry_rids = set(raw_rids)
-                            else:
-                                entry_rids = {entry["run_id"]} if entry.get("run_id") else set()
-                            if entry_rids & effective_run_ids:
-                                entry["cancel_ev"].set()
-                                cb = entry.get("wakeup_cb")
-                                if callable(cb):
-                                    wakers.append(cb)
+                            if set(entry.run_ids) & effective_run_ids:
+                                entry.cancel_ev.set()
+                                if entry.wakeup_cb is not None:
+                                    wakers.append(entry.wakeup_cb)
                     targets = {
                         rid: info for rid, info in self._inflight_runs.items()
-                        if info["room_id"] == room_id and rid in effective_run_ids
+                        if info.room_id == room_id and rid in effective_run_ids
                     }
                     for rid, info in targets.items():
                         if norm_seats is None:
-                            info["cancel_ev"].set()
-                            for ev in (info.get("seat_cancel_evs") or {}).values():
+                            info.cancel_ev.set()
+                            for ev in info.seat_cancel_evs.values():
                                 ev.set()
                             self._cancelled_runs.add(rid)
                         else:
-                            seat_evs = info.get("seat_cancel_evs") or {}
+                            seat_evs = info.seat_cancel_evs
                             for h in norm_seats:
                                 if h in seat_evs:
                                     seat_evs[h].set()
-                            info.setdefault("cancelled_seats", set()).update(norm_seats)
+                            info.cancelled_seats.update(norm_seats)
                     active = {
                         key: info for key, info in self._active_seats.items()
                         if info.get("room_id") == room_id
@@ -445,16 +422,15 @@ class OrchestratorCancelMixin:
                     serial_targets = [
                         (
                             rid,
-                            info["serial_lock"],
-                            info.get("pending_serial_seats"),
-                            info.get("unstarted_seats"),
-                            info.get("pending_guidance"),
-                            info["serial_cancelled_seats"],
-                            info["locale"],
+                            info.serial_lock,
+                            info.pending_serial_seats,
+                            info.unstarted_seats,
+                            info.pending_guidance,
+                            info.serial_cancelled_seats,
+                            info.locale,
                         )
                         for rid, info in targets.items()
-                        if info.get("serial_lock") is not None
-                        and (info.get("pending_serial_seats") or info.get("unstarted_seats"))
+                        if info.pending_serial_seats or info.unstarted_seats
                     ]
                     break
             for extra_rid in sorted(to_persist):
@@ -477,8 +453,7 @@ class OrchestratorCancelMixin:
                     to_unstart = list(unstarted_set if norm_seats is None else (unstarted_set & norm_seats))
                     for h in to_unstart:
                         unstarted_set.discard(h)
-                        if p_guidance is not None:
-                            p_guidance.pop(h, None)
+                        p_guidance.pop(h, None)
                 if pending_set:
                     to_cancel = sorted(pending_set if norm_seats is None else (pending_set & norm_seats))
                     for h in to_cancel:
@@ -551,7 +526,7 @@ class OrchestratorCancelMixin:
         while not self._closed:
             with self._run_lock:
                 inflight = {
-                    rid: set(info.get("cancelled_seats") or set())
+                    rid: set(info.cancelled_seats)
                     for rid, info in self._inflight_runs.items()
                     if rid not in self._cancelled_runs
                 }
@@ -768,11 +743,7 @@ class OrchestratorCancelMixin:
         if not norm_seats and run_id is not None:
             with self._run_lock:
                 for entry in self._autopilot_sessions.get(room["room_id"], ()):
-                    raw_rids = entry.get("run_ids")
-                    if isinstance(raw_rids, set):
-                        entry_rids = set(raw_rids)
-                    else:
-                        entry_rids = {entry["run_id"]} if entry.get("run_id") else set()
+                    entry_rids = set(entry.run_ids)
                     if run_id in entry_rids:
                         sibling_ap_rids.update(entry_rids)
         runs = self.log.request_cancel(room["room_id"], seat_handles=norm_seats or None, run_id=run_id)
@@ -789,20 +760,15 @@ class OrchestratorCancelMixin:
                 late_sibs: Set[str] = set()
                 with self._run_lock:
                     for entry in self._autopilot_sessions.get(room["room_id"], ()):
-                        raw_rids = entry.get("run_ids")
-                        if isinstance(raw_rids, set):
-                            entry_rids = set(raw_rids)
-                        else:
-                            entry_rids = {entry["run_id"]} if entry.get("run_id") else set()
+                        entry_rids = set(entry.run_ids)
                         if run_id is None or run_id in entry_rids or bool(entry_rids & runs_set):
                             missing = {r for r in entry_rids if r and r not in runs_set}
                             if missing:
                                 late_sibs.update(missing)
                                 continue
-                            entry["cancel_ev"].set()
-                            cb = entry.get("wakeup_cb")
-                            if callable(cb):
-                                stop_wakers.append(cb)
+                            entry.cancel_ev.set()
+                            if entry.wakeup_cb is not None:
+                                stop_wakers.append(entry.wakeup_cb)
                 if not late_sibs:
                     break
                 for sib_rid in sorted(late_sibs):

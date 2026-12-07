@@ -17,6 +17,7 @@ from concile.autopilot import strip_control_footer
 from concile.i18n import t
 from concile.log import get_logger
 from concile.redaction import normalize_seat_handle, redact_text
+from concile.turns.coordinator import AutopilotSession
 from concile.workspace_evidence import (
     apply_rewind_patch,
     capture_workspace_anchor,
@@ -313,16 +314,15 @@ class OrchestratorInteractionMixin:
                 except Exception:
                     logger.debug("could not reactivate the goal after the provider interaction", exc_info=True)
 
-    def _running_autopilot_session(self, room_id: str) -> Optional[Dict[str, Any]]:
+    def _running_autopilot_session(self, room_id: str) -> Optional[AutopilotSession]:
         """The room's live Autopilot session (neither stopped nor superseded), if any (caller holds `_run_lock`)."""
         for entry in reversed(self._autopilot_sessions.get(room_id) or ()):
-            sup_ev = entry.get("superseded_ev")
-            if entry["cancel_ev"].is_set() or (sup_ev is not None and sup_ev.is_set()):
+            if entry.cancel_ev.is_set() or entry.superseded_ev.is_set():
                 continue
             return entry
         return None
 
-    def _take_autopilot_late_continuations(self, ap_session: Optional[Dict[str, Any]], handle: str) -> List[str]:
+    def _take_autopilot_late_continuations(self, ap_session: Optional[AutopilotSession], handle: str) -> List[str]:
         """Pop the seats whose continuation reached the room since `handle`'s last Autopilot turn.
 
         Consumed once per receiving seat when its next Autopilot turn builds its instruction, where
@@ -331,8 +331,7 @@ class OrchestratorInteractionMixin:
         if ap_session is None:
             return []
         with self._run_lock:
-            pending = ap_session.get("late_continuations")
-            sources = pending.pop(handle, []) if isinstance(pending, dict) else []
+            sources = ap_session.late_continuations.pop(handle, [])
         return [h for h in sources if h != handle]
 
     def handle_provider_continuation(self, event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -379,7 +378,7 @@ class OrchestratorInteractionMixin:
 
         with self._run_lock:
             ap_session = self._running_autopilot_session(room_id)
-            ap_run_id = str((ap_session or {}).get("run_id") or "")
+            ap_run_id = ap_session.run_id if ap_session is not None else ""
         thinking = str(event.get("thinking") or "")
         usage = event.get("usage") if isinstance(event.get("usage"), dict) else {}
         try:
@@ -411,8 +410,8 @@ class OrchestratorInteractionMixin:
             logger.info("Provider continuation %s left unacknowledged: seat %s was rebound", ev["event_id"], handle)
         if ap_session is not None:
             with self._run_lock:
-                pending = ap_session.setdefault("late_continuations", {})
-                for peer in ap_session.get("participants") or ():
+                pending = ap_session.late_continuations
+                for peer in ap_session.participants:
                     if peer != handle:
                         sources = pending.setdefault(peer, [])
                         if handle not in sources:
