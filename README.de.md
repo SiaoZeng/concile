@@ -1,16 +1,16 @@
 <div align="center">
 
-# Concile v1.1.0
+# Concile
 
 **Eigenständiger Multi-Provider-KI-Gruppenchat & Konsens-Arbeitsbereich**  
 für **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop** und **Hermes Desktop / CLI**
 
-[![Version](https://img.shields.io/badge/Version-1.2.0-1A73E8)](#)
+[![Version](https://img.shields.io/badge/Version-1.3.0-1A73E8)](#)
 [![Lizenz: MIT](https://img.shields.io/badge/Lizenz-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20nur%20Stdlib-3776AB)](#)
 [![Protokoll](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
-[![UI-Bundle](https://img.shields.io/badge/UI--Bundle-399.4%20KiB%20CSP--sicher-orange)](docs/RELEASE_v1.0.0.md)
-[![Tests](https://img.shields.io/badge/Tests-391%20bestanden-brightgreen)](#tests--entwicklung)
+[![UI-Bundle](https://img.shields.io/badge/UI--Bundle-471.2%20KiB%20CSP--sicher-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc--26-acyclic-typescript-modules)
+[![Tests](https://img.shields.io/badge/Tests-1972%20bestanden-brightgreen)](#tests--entwicklung)
 
 <p>
   <a href="README.md">English</a> ·
@@ -24,14 +24,29 @@ für **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop** und
 
 ## Überblick
 
-Mit **Concile** arbeitest du mit **Antigravity**, **ChatGPT / Codex**, **Claude Code**, **Pi Coding Agent**, **OpenCode (ACP)**, **Antigravity-/Hermes-ACP** und **Hermes Agent** gleichzeitig in einem gemeinsamen, synchronisierten Gruppenchat direkt auf deinem lokalen Projektverzeichnis.
+Mit **Concile** arbeitest du mit **Antigravity**, **ChatGPT / Codex**, **Claude Code**, **Pi Coding Agent**, **OpenCode (ACP)**, **Antigravity-/Hermes-ACP**, **Hermes Agent**, eigenen **ACP-Agents** und **OpenAI-kompatiblen HTTP-Endpunkten** (lokal oder entfernt) gleichzeitig in einem gemeinsamen, synchronisierten Gruppenchat direkt auf deinem lokalen Projektverzeichnis.
 
 - **Echter paralleler Multi-Seat-Konsens:** Eine Nachricht oder ein Slash-Befehl startet alle aktivierten Seats **standardmäßig parallel** (pro Raum optional auf `Serial` umschaltbar) — jeder Seat sieht den gemeinsamen Verlauf, reagiert auf `@seat` oder führt strukturierte `/discuss`-Peer-Diskussionen mit Widerspruchserkennung.
 - **Single-Layer Anti-Recursion & Lean MCP-Diät:** `concile` MCP läuft ausschließlich auf der Host-Ebene (`CONCILE_CHILD_SEAT=1` verhindert rekursive Child-Server), und Räume starten im schnellen `Lean MCPs`-Profil (pro Raum auf `Full MCPs` umschaltbar) inkl. 1-Klick-Effort-Wahl & `/compact`-Kontextanzeige.
 - **Host-übergreifend synchronisiert:** Alle Desktop-Clients teilen sich eine lokale SQLite-WAL-Datenbank (`~/.concile/concile.db`, wird beim ersten Start sauber neu angelegt) über einen langlebigen, benutzerprivaten Worker (`~/.concile/run/worker.sock`, Rechte `0700`/`0600`).
-- **Keine externen Python-Laufzeitabhängigkeiten:** Läuft vollständig auf der **Python 3.9+ Standardbibliothek** und liefert ein vorgebautes, netzwerkfreies Single-File-UI-Bundle (`ui/dist/concile.html`, `399.4 KiB`, strikte CSP `default-src 'none'`).
+- **Keine externen Python-Laufzeitabhängigkeiten:** Läuft vollständig auf der **Python 3.9+ Standardbibliothek** und liefert ein vorgebautes, netzwerkfreies Single-File-UI-Bundle (`ui/dist/concile.html`, `471.2 KiB`, strikte CSP `default-src 'none'`).
 - **Concile Autopilot & natives Auto-Compact:** Optionale autonome Konsens-/Abschluss-Schleifen (`concile/autopilot.py`) sowie native automatische Kontext-Komprimierung für lange Multi-Seat-Sitzungen.
 - **Live-Mehrsprachigkeit (`EN` / `DE` / `zh-TW`):** Sofort umschaltbar im Header (`🌐 EN` / `🌐 DE` / `🌐 繁中`), über `?lang=de|en|zh-TW`, in Hermes per `/concile lang de` oder per Umgebungsvariable `CONCILE_LANG=de`.
+
+---
+
+## Neu in 1.3.0
+
+- **Volltextsuche:** `Ctrl+K` (`Cmd+K` unter macOS) oder der ⌕-Button durchsucht diesen Chat oder alle Chats, mit hervorgehobenen Ausschnitten; die Teilwortsuche findet auch Wörter in deutschen Komposita und chinesischem Text.
+- **Raum-Export & -Import:** Einen Chat über das Raummenü als JSON-Dokument exportieren (in Teilstücken übertragen, sodass auch Hosts, die Tool-Ergebnisse auf 1 MiB begrenzen, Räume bis 8 MiB exportieren; Secrets werden maskiert); über die Seitenleiste (⇪) als neuen Raum **in Quarantäne** importieren: jeder Seat `read-only`, Autopilot aus, kein Arbeitsverzeichnis (du wählst eines), Lean-MCP-Profil.
+- **Benachrichtigungen & Barrierefreiheit:** In-App-Hinweise (Toast und Screenreader), wenn ein Turn endet oder ein Seat auf dich wartet, optionale Browser-Benachrichtigungen über die Glocke (🔔) im Header; Landmarks, Live-Regionen, per Tastatur bedienbare Menüs, Tabs und Dialoge.
+- **Kosten-Dashboard & Diff-Ansicht:** Der Header-Button ¤ zeigt Antworten, Tokens und gemeldete Kosten pro Seat und pro Provider-Instanz; die Patch-Vorschau der Worktrees zeigt Diffs pro Datei, inline oder nebeneinander, und große Dateien müssen vor **Apply** geöffnet werden.
+- **Provider-Instanzen:** Mehrere Instanzen pro Treiber (z. B. zwei Pi-Seats mit unterschiedlichen Einstellungen), **eigene ACP-Agents** (eigener Befehl und Argumente) und der **OpenAI-kompatible HTTP-Treiber** für llama.cpp, MLX, Ollama, vLLM oder gehostete `/v1`-APIs (Read-only-Seats). Secrets werden nur als Referenzen gespeichert (`env:NAME`, `keychain:SERVICE:ACCOUNT`); Umgebungsvariablen, über die Code eingeschleust werden könnte (z. B. `LD_PRELOAD`, `DYLD_*`, `NODE_OPTIONS`, `GIT_CONFIG_*`), werden abgelehnt.
+- **Wiederholungen & Nutzungslimits:** Fehlgeschlagene Provider-Turns werden nach der Richtlinie der Instanz wiederholt (`openai_http`: 3 Versuche, `Retry-After` wird beachtet; CLI-Treiber: standardmäßig aus); der Autopilot stoppt bei einem vom Provider gemeldeten Nutzungslimit und nennt die Rücksetzzeit, sofern bekannt.
+- **Datenbankpflege:** Versionierte Schema-Migrationen mit vorheriger automatischer Sicherung, `--backup`, `--maintenance [--vacuum]` und das optionale `--maintenance --reredact-events`, das die heutige Secret-Maskierung auf ältere gespeicherte Nachrichten anwendet.
+- **Versionsanzeige:** Die Seitenleiste zeigt die laufende Concile-Version.
+
+Alle Änderungen: **[CHANGELOG.md](CHANGELOG.md)**.
 
 ---
 
@@ -71,7 +86,13 @@ Installation für einzelne Hosts:
 # Live-Status prüfen oder Worker vor einem Upgrade geordnet drainen
 /usr/bin/python3 concile_server.py --status --data-dir ~/.concile
 /usr/bin/python3 concile_server.py --drain --data-dir ~/.concile
+
+# Verifizierte Sicherung (auch bei laufendem Worker); Wartung erfordert einen gestoppten Worker
+/usr/bin/python3 concile_server.py --backup --data-dir ~/.concile
+/usr/bin/python3 concile_server.py --maintenance --reredact-events --data-dir ~/.concile
 ```
+
+Sicherung, Wiederherstellung, Wartung und Nach-Maskierung: [docs/INSTALLATION.md](docs/INSTALLATION.md#8-database-upgrades--backups).
 
 Details zu `CONCILE_CODEX_MCP_ALLOWLIST`, `Lean / Full MCPs` und dem Raum-Modus `Parallel / Serial` findest du in [docs/INSTALLATION.md](docs/INSTALLATION.md#5-runtime-tuning-lean-mcp-diet--parallel-mode).
 
@@ -87,8 +108,10 @@ Concile folgt dem **Fail-Closed-Prinzip**: Neue Räume starten sofort einsatzber
 - **Pi Coding Agent (`pi --mode rpc`):** **Verifiziertes `read-only`** (`--tools read,grep,find,ls --no-mcp --no-extensions`), persistenter RPC-Stream, natives Live-`/steer`, Warm-Pool mit LRU+TTL.
 - **OpenCode / Antigravity / Hermes ACP (`* acp`):** ACP-v1-Sessions mit Capability-Gating, dynamischer Befehls-Discovery und Einmal-Freigaben (`session/request_permission`).
 - **Hermes Agent (`hermes` CLI):** Optional mit Profilen & `--reasoning` (`full-access`).
+- **Eigene ACP-Agents (`acp`-Instanz, Flavor `generic`):** jeder Agent mit Agent Client Protocol v1, den du mit eigenem Befehl startest (`full-access`).
+- **OpenAI-kompatible HTTP-Endpunkte (`openai_http`):** lokale oder entfernte `/v1`-Chat-Completions-Server als Seats, mit gestreamten Antworten und Denkschritten; konstruktionsbedingt read-only (keine Tools), unverschlüsseltes `http` nur für Loopback, außer ausdrücklich erlaubt.
 
-Vollständige Provider-Matrix und alle Slash-Familien: **[docs/PROVIDERS_AND_SLASH.md](docs/PROVIDERS_AND_SLASH.md)**.
+Vollständige Provider-Matrix, Provider-Instanzen, Wiederholungsrichtlinie und alle Slash-Familien: **[docs/PROVIDERS_AND_SLASH.md](docs/PROVIDERS_AND_SLASH.md)**.
 
 ---
 
@@ -106,20 +129,18 @@ Vollständige Provider-Matrix und alle Slash-Familien: **[docs/PROVIDERS_AND_SLA
 
 ---
 
-## Performance- & Architektur-Highlights (v1.0.1)
+## Performance-Gates
 
-| Kennzahl | Vorher | Concile v1.0.1 | Verbesserung |
-|---|---:|---:|---:|
-| Single-File UI-Bundle (`ui/dist/concile.html`) | `759.1 KiB` | **`399.4 KiB`** | **-47,4 %** |
-| UI npm-Abhängigkeiten | `103` Pakete | **`6` Pakete** (`0` Vulns) | **-97 Pakete** |
-| 2-Seat Parallel-Turn Overhead (Mock Steady-State) | `65,4 ms` / `63` Txns | **`1,73 ms`** / **`17` Write-Txns** | **-97,4 % Overhead** |
-| Inkrementeller `concile_app_state`-Poll | `25.4 KiB` | **`3.7 KiB`** (`1.25 ms`) | **-85,4 %** |
-| Unchanged `concile_app_state`-Poll | Voll-Snapshot | **`302 B`** (`0.93 ms`) | **-99,9 %** |
-| Kompakter `concile_app_catalog` (warm) | `230.2 KiB` | **`149.4 KiB`** (`11.34 ms`) | **-35,1 %** |
-| SQLite Hot-Query `TEMP B-TREE`s | 4 Tabellen | **`0`** (5 Composite-Indizes) | **100 % indexiert** |
-| Modul-Architektur | Monolithen (`4,6k–5,3k LOC`) | **19 UI- + 42 Python-Module** | **0 Zyklen** |
+| Kennzahl (Benchmark-Baseline von 1.3.0) | Wert |
+|---|---:|
+| Single-File-UI-Bundle (`ui/dist/concile.html`) | **`471.2 KiB`** (Budget `512 KiB`) |
+| 2-Seat-Parallel-Turn, Overhead (Mock-Provider) | **`4,0 ms`** / `25` Schreibtransaktionen |
+| 4-Seat-Parallel-Turn, Overhead (Mock-Provider) | **`7,8 ms`** / `46` Schreibtransaktionen |
+| Autopilot, 2 Seats × 2 Runden | **`10,0 ms`** / `52` Schreibtransaktionen |
+| Unveränderter `concile_app_state`-Poll | **`278 B`** |
+| Leerlauf-Wakeups | **`0`** |
 
-Ausführlicher Bericht inkl. der unabhängigen Gate-Audits: **[docs/RELEASE_v1.0.0.md](docs/RELEASE_v1.0.0.md)**.
+Gemessen auf einem Apple M5 Max mit Python 3.9; `tests/test_concile_bench.py` schlägt bei einer Regression über 10 % fehl (Zeiten über verschränkte A/B-Läufe). Gates und Modulübersicht: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#9-performance-and-architecture-gates); Benchmark-Historie von v1.0.0: [docs/RELEASE_v1.0.0.md](docs/RELEASE_v1.0.0.md).
 
 ---
 
@@ -129,12 +150,15 @@ Ausführlicher Bericht inkl. der unabhängigen Gate-Audits: **[docs/RELEASE_v1.0
 # Python 3.9+ Syntax- & Bytecode-Prüfung
 /usr/bin/python3 -m compileall -q concile concile_server.py
 
-# Vollständige Testsuite ausführen (391 Tests — CI prüft Python 3.9 via uv, 3.12 & 3.13)
+# Vollständige Testsuite ausführen (1972 Tests — CI prüft Python 3.9 via uv, 3.12 & 3.13)
 uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
 
-# Single-File-UI nach Änderungen in ui/src/* neu bauen
-npm --prefix ui install
-npm --prefix ui run build
+# Single-File-UI nach Änderungen in ui/src/* neu bauen (Typprüfung + Build + Budgets)
+npm --prefix ui ci
+npm --prefix ui run check
+
+# Release-Version: eine Quelle (concile/__init__.py); aktualisiert alle Kopien, --check meldet Abweichungen
+uv run --python 3.9 --no-project python scripts/bump_version.py --check
 ```
 
 ---
@@ -144,8 +168,8 @@ npm --prefix ui run build
 | Dokument | Inhalt |
 |---|---|
 | **[docs/INSTALLATION.md](docs/INSTALLATION.md)** | Voraussetzungen, Installer-Optionen, manuelle MCP-Konfiguration, Lean-MCP-Tuning, HTTP-Auth, Upgrades & Troubleshooting |
-| **[docs/PROVIDERS_AND_SLASH.md](docs/PROVIDERS_AND_SLASH.md)** | Alle 8 Provider-Transporte, verifizierte Zugriffsmatrix, sämtliche Slash-Befehle, Worktrees & Workflows |
-| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Systemtopologie, UDS-v2-Worker, SQLite-WAL-Speicher, 19-Modul-UI-DAG & 42-Modul-Python-DAG |
+| **[docs/PROVIDERS_AND_SLASH.md](docs/PROVIDERS_AND_SLASH.md)** | Provider-Treiber und -Instanzen (eigene ACP-Agents, OpenAI-kompatibles HTTP), Secret-Referenzen, Wiederholungsrichtlinie, verifizierte Zugriffsmatrix, sämtliche Slash-Befehle, Worktrees & Workflows |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Paketübersicht, Ablauf einer Anfrage, Autopilot-Koordinator, Stop-Semantik, Persistenz & Migrationen, Sicherheitsmodell, Performance-Gates |
 | **[docs/RELEASE_v1.0.0.md](docs/RELEASE_v1.0.0.md)** | Vollständiger v1.0.0-Release-, Performance- & Gate-Audit-Bericht mit Live-Benchmarks |
 | **[CHANGELOG.md](CHANGELOG.md)** | Änderungshistorie und Release-Notes |
 | **[CONTRIBUTING.md](CONTRIBUTING.md)** | Architektur-Invarianten, DAG-Regeln, Build- & PR-Checkliste |
