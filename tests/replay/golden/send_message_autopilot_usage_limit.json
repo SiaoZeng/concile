@@ -29,8 +29,8 @@
       [
         "room.autopilot",
         "#autopilot:<run#1>",
-        "done",
-        ""
+        "failed",
+        "usage_limit"
       ],
       [
         "seat.turn.start",

@@ -83,8 +83,8 @@
       [
         "room.autopilot",
         "#autopilot:<run#1>",
-        "done",
-        ""
+        "failed",
+        "seat_error"
       ],
       [
         "seat.turn.start",

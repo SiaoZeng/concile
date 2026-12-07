@@ -79,6 +79,15 @@ _COLUMNS = "effect_id, room_id, seat_handle, kind, payload_json, status, process
 _RENEW_AFTER = OWNER_LEASE_TTL_SECONDS / 3.0
 # Seat result status -> effect outcome.
 _SEAT_OUTCOME = {"completed": EffectStatus.DONE.value, "error": EffectStatus.FAILED.value}
+# Autopilot stop reason -> outcome of the session's `room.autopilot` effect (C.3). A stop or an abort of the
+# session (the user's Stop, shutdown, a newer session superseding it) is `cancelled`; a session a seat failure
+# ended (error, timeout, usage limit) is `failed` with the stop reason as `error`; every other end, including the
+# Andon stops that are decisions of the session itself (`max_rounds`, `need_human`, `stagnation`, quorum,
+# `auto_off`), is `done`.
+_AUTOPILOT_CANCELLED = frozenset({"user_stop", "shutdown", "superseded"})
+_AUTOPILOT_FAILED = frozenset({"seat_error", "seat_timeout", "usage_limit"})
+# `error` of a `room.autopilot` effect whose coordinator failed (it ended after its running seats).
+COORDINATOR_ERROR = "coordinator_error"
 
 
 class RoomDeletionRejected(RuntimeError):
@@ -100,6 +109,21 @@ def seat_outcome(results: Sequence[Dict[str, Any]], handle: str) -> Tuple[str, O
             status = str(res.get("status") or "")
             return _SEAT_OUTCOME.get(status, EffectStatus.CANCELLED.value), None
     return EffectStatus.FAILED.value, NO_RESULT
+
+
+def autopilot_outcome(stop_reason: str, *, stopped: bool, aborted: bool) -> Tuple[str, Optional[str]]:
+    """Effect outcome `(status, error)` of an Autopilot session from its stop reason.
+
+    `stopped`: the session's Stop event is set (it wins over a decision taken while it arrived); `aborted`: the
+    coordinator failed (its root wave did not start or a step raised).
+    """
+    if aborted:
+        return EffectStatus.FAILED.value, COORDINATOR_ERROR
+    if stopped or stop_reason in _AUTOPILOT_CANCELLED:
+        return EffectStatus.CANCELLED.value, None
+    if stop_reason in _AUTOPILOT_FAILED:
+        return EffectStatus.FAILED.value, stop_reason
+    return EffectStatus.DONE.value, None
 
 
 def check_room_barrier_locked(conn: sqlite3.Connection, room_id: str, locale: Optional[str] = None) -> None:

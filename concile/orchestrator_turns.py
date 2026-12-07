@@ -33,6 +33,7 @@ from concile.providers.base import SeatRef, TurnCallbacks, TurnInput
 from concile.providers.registry import Instance
 from concile.redaction import TurnCancelledError, redact_text
 from concile.turns.coordinator import AutopilotCoordinator, WaveLaunch
+from concile.turns.effects import autopilot_outcome
 from concile.turns.plan import (
     ROUTE_STOP,
     SESSION_CONTINUE,
@@ -1215,8 +1216,10 @@ class OrchestratorTurnMixin:
         try:
             with self._run_lock:
                 self._unlist_session_locked(ctx.room_id, coordinator.session)
-            self._settle_effect(ctx.admission_effect_id,
-                                "cancelled" if coordinator.session.cancel_ev.is_set() else "done")
+            status, error = autopilot_outcome(coordinator.summary.stop_reason,
+                                              stopped=coordinator.session.cancel_ev.is_set(),
+                                              aborted=coordinator.aborted)
+            self._settle_effect(ctx.admission_effect_id, status, error)
             ctx.done_ev.set()
         finally:
             self._release_room_executor(ctx.room_id)

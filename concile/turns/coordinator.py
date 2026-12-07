@@ -14,8 +14,9 @@ Phases (`Phase`): COLLECTING (waves run; completions are evaluated as they arriv
 completions wait up to the grace window for slower peers) -> COLLECTING ... -> DRAINING (a stop is decided,
 or the session was stopped or superseded: the running seats finish) -> DONE. A wave is launched from
 COLLECTING (`_launch_next`). DONE ends the session: its waves are finalized, the session leaves the registry,
-its `room.autopilot` effect settles (`cancelled` after a Stop, else `done`), the root run's `done_ev` is set
-and the room executor is released.
+its `room.autopilot` effect settles (`turns.effects.autopilot_outcome`: `cancelled` after a Stop or supersession,
+`failed` after a seat failure or a coordinator error, else `done`), the root run's `done_ev` is set and the room
+executor is released.
 
 `LoopPolicy` keeps the behavioral differences of the two former loops that the characterization goldens pin
 (`ROLLING`, `ROUND`); each one is a candidate for unification in plan task 4C-d.
@@ -243,6 +244,11 @@ class AutopilotCoordinator:
         self._waves: List[WaveRunner] = []
         self._stepping = True  # `start` owns the coordinator until the root wave runs
         self._dirty = False
+
+    @property
+    def aborted(self) -> bool:
+        """The coordinator failed (root wave not started, or a step raised); it ends after its running seats."""
+        return self._aborting
 
     # ------------------------------------------------------------------ start / waves
 
