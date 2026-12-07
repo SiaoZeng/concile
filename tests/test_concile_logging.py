@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import stat
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -388,6 +389,8 @@ class _ExplodingCodexProc:
 
     def __init__(self, *_args: Any, **_kwargs: Any) -> None:
         self._sent = threading.Event()
+        self._exited = threading.Event()
+        self.args = _args[0] if _args else []
         self.returncode: Optional[int] = None
         self.stdin = self
         self.stdout = self
@@ -411,11 +414,15 @@ class _ExplodingCodexProc:
         return self.returncode
 
     def wait(self, timeout: Any = None) -> int:
-        self.returncode = 0
-        return 0
+        # Like `Popen.wait`: returns once the process was terminated (the connection's exit watcher blocks here).
+        if not self._exited.wait(timeout):
+            raise subprocess.TimeoutExpired(self.args, timeout)
+        assert self.returncode is not None
+        return self.returncode
 
     def terminate(self) -> None:
         self.returncode = -15
+        self._exited.set()
 
     kill = terminate
 

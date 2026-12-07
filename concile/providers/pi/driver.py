@@ -13,7 +13,8 @@ the warm `pi --mode rpc` processes of its seats until task 3J moves warm pools i
   `ToolActivity`, the bound session as `SessionBound`, the accepted prompt as `ContextDelivered`.
 * `UsageReport` carries the turn's usage: the sum over every assistant message of the turn
   (`protocol.PiTurnUsage`), also for cancelled, timed-out and failed turns.
-* Exactly one `TurnTerminal` ends every started turn, failures classified by `classify_failure`.
+* Exactly one `TurnTerminal` ends every started turn, failures classified by `classify_failure`. A `broken` one
+  retires the seat's warm `pi --mode rpc` process (`reset_warm_session`, called by `base.run_turn`).
 * Pi asks no runtime questions (`runtime_requests` is off): the adapter answers extension dialogs with
   `cancelled` (fail closed), so `respond` never finds an open request.
 """
@@ -223,7 +224,13 @@ class PiSeatSession:
         return False
 
     def reset_warm_session(self, run_key: str) -> None:
-        """Nothing to reset after a manual `/compact`: Pi compacts inside its session, the warm process stays valid."""
+        """Retire the warm `pi --mode rpc` process of the seat's Pi session (a `broken` turn, `base.run_turn`).
+
+        Pi has no native compaction (it compacts inside its session), so nothing else calls this.
+        """
+        reset = getattr(self._adapter, "reset_warm_session", None)
+        if self._session_id and callable(reset):
+            reset(self._session_id)
 
     def close(self) -> None:
         """Stop an active turn and release the session; the adapter itself stays owned by its instance."""

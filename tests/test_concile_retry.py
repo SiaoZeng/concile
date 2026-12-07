@@ -16,14 +16,15 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from concile.autopilot import evaluate_autopilot_round, format_reset_time, parse_seat_signal
-from concile.claude_adapter import ClaudeCodeAdapter
+from concile.claude_adapter import ClaudeCodeAdapter, ClaudeTurnError
 from concile.codex_adapter import CodexTurnError
 from concile.i18n import t
 from concile.providers.base import ProviderFailure
 from concile.providers.codex.session import codex_failure
 from concile.providers.drivers import CLI_RETRY_DEFAULT, DRIVER_SPECS, HTTP_RETRY_DEFAULT
-from concile.providers.failure import classify_failure
+from concile.providers.failure import classify_failure, reads_as_usage_limit
 from concile.providers.instances import validate_instance
+from concile.providers.oneshot_drivers import claude_failure
 from concile.providers.openai_http.runtime import HttpTurnError
 from concile.providers.openai_http.session import _failure as http_failure
 from concile.providers.retry import (
@@ -272,7 +273,7 @@ def test_autopilot_stops_on_usage_limit_by_class_for_codex_openai_http_and_claud
     http_exc = HttpTurnError("Local: slow down", code="http_429", retryable=True, reset_at=NOW + 30.0, status=429)
     claude_exc = _claude_usage_limit_error(tmp_path)
     cases = [(codex_exc, codex_failure(codex_exc), NOW + 600.0), (http_exc, http_failure(http_exc), NOW + 30.0),
-             (claude_exc, classify_failure(claude_exc), None)]
+             (claude_exc, claude_failure(claude_exc), None)]
     for exc, failure, reset_at in cases:
         result = _seat_result(exc, failure)
         assert (result["failure_class"], result["reset_at"]) == ("usage_limit", reset_at), exc
@@ -317,3 +318,131 @@ def test_error_text_alone_no_longer_stops_the_autopilot_as_a_usage_limit() -> No
     # An uncertain outcome is classified `outcome_unknown` even when its text reads like a limit.
     unknown = TurnExecutionError("usage limit reached mid-turn", outcome_unknown=True)
     assert _seat_result(unknown, None)["failure_class"] == "outcome_unknown"
+
+
+# --------------------------------------------------------------------------- Claude Code 2.x usage limits
+CLAUDE_2X_LIMIT_TEXTS = [
+    "You've hit your session limit \u00b7 resets 3pm (Europe/Berlin)",
+    "You've hit your weekly limit \u00b7 resets Mon 10am",
+    "You've hit your Opus limit \u00b7 resets Mon 10am",
+    "You've hit your monthly spend limit.",
+    "You've hit your channel's monthly spend limit.",
+    "You\u2019ve hit your session limit",
+    "You've reached your Fable limit for this week.",
+    "You're out of usage credits. Run /usage-credits to keep using Opus.",
+    "Your org is out of usage \u00b7 add funds to continue",
+    "Claude AI usage limit reached|1767225600",  # the 1.x shape
+]
+NOT_LIMIT_TEXTS = [
+    "The build may hit your memory limit on large inputs",
+    "You've reached your destination",
+    "You've hit your stride",
+    "You've reached your context window limit",
+    "Prompt is too long",
+    "Error: unexpected token at line 429 of parser.py",
+    "limit the output to 10 lines",
+]
+
+
+@pytest.mark.parametrize("text", CLAUDE_2X_LIMIT_TEXTS)
+def test_claude_2x_limit_phrasings_read_as_usage_limit(text: str) -> None:
+    assert reads_as_usage_limit(text)
+    assert classify_failure(TurnExecutionError(f"claude CLI exited 1: {text}")).cls == "usage_limit"
+
+
+@pytest.mark.parametrize("text", NOT_LIMIT_TEXTS)
+def test_ordinary_text_mentioning_a_limit_is_not_a_usage_limit(text: str) -> None:
+    assert not reads_as_usage_limit(text)
+    assert classify_failure(TurnExecutionError(text)).cls == "provider_error"
+
+
+RESETS_AT = 1765119600
+
+
+def _fake_claude(tmp_path: Path, records: List[Dict[str, Any]], *, exit_code: int) -> str:
+    """A fake `claude -p` printing `records` as stream-json lines, then exiting with `exit_code`."""
+    script = f"""#!{sys.executable}
+import json, sys
+sys.stdin.read()
+for rec in {records!r}:
+    print(json.dumps(rec), flush=True)
+sys.exit({exit_code})
+"""
+    fake_bin = tmp_path / "fake_claude_2x"
+    fake_bin.write_text(script, encoding="utf-8")
+    fake_bin.chmod(0o755)
+    return str(fake_bin)
+
+
+def _claude_turn_error(tmp_path: Path, records: List[Dict[str, Any]], *, exit_code: int = 1) -> BaseException:
+    with pytest.raises(Exception) as info:
+        ClaudeCodeAdapter(claude_bin=_fake_claude(tmp_path, records, exit_code=exit_code)).run_turn(
+            "work", run_key="r:claude", workspace_path=str(tmp_path), access_mode="full-access", timeout=20)
+    return info.value
+
+
+def _rate_limit_event(status: str, **extra: Any) -> Dict[str, Any]:
+    info = {"status": status, "resetsAt": RESETS_AT, "rateLimitType": "five_hour", "isUsingOverage": False, **extra}
+    return {"type": "rate_limit_event", "rate_limit_info": info, "uuid": "u1", "session_id": "cl_2x"}
+
+
+# Deliberately text the regex does not know: only the structured records can classify these turns.
+_OPAQUE = "Request refused (see /usage)"
+_INIT = {"type": "system", "subtype": "init", "session_id": "cl_2x", "model": "opus"}
+_FAILED_RESULT = {"type": "result", "subtype": "success", "is_error": True, "result": _OPAQUE, "session_id": "cl_2x"}
+
+
+def test_claude_structured_usage_limit_carries_the_reset_time(tmp_path: Path) -> None:
+    """Claude Code 2.1.x: `rate_limit_event{status: rejected, resetsAt}` plus the typed refusal of the assistant
+    record (`error: rate_limit`, `api_error: usage_limit_reached` with its `rate_limit_info`)."""
+    refusal = {"type": "assistant", "error": "rate_limit", "api_error": "usage_limit_reached",
+               "api_error_params": {"rate_limit_info": {"status": "rejected", "resetsAt": RESETS_AT + 60}},
+               "message": {"model": "<synthetic>", "role": "assistant", "content": [{"type": "text", "text": _OPAQUE}]},
+               "session_id": "cl_2x"}
+    exc = _claude_turn_error(tmp_path, [_INIT, _rate_limit_event("rejected"), refusal, _FAILED_RESULT])
+    assert classify_failure(exc).cls == "provider_error"  # the text alone says nothing
+    failure = claude_failure(exc)
+    assert failure == ProviderFailure("usage_limit", failure.message, code="usage_limit_reached", retryable=True,
+                                      reset_at=float(RESETS_AT + 60))
+    result = _seat_result(exc, failure)
+    assert (result["failure_class"], result["reset_at"]) == ("usage_limit", float(RESETS_AT + 60))
+    assert _evaluate([result])["reset_at"] == float(RESETS_AT + 60)
+
+
+@pytest.mark.parametrize("records, code, reset_at", [
+    # The reviewer's reproduction shape: `assistant.error` itself names the refusal; reset from the event.
+    ([_rate_limit_event("rejected"), {"type": "assistant", "error": "usage_limit_reached", "session_id": "cl_2x",
+                                      "message": {"role": "assistant", "content": []}}], "usage_limit_reached",
+     float(RESETS_AT)),
+    # Only the result record carries the typed refusal.
+    ([{**_FAILED_RESULT, "api_error": "usage_limit_reached"}], "usage_limit_reached", None),
+    # A rejected window without overage cover and nothing typed: the window's limit type and reset.
+    ([_rate_limit_event("rejected")], "five_hour", float(RESETS_AT)),
+])
+def test_claude_structured_limit_variants(tmp_path: Path, records: List[Dict[str, Any]], code: str,
+                                          reset_at: Optional[float]) -> None:
+    exc = _claude_turn_error(tmp_path, [_INIT, *records, _FAILED_RESULT])
+    failure = claude_failure(exc)
+    assert (failure.cls, failure.code, failure.reset_at, failure.retryable) == ("usage_limit", code, reset_at, True)
+
+
+@pytest.mark.parametrize("records", [
+    [_rate_limit_event("rejected", overageStatus="allowed")],  # paid extra usage covers the window
+    [_rate_limit_event("rejected"), _rate_limit_event("allowed")],  # superseded by an allowed window
+    [_rate_limit_event("allowed_warning")],
+])
+def test_claude_failure_without_a_refusal_stays_a_provider_error(tmp_path: Path, records: List[Dict[str, Any]]) -> None:
+    exc = _claude_turn_error(tmp_path, [_INIT, *records, _FAILED_RESULT])
+    assert claude_failure(exc).cls == "provider_error"
+
+
+def test_claude_limit_evidence_never_fails_a_successful_turn_or_hides_an_uncertain_outcome(tmp_path: Path) -> None:
+    ok = [_INIT, _rate_limit_event("rejected"), {"type": "result", "subtype": "success", "is_error": False,
+                                                 "result": "done", "session_id": "cl_2x"}]
+    out = ClaudeCodeAdapter(claude_bin=_fake_claude(tmp_path, ok, exit_code=0)).run_turn(
+        "work", run_key="r:claude", workspace_path=str(tmp_path), access_mode="full-access", timeout=20)
+    assert out["response"] == "done"
+    unknown = ClaudeTurnError("usage limit reached mid-turn", limit_code="usage_limit_reached",
+                              reset_at=float(RESETS_AT), outcome_unknown=True)
+    assert claude_failure(unknown).cls == "outcome_unknown"
+

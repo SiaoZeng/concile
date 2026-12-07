@@ -14,12 +14,17 @@ Guarantees of one runner:
   stream-json (later `write_line()` calls, `close_stdin()` once the CLI reported its result).
 * **stderr** is drained continuously into a bounded tail (`StderrTail`: at most `max_lines` lines of at most
   `MAX_STDERR_LINE_CHARS` characters); `stderr_text()` is redacted.
-* **Watchdog** (one thread, `poll_interval`): the `ProgressDeadline` decides idle/total expiry; every stdout or
-  stderr line counts as activity, and `on_tick()` (e.g. AGY's brain-transcript poller) may report active
-  background work (it can extend the deadline, `ProgressDeadline.format_extension` goes to `on_status`). On
-  expiry the process tree is terminated and `records()` stops.
+* **Watchdog** (one thread, `poll_interval`, until the turn is torn down): the `ProgressDeadline` decides
+  idle/total expiry; every stdout or stderr line counts as activity, and `on_tick()` (e.g. AGY's
+  brain-transcript poller) may report active background work (it can extend the deadline,
+  `ProgressDeadline.format_extension` goes to `on_status`). On expiry the process tree is terminated and
+  `records()` stops. The turn ends at stdout EOF, and a background job of the CLI's tools that inherited stdout
+  would hold it open after the CLI exited: once the leader has been gone for `ORPHAN_GRACE_S` without EOF, the
+  watchdog terminates the rest of its process group (the same reaping `finish()` does after EOF), and the
+  deadline and Stop stay in force meanwhile.
 * **Cancellation:** the runner registers its process in the adapter's `ProcessTable` under the turn's run
-  key; `ProcessTable.cancel(run_key)` marks the key and `terminate_tree`s the group.
+  key; `ProcessTable.cancel(run_key)` marks the key and `terminate_tree`s the group (also when the leader
+  already exited while its group still holds the turn open).
 * **Exactly one terminal result:** leaving the `with` block (or `finish()`) reaps the process (after a normal
   end of stdout), terminates leftover group members, releases the run key and joins the helper threads once;
   `outcome` is the single `OneShotOutcome` (status `cancelled` > `timeout` > `exited`). Further `finish()`
@@ -46,6 +51,7 @@ _LOG_LIMITER = RateLimiter(30.0)
 
 __all__ = [
     "MAX_STDERR_LINE_CHARS",
+    "ORPHAN_GRACE_S",
     "OneShotOutcome",
     "OneShotStreamRunner",
     "ProcessTable",
@@ -54,6 +60,8 @@ __all__ = [
 ]
 
 MAX_STDERR_LINE_CHARS = 4096
+# How long stdout may stay open after the CLI (group leader) exited before the rest of its group is terminated.
+ORPHAN_GRACE_S = 1.0
 _STDERR_LINES = 80
 _STDIN_LOCK_TIMEOUT = 1.0
 _THREAD_JOIN_TIMEOUT = 1.0
@@ -112,13 +120,26 @@ class ProcessTable:
             return key in self._cancelled
 
     def cancel(self, key: str) -> bool:
-        """Stop the key's running process tree; True when a signal reached a running process."""
+        """Stop the key's running process tree; True when a signal reached a running process.
+
+        A registered key whose leader already exited is still a running turn while a member of its process
+        group holds stdout open: the group is signalled then too (`terminate_tree` reaps a dead leader's group).
+        """
         with self._lock:
             proc = self._procs.get(key)
-            if proc is None or proc.poll() is not None:
+            if proc is None:
                 return False
-            self._cancelled.add(key)
-        return terminate_tree(proc, grace=1.5)
+            leader_alive = proc.poll() is None
+            if leader_alive:
+                self._cancelled.add(key)
+        if leader_alive:
+            return terminate_tree(proc, grace=1.5)
+        if not terminate_tree(proc, grace=1.5):
+            return False  # nothing of the group is left: the turn is finishing on its own
+        with self._lock:
+            if self._procs.get(key) is proc:  # still this turn (not released meanwhile)
+                self._cancelled.add(key)
+        return True
 
     def close(self) -> None:
         """Terminate every tracked process tree synchronously (server shutdown)."""
@@ -425,12 +446,23 @@ class OneShotStreamRunner:
             return False
 
     def _watchdog(self) -> None:
+        """Deadlines until teardown (`finish()` sets `_stop`), also after the leader exited; see the module doc."""
         proc = self.proc
+        if proc is None:
+            return
+        leader_exit: Optional[float] = None
+        orphans_reaped = False
         while not self._stop.wait(self._poll_interval):
-            if proc is None or proc.poll() is not None:
-                return
+            now = time.monotonic()
+            if leader_exit is None and proc.poll() is not None:
+                leader_exit = now
+            if leader_exit is not None and not orphans_reaped and now - leader_exit >= ORPHAN_GRACE_S:
+                orphans_reaped = True
+                if terminate_tree(proc, grace=2.0):
+                    logger.info("%s exited but its process group kept stdout open; terminated the group",
+                                self._label)
             active_work = self._tick()
-            kind, limit, ext_info = self._deadline.check(time.monotonic(), self._last_activity, active_work=active_work)
+            kind, limit, ext_info = self._deadline.check(now, self._last_activity, active_work=active_work)
             if ext_info is not None:
                 self._status(ProgressDeadline.format_extension(self._label, ext_info))
             if kind:

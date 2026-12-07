@@ -27,16 +27,19 @@ for _p in (ROOT, ROOT / "tests"):
 from concile import pi_adapter
 from concile.log import RateLimiter
 from concile.pi_adapter import PiAdapter
+from concile.providers import base as provider_base
 from concile.providers import registry
 from concile.providers.base import (
     ProviderFailure,
     SeatRef,
+    TurnCallbacks,
     SessionBound,
     TextSnapshot,
     TurnInput,
     TurnStarted,
     TurnTerminal,
     UsageReport,
+    run_turn,
 )
 from concile.providers.instances import default_instance_spec, validate_instance
 from concile.providers.pi.driver import PiProviderDriver, PiSeatSession
@@ -374,6 +377,59 @@ def test_native_session_classifies_failures(error, status, cls, disposition, wor
         assert isinstance(end.failure, ProviderFailure) and end.failure.cls == cls
     reports = [e.usage for e in events if isinstance(e, UsageReport)]
     assert reports == ([Usage(7, 2, 9, cost_usd=0.001)] if getattr(error, "usage", None) else [])
+
+
+class _BindingPi(_RaisingPi):
+    """`_RaisingPi` that binds its Pi session first and records which warm sessions were retired."""
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__(error)
+        self.retired: List[str] = []
+
+    def run_turn(self, prompt: str, **kw: Any) -> Dict[str, Any]:
+        kw["on_session_bound"]("ses_warm", TRANSPORT)
+        return super().run_turn(prompt, **kw)
+
+    def reset_warm_session(self, session_id: str) -> None:
+        self.retired.append(session_id)
+
+
+@pytest.mark.parametrize("error, retired", [
+    (TurnExecutionError("Pi did not acknowledge the prompt", outcome_unknown=True), ["ses_warm"]),
+    (TurnTimeoutError("Pi idle timeout", outcome_unknown=True), ["ses_warm"]),
+    (SessionResumeError("Pi session ses_warm not found"), ["ses_warm"]),
+    (TurnCancelledError("Pi cancelled", outcome_unknown=True), ["ses_warm"]),
+    (TurnExecutionError("Pi turn failed: boom"), []),  # reusable: the warm process keeps serving the seat
+    (TurnCancelledError("Pi cancelled"), []),
+])
+def test_a_broken_terminal_retires_the_warm_session_centrally(error, retired, workspace):
+    """`base.run_turn` evaluates `TurnTerminal.disposition`: a `broken` turn retires the seat's warm provider
+    state through `reset_warm_session` (for Pi: its warm `pi --mode rpc` process), whatever the adapter did."""
+    adapter = _BindingPi(error)
+    inst = registry.build_instance(default_instance_spec("pi"), adapter=adapter)
+    with pytest.raises(type(error)):
+        run_turn(inst.open_session(SeatRef("room_pi", "pi")), _turn(workspace, "go"), TurnCallbacks())
+    assert adapter.retired == retired
+
+
+def test_a_failing_retirement_never_masks_the_turn_error(workspace):
+    error = TurnExecutionError("Pi did not acknowledge the prompt", outcome_unknown=True)
+    adapter = _BindingPi(error)
+
+    def broken_reset(session_id: str) -> None:
+        raise OSError("pool is gone")
+
+    adapter.reset_warm_session = broken_reset  # type: ignore[method-assign]
+    inst = registry.build_instance(default_instance_spec("pi"), adapter=adapter)
+    handler = _Records()
+    provider_base.logger.addHandler(handler)
+    try:
+        with pytest.raises(TurnExecutionError) as info:
+            run_turn(inst.open_session(SeatRef("room_pi", "pi")), _turn(workspace, "go"), TurnCallbacks())
+    finally:
+        provider_base.logger.removeHandler(handler)
+    assert info.value is error
+    assert any(r.levelno == logging.WARNING and "retire the warm session" in r.getMessage() for r in handler.records)
 
 
 def test_failed_pi_turn_carries_partial_usage_and_classifies_the_rate_limit(tmp_path, replay, workspace):

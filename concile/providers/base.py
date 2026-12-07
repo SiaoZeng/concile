@@ -23,8 +23,11 @@ from typing import (
     Union,
 )
 
+from concile.log import get_logger
 from concile.providers.timeouts import TimeoutPolicy
 from concile.providers.usage import Usage
+
+logger = get_logger(__name__)
 
 __all__ = [
     "FAILURE_CLASSES",
@@ -395,6 +398,10 @@ class SeatSession(Protocol):
     def respond(self, request_id: str, decision: str, answers: Optional[Mapping[str, Any]] = None, *,
                 response: Optional[Mapping[str, Any]] = None) -> bool: ...
 
+    # Retire the seat's warm provider state (process, client) so the next turn starts fresh: after a native
+    # compaction, and for every `broken` turn (`run_turn`). A session without warm state does nothing.
+    def reset_warm_session(self, run_key: str) -> None: ...
+
     def close(self) -> None: ...
 
 
@@ -472,6 +479,8 @@ def run_turn(session: SeatSession, inp: TurnInput, callbacks: TurnCallbacks) -> 
     if not terminal:
         raise RuntimeError("seat session ended without a terminal event")
     end = terminal[-1]
+    if end.disposition == "broken":
+        _retire_broken_session(session, inp)
     if end.error is not None:
         if end.failure is not None and cb.on_failure is not None:
             cb.on_failure(end.error, end.failure)
@@ -479,3 +488,12 @@ def run_turn(session: SeatSession, inp: TurnInput, callbacks: TurnCallbacks) -> 
     if end.status != "completed":
         raise RuntimeError(f"seat turn ended as {end.status} without an error")
     return dict(end.details)
+
+
+def _retire_broken_session(session: SeatSession, inp: TurnInput) -> None:
+    """A `broken` terminal (uncertain outcome, lost session, timeout mid-turn): the warm provider state of the
+    seat must not serve the next turn, so it is retired here once for every driver instead of in each adapter."""
+    try:
+        session.reset_warm_session(inp.run_key)
+    except Exception:
+        logger.warning("could not retire the warm session after a broken turn of seat %s", inp.seat, exc_info=True)

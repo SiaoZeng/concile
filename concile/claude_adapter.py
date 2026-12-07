@@ -11,19 +11,23 @@ Supports Claude Code CLI 2.x (`--print --output-format stream-json --verbose
 - Process harness (prompt on stdin, progress-deadline watchdog, bounded stderr tail, Stop) is the shared
   `providers.transport.oneshot.OneShotStreamRunner` (`idle_timeout=600`, `timeout=1800`).
 - Never silently spawns a blank session on timeout or Stop (`SessionResumeError` only).
+- A failed turn raises `ClaudeTurnError` with the CLI's structured usage-limit evidence (`rate_limit_event`
+  rejected without overage cover, typed `assistant`/`result` refusals, `resetsAt`); the driver classifies it
+  (`providers.oneshot_drivers.claude_failure`), the text-only fallback stays `providers.failure`.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from concile.i18n import current_locale, t
 from concile.log import RateLimiter, get_logger
@@ -77,6 +81,36 @@ CLAUDE_MODELS: List[Dict[str, Any]] = [
         "efforts": ["low", "medium", "high"],
     },
 ]
+
+
+# Typed usage-limit refusals of the stream-json records (`assistant.api_error`, `result.api_error`): a plan limit
+# (session, weekly, per model) or an exhausted spend cap / usage credits. The SDK's `assistant.error` reports
+# such a refusal (and a plain 429) as `rate_limit`.
+_USAGE_LIMIT_API_ERRORS = frozenset({"usage_limit_reached", "model_requires_usage_credits"})
+_RATE_LIMIT_ERRORS = frozenset({"rate_limit"}) | _USAGE_LIMIT_API_ERRORS
+# `rate_limit_info.overageStatus` values under which paid extra usage covers an exhausted window (no refusal).
+_OVERAGE_COVERS = frozenset({"allowed", "allowed_warning"})
+
+
+class ClaudeTurnError(TurnExecutionError):
+    """A failed Claude Code turn; `limit_code` is set when the CLI reported a usage/rate limit as structured data.
+
+    `limit_code` is the record's typed value (`usage_limit_reached`, `rate_limit`, or the `rateLimitType` of a
+    rejected `rate_limit_event`), `reset_at` the limit's `resetsAt` (epoch seconds) when the CLI sent one.
+    """
+
+    def __init__(self, message: str, *, limit_code: str = "", reset_at: Optional[float] = None, **kwargs: Any) -> None:
+        super().__init__(message, **kwargs)
+        self.limit_code = str(limit_code or "")
+        self.reset_at = reset_at
+
+
+def _epoch_seconds(value: Any) -> Optional[float]:
+    """A positive finite epoch-seconds value (`resetsAt`), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) and out > 0 else None
 
 
 def find_claude_bin() -> Optional[str]:
@@ -461,6 +495,11 @@ class _ClaudeStream:
         self._last_think = 0.0
         self._usage: Dict[str, Any] = {}
         self._cost: Optional[float] = None
+        # Structured usage/rate-limit evidence: the typed refusal of an `assistant`/`result` record, and the
+        # last `rate_limit_event` whose window was rejected without overage cover. Only read for a failed turn.
+        self._limit_code = ""
+        self._limit_reset: Optional[float] = None
+        self._rejected_window: Optional[Dict[str, Any]] = None
 
     def _mark_delivered(self) -> None:
         self._started = True
@@ -494,8 +533,11 @@ class _ClaudeStream:
                 self.model = str(obj["model"])
         elif mtype == "stream_event":
             self._stream_event(obj.get("event") if isinstance(obj.get("event"), dict) else {})
+        elif mtype == "rate_limit_event":
+            self._rate_limit_event(obj.get("rate_limit_info"))
         elif mtype == "assistant":
             self._mark_delivered()
+            self._typed_refusal(obj)
             msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
             if msg.get("model"):
                 self.model = str(msg["model"])
@@ -538,7 +580,44 @@ class _ClaudeStream:
         elif etype == "message_stop" and self._text and not "".join(self._text[-2:]).endswith("\n\n"):
             self._text.append("\n\n")
 
+    def _rate_limit_event(self, info: Any) -> None:
+        """`rate_limit_event.rate_limit_info{status, resetsAt, rateLimitType, overageStatus}`: remember a window
+        rejected at its limit (no overage cover); a later `allowed` window supersedes it."""
+        if not isinstance(info, dict):
+            return
+        status = str(info.get("status") or "")
+        if status == "rejected" and str(info.get("overageStatus") or "") not in _OVERAGE_COVERS:
+            self._rejected_window = info
+        elif status in ("allowed", "allowed_warning"):
+            self._rejected_window = None
+
+    def _typed_refusal(self, obj: Dict[str, Any]) -> None:
+        """A usage/rate-limit refusal typed by the record (`assistant.error`, `api_error` + its `rate_limit_info`)."""
+        api_error = str(obj.get("api_error") or "")
+        error = str(obj.get("error") or "")
+        code = api_error if api_error in _USAGE_LIMIT_API_ERRORS else (error if error in _RATE_LIMIT_ERRORS else "")
+        if not code:
+            return
+        if not self._limit_code or code in _USAGE_LIMIT_API_ERRORS:
+            self._limit_code = code  # the specific refusal wins over the generic `rate_limit`
+        params = obj.get("api_error_params") if isinstance(obj.get("api_error_params"), dict) else {}
+        info = params.get("rate_limit_info") if isinstance(params.get("rate_limit_info"), dict) else {}
+        reset = _epoch_seconds(info.get("resetsAt"))
+        if reset is not None:
+            self._limit_reset = reset
+
+    def limit_evidence(self) -> Tuple[str, Optional[float]]:
+        """`(limit_code, reset_at)` of the structured usage-limit evidence; `("", None)` without any."""
+        window = self._rejected_window
+        window_reset = _epoch_seconds(window.get("resetsAt")) if window is not None else None
+        if self._limit_code:
+            return self._limit_code, self._limit_reset if self._limit_reset is not None else window_reset
+        if window is not None:
+            return str(window.get("rateLimitType") or "rate_limit_rejected"), window_reset
+        return "", None
+
     def _result(self, obj: Dict[str, Any]) -> None:
+        self._typed_refusal(obj)
         if isinstance(obj.get("usage"), dict):
             self._usage = dict(obj["usage"])
         if isinstance(obj.get("total_cost_usd"), (int, float)):
@@ -576,8 +655,10 @@ class _ClaudeStream:
                                            detail=err_str))
             msg = (f"claude CLI exited {outcome.returncode}: {err_str or 'no output'}" if outcome.returncode != 0
                    else f"claude CLI error: {err_str}")
-            raise TurnExecutionError(msg, partial_text=partial, partial_thinking=thinking, thread_id=sid,
-                                     terminal_status="error", exit_code=outcome.returncode)
+            limit_code, reset_at = self.limit_evidence()
+            raise ClaudeTurnError(msg, limit_code=limit_code, reset_at=reset_at, partial_text=partial,
+                                  partial_thinking=thinking, thread_id=sid, terminal_status="error",
+                                  exit_code=outcome.returncode)
         if self._fork and (not sid or sid == session_id):
             raise TurnExecutionError("Claude did not confirm a forked session.")
         return {
