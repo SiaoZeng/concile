@@ -22,7 +22,9 @@ from concile.dispatch_models import (
     DiscussRequest,
     DispatchInputError,
     DispatchRequest,
+    ExportRoomRequest,
     ForkRoomRequest,
+    ImportRoomRequest,
     InstanceActionRequest,
     ReconcileGoalsRequest,
     RecordDecisionRequest,
@@ -30,6 +32,7 @@ from concile.dispatch_models import (
     ResetSessionsRequest,
     ResolveInteractionRequest,
     ScheduleActionRequest,
+    SearchRequest,
     SendChatRequest,
     SendRequest,
     SetAccessAllRequest,
@@ -49,6 +52,8 @@ from concile.i18n import normalize_locale, t
 from concile.log import get_logger
 from concile.providers.registry import full_access_mode_for
 from concile.redaction import normalize_seat_handle, redact_text
+from concile.room_io import RoomDocumentError, export_room, import_room
+from concile.search import SearchQueryError, SearchUnavailable, search_events
 from concile.services.runtime import ROOM_DELETE_IDLE_TIMEOUT_S, InstanceRejected, RoomDeletionRejected
 from concile.slash_commands import parse_slash_command
 
@@ -57,11 +62,12 @@ logger = get_logger(__name__)
 __all__ = ["DISPATCH_ACTIONS", "DISPATCH_TABLE", "ServerDispatchMixin"]
 
 # Actions without a room (`room_id` only scopes the request journal, or names the snapshot to return).
-_GLOBAL_ACTIONS: FrozenSet[str] = frozenset({"instance_action", "set_locale", "create_room", "delete_room"})
+_GLOBAL_ACTIONS: FrozenSet[str] = frozenset({"instance_action", "set_locale", "create_room", "delete_room",
+                                             "search", "import_room"})
 # Room-scoped actions that stay available while the room is being deleted (they start no work).
 _ROOM_ACTIONS_ALLOWED_WHILE_DELETING: FrozenSet[str] = frozenset({"stop_run"})
 # Actions, and subactions, that stay available while the server drains (they start no work).
-_ALWAYS_ADMITTED_WHILE_DRAINING: FrozenSet[str] = frozenset({"stop_run", "copy_room"})
+_ALWAYS_ADMITTED_WHILE_DRAINING: FrozenSet[str] = frozenset({"stop_run", "copy_room", "search", "export_room"})
 _DRAIN_SUBACTIONS: Dict[str, FrozenSet[str]] = {
     "schedule_action": frozenset({"list"}),
     "workflow_action": frozenset({"list", "get", "export", "pause", "cancel"}),
@@ -152,7 +158,8 @@ class ServerDispatchMixin:
             return self._fail_request(request_id, scope, refusal)
         try:
             reply = self._execute_app_dispatch(request, (request_id, scope))
-        except (RoomDeletionRejected, RoomNotFoundError, InstanceRejected) as exc:
+        except (RoomDeletionRejected, RoomNotFoundError, InstanceRejected, RoomDocumentError, SearchQueryError,
+                SearchUnavailable) as exc:
             # Refused before any state change: the outcome is known, so the journal records a failure.
             return self._fail_request(request_id, scope, exc)
         except Exception as exc:
@@ -322,7 +329,33 @@ class ServerDispatchMixin:
                 if cleanup_errors else t("dispatch.app.room_deleted", room=rid))
         return {"text": text, "structured": {"action": "delete_room", "cleanup_errors": cleanup_errors, **snap}}
 
+    def _on_search(self, request: SearchRequest, _room: None, _reserved: Reserved) -> Reply:
+        """Full-text search over every room, or over `room_id` (refused while that room is being deleted)."""
+        rid = request.room_id.strip()
+        if rid:
+            self._require_existing_room(rid)
+        locale = self.orch.effective_locale()
+        result = search_events(self.orch.log, request.query, room_id=rid, kinds=request.kinds or (),
+                               limit=request.limit, offset=request.offset, locale=locale)
+        return {"text": t("dispatch.app.search", locale, count=len(result["hits"])),
+                "structured": {"action": request.action, "room_id": rid, **result}}
+
+    def _on_import_room(self, request: ImportRoomRequest, _room: None, _reserved: Reserved) -> Reply:
+        """Create a NEW room from an export document (validated first; one transaction)."""
+        imported = import_room(self.orch.log, request.document)
+        rid = imported["room_id"]
+        return self._snapshot_reply(t("dispatch.app.room_imported", room=rid), request.action, rid,
+                                    imported=imported["counts"])
+
     # ------------------------------------------------------------------ room actions
+
+    def _on_export_room(self, request: ExportRoomRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
+        """The room as a versioned JSON document (no snapshot: the document is the payload)."""
+        rid = room["room_id"]
+        document, counts = export_room(self.orch.log, rid, locale=self.orch.effective_locale())
+        return {"text": t("dispatch.app.room_exported", room=rid, size=counts["bytes"]),
+                "structured": {"action": request.action, "room_id": rid, "document": document, "counts": counts,
+                               "filename": f"concile-room-{rid}.json"}}
 
     def _on_update_room(self, request: UpdateRoomRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
         rid = room["room_id"]
@@ -648,6 +681,9 @@ _HANDLERS: Dict[Type[DispatchRequest], Handler] = {
     WorkflowActionRequest: ServerDispatchMixin._on_workflow_action,
     ScheduleActionRequest: ServerDispatchMixin._on_schedule_action,
     InstanceActionRequest: ServerDispatchMixin._on_instance_action,
+    SearchRequest: ServerDispatchMixin._on_search,
+    ExportRoomRequest: ServerDispatchMixin._on_export_room,
+    ImportRoomRequest: ServerDispatchMixin._on_import_room,
 }
 # `request_status` reads the journal and is answered before journaling (`ConcileServer._tool_app_dispatch`).
 _UNJOURNALED: Dict[str, Type[DispatchRequest]] = {"request_status": RequestStatusRequest}
