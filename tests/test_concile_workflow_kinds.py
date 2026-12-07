@@ -3,12 +3,15 @@
 * every slash workflow spec (`family == "workflow"`) has exactly one `WorkflowKind`, and every kind is a built-in
   slash command whose `mandate` is the kind's preamble (single source: no preamble literal left in the slash layer);
 * every kind has its i18n preamble in all supported locales;
-* the declared steps and policies are well-formed and are what a new workflow is built from.
+* the declared steps and policies are well-formed and are what a new workflow is built from;
+* the turn engine (`turns/plan.py`, `services/turns.py`) reads the kind rules from the registry and names no kind.
 """
 
 from __future__ import annotations
 
 import ast
+import dataclasses
+import re
 import sys
 from pathlib import Path
 
@@ -20,6 +23,7 @@ sys.path.insert(0, str(REPO))
 from concile.event_log import EventLog
 from concile.execution_ledger import ExecutionLedger
 from concile.i18n import _MESSAGES, SUPPORTED_LOCALES
+from concile.providers.base import Capabilities
 from concile.slash import registry
 from concile.workflow import kinds
 from concile.workflow.engine import WorkflowEngine
@@ -95,3 +99,29 @@ def test_new_workflow_is_built_from_the_kind_declaration(tmp_path):
             assert remediated["steps"][-1]["title"] == kind.verifier.remediation_title
     finally:
         log.close()
+
+
+def test_native_rules_name_provider_capabilities():
+    flags = {f.name for f in dataclasses.fields(Capabilities) if f.type in (bool, "bool")}
+    for kind in kinds.KINDS:
+        for capability in (kind.native_command, kind.native_single_step):
+            assert capability == "" or capability in flags, f"{kind.name}: unknown capability {capability!r}"
+        assert not (kind.native_command and kind.native_single_step), kind.name
+    assert kinds.find(" Review ") is kinds.get("review") and kinds.find("nope") is None
+    assert {k.name: (k.default_objective, k.native_command, k.native_single_step) for k in kinds.KINDS
+            if k.default_objective or k.native_command or k.native_single_step} == {
+        "teamwork": ("", "", "native_slash_expansion"),
+        "swarm": ("", "", "native_slash_expansion"),
+        "review": ("uncommitted", "slash_payload", ""),
+        "learn": ("Capture key lessons from this conversation", "", "native_slash_expansion"),
+    }
+
+
+@pytest.mark.parametrize("rel", ["concile/turns/plan.py", "concile/services/turns.py"])
+def test_turn_engine_names_no_workflow_kind(rel):
+    """Kind-specific rules live in `WorkflowKind` fields; the turn engine holds no kind name in code or strings."""
+    tree = ast.parse((REPO / rel).read_text(encoding="utf-8"))
+    names = re.compile(r"(?<![\w-])(?:%s)(?![\w-])" % "|".join(re.escape(k) for k in kinds.WORKFLOW_KINDS))
+    hits = [f"{rel}:{node.lineno}: {node.value!r}" for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and names.search(node.value)]
+    assert hits == []
