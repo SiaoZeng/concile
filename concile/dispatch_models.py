@@ -39,7 +39,9 @@ from concile.i18n import normalize_locale, t
 from concile.log import get_logger
 from concile.providers.drivers import DRIVER_SPECS, ROOM_STEER_DISPATCH_ACTION, is_valid_instance_id
 from concile.providers.instances import validate_instance
-from concile.redaction import redact_text
+from concile.redaction import VALID_EVENT_KINDS, redact_text
+from concile.room_io import MAX_DOCUMENT_BYTES
+from concile.search import DEFAULT_LIMIT, MAX_LIMIT, MAX_OFFSET, SearchQueryError, parse_query
 
 logger = get_logger(__name__)
 
@@ -475,6 +477,53 @@ class InstanceActionRequest(DispatchRequest):
             raise DispatchInputError(t("instance.invalid", detail=redact_text(str(exc))[:300])) from None
 
 
+@dataclass(frozen=True)
+class SearchRequest(DispatchRequest):
+    """`search`: full-text search over the events of every room, or of `room_id` (`concile/search.py`).
+
+    `query` is plain text: words and `"quoted phrases"`, all of which must occur; FTS5 operators are literal text.
+    """
+
+    query: str = field(default="", metadata=_meta(required="search.query_empty"))
+    kinds: Optional[List[str]] = field(default=None, metadata=_meta(
+        items={"type": "string", "enum": sorted(VALID_EVENT_KINDS)}, maxItems=len(VALID_EVENT_KINDS)))
+    limit: int = field(default=DEFAULT_LIMIT, metadata=_meta(minimum=1, maximum=MAX_LIMIT))
+    offset: int = field(default=0, metadata=_meta(minimum=0, maximum=MAX_OFFSET))
+
+    def check(self) -> None:
+        try:
+            parse_query(self.query)
+        except SearchQueryError as exc:
+            raise DispatchInputError(str(exc)) from None
+        for kind in self.kinds or ():
+            if kind not in VALID_EVENT_KINDS:
+                raise DispatchInputError(t("search.kind_invalid", kind=_quoted(kind)))
+        if not 1 <= self.limit <= MAX_LIMIT or not 0 <= self.offset <= MAX_OFFSET:
+            raise DispatchInputError(t("search.page_invalid", max_limit=MAX_LIMIT, max_offset=MAX_OFFSET))
+
+
+@dataclass(frozen=True)
+class ExportRoomRequest(DispatchRequest):
+    """`export_room`: the room as a versioned JSON document (`concile/room_io.py`)."""
+
+    def check(self) -> None:
+        if not self.room_id.strip():
+            raise DispatchInputError(t("dispatch.app.id_invalid", field="room_id"))
+
+
+@dataclass(frozen=True)
+class ImportRoomRequest(DispatchRequest):
+    """`import_room`: create a NEW room from an export document (`room_id` only scopes the request journal)."""
+
+    document: str = field(default="", metadata=_meta(
+        required="room_io.not_json", maxLength=MAX_DOCUMENT_BYTES,
+        description="The JSON text of an `export_room` document (UTF-8, at most 8 MiB)."))
+
+    def check(self) -> None:
+        if len(self.document.encode("utf-8")) > MAX_DOCUMENT_BYTES:
+            raise DispatchInputError(t("room_io.too_large", limit=MAX_DOCUMENT_BYTES))
+
+
 REQUEST_TYPES: Dict[str, Type[DispatchRequest]] = {
     "send": SendChatRequest,
     "request_status": RequestStatusRequest,
@@ -501,6 +550,9 @@ REQUEST_TYPES: Dict[str, Type[DispatchRequest]] = {
     "workflow_action": WorkflowActionRequest,
     "schedule_action": ScheduleActionRequest,
     "instance_action": InstanceActionRequest,
+    "search": SearchRequest,
+    "export_room": ExportRoomRequest,
+    "import_room": ImportRoomRequest,
 }
 DISPATCH_ACTIONS: List[str] = list(REQUEST_TYPES)
 

@@ -93,11 +93,15 @@ def _fresh_signature(tmp_path: Path) -> dict:
 
 
 def _rows(db_path: Path) -> dict:
-    """Every row of every table as column-name dicts, in a canonical order."""
+    """Every row of every table as column-name dicts, in a canonical order.
+
+    The full-text index of migration 007 (`events_fts` and its FTS5 shadow tables) holds derived tokens, not data;
+    `tests/test_concile_search.py` checks it against the events."""
     out = {}
     with closing(sqlite3.connect(db_path)) as conn:
         conn.row_factory = sqlite3.Row
-        for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall():
+        for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' "
+                                     "AND name NOT LIKE 'events_fts%'").fetchall():
             rows = [dict(r) for r in conn.execute(f'SELECT * FROM "{table}"')]
             out[table] = sorted(rows, key=lambda r: json.dumps(r, sort_keys=True))
     return out

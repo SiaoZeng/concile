@@ -62,6 +62,7 @@ def test_every_corpus_payload_keeps_its_verdict():
 def test_corpus_covers_every_action_the_ui_sends():
     ui_actions = {e["action"] for e in _entries() if e["source"].startswith("ui/")}
     not_sent_by_ui = {"reset_sessions", "reconcile_goals", "steer_codex", "schedule_action"}  # slash/MCP-only
+    not_sent_by_ui |= {"search", "export_room", "import_room"}  # backend of plan task 5A; the UI follows in 5E
     assert ui_actions == set(DISPATCH_ACTIONS) - not_sent_by_ui
 
 
@@ -180,7 +181,8 @@ _MINIMAL: Dict[str, Dict[str, Any]] = {
     "send": {"prompt": "x"}, "record_decision": {"prompt": "x"}, "update_seats": {"seat_configs": [{}]},
     "set_access_all": {"access_mode": "read-only"}, "set_locale": {"locale": "en"}, "delete_room": {"room_id": "r"},
     "resolve_interaction": {"interaction_id": "i", "decision": "d"}, "upload_attachment": {"text": "t"},
-    "delete_attachment": {"attachment_id": "a"},
+    "delete_attachment": {"attachment_id": "a"}, "search": {"query": "abc"}, "export_room": {"room_id": "r"},
+    "import_room": {"document": "{}"},
 }
 _VALID_SAMPLES = {"subaction": "list", "locale": "de"}
 

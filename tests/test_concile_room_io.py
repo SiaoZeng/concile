@@ -1,0 +1,384 @@
+"""Room export/import (plan task 5A): versioned JSON document, round trip modulo ids, strict validation, limits,
+quarantine of imported rooms, all-or-nothing writes and no secrets in exports; plus the dispatch actions."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+import time
+import uuid
+from contextlib import closing
+from pathlib import Path
+from typing import Any, Dict, List
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+import concile_server
+from concile import room_io
+from concile.event_log import EventLog
+from concile.ledger_common import GLOBAL_REQUEST_SCOPE
+from concile.orchestrator import ConcileOrchestrator
+from concile.room_io import FORMAT, SCHEMA_VERSION, RoomDocumentError, export_room, import_room, parse_document
+from concile.turns.effects import RoomDeletionRejected
+
+SECRET = "ghp_" + "Kd7" * 12
+SEQ_KEYS = {"seq", "target_seq", "latest_seq", "projected_seqs"}
+_ID_RE = re.compile(r"^(room|evt|run|rnd|goal|att|int|wf)_[0-9a-f]{8,10}$")
+
+
+@pytest.fixture
+def log(tmp_path):
+    with closing(EventLog(tmp_path / "concile.db")) as event_log:
+        yield event_log
+
+
+def _hex(prefix: str, n: int = 10) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:n]}"
+
+
+def _populate(log: EventLog, tmp_path: Path) -> str:
+    """A read-only room with every exported family, cross-references by id and by `seq`, terminal states only."""
+    seats = [{"handle": "codex", "provider": "codex", "access_mode": "read-only", "enabled": True},
+             {"handle": "claude", "provider": "claude", "access_mode": "read-only", "enabled": False}]
+    rid = log.create_room(title="Export Ä 你好", workspace_path=str(tmp_path), seat_configs=seats,
+                          default_access_mode="read-only", mcp_profile="full", auto_max_rounds=7)["room_id"]
+    rnd, run, run2, goal, att, iid, wf = (_hex("rnd", 8), _hex("run"), _hex("run"), _hex("goal"), _hex("att"),
+                                          _hex("int"), _hex("wf"))
+    q = log.append_event(rid, author_seat="user", kind="question", content="Wie weit ist der Export?", round_id=rnd)
+    a = log.append_event(rid, author_seat="codex", kind="proposal", content="Fertig. 完成。", round_id=rnd,
+                         target_seats=["user"],
+                         metadata={"run_id": run, "projected_seqs": [q["seq"]], "goal_id": goal})
+    t0 = time.time() - 100
+    with log._write() as conn:
+        conn.execute("INSERT INTO runs (run_id, room_id, round_id, mode, status, prompt_preview, seat_states_json, "
+                     "dissent_json, created_at, completed_at, attempt_id, goal_id) VALUES (?, ?, ?, 'chat', "
+                     "'completed', 'Wie weit', ?, '{}', ?, ?, ?, ?)",
+                     (run, rid, rnd, json.dumps({"codex": {"status": "completed", "partial_event_id": a["event_id"]}}),
+                      t0, t0 + 5, att, goal))
+        conn.execute("INSERT INTO runs (run_id, room_id, mode, status, created_at, completed_at) "
+                     "VALUES (?, ?, 'discuss', 'partial_error', ?, ?)", (run2, rid, t0 + 10, t0 + 12))
+        conn.execute("INSERT INTO seat_items (run_id, seat_handle, kind, content, partial_event_id, checkpoint_seq, "
+                     "snapshot_seq, created_at, updated_at) VALUES (?, 'codex', 'text', 'Fertig.', ?, 1, 2, ?, ?)",
+                     (run, a["event_id"], t0 + 1, t0 + 2))
+        conn.execute("INSERT INTO seat_items (run_id, seat_handle, kind, content, created_at, updated_at) "
+                     "VALUES (?, 'codex', 'reasoning', 'denke', ?, ?)", (run, t0 + 1, t0 + 2))
+        conn.execute("INSERT INTO goals (goal_id, room_id, seat_handle, provider, objective, status, "
+                     "checkpoint_json, created_at, updated_at, completed_at, budget_tokens) VALUES (?, ?, 'codex', "
+                     "'codex', 'Export bauen', 'completed', ?, ?, ?, ?, 5000)",
+                     (goal, rid, json.dumps({"run_id": run, "seq": a["seq"]}), t0, t0 + 6, t0 + 6))
+        conn.execute("INSERT INTO goal_attempts (attempt_id, goal_id, run_id, seat_handle, status, partial_event_id, "
+                     "tokens_delta, started_at, ended_at) VALUES (?, ?, ?, 'codex', 'completed', ?, 42, ?, ?)",
+                     (att, goal, run, a["event_id"], t0 + 1, t0 + 5))
+        conn.execute("INSERT INTO pending_interactions (interaction_id, room_id, run_id, goal_id, seat_handle, kind, "
+                     "payload_json, scope_json, status, response_json, created_at, resolved_at) VALUES (?, ?, ?, ?, "
+                     "'codex', 'rewind_confirm', ?, '{}', 'resolved', '{\"decision\": \"approve\"}', ?, ?)",
+                     (iid, rid, run, goal, json.dumps({"target_seq": q["seq"], "workflow_id": wf}), t0 + 3, t0 + 4))
+        conn.execute("INSERT INTO workflows (workflow_id, room_id, kind, objective, status, steps_json, artifacts_json, "
+                     "builder_seat, created_at, updated_at, driver_run_id) VALUES (?, ?, 'teamwork', 'Export', "
+                     "'completed', ?, ?, 'codex', ?, ?, ?)",
+                     (wf, rid, json.dumps([{"seat": "codex", "status": "completed", "run_id": run}]),
+                      json.dumps({"handovers": {iid: {"target_seat": "claude"}}}), t0 + 2, t0 + 8, run))
+    return rid
+
+
+def _canonical(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """The document with ids replaced by their order of first appearance and `seq`s by their rank."""
+    seq_rank = {seq: i + 1 for i, seq in enumerate(sorted(e["seq"] for e in doc["events"]))}
+    names: Dict[str, str] = {}
+
+    def walk(value: Any, key: str = "") -> Any:
+        if isinstance(value, dict):
+            return {walk(k): walk(v, k) for k, v in value.items()}
+        if isinstance(value, list):
+            return [walk(v, key) for v in value]
+        if isinstance(value, str) and _ID_RE.match(value):
+            return names.setdefault(value, f"<{value.split('_')[0]}{len(names)}>")
+        if key in SEQ_KEYS and isinstance(value, int):
+            return f"<seq{seq_rank[value]}>"
+        return value
+
+    body = {k: v for k, v in doc.items() if k != "exported_at"}
+    body["room"] = {k: v for k, v in body["room"].items() if k != "updated_at"}
+    return walk(json.loads(json.dumps(body, sort_keys=True)))
+
+
+def _room_count(log: EventLog) -> int:
+    with log._read() as conn:
+        return conn.execute("SELECT COUNT(*) FROM rooms").fetchone()[0]
+
+
+# --------------------------------------------------------------------------- export format and round trip
+
+
+def test_export_is_versioned_stable_and_complete(log, tmp_path):
+    rid = _populate(log, tmp_path)
+    text, counts = export_room(log, rid)
+    doc = json.loads(text)
+    assert set(doc) == room_io.TOP_LEVEL_KEYS
+    assert (doc["format"], doc["schema_version"]) == (FORMAT, SCHEMA_VERSION)
+    assert counts == {"events": 2, "runs": 2, "seat_items": 2, "goals": 1, "goal_attempts": 1, "interactions": 1,
+                      "workflows": 1, "bytes": len(text.encode("utf-8"))}
+    assert [e["kind"] for e in doc["events"]] == ["question", "proposal"]
+    assert [r["status"] for r in doc["runs"]] == ["completed", "partial_error"]
+    assert doc["room"]["source_room_id"] == rid and doc["room"]["title"] == "Export Ä 你好"
+    again, _ = export_room(log, rid)
+    assert _canonical(json.loads(again)) == _canonical(doc)  # stable apart from `exported_at`
+    assert text == json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def test_export_import_round_trip_is_equal_modulo_ids(log, tmp_path):
+    rid = _populate(log, tmp_path)
+    text, _ = export_room(log, rid)
+    imported = import_room(log, text)
+    new_rid = imported["room_id"]
+    assert new_rid != rid and imported["counts"]["events"] == 2
+    copy, _ = export_room(log, new_rid)
+    source_doc, copy_doc = json.loads(text), json.loads(copy)
+    assert _canonical(copy_doc) == _canonical(source_doc)
+    # Every id is new, and the references inside JSON values follow their records.
+    source_ids = set(re.findall(r'"((?:evt|run|rnd|goal|att|int|wf)_[0-9a-f]{8,10})"', text))
+    assert source_ids and not source_ids & set(re.findall(r'"((?:evt|run|rnd|goal|att|int|wf)_[0-9a-f]{8,10})"', copy))
+    events = copy_doc["events"]
+    assert events[1]["metadata"]["projected_seqs"] == [events[0]["seq"]]
+    assert events[1]["metadata"]["run_id"] == copy_doc["runs"][0]["run_id"]
+    assert list(copy_doc["workflows"][0]["artifacts"]["handovers"]) == [copy_doc["interactions"][0]["interaction_id"]]
+    assert copy_doc["interactions"][0]["payload"]["target_seq"] == events[0]["seq"]
+    # The source room is untouched.
+    source_counts, copy_counts = export_room(log, rid)[1], export_room(log, new_rid)[1]
+    assert {k: v for k, v in source_counts.items() if k != "bytes"} == {
+        k: v for k, v in copy_counts.items() if k != "bytes"}
+    with log._read() as conn:
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE room_id = ?", (rid,)).fetchone()[0] == 2
+
+
+def test_import_never_overwrites_and_each_import_is_a_new_room(log, tmp_path):
+    rid = _populate(log, tmp_path)
+    text, _ = export_room(log, rid)
+    before = _room_count(log)
+    first, second = import_room(log, text)["room_id"], import_room(log, text)["room_id"]
+    assert len({rid, first, second}) == 3 and _room_count(log) == before + 2
+    log.delete_room(rid)
+    assert import_room(log, text)["room_id"] not in (rid, first, second)
+
+
+def test_imported_rooms_are_quarantined_and_live_states_settled(log, tmp_path):
+    rid = _populate(log, tmp_path)
+    doc = json.loads(export_room(log, rid)[0])
+    doc["room"].update(default_access_mode="turbo", auto_mode="complete", extra_dirs=["/"], primary_writer="codex")
+    doc["seats"][0]["access_mode"] = "full-access"
+    doc["runs"][1]["status"] = "running"
+    doc["goals"][0]["status"] = "active"
+    doc["goal_attempts"][0]["status"] = "running"
+    doc["interactions"][0]["status"] = "pending"
+    doc["workflows"][0]["status"] = "running"
+    new_rid = import_room(log, json.dumps(doc))["room_id"]
+    room = log.get_room(new_rid)
+    assert room["default_access_mode"] == "read-only" and room["auto_mode"] == "off"
+    assert room["extra_dirs"] == [] and room["primary_writer"] == "" and room["worktree_enabled"] is False
+    assert {s["access_mode"] for s in room["seat_configs"]} == {"read-only"}
+    assert room["parent_room_id"] == "" and room["workspace_path"] == str(tmp_path.resolve())
+    copy = json.loads(export_room(log, new_rid)[0])
+    assert [r["status"] for r in copy["runs"]] == ["completed", "interrupted"]
+    assert copy["runs"][1]["completed_at"] is not None
+    assert copy["goals"][0]["status"] == "paused"
+    assert (copy["goal_attempts"][0]["status"], copy["goal_attempts"][0]["interrupt_reason"]) == ("interrupted",
+                                                                                                    "imported")
+    assert copy["interactions"][0]["status"] == "cancelled"
+    assert copy["workflows"][0]["status"] == "paused"
+    assert log.list_seat_sessions(new_rid) == {}
+
+
+def test_exports_carry_no_secrets_or_provider_bindings(log, tmp_path):
+    rid = _populate(log, tmp_path)
+    with log._write() as conn:  # rows a pre-redaction writer stored raw
+        conn.execute("INSERT INTO events (event_id, room_id, author_seat, kind, content, metadata_json, created_at) "
+                     "VALUES (?, ?, 'user', 'question', ?, ?, ?)",
+                     (_hex("evt"), rid, f"key {SECRET}", json.dumps({"api_key": "plain-value", "note": SECRET}),
+                      time.time()))
+        conn.execute("UPDATE goals SET objective = ?, external_thread_id = 'thread-secret-binding', "
+                     "provider_goal_id = 'pgoal-binding' WHERE room_id = ?", (f"use {SECRET}", rid))
+        conn.execute("INSERT INTO seat_sessions (room_id, seat_handle, external_thread_id, updated_at) "
+                     "VALUES (?, 'codex', 'thread-session-binding', ?)", (rid, time.time()))
+    text, _ = export_room(log, rid)
+    for forbidden in (SECRET, "plain-value", "thread-secret-binding", "pgoal-binding", "thread-session-binding"):
+        assert forbidden not in text
+    assert "<REDACTED>" in text
+    doc = json.loads(text)
+    assert all(set(seat) <= {"handle", "label", "provider", "instance", "model", "effort", "access_mode",
+                             "plan_mode", "profile", "enabled"} for seat in doc["seats"])
+    new_rid = import_room(log, text)["room_id"]
+    assert SECRET not in export_room(log, new_rid)[0]
+
+
+def test_import_redacts_secrets_planted_in_a_document(log, tmp_path):
+    doc = json.loads(export_room(log, _populate(log, tmp_path))[0])
+    doc["events"][0]["content"] = f"planted {SECRET}"
+    doc["goals"][0]["checkpoint"] = {"token": "raw-planted-value"}
+    doc["seats"][0]["label"] = f"seat {SECRET}"
+    new_rid = import_room(log, json.dumps(doc))["room_id"]
+    with log._read() as conn:
+        dump = json.dumps([list(r) for r in conn.execute(
+            "SELECT content FROM events WHERE room_id = ? UNION ALL SELECT checkpoint_json FROM goals "
+            "WHERE room_id = ? UNION ALL SELECT seat_configs_json FROM rooms WHERE room_id = ?",
+            (new_rid, new_rid, new_rid))])
+    assert SECRET not in dump and "raw-planted-value" not in dump
+
+
+# --------------------------------------------------------------------------- refusals
+
+
+def _valid_doc(log: EventLog, tmp_path: Path) -> Dict[str, Any]:
+    return json.loads(export_room(log, _populate(log, tmp_path))[0])
+
+
+def _mutations() -> List[Any]:
+    def setter(path: List[Any], value: Any):
+        def apply(doc):
+            target = doc
+            for part in path[:-1]:
+                target = target[part]
+            target[path[-1]] = value
+        return apply
+
+    def dropper(path: List[Any]):
+        def apply(doc):
+            target = doc
+            for part in path[:-1]:
+                target = target[part]
+            del target[path[-1]]
+        return apply
+
+    return [
+        ("room_io.format", setter(["format"], "other.room")),
+        ("room_io.version", setter(["schema_version"], 2)),
+        ("room_io.version", setter(["schema_version"], "1")),
+        ("room_io.field_unknown", setter(["extra"], 1)),
+        ("room_io.field_missing", dropper(["goals"])),
+        ("room_io.field_unknown", setter(["events", 0, "external_thread_id"], "x")),
+        ("room_io.field_missing", dropper(["events", 0, "content"])),
+        ("room_io.field_value", setter(["events", 0, "kind"], "shell_command")),
+        ("room_io.field_value", setter(["events", 0, "seq"], 0)),
+        ("room_io.field_value", setter(["events", 0, "created_at"], "yesterday")),
+        ("room_io.field_value", setter(["events", 0, "metadata"], [])),
+        ("room_io.field_value", setter(["runs", 0, "run_id"], "../../etc")),
+        ("room_io.field_value", setter(["runs", 0, "status"], "exploded")),
+        ("room_io.field_value", setter(["room", "layout"], "grid")),
+        ("room_io.field_value", setter(["room", "auto_max_rounds"], 99)),
+        ("room_io.field_value", setter(["room", "serial_writers"], 1)),
+        ("room_io.field_value", setter(["seats"], {"codex": {}})),
+        ("room_io.field_value", setter(["seats", 0, "model"], {"nested": True})),
+        ("room_io.field_value", setter(["events"], {})),
+        ("room_io.duplicate_id", lambda d: d["events"][1].update(event_id=d["events"][0]["event_id"])),
+        ("room_io.duplicate_id", lambda d: d["events"][1].update(seq=d["events"][0]["seq"])),
+        ("room_io.reference", setter(["seat_items", 0, "run_id"], "run_0000000000")),
+        ("room_io.reference", setter(["goal_attempts", 0, "goal_id"], "goal_0000000000")),
+    ]
+
+
+@pytest.mark.parametrize("index", range(len(_mutations())))
+def test_malformed_documents_are_refused_without_any_write(log, tmp_path, index):
+    key, mutate = _mutations()[index]
+    doc = _valid_doc(log, tmp_path)
+    mutate(doc)
+    before = _room_count(log)
+    with pytest.raises(RoomDocumentError) as exc:
+        import_room(log, json.dumps(doc))
+    message = str(exc.value)
+    assert message and "{" not in message, (key, message)
+    assert _room_count(log) == before
+
+
+@pytest.mark.parametrize("text", ["", "not json", "[]", "{\"format\": \"concile.room\"", "1e999",
+                                  '{"format": "concile.room", "schema_version": NaN}', "[" * 100_000])
+def test_non_json_and_foreign_texts_are_refused(log, text):
+    with pytest.raises(RoomDocumentError):
+        parse_document(text)
+
+
+def test_oversized_documents_and_collections_are_refused(log, tmp_path, monkeypatch):
+    rid = _populate(log, tmp_path)
+    text, counts = export_room(log, rid)
+    doc = json.loads(text)
+    limit = counts["bytes"] - 40  # below the size of this room's export (`exported_at` varies by a few bytes)
+    monkeypatch.setattr(room_io, "MAX_DOCUMENT_BYTES", limit)
+    with pytest.raises(RoomDocumentError, match=str(limit)):
+        import_room(log, text)
+    with pytest.raises(RoomDocumentError, match=str(limit)):
+        export_room(log, rid)
+    monkeypatch.undo()
+    monkeypatch.setattr(room_io, "MAX_RECORDS", {**room_io.MAX_RECORDS, "events": 1})
+    with pytest.raises(RoomDocumentError, match="events"):
+        import_room(log, text)
+    with pytest.raises(RoomDocumentError, match="events"):
+        export_room(log, rid)
+    doc["events"][0]["content"] = "x" * (room_io.MAX_TEXT_CHARS + 1)
+    monkeypatch.undo()
+    with pytest.raises(RoomDocumentError, match=r"events\[0\]\.content"):
+        import_room(log, json.dumps(doc))
+
+
+def test_a_failing_import_rolls_back_completely(log, tmp_path):
+    text, _ = export_room(log, _populate(log, tmp_path))
+    with log._read() as conn:
+        before = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                  for t in ("rooms", "events", "runs", "seat_items", "goals", "goal_attempts", "pending_interactions",
+                            "workflows", "events_fts")}
+
+    def boom(_room_id: str) -> None:
+        raise RuntimeError("disk full")
+
+    with pytest.raises(RuntimeError, match="disk full"):
+        import_room(log, text, on_inserted=boom)
+    with log._read() as conn:
+        after = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in before}
+    assert after == before
+
+
+def test_export_respects_the_delete_barrier(log, tmp_path):
+    rid = _populate(log, tmp_path)
+    orch = ConcileOrchestrator(event_log=log)
+    effect_id = orch.effects.open_barrier(rid)
+    with pytest.raises(RoomDeletionRejected):
+        export_room(log, rid)
+    orch.effects.lift_barrier(rid, effect_id)
+    assert export_room(log, rid)[1]["events"] == 2
+
+
+# --------------------------------------------------------------------------- dispatch
+
+
+def _call(srv, arguments: dict) -> dict:
+    reply = srv.handle_rpc({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                            "params": {"name": "concile_app_dispatch", "arguments": arguments}})
+    return reply["result"]
+
+
+def test_export_and_import_dispatch_actions(log, tmp_path):
+    rid = _populate(log, tmp_path)
+    srv = concile_server.ConcileServer(ConcileOrchestrator(event_log=log))
+    exported = _call(srv, {"action": "export_room", "room_id": rid, "client_request_id": "req_5a_export"})
+    data = exported["structuredContent"]
+    assert not exported.get("isError") and data["filename"] == f"concile-room-{rid}.json"
+    assert data["counts"]["events"] == 2 and json.loads(data["document"])["format"] == FORMAT
+    receipt = srv.orch.ledger.get_request("req_5a_export", scope_room_id=rid)
+    assert receipt["status"] == "completed" and "document" not in json.dumps(receipt["result"])
+    imported = _call(srv, {"action": "import_room", "document": data["document"], "client_request_id": "req_5a_imp"})
+    new_rid = imported["structuredContent"]["room"]["room_id"]
+    assert new_rid != rid and imported["structuredContent"]["imported"]["events"] == 2
+    again = _call(srv, {"action": "import_room", "document": data["document"], "client_request_id": "req_5a_imp"})
+    assert again["structuredContent"]["deduplicated"] is True  # a retried request creates no second room
+    refused = _call(srv, {"action": "import_room", "document": "{}", "client_request_id": "req_5a_bad"})
+    assert refused["isError"] is True
+    assert srv.orch.ledger.get_request("req_5a_bad", scope_room_id=GLOBAL_REQUEST_SCOPE)["status"] == "failed"
+    missing = _call(srv, {"action": "export_room", "room_id": "room_deadbeef"})
+    assert missing["isError"] is True
+    srv.set_draining(True)
+    try:
+        assert not _call(srv, {"action": "export_room", "room_id": rid}).get("isError")
+        assert _call(srv, {"action": "import_room", "document": data["document"]})["isError"] is True
+    finally:
+        srv.set_draining(False)
