@@ -107,6 +107,20 @@ class Harness:
             return out
 
         monkeypatch.setattr(self.log, "finish_run", _finish_run)
+        orig_project = self.log.build_projection
+        projections: Dict[str, int] = {}
+
+        def _build_projection(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+            # Gate `project:<seat>#<n>` (the seat's n-th prompt projection) pins WHEN a seat's prompt is built
+            # relative to its peers' replies; it blocks only if a scenario registered it.
+            seat = str(kwargs.get("target_seat") or "")
+            with counts_lock:
+                projections[seat] = projections.get(seat, 0) + 1
+                n = projections[seat]
+            self.gates.before(f"project:{seat}#{n}")
+            return orig_project(*args, **kwargs)
+
+        monkeypatch.setattr(self.log, "build_projection", _build_projection)
         orig_create = self.orch.ledger.create_interaction
 
         def _create_interaction(*args: Any, **kwargs: Any) -> Dict[str, Any]:
@@ -515,8 +529,12 @@ def test_autopilot_consensus_rolling_three_rounds(harness_factory):
 
     Each round @pi is held until the coordinator has evaluated @codex alone (`waiting_inflight`), so every
     batch holds exactly one seat. Round 2 @pi raises `discuss`, which clears the quorum for round 3.
+    In the parallel discuss rounds 2 and 3, @pi's prompt is built only after @codex's reply of the same round
+    landed (`project:pi#n`): a same-round peer answer is never projected, so @pi's prompt carries only the
+    settled earlier rounds, exactly as when it is built first.
     """
-    h = harness_factory(gates=["pi:r1", "pi:r2", "pi:r3"], auto_mode="consensus", auto_max_rounds=5)
+    h = harness_factory(gates=["pi:r1", "pi:r2", "pi:r3", "project:pi#2", "project:pi#3"], auto_mode="consensus",
+                        auto_max_rounds=5)
     h.orch.autopilot.rolling_grace_s = 0.0
     codex, pi = h.providers["codex"], h.providers["pi"]
     codex.script("reply", text=_reply("Option A: SQLite.", "done", "sqlite fits the single-writer model"))
@@ -527,6 +545,10 @@ def test_autopilot_consensus_rolling_three_rounds(harness_factory):
     pi.script("reply", text=_reply("Agreed.", "done", "wal mode settles it"), gate="pi:r3")
     box = h.send_async("Which storage engine should we use?")
     for rnd in (1, 2, 3):
+        if rnd > 1:
+            h.gates.wait_reached(f"project:pi#{rnd}")
+            h.gates.wait_passed(f"event:codex:critique#{rnd - 1}")
+            h.gates.release(f"project:pi#{rnd}")
         h.gates.wait_passed(f"note:waiting_inflight#{rnd}")
         h.gates.release(f"pi:r{rnd}")
     out = h.finish(box)
@@ -620,8 +642,11 @@ def test_autopilot_seat_error_serial_writers(harness_factory):
 
 def test_autopilot_handoff_then_discuss_serial(harness_factory):
     """Signals: @codex hands off to @pi (`peer_handoff`, wave of @pi alone), @pi raises a blocker
-    (`blocker_discuss`, a parallel discuss wave of both), both agree: `quorum_done` after 3 rounds."""
-    h = harness_factory(serial_writers=True, gates=["pi:r3"], auto_mode="complete", auto_max_rounds=6)
+    (`blocker_discuss`, a parallel discuss wave of both), both agree: `quorum_done` after 3 rounds.
+    In the discuss wave @pi's prompt is built only after @codex's reply of that round landed (`project:pi#3`):
+    a same-round peer answer is never projected."""
+    h = harness_factory(serial_writers=True, gates=["pi:r3", "project:pi#3"], auto_mode="complete",
+                        auto_max_rounds=6)
     codex, pi = h.providers["codex"], h.providers["pi"]
     codex.script("reply", text=_reply("Tokenizer done.", "handoff", "please review the tokenizer edge cases",
                                       to="@pi"))
@@ -630,7 +655,9 @@ def test_autopilot_handoff_then_discuss_serial(harness_factory):
     pi.script("reply", text=_reply("Found a bug.", "discuss", "tokenizer drops unicode escapes", to="@codex"))
     pi.script("reply", text=_reply("Verified.", "done", "verified the unicode escape fix"), gate="pi:r3")
     box = h.send_async("Build the tokenizer and document it")
+    h.gates.wait_reached("project:pi#3")
     h.gates.wait_passed("event:codex:critique")  # the discuss wave runs both seats in parallel
+    h.gates.release("project:pi#3")
     h.gates.release("pi:r3")
     out = h.finish(box)
     assert out["autopilot"]["stop_reason"] == "quorum_done"

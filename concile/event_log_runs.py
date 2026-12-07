@@ -141,6 +141,24 @@ class EventLogRunsMixin:
         return out
 
     @staticmethod
+    def _is_same_round_peer_answer(event: Dict[str, Any], current_round_id: str, seat: str) -> bool:
+        """A peer's answer (`proposal`/`critique`) to the round this seat is answering right now.
+
+        Multi-seat `discuss` rounds always, and `chat` rounds without serial writers, run their seats in
+        parallel: whether a peer's answer of that round has already landed when this seat's prompt is projected
+        is a scheduling accident, so it is never projected (in every mode, also for serial `chat` as before):
+        answers stay independent and the prompt is the same in every interleaving. The answer reaches the seat
+        with its next round. Answers of other rounds that have settled (e.g. a peer that rolled ahead in a
+        rolling Autopilot session) are projected as usual.
+        """
+        return bool(
+            current_round_id
+            and event["round_id"] == current_round_id
+            and event["kind"] in ("proposal", "critique")
+            and event["author_seat"] != seat
+        )
+
+    @staticmethod
     def _is_housekeeping_system_note(kind: str, metadata: Any) -> bool:
         """Return True for internal Concile status notes (Autopilot/Auto-Compact/hints) that must not pollute prompts."""
         if kind != "system_note":
@@ -573,14 +591,18 @@ class EventLogRunsMixin:
 
             # Select recent peer/user events not yet seen by this seat (or recent window on first turn).
             if clean_mode in ("discuss", "critique"):
+                # Peer answers of the SAME concurrent round are excluded here too (`_is_same_round_peer_answer`).
                 relevant = [
                     e for e in events
-                    if e["kind"] in ("question", "proposal", "critique")
-                    or (
-                        e["kind"] == "system_note"
-                        and isinstance(e.get("metadata"), dict)
-                        and (e["metadata"].get("partial_checkpoint") is True or e["metadata"].get("terminal_notice") is True)
+                    if (
+                        e["kind"] in ("question", "proposal", "critique")
+                        or (
+                            e["kind"] == "system_note"
+                            and isinstance(e.get("metadata"), dict)
+                            and (e["metadata"].get("partial_checkpoint") is True or e["metadata"].get("terminal_notice") is True)
+                        )
                     )
+                    and not self._is_same_round_peer_answer(e, current_round_id, seat)
                 ][-12:]
             else:
                 # Exclude peer answers from the SAME concurrent round so responses stay independent,
@@ -589,12 +611,7 @@ class EventLogRunsMixin:
                     e for e in events
                     if e["kind"] != "decision"
                     and not self._is_housekeeping_system_note(e["kind"], e.get("metadata"))
-                    and not (
-                        current_round_id
-                        and e["round_id"] == current_round_id
-                        and e["kind"] in ("proposal", "critique")
-                        and e["author_seat"] != seat
-                    )
+                    and not self._is_same_round_peer_answer(e, current_round_id, seat)
                 ]
                 if not has_warm_thread and last_seq == 0 and len(eligible) > 12:
                     cold_start_floor_seq = int(eligible[-13]["seq"])
