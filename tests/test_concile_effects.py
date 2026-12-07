@@ -7,6 +7,7 @@ use the gate-driven fake adapters from `tests/replay` (no sleeps; timing only fr
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -32,6 +33,7 @@ from concile.i18n import t
 from concile.ledger_common import (ALLOWED_TRANSITIONS, EffectStatus, InvalidTransition, LeaseConflictError,
                                    StatusEntity, transition)
 from concile.ledger_leases import WALL_CLOCK
+from concile.log import ROOT_LOGGER_NAME
 from concile.migrations_006_effects import EFFECTS_DDL, migrate_006_effects
 from concile.orchestrator import ConcileOrchestrator
 from concile.redaction import normalize_workspace_path
@@ -259,6 +261,95 @@ def test_barrier_refuses_new_runs_and_claims_and_waits_for_running_effects(log, 
     store.seat_turn(rid, "codex", "run_3").claim()
 
 
+@pytest.fixture
+def concile_caplog(caplog: pytest.LogCaptureFixture):
+    """`caplog` for the `concile` logger tree, which does not propagate to the root logger."""
+    root = logging.getLogger(ROOT_LOGGER_NAME)
+    root.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=ROOT_LOGGER_NAME):
+            yield caplog
+    finally:
+        root.removeHandler(caplog.handler)
+
+
+def _leased_claim(log: EventLog, ledger: ExecutionLedger, store: EffectStore, rid: str) -> Any:
+    """A seat turn's claim inside its seat-lease transaction; returns `(claim, fences of the lease)`."""
+    claim = store.seat_turn(rid, "codex", "run_1")
+    lease = claim.claim(lambda guard: ledger.acquire_seat_lease(
+        room_id=rid, seat_handle="codex", owner_id=store.owner_id, owner_pid=os.getpid(), ttl_seconds=45.0,
+        run_id="run_1", guard=guard))
+    return claim, [(lease["lease_key"], store.owner_id, lease["generation"])]
+
+
+def _failing_combined_release(ledger: ExecutionLedger, fences: List[Any], calls: List[str]) -> Any:
+    """`SeatTurn.release`'s callback whose combined lease-release/settle transaction fails (SQLITE_BUSY after
+    the busy timeout, an I/O error): it rolls back as a whole. A separate lease release (no guard) works."""
+
+    def _release(guard: Any) -> int:
+        if guard is not None:
+            calls.append("combined")
+            with ledger.log._write(guard):
+                raise sqlite3.OperationalError("database is locked")
+        calls.append("leases")
+        return ledger.release_leases(fences)
+
+    return _release
+
+
+def test_a_failed_combined_release_settles_the_effect_and_releases_the_leases_separately(log, tmp_path,
+                                                                                        concile_caplog):
+    """C.6: the seat effect settles in its lease-release transaction. When that transaction fails, the effect
+    must not stay `running` for its live owner (the room's deletion barrier could never be claimed and the owner
+    lease would be renewed for good): it is settled on its own, and the leases are released on their own."""
+    rid = _room(log, tmp_path, [_seat("codex", "codex")])
+    ledger = ExecutionLedger(log)
+    store = EffectStore(log, "proc_a_0001")
+    claim, fences = _leased_claim(log, ledger, store, rid)
+    calls: List[str] = []
+    claim.settle([{"handle": "codex", "status": "completed", "ok": True}],
+                 _failing_combined_release(ledger, fences, calls))
+    assert calls == ["combined", "leases"]
+    assert (claim.effect_id, claim.outcome) == (None, "done")
+    assert [r["status"] for r in _effects(log, rid)] == ["done"]
+    assert ledger.get_lease(f"seat:{rid}:codex") is None
+    assert store.room_blockers(rid) == {} and not store.keep_owner_lease()
+    barrier = store.open_barrier(rid)
+    assert barrier is not None and store.claim_barrier(rid, barrier)  # the room can be deleted
+    assert [r.exc_info is not None for r in concile_caplog.records] == [True]
+
+
+def test_a_seat_effect_whose_separate_settlement_keeps_failing_stays_on_its_claim(log, tmp_path, concile_caplog):
+    """Bounded: the split settlement is retried a few times, each failure logged with its traceback; an effect
+    that could not be settled stays on the claim (the leases are released anyway), and the seat's next claim
+    of its lane settles it as a stale leftover."""
+    rid = _room(log, tmp_path, [_seat("codex", "codex")])
+    ledger = ExecutionLedger(log)
+    store = EffectStore(log, "proc_a_0001")
+    claim, fences = _leased_claim(log, ledger, store, rid)
+    effect_id = claim.effect_id
+    settles: List[str] = []
+
+    def _locked(_effect_id: Any, status: str, _error: Any = None) -> bool:
+        settles.append(status)
+        raise sqlite3.OperationalError("database is locked")
+
+    calls: List[str] = []
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(store, "settle", _locked)
+        mp.setattr(fx, "SETTLE_RETRY_DELAYS", (0.0, 0.0))
+        claim.settle([{"handle": "codex", "status": "completed", "ok": True}],
+                     _failing_combined_release(ledger, fences, calls))
+    assert settles == ["done"] * 3 and calls == ["combined", "leases"]
+    assert (claim.effect_id, claim.outcome) == (effect_id, None)
+    assert ledger.get_lease(f"seat:{rid}:codex") is None  # the leases do not wait for the effect
+    # The combined failure, three settlement attempts and the final verdict, each with its traceback.
+    assert len(concile_caplog.records) == 5 and all(r.exc_info for r in concile_caplog.records[:4])
+    store.seat_turn(rid, "codex", "run_2").claim()
+    by_run = {json.loads(r["payload_json"])["run_id"]: r for r in _effects(log, rid)}
+    assert (by_run["run_1"]["status"], by_run["run_1"]["error"]) == ("failed", fx.STALE_CLAIM)
+
+
 def test_barrier_claim_waits_for_older_pending_effects(log, tmp_path):
     rid = _room(log, tmp_path, [_seat("codex", "codex")])
     store = EffectStore(log, "proc_a_0001")
@@ -425,3 +516,40 @@ def test_seat_turns_and_the_autopilot_coordinator_record_their_effects(tmp_path,
         lease = conn.execute("SELECT owner_id FROM seat_leases WHERE lease_key = ?", (f"owner:{orch.owner_id}",)).fetchone()
         assert lease is None or lease["owner_id"] == ""
     log.close()
+
+
+def test_a_seat_turn_whose_release_transaction_fails_leaves_the_room_deletable(tmp_path, monkeypatch):
+    """End to end (`SeatTurn.release`): the combined lease-release/settle transaction of a finished seat fails
+    once; the seat effect still settles and the seat lease is released, so the room can be deleted."""
+    monkeypatch.setenv("CONCILE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CONCILE_LANG", "en")
+    log = EventLog(db_path=tmp_path / "concile.db")
+    gates = ReplayGates([])
+    providers = scripted_providers(gates)
+    orch = ConcileOrchestrator(event_log=log, **providers)
+    orig_release = orch.ledger.release_leases
+    failed: List[bool] = []
+
+    def _release_leases(fences: Any, guard: Any = None) -> int:
+        if guard is not None and not failed:
+            failed.append(True)
+            with log._write(guard):
+                raise sqlite3.OperationalError("database is locked")
+        return orig_release(fences, guard=guard)
+
+    monkeypatch.setattr(orch.ledger, "release_leases", _release_leases)
+    try:
+        rid = _room(log, tmp_path, [_seat("codex", "codex")])
+        out = orch.send_message(SendRequest(room_id=rid, prompt="@codex Review the plan", wait_seconds=60))
+        assert out["run"]["status"] == "completed" and failed == [True]
+        assert [(r["kind"], r["status"]) for r in _effects(log, rid)] == [(fx.SEAT_TURN, "done")]
+        assert orch.ledger.get_lease(f"seat:{rid}:codex") is None
+        assert orch.effects.room_blockers(rid) == {}
+        assert orch.rooms.delete_room(rid, timeout=5.0) == []
+        assert log.get_room(rid) is None
+    finally:
+        gates.abort()
+        for p in providers.values():
+            p.close()
+        orch.close()
+        log.close()
