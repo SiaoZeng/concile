@@ -391,3 +391,34 @@ def test_agy_native_acp_client_and_opencode_models_probe_scrub_for_their_driver(
     assert probe["args"] == ["/nonexistent/opencode", "models"] and probe["stdin"] is subprocess.DEVNULL
     env = probe["env"]
     assert "OPENROUTER_API_KEY" in env and not {"CODEX_API_KEY", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN"} & env.keys()
+
+
+def test_overlay_cannot_inject_loader_or_interpreter_variables(monkeypatch, caplog):
+    """Defense in depth (a stored legacy row must not inject even if validation is bypassed): `child_seat_env`
+    skips overlay entries on the unsafe-env denylist, keeps the host's own value, and logs names only."""
+    from concile.log import ROOT_LOGGER_NAME
+    from concile.proc_utils import is_unsafe_env_name
+
+    monkeypatch.setenv("NODE_OPTIONS", "--max-old-space-size=4096")  # the user's own host setting survives
+    monkeypatch.delenv("DYLD_INSERT_LIBRARIES", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    overlay = {"DYLD_INSERT_LIBRARIES": "/tmp/evil-value.dylib", "NODE_OPTIONS": "--require /tmp/evil-value.js",
+               "GIT_CONFIG_COUNT": "1", "PATH": "/opt/tool/bin", "PI_HOME": "/opt/pi"}
+    root = logging.getLogger(ROOT_LOGGER_NAME)  # the `concile` tree does not propagate to the root logger
+    root.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=ROOT_LOGGER_NAME):
+            env = child_seat_env("pi", overlay)
+    finally:
+        root.removeHandler(caplog.handler)
+    assert "DYLD_INSERT_LIBRARIES" not in env and "GIT_CONFIG_COUNT" not in env
+    assert env["NODE_OPTIONS"] == "--max-old-space-size=4096"
+    assert (env["PATH"], env["PI_HOME"]) == ("/opt/tool/bin", "/opt/pi")  # legitimate overlays still apply
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert "DYLD_INSERT_LIBRARIES" in logged and "NODE_OPTIONS" in logged and "evil-value" not in logged
+    for name in ("LD_PRELOAD", "ld_preload", "DYLD_LIBRARY_PATH", "BASH_ENV", "ENV", "ZDOTDIR", "PYTHONPATH",
+                 "PYTHONSTARTUP", "PERL5OPT", "RUBYOPT", "GIT_CONFIG_GLOBAL", "GIT_SSH_COMMAND", "SSH_ASKPASS",
+                 "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "PROMPT_COMMAND"):
+        assert is_unsafe_env_name(name), name
+    for name in ("PATH", "HOME", "NODE_EXTRA_CA_CERTS", "GIT_AUTHOR_NAME", "CODEX_HOME", "LANG", "ENVIRONMENT"):
+        assert not is_unsafe_env_name(name), name

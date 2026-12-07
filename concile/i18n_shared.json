@@ -148,5 +148,10 @@
     "en": "the model list could not be loaded",
     "de": "die Modellliste konnte nicht geladen werden",
     "zh-TW": "無法載入模型清單"
+  },
+  "instance.reason.unsafe_env": {
+    "en": "an env entry would inject code into the provider (e.g. DYLD_*, LD_PRELOAD, NODE_OPTIONS, GIT_CONFIG_*); remove it",
+    "de": "ein Env-Eintrag würde Code in den Provider einschleusen (z. B. DYLD_*, LD_PRELOAD, NODE_OPTIONS, GIT_CONFIG_*); entferne ihn",
+    "zh-TW": "某個環境變數項目會將程式碼注入供應商程序（例如 DYLD_*、LD_PRELOAD、NODE_OPTIONS、GIT_CONFIG_*）；請將其移除"
   }
 }

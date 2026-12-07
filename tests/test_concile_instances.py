@@ -29,7 +29,7 @@ from concile.orchestrator import ConcileOrchestrator
 from concile.services.runtime import InstanceBusyError
 from concile.pi_adapter import PiAdapter
 from concile.providers.drivers import CONFIG_FIELD_KINDS, DEFAULT_INSTANCES, DRIVER_SPECS, driver_catalog
-from concile.providers.instances import REASON_CODES, SecretLiteralError, validate_instance
+from concile.providers.instances import REASON_CODES, SecretLiteralError, UnsafeEnvError, validate_instance
 from concile.providers.registry import Instance, Unavailable, create_adapter
 
 _SECRET = "sk-test-instance-0123456789abcdef"
@@ -482,6 +482,35 @@ def test_secret_looking_literals_are_rejected_at_save_and_never_corrupted(rig):
                                 env=[{"name": "PI_HOME", "value": "/opt/pi"}, {"name": "PI_PROXY", "ref": "env:PI_PROXY_URL"}])
     stored = next(r for r in orch.instances._instance_store.rows() if r["instance_id"] == "pi-old")
     assert _LEGACY_SECRET not in stored["env_json"] and "<REDACTED>" not in json.dumps(orch.instances._instance_store.rows())
+
+
+def test_loader_and_interpreter_injection_variables_are_refused_and_legacy_rows_reported(rig):
+    srv, orch, log = rig["srv"], rig["orch"], rig["log"]
+    for entry in ({"name": "DYLD_INSERT_LIBRARIES", "value": "/tmp/x.dylib"}, {"name": "LD_PRELOAD", "value": "/x.so"},
+                  {"name": "NODE_OPTIONS", "value": "--require /tmp/x.js"}, {"name": "GIT_CONFIG_COUNT", "value": "1"},
+                  {"name": "PYTHONPATH", "ref": "env:SOME_HOST_VAR"}, {"name": "BASH_ENV", "value": "/tmp/rc"}):
+        with pytest.raises(UnsafeEnvError, match=entry["name"]):  # a reference is refused like a literal
+            validate_instance(instance_id="pi-inj", driver="pi", env=[entry])
+    # Legitimate overlays stay allowed.
+    validate_instance(instance_id="pi-ok", driver="pi", env=[{"name": "PATH", "value": "/opt/pi/bin:/usr/bin"},
+                                                            {"name": "GIT_AUTHOR_NAME", "value": "Pi Seat"}])
+    # Save through the dispatch: refused before the first write, journaled `failed`, the value never echoed.
+    res = _dispatch(srv, action="instance_action", subaction="save", instance_id="pi-inj", driver="pi",
+                    env=[{"name": "NODE_OPTIONS", "value": "--require /tmp/marker-value.js"}],
+                    client_request_id="inst-inj")
+    assert res["isError"] is True and "NODE_OPTIONS" in res["structuredContent"]["error"]
+    assert "marker-value" not in json.dumps(res)
+    assert orch.ledger.get_request("inst-inj", scope_room_id=concile_server.GLOBAL_REQUEST_SCOPE)["status"] == "failed"
+    assert all(i["instance_id"] != "pi-inj" for i in orch.list_provider_instances())
+    # A stored legacy row is reported with its own code and never rewritten.
+    _insert_row(log, "pi-legacy-inj", "pi", {}, [{"name": "DYLD_INSERT_LIBRARIES", "value": "/tmp/x.dylib"}])
+    orch.instances.reload_provider_instances()
+    listed = next(i for i in orch.list_provider_instances() if i["instance_id"] == "pi-legacy-inj")
+    assert listed["available"] is False and listed["reason_code"] == "unsafe_env"
+    assert "DYLD_INSERT_LIBRARIES" in listed["reason"]
+    assert orch.instances.instance("pi-legacy-inj").code == "unsafe_env"
+    stored = next(r for r in orch.instances._instance_store.rows() if r["instance_id"] == "pi-legacy-inj")
+    assert "DYLD_INSERT_LIBRARIES" in stored["env_json"]
 
 
 # Sample values per kind: a valid one and one of the wrong type.
