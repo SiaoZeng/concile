@@ -558,6 +558,7 @@ export async function dispatch(args: Record<string, any>): Promise<any> {
   const navSwitchAction =
     actName === 'create_room' ||
     actName === 'fork_room' ||
+    actName === 'import_room' ||
     (actName === 'send' && Boolean(sc?.forked_room)) ||
     (actName === 'delete_room' && Boolean(args.room_id && (args.room_id === ST.currentRoom?.room_id || args.room_id === S.desiredRoomId))) ||
     (actName === 'set_room_flags' && args.archived === true && Boolean(args.room_id && (args.room_id === ST.currentRoom?.room_id || args.room_id === S.desiredRoomId)));

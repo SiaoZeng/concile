@@ -460,6 +460,17 @@ const EN = {
   'search.more': 'Load more',
   'search.hitMeta': '{room} · @{seat} · {age}',
   'search.notLoaded': 'This message is older than the loaded history (latest 150 messages).',
+  'menu.exportRoom': 'Export (JSON)',
+  'roomio.import': 'Import a chat (JSON export)',
+  'roomio.exporting': 'Exporting… {percent}%',
+  'roomio.exported': 'Chat exported ({kib} KiB).',
+  'roomio.changedDuringExport': 'The chat changed during the export. Export it again.',
+  'roomio.hashMismatch': 'Export failed: the downloaded data does not match its SHA-256 checksum.',
+  'roomio.verifyUnavailable': 'Export failed: this browser cannot verify the download (no WebCrypto).',
+  'roomio.downloadUnsupported': 'This host cannot save files. Open Concile in the browser (HTTP mode) to export.',
+  'roomio.fileTooLarge': 'The file exceeds the import limit of {mib} MiB.',
+  'roomio.importing': 'Importing…',
+  'roomio.imported': 'Chat imported as a new, read-only chat.',
 } as const;
 
 type UiKey = keyof typeof EN;
@@ -836,6 +847,17 @@ const ZH_TW: Record<UiKey, string> = {
   'search.more': '載入更多',
   'search.hitMeta': '{room} · @{seat} · {age}',
   'search.notLoaded': '此訊息早於已載入的歷史紀錄（最近 150 則）。',
+  'menu.exportRoom': '匯出（JSON）',
+  'roomio.import': '匯入聊天（JSON 匯出檔）',
+  'roomio.exporting': '匯出中… {percent}%',
+  'roomio.exported': '已匯出聊天（{kib} KiB）。',
+  'roomio.changedDuringExport': '匯出期間聊天內容有變動，請重新匯出。',
+  'roomio.hashMismatch': '匯出失敗：下載的資料與其 SHA-256 檢查碼不符。',
+  'roomio.verifyUnavailable': '匯出失敗：此瀏覽器無法驗證下載內容（不支援 WebCrypto）。',
+  'roomio.downloadUnsupported': '此主機無法儲存檔案。請在瀏覽器（HTTP 模式）開啟 Concile 以匯出。',
+  'roomio.fileTooLarge': '檔案超過 {mib} MiB 的匯入上限。',
+  'roomio.importing': '匯入中…',
+  'roomio.imported': '已匯入為新的唯讀聊天。',
 };
 
 const DE: Record<UiKey, string> = {
@@ -1209,6 +1231,17 @@ const DE: Record<UiKey, string> = {
   'search.more': 'Mehr laden',
   'search.hitMeta': '{room} · @{seat} · {age}',
   'search.notLoaded': 'Diese Nachricht ist älter als der geladene Verlauf (letzte 150 Nachrichten).',
+  'menu.exportRoom': 'Exportieren (JSON)',
+  'roomio.import': 'Chat importieren (JSON-Export)',
+  'roomio.exporting': 'Export läuft… {percent} %',
+  'roomio.exported': 'Chat exportiert ({kib} KiB).',
+  'roomio.changedDuringExport': 'Der Chat hat sich während des Exports geändert. Bitte erneut exportieren.',
+  'roomio.hashMismatch': 'Export fehlgeschlagen: Die heruntergeladenen Daten passen nicht zu ihrer SHA-256-Prüfsumme.',
+  'roomio.verifyUnavailable': 'Export fehlgeschlagen: Dieser Browser kann den Download nicht prüfen (kein WebCrypto).',
+  'roomio.downloadUnsupported': 'Dieser Host kann keine Dateien speichern. Öffne Concile im Browser (HTTP-Modus), um zu exportieren.',
+  'roomio.fileTooLarge': 'Die Datei überschreitet das Importlimit von {mib} MiB.',
+  'roomio.importing': 'Import läuft…',
+  'roomio.imported': 'Als neuer, schreibgeschützter Chat importiert.',
 };
 
 const withShared = (locale: Locale, table: Record<UiKey, string>): Record<MessageKey, string> => {

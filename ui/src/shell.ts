@@ -2,6 +2,7 @@ import { getLocale, normalizeLocale, readStoredLocale, setLocale, t } from './i1
 import { escapeHtml } from './markdown';
 import { ScrollController } from './scroll';
 import { app, CONCILE_VERSION, D, H, jumpToBottom, S, ST } from './state';
+import { pickImportFile } from './room_io_ui';
 import { openSearch } from './search';
 import { copyTextToClipboard, mk } from './utils';
 
@@ -12,6 +13,8 @@ export function updateShellLocale(): void {
   D.elNewChatBtn.title = t('sidebar.newChatTitle');
   D.elSearchBtn.title = t('search.open');
   D.elSearchBtn.setAttribute('aria-label', t('search.open'));
+  D.elImportBtn.title = t('roomio.import');
+  D.elImportBtn.setAttribute('aria-label', t('roomio.import'));
   D.elEmptyZone.innerHTML = `<h2>${escapeHtml(t('empty.title'))}</h2><p>${t('empty.bodyHtml')}</p>`;
   D.elJumpBtn.textContent = t('canvas.jumpBottom');
   D.elComposerTa.placeholder = t('composer.placeholder');
@@ -73,7 +76,11 @@ export function mountShell(): void {
   D.elSearchBtn.setAttribute('aria-label', t('search.open'));
   D.elSearchBtn.setAttribute('aria-keyshortcuts', 'Control+K Meta+K');
   D.elSearchBtn.onclick = () => openSearch();
-  sHead.append(D.elBrand, D.elVersion, D.elSearchBtn, D.elNewChatBtn);
+  D.elImportBtn = mk('button', 'sidebar-plus-btn sidebar-import-btn', '⇪');
+  D.elImportBtn.title = t('roomio.import');
+  D.elImportBtn.setAttribute('aria-label', t('roomio.import'));
+  D.elImportBtn.onclick = () => pickImportFile();
+  sHead.append(D.elBrand, D.elVersion, D.elSearchBtn, D.elImportBtn, D.elNewChatBtn);
 
   D.elRoomList = document.createElement('div');
   D.elRoomList.className = 'room-list';

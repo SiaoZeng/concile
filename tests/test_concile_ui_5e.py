@@ -73,3 +73,93 @@ assert.deepEqual(parts, [
 assert.ok(ui.splitSnippet('\u0003x\u0002y').every((p) => !/[\u0002\u0003]/.test(p.text)));
 assert.deepEqual(ui.splitSnippet('', '\u0002', '\u0003'), []);
 """)
+
+
+def test_chunked_export_assembly_round_trip_against_the_server(tmp_path):
+    """Real `export_room_chunk` replies (chunk boundaries inside multi-byte characters) assembled by the UI's
+    `assembleExport` give the server's document byte for byte, and the result imports again."""
+    import json
+    import sys
+
+    sys.path.insert(0, str(UI_DIR.parent))
+    import concile_server
+    from concile.event_log import EventLog
+    from concile.orchestrator import ConcileOrchestrator
+    from concile.room_io import MIN_CHUNK_BYTES, export_room, import_room
+
+    log = EventLog(tmp_path / "concile.db")
+    try:
+        rid = log.create_room(title="Export 你好", workspace_path=str(tmp_path))["room_id"]
+        for i in range(30):
+            log.append_event(rid, author_seat="user", kind="question", content=f"{i} 你好 🧪 Grüße " * 700)
+        srv = concile_server.ConcileServer(ConcileOrchestrator(event_log=log))
+        chunks, offset, stamp = [], 0, None
+        while offset is not None:
+            args = {"action": "export_room_chunk", "room_id": rid, "byte_offset": offset, "chunk_bytes": MIN_CHUNK_BYTES}
+            if stamp is not None:
+                args["exported_at"] = stamp
+            reply = srv.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                    "params": {"name": "concile_app_dispatch", "arguments": args}})["result"]
+            chunk = reply["structuredContent"]
+            chunks.append(chunk)
+            stamp, offset = chunk["exported_at"], chunk["next_offset"]
+        assert len(chunks) >= 3
+        expected = export_room(log, rid, exported_at=stamp)[0].encode("utf-8")
+        (tmp_path / "5e_chunks.json").write_text(json.dumps(chunks), encoding="utf-8")
+        out = tmp_path / "5e_assembled.json"
+        _run("export { assembleExport } from './src/room_io_ui.ts';", f"""
+import fs from 'node:fs';
+const chunks = JSON.parse(fs.readFileSync({json.dumps(str(tmp_path / "5e_chunks.json"))}, 'utf8'));
+const byOffset = new Map(chunks.map((c) => [c.byte_offset, c]));
+const calls = [];
+const progress = [];
+const result = await ui.assembleExport(async (offset, exportedAt) => {{
+  calls.push([offset, exportedAt]);
+  return byOffset.get(offset);
+}}, (done, total) => progress.push([done, total]));
+assert.equal(calls[0][1], undefined);
+assert.ok(calls.slice(1).every(([, at]) => at === chunks[0].exported_at), 'later chunks pin exported_at');
+assert.equal(progress.at(-1)[0], progress.at(-1)[1]);
+fs.writeFileSync({json.dumps(str(out))}, result.bytes);
+assert.equal(result.filename, chunks[0].filename);
+""")
+        assembled = out.read_bytes()
+        assert assembled == expected
+        assert import_room(log, assembled.decode("utf-8"))["counts"]["events"] == 30
+    finally:
+        log.close()
+
+
+def test_chunked_export_assembly_refuses_changed_rooms_bad_sequences_and_hash_mismatches():
+    _run("export { assembleExport, bytesToBase64, base64ToBytes } from './src/room_io_ui.ts';", r"""
+import { createHash } from 'node:crypto';
+const doc = new TextEncoder().encode('{"x":"' + '你好🧪'.repeat(5000) + '"}');
+const sha = createHash('sha256').update(doc).digest('hex');
+assert.deepEqual(ui.base64ToBytes(ui.bytesToBase64(doc)), doc);
+const SIZE = 7000;
+const chunk = (offset, over = {}) => {
+  const part = doc.subarray(offset, offset + SIZE);
+  const end = offset + part.length;
+  return { exported_at: 1.5, byte_offset: offset, chunk_length: part.length, total_bytes: doc.length, sha256: sha,
+           chunk_base64: Buffer.from(part).toString('base64'), next_offset: end < doc.length ? end : null,
+           filename: 'concile-room-r.json', ...over };
+};
+const ok = await ui.assembleExport(async (o) => chunk(o));
+assert.deepEqual(ok.bytes, doc);
+const reason = async (fetchChunk) => {
+  try { await ui.assembleExport(fetchChunk); } catch (e) { return e.reason; }
+  return 'accepted';
+};
+// The room changed between two chunks: another document hash.
+assert.equal(await reason(async (o) => chunk(o, o > 0 ? { sha256: 'f'.repeat(64) } : {})), 'changed');
+// The joined bytes do not hash to the reported SHA-256 (one byte flipped in transit).
+assert.equal(await reason(async (o) => {
+  const c = chunk(o);
+  if (o !== SIZE) return c;
+  const bytes = Buffer.from(c.chunk_base64, 'base64'); bytes[3] ^= 1;
+  return { ...c, chunk_base64: bytes.toString('base64') };
+}), 'hash');
+// A gap or overlap in the byte ranges.
+assert.equal(await reason(async (o) => chunk(o, o > 0 ? { byte_offset: o + 1 } : {})), 'sequence');
+assert.equal(await reason(async (o) => chunk(o, { chunk_length: 1 })), 'sequence');
+""")

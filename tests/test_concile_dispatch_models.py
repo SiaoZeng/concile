@@ -62,8 +62,7 @@ def test_every_corpus_payload_keeps_its_verdict():
 def test_corpus_covers_every_action_the_ui_sends():
     ui_actions = {e["action"] for e in _entries() if e["source"].startswith("ui/")}
     not_sent_by_ui = {"reset_sessions", "reconcile_goals", "steer_codex", "schedule_action"}  # slash/MCP-only
-    not_sent_by_ui |= {"export_room", "import_room"}  # whole-document export: MCP-only; import UI follows in 5E
-    not_sent_by_ui |= {"export_room_chunk"}  # plan task 5E backend; its UI call site lands with the export UI
+    not_sent_by_ui |= {"export_room"}  # whole-document export: MCP-only (the UI downloads `export_room_chunk`)
     assert ui_actions == set(DISPATCH_ACTIONS) - not_sent_by_ui
 
 

@@ -2,6 +2,7 @@ import { getLocale, t } from './i18n';
 import { escapeHtml } from './markdown';
 import { D, H, S, ST, store } from './state';
 import type { Room } from './types';
+import { exportRoom } from './room_io_ui';
 import { confirmDialog, deferPanelRefreshOnBlur, formatRelativeAge, formatTime, showToast } from './utils';
 
 export function closeRoomMenu(): void {
@@ -180,6 +181,12 @@ function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
     subCopyWrap,
     mkItem('▥', t('menu.split'), { submenu: true, onClick: () => toggleSub('split') }),
     subSplitWrap,
+    mkItem('⇩', t('menu.exportRoom'), {
+      onClick: () => {
+        closeRoomMenu();
+        void exportRoom(room.room_id);
+      },
+    }),
     mkDivider(),
     // Group 3: Stop, Archive, Delete
     mkItem('⏹', t('menu.stop'), {
