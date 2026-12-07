@@ -46,7 +46,7 @@ Local or remote servers that speak the OpenAI chat-completions API (llama.cpp `l
 - **Context:** no server-side session; each turn sends the room projection (full transcript within the projection budget) as one `user` message.
 - **Streaming:** `stream: true` with `stream_options.include_usage`; `delta.content` streams the answer, `delta.reasoning_content` / `delta.reasoning` the thinking; usage comes from the final chunk (or the JSON body of a server that does not stream).
 - **Stop** closes the HTTP connection (no native steer, fork, compaction or durable goal). Total/idle/progress deadlines apply as for the CLI providers.
-- **Failures:** HTTP 429 → `usage_limit` with `Retry-After` as `reset_at`; 401/403 → code `auth`; 5xx, 408/409/425 and network errors are retryable.
+- **Failures:** HTTP 429 → `usage_limit` (by status, whatever the message says) with `Retry-After` as `reset_at`; 401/403 → code `auth`; 5xx, 408/409/425 and network errors are retryable (a `Retry-After` on them is kept as `reset_at` too). The turn engine retries them up to 3 attempts (see 1.4).
 - The connection ignores environment proxies and never follows redirects, so the key and the prompt only reach the configured host.
 
 ### 1.2 Provider instances
@@ -91,6 +91,28 @@ Every warm provider process (Antigravity stream-json follow-ups, `agy acp` seat 
 | `CONCILE_POOL_MAX_AGY_ACP` | 16 | Antigravity `agy acp` seat clients per instance |
 | `CONCILE_POOL_MAX_PI` | 16 | Pi RPC processes per instance |
 | `CONCILE_POOL_MAX_ACP` | 32 | ACP seat clients per instance (OpenCode, Hermes ACP, …) |
+
+### 1.4 Retry and backoff
+
+A failed provider attempt is retried under the instance's **retry policy** (`concile/providers/retry.py`), applied in one place of the seat turn (`SeatTurn._invoke`). The decision is generic over the driver's `ProviderFailure`: only a failure the driver marked `retryable` whose class the policy names (`usage_limit`, `provider_error`, `timeout`) is retried. A reset time (`reset_at`, HTTP `Retry-After`) is waited for exactly, unless it lies beyond `max_delay_s` (a usage limit that resets in hours ends the turn instead); otherwise the delay is `base_delay_s · 2^(attempt−1)`, capped at `max_delay_s` and spread by ±`jitter`.
+
+**Never retried:** a Stop; auth and config errors (`access_blocked`, HTTP 401/403, no model); an uncertain outcome (`outcome_unknown`); a lost session (the seat's own one-time retry with the full history handles it); an attempt whose prompt reached the provider (delivery confirmed, output streamed, or a new native session created) or that had side effects (a mutating send, tool activity, an approval request).
+
+While it waits the seat shows `Retrying in Ns (rate limit), attempt 2/3…` (EN/DE/zh-TW). A Stop ends the wait at once and the turn ends as `cancelled`. The seat **keeps its leases** during the wait (the heartbeat keeps them alive): the retry belongs to the same turn and its single `seat.turn.start` effect, and releasing them would let another turn take the seat in the middle; each wait is bounded by `max_delay_s` (at most 300 s).
+
+| Driver | `max_attempts` | `base_delay_s` | `max_delay_s` | `jitter` | `classes` |
+|---|---|---|---|---|---|
+| `openai_http` | 3 | 2 | 60 | 0.2 | `usage_limit,provider_error` |
+| every CLI driver (`codex`, `claude`, `antigravity`, `hermes`, `pi`, `acp`) | 1 (off) | 2 | 60 | 0.2 | `usage_limit,provider_error` |
+
+A CLI retries its own transport errors, and its usage limits reset in hours, so the turn engine does not retry it again by default. An instance overrides the default field by field with the optional `retry` config field (`lines`: one `key=value` per line; keys `max_attempts` 1–5, `base_delay_s` 0–60, `max_delay_s` 0–300, `jitter` 0–1, `classes` comma-separated). The merged policy is validated when the instance is saved (e.g. `base_delay_s` may not exceed `max_delay_s`) and stored in canonical form; without an override the config has no `retry` key. Default instances keep their built-in config, so only custom instances (`pi`, `acp`, `openai_http`) can change it:
+
+```json
+{"action": "instance_action", "subaction": "save", "instance_id": "local-llm", "driver": "openai_http",
+ "config": {"base_url": "http://127.0.0.1:8013/v1", "retry": ["max_attempts=5", "max_delay_s=120"]}}
+```
+
+The Autopilot stops on a usage limit when a seat's failure class is `usage_limit` (`ProviderFailure.cls`), not by matching error text; CLIs that report a limit only as text are classified at the provider boundary (`providers/failure.py`). When every limited seat reported a reset time, the stop note names it ("… resets at 2026-12-07 18:00 CET") and its metadata carries `reset_at`.
 
 ---
 
