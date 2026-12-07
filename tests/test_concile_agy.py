@@ -459,3 +459,32 @@ print(json.dumps({{"event": "result", "result": result}}), flush=True)
     assert turn_extras(inst, acp_session.caps, {"sidecar": True}) == {"sidecar": True}
     stream_adapter.close()
     acp_adapter.close()
+
+
+def test_stream_json_lean_seat_logs_once_that_agy_does_not_apply_the_lean_profile(tmp_path, monkeypatch, caplog):
+    """agy <= 1.5.25 ignores `GEMINI_HOME` in stream-json mode (live verification 6.1): the operator log says so once
+    instead of implying a zero-MCP seat; the launch itself is unchanged (deny rule `mcp(*)`, lean overlay)."""
+    import logging
+    import threading
+
+    from concile import agy_adapter
+
+    monkeypatch.setattr(agy_adapter, "_STREAM_JSON_LEAN_NOTED", threading.Event())
+    monkeypatch.delenv("CONCILE_AGY_LEAN_HOME", raising=False)
+    caplog.set_level(logging.INFO, logger="concile")
+    fake_bin = tmp_path / "fake_agy"
+    fake_bin.write_text(f"#!{sys.executable}\n{FAKE_AGY_SCRIPT}", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    adapter = AgyAdapter(agy_bin=str(fake_bin), data_dir=tmp_path / "data", prefer_acp=False)
+    tree = logging.getLogger("concile")  # the `concile` tree does not propagate to the root logger
+    tree.addHandler(caplog.handler)
+    try:
+        for mode in ("turbo", "read-only", "turbo"):
+            res = adapter.run_turn("Hello", workspace_path=str(tmp_path), access_mode=mode, mcp_profile="lean")
+            assert '"mcp(*)"' in res["response"]
+        adapter.run_turn("Hello", workspace_path=str(tmp_path), access_mode="turbo", mcp_profile="full")
+    finally:
+        adapter.close()
+        tree.removeHandler(caplog.handler)
+    notes = [r for r in caplog.records if "lean MCP profile (GEMINI_HOME) is not applied" in r.getMessage()]
+    assert len(notes) == 1 and notes[0].levelno == logging.INFO and "acp transport" in notes[0].getMessage()

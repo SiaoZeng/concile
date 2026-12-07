@@ -35,6 +35,7 @@ from concile.autopilot import (
 )
 from concile.event_log import EventLog
 from concile.orchestrator import ConcileOrchestrator
+from concile.proc_utils import terminate_tree
 
 
 def _write_exec(path: Path, body: str) -> str:
@@ -980,3 +981,63 @@ def test_live_agy_acp_lean_profile_spawns_zero_child_mcp_servers(tmp_path):
     finally:
         client.close()
         adapter.close()
+
+
+class _StreamJsonLaunch(Exception):
+    """Raised by the capturing Popen once the stream-json launch is known (the prompt is never written)."""
+
+
+@pytest.mark.live
+def test_live_agy_stream_json_lean_profile_keeps_mcp_calls_denied(tmp_path, monkeypatch, record_property):
+    """Live 0-token state check of the stream-json transport (documents it; compare the ACP test above).
+
+    agy <= 1.5.25 ignores the lean `GEMINI_HOME` overlay in print/stream-json mode (it has no `--gemini-dir` there),
+    so a stream-json seat starts the user's configured MCP servers (6 measured in live verification 6.1, ACP lean: 0).
+    What holds is the session-only deny rule `mcp(*)` (no MCP tool call runs) and `CONCILE_CHILD_SEAT=1` (a
+    recursive Concile server is a passive stub). This test takes the exact launch `AgyAdapter.run_turn` builds,
+    starts it without sending a prompt, asserts those two guards and records the children, it does not require 0.
+    """
+    binary = find_agy_bin()
+    if not binary:
+        pytest.skip("Local `agy` CLI is not installed")
+    monkeypatch.delenv("CONCILE_AGY_LEAN_HOME", raising=False)
+    adapter = AgyAdapter(data_dir=tmp_path / "concile_data", prefer_acp=False)
+    monkeypatch.setattr(adapter, "list_models", lambda **_kw: [])  # the model is irrelevant here: no `agy models` call
+    real_popen = subprocess.Popen
+    launches: Dict[str, Any] = {}
+
+    def capture(argv, **kwargs):
+        if list(argv[1:3]) != ["--input-format", "stream-json"]:
+            return real_popen(argv, **kwargs)
+        launches[mode] = (list(argv), dict(kwargs["env"]))
+        raise _StreamJsonLaunch()
+
+    monkeypatch.setattr(subprocess, "Popen", capture)
+    for mode in ("read-only", "turbo"):
+        with pytest.raises(_StreamJsonLaunch):
+            adapter.run_turn("never sent", workspace_path=str(tmp_path), access_mode=mode, mcp_profile="lean")
+    monkeypatch.setattr(subprocess, "Popen", real_popen)
+    adapter.close()
+
+    for mode, (argv, env) in launches.items():
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        assert "mcp(*)" in settings["permissions"]["deny"], mode
+        assert env["CONCILE_CHILD_SEAT"] == "1" and env["GEMINI_HOME"] == str(tmp_path / "concile_data" / "agy-lean-gemini")
+        assert "--gemini-dir" not in argv  # stream-json has no such flag (agy 1.5.25)
+
+    argv, env = launches["read-only"]
+    proc = real_popen(argv, cwd=str(tmp_path), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL, env=env, start_new_session=True)
+    try:
+        time.sleep(6.0)
+        ps_out = subprocess.run(["ps", "-axo", "pid=,pgid=,command="], capture_output=True, text=True,
+                                timeout=5).stdout
+        children = [line.split(None, 2)[2] for line in ps_out.splitlines()
+                    if len(line.split(None, 2)) == 3 and line.split(None, 2)[1] == str(proc.pid)
+                    and line.split(None, 2)[0] != str(proc.pid)]
+        record_property("stream_json_children", len(children))
+        assert proc.poll() is None, "agy stream-json exited before any prompt"
+    finally:
+        terminate_tree(proc, grace=2.0, wait=True)
+        if proc.stdin is not None:
+            proc.stdin.close()
