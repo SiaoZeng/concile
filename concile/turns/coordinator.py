@@ -47,6 +47,7 @@ from concile.log import get_logger
 from concile.orchestrator_common import detect_dissent
 from concile.services.runtime import OrchestratorClosedError
 from concile.redaction import redact_text
+from concile.turns.effects import RoomDeletionRejected
 from concile.turns.waves import AutopilotSession, WaveKind, WaveRunner, WaveSubmitError
 from concile.workspace_evidence import (
     capture_artifact_fingerprint,
@@ -428,16 +429,13 @@ class AutopilotCoordinator:
         return None
 
     def _grace_over(self) -> bool:
+        """The window ends at its deadline, without running peers, or at once on an explicit stop (Stop, close,
+        drain: `_user_stopped`) or a supersession; the stop then drains the session at the top of the step."""
         with self._lock:
             if not self._active:
                 return True
-        return bool(
-            time.monotonic() >= self._grace_deadline
-            or self.root.ctx.cancel_ev.is_set()
-            or self.session.cancel_ev.is_set()
-            or self.session.superseded_ev.is_set()
-            or self.host.closed
-        )
+        return bool(time.monotonic() >= self._grace_deadline or self._user_stopped()
+                    or self.session.superseded_ev.is_set())
 
     def _take_batch(self) -> Tuple[List[SeatCompletion], Dict[str, str]]:
         with self._lock:
@@ -680,14 +678,20 @@ class AutopilotCoordinator:
 
     def _launch_failed(self, exc: Exception, next_targets: Sequence[str]) -> bool:
         cause = exc.cause if isinstance(exc, WaveSubmitError) else exc
-        err_label = ", ".join(f"@{h}" for h in next_targets) + f" ({redact_text(str(cause))[:140]})"
-        decision = (
+        if isinstance(cause, OrchestratorClosedError):
             # `close()` began between the stop check and this launch.
-            explicit_stop_decision(shutting_down=True, locale=self.locale)
-            if isinstance(cause, OrchestratorClosedError)
-            else {"action": "stop_andon", "reason_code": "seat_error",
-                  "reason_text": t("autopilot.stop.error", self.locale, seats=err_label)}
-        )
+            decision = explicit_stop_decision(shutting_down=True, locale=self.locale)
+        elif isinstance(cause, RoomDeletionRejected):
+            # The room's deletion barrier rose between the stop check and this launch, before the deletion's Stop
+            # reached the session: a deletion is the user's stop (`explicit_stop_decision`), not a seat failure.
+            # The refused seats count as stopped ones in the stop report (E-6).
+            stopped = self.state.stopped_seats
+            stopped.extend(h for h in next_targets if h not in stopped)
+            decision = explicit_stop_decision(shutting_down=self.host.shutting_down(), locale=self.locale)
+        else:
+            err_label = ", ".join(f"@{h}" for h in next_targets) + f" ({redact_text(str(cause))[:140]})"
+            decision = {"action": "stop_andon", "reason_code": "seat_error",
+                        "reason_text": t("autopilot.stop.error", self.locale, seats=err_label)}
         return self._terminal(decision, False)
 
     # ------------------------------------------------------------------ evaluation helpers
