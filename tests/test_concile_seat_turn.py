@@ -101,14 +101,14 @@ def _instance(provider: str, **cap_changes: Any) -> Instance:
 def _turn(*, provider: str = NATIVE_PROVIDER, slash: str = "", instance: Any = None,
           projected_seqs: Tuple[int, ...] = (3, 4, 5), question_seq: int = 5,
           prev_usage: Optional[Dict[str, Any]] = None, stop_directives: Optional[List[Dict[str, Any]]] = None,
-          ) -> Tuple[SeatTurn, SimpleNamespace]:
+          cancelled: bool = False) -> Tuple[SeatTurn, SimpleNamespace]:
     log = _Log(stop_directives)
     host = SimpleNamespace(log=log, ledger=_Calls(), _owner_id="owner-1")
     w = SimpleNamespace(
         room_id="room_1", run_id="run_1", round_id="rnd_1", mode="chat", run_locale="en", autopilot_active=False,
         all_enabled_handles=["seat"], ap_round=0, ap_max_rounds=0, active_workflow_id="",
         question_ev={"seq": question_seq, "event_id": "ev_q"}, confirmed_resume_revision=None,
-        res_lock=threading.Lock(), results=[],
+        res_lock=threading.Lock(), results=[], seat_cancelled=lambda _handle: cancelled,
     )
     parsed = parse_slash_command(slash) if slash else None
     turn = SeatTurn(host, w, {"handle": "seat", "provider": provider, "label": "Seat"},
@@ -327,6 +327,26 @@ def test_finalize_of_a_sidecar_acknowledges_nothing() -> None:
     turn.finalize({"response": "side answer", "prompt_delivered": False})
     assert host.log.named("acknowledge_delivered_events") == []
     assert turn.st.result is not None and turn.st.result["status"] == "completed"
+
+
+_USER_STOP = {"room_id": "room_1", "cancel_all": True, "cancel_seats": []}
+
+
+@pytest.mark.parametrize("cancelled,directives,flagged", [
+    (False, [], False),  # no Stop
+    (True, [_USER_STOP], True),  # a user Stop reached the seat; it still answered
+    (True, [], False),  # cancelled without a Stop directive (e.g. shutdown): not a user Stop
+])
+def test_finalize_marks_an_answer_delivered_despite_a_stop(cancelled: bool, directives: List[Dict[str, Any]],
+                                                           flagged: bool) -> None:
+    """E-6: the answer is kept and the seat stays `completed`; only the in-memory result says that a user Stop
+    had reached the seat, so the Autopilot stop report lists it apart from the stopped seats."""
+    turn, host = _turn(instance=_instance(NATIVE_PROVIDER), stop_directives=directives, cancelled=cancelled)
+    turn.finalize({"response": "late answer", "thread_id": "thr_1"})
+    result = turn.st.result
+    assert result is not None and result["ok"] and result["status"] == "completed"
+    assert result.get("stop_requested", False) is flagged
+    assert host.log.named("append_event")  # the answer is kept
 
 
 # --------------------------------------------------------------------------- lost-session retry

@@ -1126,6 +1126,9 @@ class SeatTurn:
             "text": resp_text,
             "event": ev,
             **({"signal": seat_signal} if seat_signal is not None else {}),
+            # A Stop reached the seat, which still delivered its answer: the answer is kept, the state stays
+            # `completed`, and the Autopilot stop report lists the seat apart from the stopped ones (E-6).
+            **({"stop_requested": True} if self.cancelled() and self._stop_requested() else {}),
         })
 
     def _measure_usage(self, out: Dict[str, Any]) -> TurnUsage:

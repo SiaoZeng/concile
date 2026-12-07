@@ -26,6 +26,7 @@ for _p in (ROOT, ROOT / "tests"):
         sys.path.insert(0, str(_p))
 
 from concile.event_log import EventLog
+from concile.i18n import t
 from concile.orchestrator import ConcileOrchestrator
 from concile.services.turns import TurnService
 from concile.redaction import normalize_workspace_path
@@ -272,6 +273,188 @@ def test_a_failed_wave_launch_writes_the_same_terminal_note_in_both_loops(env, h
                                         "auto_mode": "complete", "round": 1, "workspace_scan_capped": False,
                                         "resumable": True}
         assert "no capacity for the next wave" in notes[0]["content"]
+    finally:
+        orch.close()
+        log.close()
+
+
+# --------------------------------------------------------------------------- stop report and auto off (E-6, E-7)
+
+
+def _send_async(orch: ConcileOrchestrator, room_id: str, prompt: str) -> Dict[str, Any]:
+    box: Dict[str, Any] = {}
+
+    def _run() -> None:
+        try:
+            box["result"] = orch.send_message(room_id=room_id, prompt=prompt, wait_seconds=SEND_WAIT)
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the test thread
+            box["error"] = exc
+
+    box["thread"] = threading.Thread(target=_run, daemon=True, name="coordinator-send")
+    box["thread"].start()
+    return box
+
+
+def _finish(box: Dict[str, Any]) -> Dict[str, Any]:
+    join_thread(box["thread"], "send_message")
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
+
+
+def _autopilot_notes(log: EventLog, room_id: str) -> List[Dict[str, Any]]:
+    return [e for e in log.list_events(room_id)
+            if e.get("kind") == "system_note" and (e.get("metadata") or {}).get("autopilot")]
+
+
+@pytest.mark.parametrize("handles,kind", [(["codex"], "round"), (["codex", "pi"], "rolling")])
+def test_a_seat_that_answers_despite_the_stop_is_reported_apart_from_the_stopped_seats(env, handles, kind):
+    """E-6: a Stop reaches @codex, which still delivers its answer: the seat stays `completed`, its answer is
+    kept, and the stop report separates it from the seats the Stop actually ended (@pi in the rolling loop),
+    in the note's metadata, in the response's `autopilot` block and in the localized note text. Both loops
+    used to report every seat the Stop reached as stopped ("Stopped by user.")."""
+    tmp_path, gates = env
+    gates.add_gate("codex:hold")
+    providers = scripted_providers(gates)
+    providers["codex"].script("reply", text="Parser drafted.\n" + _STATUS.format("continue", "write the parser tests next"),
+                              gate="codex:hold")
+    providers["pi"].script("stream_until_cancel")
+    log = EventLog(db_path=tmp_path / "concile.db")
+    orch = ConcileOrchestrator(event_log=log, **providers)
+    orch.autopilot.rolling_grace_s = 0.0
+    room_id = _session_room(tmp_path, log, handles)
+    policies: List[str] = []
+
+    def _hook(coord: Any, _transition: Transition, _info: Dict[str, Any]) -> None:
+        if not policies:
+            policies.append("rolling" if coord.policy.stream_seats else "round")
+
+    orch.autopilot.transition_hook = _hook
+    try:
+        box = _send_async(orch, room_id, " ".join(f"@{h}" for h in handles) + " Build the parser")
+        gates.wait_reached("codex:hold")
+        if "pi" in handles:
+            gates.wait_passed("pi:streaming")
+        stopped = orch.stop_room_run(room_id)
+        assert sorted(stopped["stopped"]) == sorted(handles)  # the Stop reached every running seat
+        gates.release("codex:hold")
+        out = _finish(box)
+        assert policies == [kind]
+        expected = {"stopped": [h for h in handles if h != "codex"], "finished": ["codex"]}
+        assert out["autopilot"]["stop_reason"] == "user_stop"
+        assert out["autopilot"]["stop_report"] == expected
+        notes = _autopilot_notes(log, room_id)
+        assert [n["metadata"]["reason_code"] for n in notes] == ["user_stop"]
+        assert notes[0]["metadata"]["stop_report"] == expected
+        if expected["stopped"]:
+            text = t("autopilot.stop.user_split", "en", stopped="@pi", finished="@codex")
+        else:
+            text = t("autopilot.stop.user_finished", "en", finished="@codex")
+        assert notes[0]["content"] == text
+        assert "despite the stop" in text
+        answers = [e["content"] for e in log.list_events(room_id) if e["author_seat"] == "codex" and e["kind"] == "proposal"]
+        assert [a.split("\n")[0] for a in answers] == ["Parser drafted."]  # the answer is kept
+        run = log.get_run(out["run_id"])
+        assert run is not None and run["seat_states"]["codex"]["status"] == "completed"  # no new status value
+    finally:
+        gates.release_all()
+        orch.close()
+        log.close()
+
+
+@pytest.mark.parametrize("handles,kind", [(["codex"], "round"), (["codex", "pi"], "rolling")])
+def test_auto_off_mid_session_still_shows_the_terminal_note_of_the_running_round(env, handles, kind):
+    """E-7: `auto_mode=off` is set while a round runs. Both loops evaluate that round and write its terminal
+    note (here `need_human`) before the session ends; the rolling loop used to end silently as `auto_off`
+    (`LoopPolicy.early_room_check`). A long grace window evaluates the rolling round as one batch."""
+    tmp_path, gates = env
+    for gate in ("codex:hold", "pi:hold"):
+        gates.add_gate(gate)
+    providers = scripted_providers(gates)
+    providers["codex"].script("reply", text="Two options.\n" + _STATUS.format("need_human", "choose the parser library"),
+                              gate="codex:hold")
+    providers["pi"].script("reply", text="Docs.\n" + _STATUS.format("done", "documentation complete"), gate="pi:hold")
+    log = EventLog(db_path=tmp_path / "concile.db")
+    orch = ConcileOrchestrator(event_log=log, **providers)
+    orch.autopilot.rolling_grace_s = 60.0
+    room_id = _session_room(tmp_path, log, handles)
+    policies: List[str] = []
+
+    def _hook(coord: Any, _transition: Transition, _info: Dict[str, Any]) -> None:
+        if not policies:
+            policies.append("rolling" if coord.policy.stream_seats else "round")
+
+    orch.autopilot.transition_hook = _hook
+    try:
+        box = _send_async(orch, room_id, " ".join(f"@{h}" for h in handles) + " Build the parser")
+        for h in handles:
+            gates.wait_reached(f"{h}:hold")
+        log.ensure_room(room_id=room_id, auto_mode="off")
+        gates.release_all()
+        out = _finish(box)
+        assert policies == [kind]
+        assert out["autopilot"]["stop_reason"] == "need_human"
+        notes = _autopilot_notes(log, room_id)
+        assert [(n["metadata"]["autopilot_event"], n["metadata"]["reason_code"]) for n in notes] == [
+            ("stop_andon", "need_human")]
+        assert "choose the parser library" in notes[0]["content"]
+        assert len(providers["codex"].calls) == 1  # no further round after the switch
+    finally:
+        gates.release_all()
+        orch.close()
+        log.close()
+
+
+class _RoomGoneLog:
+    """The event log as the coordinator sees it after its room was deleted."""
+
+    def __init__(self, log: EventLog, room_id: str) -> None:
+        self._log = log
+        self._room_id = room_id
+
+    def get_room(self, room_id: str) -> Any:
+        return None if room_id == self._room_id else self._log.get_room(room_id)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._log, name)
+
+
+class _RoomGoneHost:
+    def __init__(self, host: Any, room_id: str) -> None:
+        self._host = host
+        self.log = _RoomGoneLog(host.log, room_id)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._host, name)
+
+
+@pytest.mark.parametrize("handles,kind", [(["codex"], "round"), (["codex", "pi"], "rolling")])
+def test_a_deleted_room_ends_the_session_at_once_in_both_loops(env, handles, kind):
+    """E-7: a deleted room has nowhere to write a note: both loops end before the round is evaluated (no
+    terminal note, no further wave). The synchronous loop used to evaluate the round and write its note."""
+    tmp_path, gates = env
+    providers = scripted_providers(gates)
+    providers["codex"].default_text = "Two options.\n" + _STATUS.format("need_human", "choose the parser library")
+    providers["pi"].default_text = "Docs.\n" + _STATUS.format("continue", "write the usage section next")
+    log = EventLog(db_path=tmp_path / "concile.db")
+    orch = ConcileOrchestrator(event_log=log, **providers)
+    orch.autopilot.rolling_grace_s = 60.0
+    room_id = _session_room(tmp_path, log, handles)
+    policies: List[str] = []
+
+    def _hook(coord: Any, transition: Transition, _info: Dict[str, Any]) -> None:
+        if transition is Transition.EVALUATE and not policies:
+            policies.append("rolling" if coord.policy.stream_seats else "round")
+            coord.host = _RoomGoneHost(coord.host, coord.room_id)
+
+    orch.autopilot.transition_hook = _hook
+    try:
+        out = orch.send_message(room_id=room_id, prompt=" ".join(f"@{h}" for h in handles) + " Build the parser",
+                                wait_seconds=SEND_WAIT)
+        assert policies == [kind]
+        assert out["autopilot"]["stop_reason"] == "user_stop"
+        assert _autopilot_notes(log, room_id) == []
+        assert len(providers["codex"].calls) == 1
     finally:
         orch.close()
         log.close()
