@@ -78,6 +78,58 @@ def validate_resume_id(value: Optional[str], provider: str, *, locale: Optional[
 CHILD_SEAT_VAR = "CONCILE_CHILD_SEAT"
 _INTERNAL_PREFIX = "CONCILE_"
 
+# --------------------------------------------------------------------------- unsafe overlay names
+#
+# A per-instance env overlay may set ordinary variables (PATH, HOME, a CLI's own *_HOME, proxy settings, git
+# identity), but never one whose purpose is to load code into an otherwise unchanged program or to run a program
+# silently during routine, non-interactive work. `instances.validate_env_entries` refuses these names (reason
+# `unsafe_env`); `child_seat_env` skips them again at apply time, so a legacy or hand-edited row cannot inject.
+# `PATH` stays allowed: choosing which binaries a CLI finds is a legitimate per-instance setting. EDITOR/VISUAL/
+# PAGER (and GIT_EDITOR/GIT_PAGER) stay allowed too: they only run in interactive steps. Names compare
+# case-insensitively (fail closed).
+UNSAFE_ENV_PREFIXES: Tuple[Tuple[str, str], ...] = (
+    ("LD_", "glibc/ELF dynamic loader: LD_PRELOAD, LD_LIBRARY_PATH, LD_AUDIT load libraries into every process"),
+    ("DYLD_", "macOS dyld: DYLD_INSERT_LIBRARIES, DYLD_LIBRARY_PATH, DYLD_FRAMEWORK_PATH load libraries"),
+    ("GIT_CONFIG", "GIT_CONFIG_{COUNT,KEY_n,VALUE_n,PARAMETERS,GLOBAL,SYSTEM} inject git config (core.fsmonitor, "
+                   "core.sshCommand, aliases run commands)"),
+)
+UNSAFE_ENV_NAMES: Mapping[str, str] = {
+    "NODE_OPTIONS": "--require/--import preload JavaScript into every Node CLI (claude, gemini/agy, pi)",
+    "NODE_PATH": "fallback module path: supplies modules (incl. optional ones) a Node CLI requires",
+    "BASH_ENV": "sourced by every non-interactive bash, i.e. every shell command a seat runs",
+    "ENV": "sourced by interactive POSIX sh/ksh/dash and bash in POSIX mode",
+    "ZDOTDIR": "zsh reads .zshenv from it for every zsh, including `zsh -c`",
+    "PROMPT_COMMAND": "run by bash before each prompt",
+    "SHELLOPTS": "enables bash options at startup (xtrace runs PS4 expansions)",
+    "PS4": "expanded (command substitution) for every traced bash command",
+    "PYTHONSTARTUP": "executed by interactive Python",
+    "PYTHONPATH": "prepends import paths: shadows modules of every Python program (hermes, tools)",
+    "PYTHONHOME": "replaces the Python standard library",
+    "PYTHONUSERBASE": "moves user site-packages, whose .pth files execute code at startup",
+    "PERL5OPT": "command-line options (-M modules) for every perl",
+    "PERL5LIB": "prepends perl module paths",
+    "PERLLIB": "prepends perl module paths",
+    "RUBYOPT": "command-line options (-r libraries) for every ruby",
+    "RUBYLIB": "prepends ruby library paths",
+    "JAVA_TOOL_OPTIONS": "JVM options incl. -javaagent for every JVM",
+    "JDK_JAVA_OPTIONS": "JVM options incl. -javaagent for the java launcher",
+    "_JAVA_OPTIONS": "JVM options incl. -javaagent for every JVM",
+    "GIT_EXEC_PATH": "directory git runs its subcommands from",
+    "GIT_SSH": "program git runs for every ssh transport",
+    "GIT_SSH_COMMAND": "command git runs for every ssh transport (fetch/push/clone)",
+    "GIT_ASKPASS": "program git runs for credentials without a terminal",
+    "SSH_ASKPASS": "program ssh (and git) run for credentials without a terminal",
+    "GIT_PROXY_COMMAND": "command git runs for git:// connections",
+    "GIT_EXTERNAL_DIFF": "program every `git diff` runs",
+    "GIT_TEMPLATE_DIR": "hooks copied into every repository git init/clone creates",
+}
+
+
+def is_unsafe_env_name(name: str) -> bool:
+    """Whether an overlay may not set `name` (loader/interpreter injection, see `UNSAFE_ENV_NAMES`)."""
+    upper = str(name).upper()
+    return upper in UNSAFE_ENV_NAMES or upper.startswith(tuple(prefix for prefix, _ in UNSAFE_ENV_PREFIXES))
+
 # --------------------------------------------------------------------------- credential table
 #
 # Environment variable NAMES (never values) through which each driver's CLI authenticates against its
@@ -484,7 +536,8 @@ def child_seat_env(driver: str, overlay: Optional[Mapping[str, str]] = None) -> 
     2. Drop credential variables declared for OTHER drivers (`denied_credential_env`); config files
        are located through the host env with the overlay applied.
     3. Drop every internal `CONCILE_*` variable except `CONCILE_CHILD_SEAT`.
-    4. Apply the per-instance `overlay`.
+    4. Apply the per-instance `overlay`, except names on the unsafe-env denylist (`is_unsafe_env_name`; skipped
+       and logged by name, the host's own value stays): validation refuses them, this is defense in depth.
     5. Force `CONCILE_CHILD_SEAT=1` (prevents recursive MCP loops; an overlay cannot clear it).
     """
     if not isinstance(driver, str):
@@ -493,6 +546,12 @@ def child_seat_env(driver: str, overlay: Optional[Mapping[str, str]] = None) -> 
     for name, value in overlay.items():
         if not isinstance(name, str) or not isinstance(value, str):
             raise TypeError(f"child_seat_env(): overlay entries must be str -> str (bad entry {name!r})")
+    refused = sorted(name for name in overlay if is_unsafe_env_name(name))
+    if refused:
+        logger.warning("Ignored env overlay entries of a %s child that would inject code: %s",
+                       driver[:32], ", ".join(name[:64] for name in refused))
+        for name in refused:
+            del overlay[name]
     env = dict(os.environ)
     for name in denied_credential_env(driver, {**env, **overlay} if overlay else env):
         env.pop(name, None)

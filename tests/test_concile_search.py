@@ -157,6 +157,74 @@ def test_without_fts5_migration_completes_search_is_unavailable_and_the_index_fo
         assert schema_signature(a) == schema_signature(b)
 
 
+
+def _set_index_ddl(db: Path, ddl: str) -> bool:
+    """Rewrite the stored DDL of `events_fts` (simulates an index this runtime cannot load: an FTS5 option it does not
+    know, as `contentless_delete` is unknown before SQLite 3.43). False where the build forbids `writable_schema`."""
+    with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+        version = conn.execute("PRAGMA schema_version").fetchone()[0]
+        conn.execute("PRAGMA writable_schema = ON")
+        try:
+            conn.execute("UPDATE sqlite_master SET sql = ? WHERE name = 'events_fts'", (ddl,))
+        except sqlite3.OperationalError:
+            return False  # e.g. a defensive build: "table sqlite_master may not be modified"
+        finally:
+            conn.execute("PRAGMA writable_schema = OFF")
+        conn.execute(f"PRAGMA schema_version = {version + 1}")
+    return True
+
+
+def _search_objects(db: Path) -> set:
+    """The index table and its triggers present in the schema (the FTS5 shadow tables are not listed)."""
+    with closing(sqlite3.connect(db)) as conn:
+        return {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE name IN ('events_fts', 'events_fts_ai', 'events_fts_ad', "
+            "'events_fts_au')")}
+
+
+def test_a_runtime_that_cannot_load_the_index_keeps_writing_and_a_capable_one_rebuilds_it(tmp_path, monkeypatch):
+    """A database migrated on a SQLite with FTS5 `contentless_delete` and opened by a runtime without it: the open
+    drops the index triggers (every events insert/update/delete ran through them), writes work, search is
+    unavailable; a capable runtime rebuilds and backfills the index on its first search."""
+    db = tmp_path / "data" / "concile.db"
+    with closing(EventLog(db)) as log:
+        rid, other = _room(log, tmp_path), _room(log, tmp_path, "Other")
+        first = log.append_event(rid, author_seat="user", kind="question", content="vorher indexiert")
+        log.append_event(other, author_seat="user", kind="question", content="anderer Raum")
+    unloadable = SEARCH_TABLE_DDL.replace("contentless_delete=1", "contentless_delete=1, concile_unknown_option=1")
+    simulated = _set_index_ddl(db, unloadable)
+    if simulated:  # the failure mode: every event write runs into the index trigger
+        with closing(sqlite3.connect(db)) as conn, pytest.raises(sqlite3.OperationalError, match="unrecognized"):
+            conn.execute("DELETE FROM events WHERE seq = ?", (first["seq"],))
+    with monkeypatch.context() as patch:
+        patch.setattr(migrations_007_search, "fts5_supported", lambda: False)
+        patch.setattr(search, "fts5_supported", lambda: False)
+        with closing(EventLog(db)) as log:
+            assert _search_objects(db) == {"events_fts"}  # triggers dropped; the table needs its module to drop
+            later = log.append_event(rid, author_seat="codex", kind="proposal", content="ohne Suchindex geschrieben")
+            log.append_event(rid, author_seat="user", kind="question", content="wird zurückgespult")
+            log.rewind_room_events(rid, later["seq"])
+            log.delete_room(other)
+            with pytest.raises(SearchUnavailable, match="FTS5"):
+                search_events(log, "ohne Suchindex")
+        with closing(EventLog(db)):  # a second open is a no-op
+            assert _search_objects(db) == {"events_fts"}
+    if simulated:
+        assert _set_index_ddl(db, SEARCH_TABLE_DDL)  # back on a runtime that can load it
+    with closing(EventLog(db)) as log:
+        assert len(search_events(log, "ohne Suchindex")["hits"]) == 1
+        assert len(search_events(log, "vorher indexiert")["hits"]) == 1
+        assert search_events(log, "zurückgespult")["hits"] == [] and search_events(log, "anderer Raum")["hits"] == []
+        assert _index_rowids(log) == _event_seqs(log)
+        log.append_event(rid, author_seat="user", kind="question", content="wieder mit Trigger")
+        assert len(search_events(log, "wieder mit Trigger")["hits"]) == 1
+    fresh = tmp_path / "fresh" / "concile.db"
+    with closing(EventLog(fresh)):
+        pass
+    with closing(sqlite3.connect(db)) as a, closing(sqlite3.connect(fresh)) as b:
+        assert schema_signature(a) == schema_signature(b)
+
+
 # --------------------------------------------------------------------------- triggers
 
 

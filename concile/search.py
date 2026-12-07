@@ -13,10 +13,15 @@ Rules:
   for ASCII only).
 * **Rooms:** hits of deleted rooms are gone with their events (the delete trigger), and hits of a room under its
   `room.delete` barrier are never returned; a search restricted to such a room is refused.
-* **Redaction:** the index holds redacted text only, and every snippet is re-redacted before it leaves the
-  process, so a search never surfaces a secret.
+* **Redaction:** the index holds the text as it was redacted when it was stored, and every snippet is re-redacted
+  with today's rules before it leaves the process, so the *text* a search returns never surfaces a secret. Which
+  events are hits is decided by the index and, for one- and two-character terms, by a scan of the stored
+  `events.content`: a row stored before a redaction rule existed still matches its raw value (a yes/no oracle
+  for a guessed secret, never its text). After a redaction-rule change the operator runs
+  `concile_server.py --maintenance --reredact-events`, which rewrites such rows (`events_fts_au` re-indexes
+  them), so index, scan filter and snippets agree again.
 * **Without FTS5** search raises `SearchUnavailable`; the index is created on the first search on a SQLite build
-  that has FTS5 (`ensure_search_index`).
+  that has FTS5 (`ensure_search_index`), and rebuilt there when a runtime without it left it incomplete.
 """
 
 from __future__ import annotations
@@ -28,7 +33,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from concile.i18n import t
 from concile.log import get_logger
-from concile.migrations_007_search import create_search_index, fts5_supported, search_index_exists
+from concile.migrations_007_search import create_search_index, drop_search_index, fts5_supported, search_index_state
 from concile.redaction import redact_text
 from concile.turns.effects import check_room_barrier_locked
 
@@ -86,18 +91,27 @@ def fts_expression(terms: Sequence[str]) -> str:
 
 
 def ensure_search_index(log: Any) -> None:
-    """Create the index on first use when migration 007 ran without FTS5; raise `SearchUnavailable` without it."""
-    with log._read() as conn:
-        if search_index_exists(conn):
-            return
+    """Make sure the complete index exists; raise `SearchUnavailable` on a SQLite build that cannot load it.
+
+    Creates the index on first use when migration 007 ran without FTS5, and rebuilds an incomplete one (the table
+    left behind by a runtime that could not load it and dropped its triggers, `disable_unloadable_search_index`):
+    dropped and recreated with a full backfill in one write transaction.
+    """
     if not fts5_supported():
         raise SearchUnavailable(t("search.unavailable", version=sqlite3.sqlite_version))
+    with log._read() as conn:
+        if search_index_state(conn) == "complete":
+            return
     started = time.monotonic()
     with log._write() as conn:
-        if search_index_exists(conn):
+        state = search_index_state(conn)
+        if state == "complete":
             return
+        if state == "partial":
+            drop_search_index(conn)
         indexed = create_search_index(conn)
-    logger.info("Search index created on first use: %d events indexed (%.0f ms).", indexed,
+    logger.info("Search index %s: %d events indexed (%.0f ms).",
+                "rebuilt (it was incomplete)" if state == "partial" else "created on first use", indexed,
                 (time.monotonic() - started) * 1000.0)
 
 

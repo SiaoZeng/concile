@@ -353,17 +353,20 @@ class ServerDispatchMixin:
     # ------------------------------------------------------------------ room actions
 
     def _on_export_room(self, request: ExportRoomRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
-        """The room as a versioned JSON document (no snapshot: the document is the payload)."""
+        """The room as a versioned JSON document (no snapshot: the document is the payload). `room_io` redacts every
+        field where it builds the document, so the reply is `pre_redacted`: regex redaction over the serialized JSON
+        could cut through its syntax, and the document stays byte-identical to the one `export_room_chunk` sends."""
         rid = room["room_id"]
         document, counts = export_room(self.orch.log, rid, locale=self.orch.effective_locale())
         return {"text": t("dispatch.app.room_exported", room=rid, size=counts["bytes"]),
+                "pre_redacted": True,
                 "structured": {"action": request.action, "room_id": rid, "document": document, "counts": counts,
                                "filename": f"concile-room-{rid}.json"}}
 
     def _on_export_room_chunk(self, request: ExportRoomChunkRequest, room: Dict[str, Any],
                               _reserved: Reserved) -> Reply:
-        """One base64 byte range of the export document (`room_io.export_room_chunk`); exported text is redacted
-        already, and re-redacting base64 could corrupt it, so the reply is marked `pre_redacted`."""
+        """One base64 byte range of the export document (`room_io.export_room_chunk`); every field of the document is
+        redacted where it is built, and re-redacting base64 could corrupt it, so the reply is marked `pre_redacted`."""
         rid = room["room_id"]
         chunk = export_room_chunk(self.orch.log, rid, byte_offset=request.byte_offset, chunk_bytes=request.chunk_bytes,
                                   exported_at=request.exported_at, locale=self.orch.effective_locale())

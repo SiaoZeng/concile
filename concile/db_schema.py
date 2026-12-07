@@ -23,7 +23,7 @@ from concile.migrations_003_schedules import migrate_003_schedules
 from concile.migrations_004_provider_instances import migrate_004_provider_instances
 from concile.migrations_005_seat_items import migrate_005_seat_items
 from concile.migrations_006_effects import migrate_006_effects
-from concile.migrations_007_search import migrate_007_search
+from concile.migrations_007_search import disable_unloadable_search_index, migrate_007_search
 from concile.providers.drivers import INSTANCE_ONLY_DRIVERS
 from concile.providers.instances import seat_instance
 from concile.redaction import normalize_seat_handle, redact_text
@@ -1048,6 +1048,10 @@ def migrate_database(
     before anything is written. Otherwise the owner flock of `db_path.parent` is taken (unless the
     caller already holds it), the version is re-read, a backup is written and each pending migration
     runs in its own transaction.
+
+    On a SQLite build that cannot load the full-text index (no FTS5 `contentless_delete`), every open
+    also drops the index triggers a capable build created, so event writes keep working
+    (`migrations_007_search.disable_unloadable_search_index`; nothing happens on a capable build).
     """
     path = Path(db_path).expanduser()
     if path.is_symlink():
@@ -1063,7 +1067,16 @@ def migrate_database(
     if current > target:
         raise DatabaseNewerError(path, current, target)
     if current == target:
-        return MigrationResult(current, current, (), None)
-    lock = contextlib.nullcontext() if owner_lock_held else _owner_lock(path.parent, lock_timeout)
-    with lock:
-        return _apply_pending(path, migrations, target)
+        result = MigrationResult(current, current, (), None)
+    else:
+        lock = contextlib.nullcontext() if owner_lock_held else _owner_lock(path.parent, lock_timeout)
+        with lock:
+            result = _apply_pending(path, migrations, target)
+    disable_unloadable_search_index(lambda: _autocommit_connection(path))
+    return result
+
+
+def _autocommit_connection(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path), timeout=_BUSY_TIMEOUT_S, isolation_level=None)
+    conn.execute(f"PRAGMA busy_timeout = {int(_BUSY_TIMEOUT_S * 1000)}")
+    return conn

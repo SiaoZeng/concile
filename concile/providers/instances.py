@@ -7,7 +7,11 @@ overwritten. Overlay entries whose name looks like a secret must reference it (`
 of storing a literal value, and no stored literal (env value or config string) may look like a secret by its
 content (`redact_text` would alter it, `SecretLiteralError`): stored instance data is therefore never redacted on
 egress and round-trips through the editor verbatim. A legacy row that breaks the rule is reported unavailable
-(`REASON_SECRET_LITERAL`) instead of being silently rewritten with redacted text.
+(`REASON_SECRET_LITERAL`) instead of being silently rewritten with redacted text. Overlay names that inject code
+into the provider process or the programs it runs (loader, interpreter and git hooks: `proc_utils.UNSAFE_ENV_NAMES`
+/ `UNSAFE_ENV_PREFIXES`, e.g. `DYLD_*`, `LD_*`, `NODE_OPTIONS`, `GIT_CONFIG*`) are refused for values and references
+alike (`UnsafeEnvError`); a legacy row with one is reported `REASON_UNSAFE_ENV`, never rewritten, and
+`proc_utils.child_seat_env` skips such names again when it applies an overlay.
 
 Unavailable instances carry a reason code (`REASON_CODES`, rendered by the UI as `instance.reason.<code>` in
 EN/DE/zh-TW) plus an English detail for logs (`InstanceReason`). The registry sets the code where it decides
@@ -37,6 +41,7 @@ from concile.providers.drivers import (
     is_valid_instance_id,
     resolve_instance_id,
 )
+from concile.proc_utils import is_unsafe_env_name
 from concile.providers.env import ENV_NAME_RE, SECRET_NAME_RE, parse_ref
 from concile.redaction import redact_nested, redact_text
 
@@ -59,9 +64,10 @@ REASON_DRIVER_MISMATCH = "driver_mismatch"
 REASON_UNKNOWN_INSTANCE = "unknown_instance"
 REASON_BIND_FAILED = "bind_failed"
 REASON_MODELS_UNAVAILABLE = "models_unavailable"
+REASON_UNSAFE_ENV = "unsafe_env"
 REASON_CODES = (REASON_DISABLED, REASON_INVALID_CONFIG, REASON_SECRET_LITERAL, REASON_DEFAULT_MODIFIED,
                 REASON_SECRET_UNRESOLVED, REASON_DRIVER_MISMATCH, REASON_UNKNOWN_INSTANCE, REASON_BIND_FAILED,
-                REASON_MODELS_UNAVAILABLE)
+                REASON_MODELS_UNAVAILABLE, REASON_UNSAFE_ENV)
 MAX_REASON_DETAIL_CHARS = 300
 
 
@@ -88,6 +94,10 @@ class SecretLiteralError(ValueError):
     """A literal (env value or config string) looks like a secret by its content; the message names the field only."""
 
 
+class UnsafeEnvError(ValueError):
+    """An env overlay entry names a loader/interpreter injection variable (`proc_utils.is_unsafe_env_name`)."""
+
+
 def _reject_secret_literal(what: str, value: Any) -> None:
     if redact_nested(value) != value:
         raise SecretLiteralError(f"{what} looks like a secret; store it as an `env:` / `keychain:` reference")
@@ -111,6 +121,9 @@ def validate_env_entries(raw: Any) -> Tuple[EnvEntry, ...]:
             raise ValueError("env entry names must match [A-Za-z_][A-Za-z0-9_]*")
         if name.upper().startswith(_INTERNAL_ENV_PREFIX):
             raise ValueError(f"env entry `{name}`: internal CONCILE_* variables cannot be set per instance")
+        if is_unsafe_env_name(name):
+            raise UnsafeEnvError(f"env entry `{name}` would inject code into the provider process or the programs "
+                                 "it runs (loader, interpreter or git hook variable); remove it")
         if name in seen:
             raise ValueError(f"env entry `{name}` is defined twice")
         seen.add(name)

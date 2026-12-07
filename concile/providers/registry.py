@@ -50,8 +50,10 @@ from concile.providers.instances import (
     REASON_INVALID_CONFIG,
     REASON_SECRET_LITERAL,
     REASON_SECRET_UNRESOLVED,
+    REASON_UNSAFE_ENV,
     InstanceReason,
     SecretLiteralError,
+    UnsafeEnvError,
     default_instance_spec,
     is_builtin_default,
     spec_from_row,
@@ -150,8 +152,9 @@ def _validated(spec: Union[InstanceSpec, Mapping[str, Any]]) -> InstanceSpec:
 
 
 def _invalid(instance_id: Any, exc: Exception, driver: Any) -> Unavailable:
-    """A spec that fails validation: a secret-looking literal, else an invalid config."""
-    code = REASON_SECRET_LITERAL if isinstance(exc, SecretLiteralError) else REASON_INVALID_CONFIG
+    """A spec that fails validation: a secret-looking literal, an injection env name, else an invalid config."""
+    code = (REASON_SECRET_LITERAL if isinstance(exc, SecretLiteralError)
+            else REASON_UNSAFE_ENV if isinstance(exc, UnsafeEnvError) else REASON_INVALID_CONFIG)
     return _unavailable(instance_id, code, f"invalid instance: {exc}", driver)
 
 
