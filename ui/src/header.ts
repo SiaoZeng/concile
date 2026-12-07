@@ -1,6 +1,7 @@
 import { getLocale, LOCALE_OPTIONS, normalizeLocale, setLocale, t, type Locale } from './i18n';
 import { D, H, S, ST } from './state';
-import { confirmDialog } from './utils';
+import { browserNotificationsOn, toggleBrowserNotifications } from './notify';
+import { confirmDialog, mk } from './utils';
 
 async function switchLocale(nextLoc: Locale): Promise<void> {
   if (getLocale() === nextLoc) return;
@@ -34,6 +35,7 @@ export function updateHeader(): void {
     showConfigPanel: S.showConfigPanel,
     customWsEditing: S.customWsEditing,
     wsCount: ST.catalog?.workspaces?.length || 0,
+    bell: browserNotificationsOn(),
   });
   if (key === S.lastHeaderKey) return;
   S.lastHeaderKey = key;
@@ -233,7 +235,18 @@ export function updateHeader(): void {
     if (picked) void switchLocale(picked);
   };
 
-  headerRight.append(accSeg, laySeg, cfgBtn, langSel);
+  const bell = mk('button', 'icon-btn notify-btn', browserNotificationsOn() ? '🔔' : '🔕');
+  bell.title = t('notify.toggle');
+  bell.setAttribute('aria-label', t('notify.toggle'));
+  bell.setAttribute('aria-pressed', String(browserNotificationsOn()));
+  bell.onclick = () => {
+    void toggleBrowserNotifications().then(() => {
+      S.lastHeaderKey = '';
+      updateHeader();
+    });
+  };
+
+  headerRight.append(accSeg, laySeg, cfgBtn, bell, langSel);
   D.elHeader.append(toggleSide, titleInput, wsWrap, headerRight);
 }
 

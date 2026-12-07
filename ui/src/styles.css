@@ -2166,3 +2166,4 @@ html, body {
 .search-snippet mark { background: var(--color-background-warning); color: inherit; border-radius: 2px; }
 .search-more { margin-top: 8px; }
 .search-flash { outline: 2px solid var(--color-ring-primary); outline-offset: 2px; transition: outline-color 1.5s; }
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }

@@ -163,3 +163,41 @@ assert.equal(await reason(async (o) => {
 assert.equal(await reason(async (o) => chunk(o, o > 0 ? { byte_offset: o + 1 } : {})), 'sequence');
 assert.equal(await reason(async (o) => chunk(o, { chunk_length: 1 })), 'sequence');
 """)
+
+
+def test_notifications_turn_end_and_waiting_input_from_store_transitions():
+    _run("export { selectNotifyState, diffNotifications, notifyStateEqual, noticeText } from './src/notify.ts';"
+         " export { setLocale } from './src/i18n.ts';", r"""
+ui.setLocale('en', false);
+const room = (id, title, extra = {}) => ({ room_id: id, title, seat_configs: [], ...extra });
+const base = (over) => ({
+  currentRoom: room('r1', 'Alpha'), allRooms: [room('r1', 'Alpha'), room('r2', 'Beta', { has_running: true })],
+  activeRuns: [{ run_id: 'run1', status: 'running', seat_states: {} }], pendingInteractions: [], ...over,
+});
+const s0 = ui.selectNotifyState(base({}));
+assert.deepEqual([...s0.running.keys()].sort(), ['r1', 'r2']);
+// Unrelated change: equal state, no notice.
+assert.equal(ui.notifyStateEqual(s0, ui.selectNotifyState(base({}))), true);
+// The current room's turn ends and an approval appears; the other room keeps running.
+const s1 = ui.selectNotifyState(base({
+  activeRuns: [{ run_id: 'run1', status: 'completed', seat_states: {} }],
+  pendingInteractions: [
+    { interaction_id: 'i1', kind: 'approval', status: 'pending', seat_handle: 'codex' },
+    { interaction_id: 'i2', kind: 'reconcile_confirm', status: 'pending', seat_handle: 'pi' },
+    { interaction_id: 'i3', kind: 'approval', status: 'resolved', seat_handle: 'pi' },
+  ],
+}));
+const n1 = ui.diffNotifications(s0, s1);
+assert.deepEqual(n1.map((n) => [n.kind, n.roomId, n.seat || '']), [['turnEnd', 'r1', ''], ['waiting', 'r1', 'codex']]);
+assert.equal(ui.noticeText(n1[0]), 'Turn finished: Alpha');
+assert.equal(ui.noticeText(n1[1]), '@codex is waiting for your decision in Alpha');
+// The same approval on the next poll is not announced again; another room's turn ending is.
+const s2 = ui.selectNotifyState(base({
+  activeRuns: [], allRooms: [room('r1', 'Alpha'), room('r2', 'Beta')],
+  pendingInteractions: [{ interaction_id: 'i1', kind: 'approval', status: 'pending', seat_handle: 'codex' }],
+}));
+assert.deepEqual(ui.diffNotifications(s1, s2).map((n) => [n.kind, n.roomId, n.room]), [['turnEnd', 'r2', 'Beta']]);
+// A room switch only re-baselines.
+const s3 = ui.selectNotifyState(base({ currentRoom: room('r2', 'Beta'), activeRuns: [] }));
+assert.deepEqual(ui.diffNotifications(s2, s3), []);
+""")

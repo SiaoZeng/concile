@@ -199,6 +199,8 @@ export const D = {
   elNewChatBtn: null as unknown as HTMLButtonElement,
   elSearchBtn: null as unknown as HTMLButtonElement,
   elImportBtn: null as unknown as HTMLButtonElement,
+  /** Polite live region for notices (turn ended, input waiting) and status changes; visually hidden. */
+  elLiveRegion: null as HTMLDivElement | null,
   elRoomList: null as unknown as HTMLDivElement,
   elHeader: null as unknown as HTMLElement,
   elProviderSlot: null as unknown as HTMLDivElement,

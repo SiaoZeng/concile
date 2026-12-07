@@ -471,6 +471,13 @@ const EN = {
   'roomio.fileTooLarge': 'The file exceeds the import limit of {mib} MiB.',
   'roomio.importing': 'Importing…',
   'roomio.imported': 'Chat imported as a new, read-only chat.',
+  'notify.title': 'Concile',
+  'notify.toggle': 'Browser notifications when a turn ends or input is needed',
+  'notify.enabled': 'Browser notifications on.',
+  'notify.disabled': 'Browser notifications off; in-app notices stay on.',
+  'notify.blocked': 'Browser notifications are blocked here; in-app notices stay on.',
+  'notify.turnEnded': 'Turn finished: {room}',
+  'notify.waiting': '@{seat} is waiting for your decision in {room}',
 } as const;
 
 type UiKey = keyof typeof EN;
@@ -858,6 +865,13 @@ const ZH_TW: Record<UiKey, string> = {
   'roomio.fileTooLarge': '檔案超過 {mib} MiB 的匯入上限。',
   'roomio.importing': '匯入中…',
   'roomio.imported': '已匯入為新的唯讀聊天。',
+  'notify.title': 'Concile',
+  'notify.toggle': '回合結束或需要輸入時發送瀏覽器通知',
+  'notify.enabled': '已開啟瀏覽器通知。',
+  'notify.disabled': '已關閉瀏覽器通知；應用程式內通知仍會顯示。',
+  'notify.blocked': '此處已封鎖瀏覽器通知；應用程式內通知仍會顯示。',
+  'notify.turnEnded': '回合已結束：{room}',
+  'notify.waiting': '@{seat} 正在等待你在「{room}」中的決定',
 };
 
 const DE: Record<UiKey, string> = {
@@ -1242,6 +1256,13 @@ const DE: Record<UiKey, string> = {
   'roomio.fileTooLarge': 'Die Datei überschreitet das Importlimit von {mib} MiB.',
   'roomio.importing': 'Import läuft…',
   'roomio.imported': 'Als neuer, schreibgeschützter Chat importiert.',
+  'notify.title': 'Concile',
+  'notify.toggle': 'Browser-Benachrichtigungen, wenn ein Zug endet oder eine Eingabe nötig ist',
+  'notify.enabled': 'Browser-Benachrichtigungen an.',
+  'notify.disabled': 'Browser-Benachrichtigungen aus; Hinweise in der App bleiben an.',
+  'notify.blocked': 'Browser-Benachrichtigungen sind hier blockiert; Hinweise in der App bleiben an.',
+  'notify.turnEnded': 'Zug beendet: {room}',
+  'notify.waiting': '@{seat} wartet in {room} auf deine Entscheidung',
 };
 
 const withShared = (locale: Locale, table: Record<UiKey, string>): Record<MessageKey, string> => {

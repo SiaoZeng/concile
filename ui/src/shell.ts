@@ -270,7 +270,10 @@ export function mountShell(): void {
   composer.append(D.elSlashPopup, D.elMentionBar, D.elAttachmentBar, D.elAttachInput, cBox);
 
   main.append(D.elHeader, D.elProviderSlot, D.elBannerSlot, canvasWrap, composer);
-  root.append(D.elSidebar, main);
+  D.elLiveRegion = mk('div', 'sr-only');
+  D.elLiveRegion.setAttribute('role', 'status');
+  D.elLiveRegion.setAttribute('aria-live', 'polite');
+  root.append(D.elSidebar, main, D.elLiveRegion);
   S.shellMounted = true;
 }
 
