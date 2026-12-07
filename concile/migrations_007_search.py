@@ -9,8 +9,8 @@ Design:
 * **Tokenizer `trigram`** (case-insensitive substring matching): it finds words inside compounds ("Migration" in
   "Migrationen") and Chinese text, which the word tokenizer `unicode61` cannot split. Terms shorter than three
   characters cannot use a trigram index; `concile/search.py` matches them with a scan filter.
-* **Redacted text only:** every event writer stores redacted content (`append_event` runs `redact_text`), and the
-  triggers index exactly that column. The backfill indexes `redact_text(content)` of existing rows, so a secret in
+* **Redacted text only:** every event row is written by `event_log_write.insert_event`, which redacts it (room
+  import redacts through `room_io`'s field kinds), and the triggers index exactly that column. The backfill indexes `redact_text(content)` of existing rows, so a secret in
   a row written before a redaction rule existed is not findable by its raw value either.
 * **Triggers** keep the index O(event): one index insert per event insert, one index delete per event delete
   (room deletion cascades from `rooms` to `events`, rewind deletes the rewound events), delete + insert when an

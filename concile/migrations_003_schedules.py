@@ -19,7 +19,6 @@ import json
 import math
 import sqlite3
 import time
-import uuid
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -31,6 +30,7 @@ from concile.cron_expr import (
     ScheduleExpressionError,
     detect_user_tz,
 )
+from concile.event_log_write import insert_event
 from concile.i18n import resolve_locale, t
 from concile.log import get_logger
 
@@ -217,11 +217,8 @@ def _notify_rooms(conn: sqlite3.Connection, zone: DetectedTimeZone) -> int:
         content = t("scheduler.tz_migrated", locale, tz=zone.name) + "\n" + "\n".join(lines)
         metadata = {"schedule_tz_migration": True, "tz": zone.name,
                     "schedule_ids": [row[0] for row in schedules]}
-        conn.execute(
-            "INSERT INTO events (event_id, room_id, round_id, author_seat, kind, target_seats_json, content, "
-            "metadata_json, created_at) VALUES (?, ?, '', 'user', 'system_note', '[]', ?, ?, ?)",
-            (f"evt_{uuid.uuid4().hex[:10]}", room_id, content, json.dumps(metadata, ensure_ascii=False), now),
-        )
+        insert_event(conn, room_id=room_id, author_seat="user", kind="system_note", content=content,
+                     metadata=metadata, created_at=now)
     return len(by_room)
 
 

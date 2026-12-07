@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
 from concile.db_schema import (
-    MAX_EVENT_CHARS,
     VALID_ACCESS_MODES,
     VALID_AUTO_MODES,
     VALID_LAYOUTS,
@@ -20,6 +19,7 @@ from concile.db_schema import (
     default_seat_configs,
     sanitize_seat_configs,
 )
+from concile.event_log_write import clean_event_content, insert_event
 from concile.git_utils import register_filter_trust_source
 from concile.i18n import normalize_locale, t
 from concile.redaction import (
@@ -29,7 +29,6 @@ from concile.redaction import (
     normalize_workspace_path,
     redact_nested,
     redact_text,
-    truncate_text,
     validate_id,
 )
 from concile.workspace_evidence import capture_rewind_base
@@ -310,29 +309,19 @@ class EventLogRoomsMixin:
                 "UPDATE rooms SET parent_room_id = ?, parent_event_seq = ? WHERE room_id = ?",
                 (src["room_id"], parent_seq, forked["room_id"]),
             )
-            if events:
-                conn.executemany(
-                    """
-                    INSERT INTO events (
-                        event_id, room_id, round_id, author_seat, kind,
-                        target_seats_json, content, metadata_json, created_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    [
-                        (
-                            f"evt_{uuid.uuid4().hex[:10]}",
-                            forked["room_id"],
-                            ev["round_id"],
-                            ev["author_seat"],
-                            ev["kind"],
-                            json.dumps(ev["target_seats"]),
-                            ev["content"],
-                            json.dumps(ev["metadata"], ensure_ascii=False),
-                            ev["created_at"],
-                        )
-                        for ev in events
-                    ],
+            # Copies go through the one event writer: a legacy row stored before a redaction rule existed is
+            # copied redacted (and indexed redacted), the source row stays as it is.
+            for ev in events:
+                insert_event(
+                    conn,
+                    room_id=forked["room_id"],
+                    round_id=ev["round_id"],
+                    author_seat=ev["author_seat"],
+                    kind=ev["kind"],
+                    target_seats=ev["target_seats"],
+                    content=ev["content"],
+                    metadata=ev["metadata"],
+                    created_at=ev["created_at"],
                 )
         return self.get_room(forked["room_id"]) or forked
 
@@ -835,7 +824,7 @@ class EventLogRoomsMixin:
         if clean_kind not in VALID_EVENT_KINDS:
             raise ValueError(f"Invalid event kind {kind!r}. Valid: {sorted(VALID_EVENT_KINDS)}")
         clean_round = (validate_id(round_id, "round_id") or "") if round_id else ""
-        clean_content = truncate_text(redact_text(str(content or "").strip()), MAX_EVENT_CHARS)
+        clean_content = clean_event_content(str(content or "").strip())
         if not clean_content:
             raise ValueError("Event `content` must be non-empty.")
 
@@ -858,30 +847,23 @@ class EventLogRoomsMixin:
         # `system_note` events (slash control/status replies, checkpoints) are never rewind anchors;
         # skipping `capture_rewind_base()` avoids 2 synchronous git subprocesses per note.
         base = capture_rewind_base(workspace) if clean_kind != "system_note" else None
-        eid = f"evt_{uuid.uuid4().hex[:10]}"
         now = time.time()
         with self._write(guard) as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO events (event_id, room_id, round_id, author_seat, kind, target_seats_json, content, metadata_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    eid,
-                    rid,
-                    clean_round,
-                    author,
-                    clean_kind,
-                    json.dumps(targets),
-                    clean_content,
-                    json.dumps(meta, ensure_ascii=False),
-                    now,
-                ),
+            seq, _eid = insert_event(
+                conn,
+                room_id=rid,
+                round_id=clean_round,
+                author_seat=author,
+                kind=clean_kind,
+                target_seats=targets,
+                content=clean_content,
+                metadata=meta,
+                created_at=now,
             )
             if base:
-                conn.execute("INSERT INTO rewind_bases VALUES (?, ?, ?)", (cur.lastrowid, workspace, base))
+                conn.execute("INSERT INTO rewind_bases VALUES (?, ?, ?)", (seq, workspace, base))
             conn.execute("UPDATE rooms SET updated_at = ? WHERE room_id = ?", (now, rid))
-            row = conn.execute("SELECT * FROM events WHERE seq = ?", (cur.lastrowid,)).fetchone()
+            row = conn.execute("SELECT * FROM events WHERE seq = ?", (seq,)).fetchone()
         return self._row_to_event(row)
 
     def list_events(self, room_id: str, *, after_seq: int = 0, limit: int = 200) -> List[Dict[str, Any]]:
