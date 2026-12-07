@@ -639,6 +639,96 @@ def test_delete_room_while_autopilot_coordinator_is_between_rounds(autopilot_fac
     h.assert_room_gone_without_late_writes()
 
 
+# --------------------------------------------------------------------------- a wave that fails to open
+
+
+def _open_effects(log: EventLog, room_id: str) -> List[Dict[str, Any]]:
+    with log._read() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT kind, status FROM effects WHERE room_id = ? AND status IN ('pending', 'running')", (room_id,))]
+
+
+def _assert_nothing_left_registered(orch: ConcileOrchestrator, room_id: str) -> None:
+    with orch.runs.lock:
+        assert orch.runs.inflight_runs == {} and orch.runs.run_events == {}
+        assert room_id not in orch.runs.room_cancel_events
+        assert list(orch.autopilot.sessions_locked(room_id)) == []
+
+
+@pytest.mark.parametrize("auto_mode", ["off", "complete"])
+@pytest.mark.parametrize("stage", ["reserve", "register"])
+def test_a_wave_that_fails_to_open_after_its_run_was_created_leaves_nothing_running(harness, monkeypatch, stage,
+                                                                                   auto_mode):
+    """`open_wave` is compensated from `create_run` on: a failure while reserving the goal attempts and
+    journaling the request (`capture_workspace_anchor`, ledger) or after the run was registered (cancel watcher,
+    serial peers, timers) finishes the run as `error` with a localized seat note, settles the session's
+    `room.autopilot` effect, undoes the registration and fails the request journal, so the room can be deleted
+    at once (the run used to stay `running` with this live PID and the effect open: deletion timed out busy)."""
+    rid = harness.room_id
+    harness.log.ensure_room(room_id=rid, auto_mode=auto_mode)
+    if stage == "reserve":
+        boom: Exception = OSError("workspace anchor failed")
+        target: Any = harness.orch.turns
+        name = "_reserve_goal_attempts"
+    else:
+        boom = RuntimeError("cancel watcher failed")
+        target, name = harness.orch.rooms, "ensure_cancel_watcher"
+
+    def _fail(*_args: Any, **_kwargs: Any) -> Any:
+        raise boom
+
+    monkeypatch.setattr(target, name, _fail)
+    reply = harness.dispatch(action="send", room_id=rid, prompt="@codex Summarize the plan", client_request_id="req_1")
+    assert harness.orch.ledger.get_request("req_1", scope_room_id=rid)["status"] == "failed"
+    if stage == "reserve":  # the journal names no run yet: the receipt is the error
+        assert reply.get("is_error") is True, reply
+    else:  # the receipt shows the failed run and its seat note
+        assert (reply["structured"]["request_status"], reply["structured"]["run"]["status"]) == ("failed", "error")
+    runs = harness.log.list_runs(rid, include_all_running=True)
+    assert [r["status"] for r in runs] == ["error"]
+    seat = runs[0]["seat_states"]["codex"]
+    assert (seat["status"], seat["error"]) == ("error", t("error.not_started", "en", error=str(boom)))
+    assert _open_effects(harness.log, rid) == []
+    assert not harness.orch.room_work._room_has_live_writer(rid)
+    _assert_nothing_left_registered(harness.orch, rid)
+    assert harness.providers["codex"].calls == []
+    harness.srv.room_delete_idle_timeout = 2.0
+    deleted = harness.dispatch(action="delete_room", room_id=rid)
+    assert not deleted.get("is_error"), deleted
+    assert harness.log.get_room(rid) is None
+
+
+def test_a_follow_up_wave_that_fails_to_open_ends_the_session_with_its_run_finished(autopilot_factory, monkeypatch):
+    """The same for a wave the Autopilot coordinator launches (`launch_autopilot_wave` -> `open_wave`): its run
+    is finished, the session ends `seat_error` and settles its effect, and the room can be deleted."""
+    h = autopilot_factory([], seats=[_seat("codex", "codex")])
+    rid = h.room_id
+    h.providers["codex"].script("reply", text=_CONTINUE)
+    orig_reserve = h.orch.turns._reserve_goal_attempts
+    calls: List[int] = []
+
+    def _second_fails(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 2:
+            raise OSError("workspace anchor failed")
+        return orig_reserve(*args, **kwargs)
+
+    monkeypatch.setattr(h.orch.turns, "_reserve_goal_attempts", _second_fails)
+    out = h.orch.send_message(SendRequest(room_id=rid, prompt="Build the parser", wait_seconds=60))
+    assert out["autopilot"]["stop_reason"] == "seat_error"
+    runs = h.log.list_runs(rid, include_all_running=True)
+    assert sorted(r["status"] for r in runs) == ["completed", "error"]
+    failed = next(r for r in runs if r["status"] == "error")
+    assert failed["seat_states"]["codex"]["error"] == t("error.not_started", "en", error="workspace anchor failed")
+    assert _open_effects(h.log, rid) == []
+    assert not h.orch.room_work._room_has_live_writer(rid)
+    _assert_nothing_left_registered(h.orch, rid)
+    assert len(h.providers["codex"].calls) == 1
+    h.srv.room_delete_idle_timeout = 2.0
+    reply = h.dispatch(action="delete_room", room_id=rid)
+    assert not reply.get("is_error"), reply
+
+
 # --------------------------------------------------------------------------- legacy schema migration
 
 # `rooms` as shipped in v1.0.0, minus `default_access_mode` (rows that predate the column).

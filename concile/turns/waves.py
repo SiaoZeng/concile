@@ -571,7 +571,7 @@ class WaveRunner:
         finally:
             if ctx.deadline_timer is not None:
                 ctx.deadline_timer.cancel()
-            self._unregister()
+            self.unregister()
             if not self.session_root:
                 ctx.done_ev.set()
         return local_dissent
@@ -599,7 +599,8 @@ class WaveRunner:
         except Exception:
             logger.debug("could not record the final request status of the run", exc_info=True)
 
-    def _unregister(self) -> None:
+    def unregister(self) -> None:
+        """Remove the run from the run registry and its session (finalize; an abandoned, never started wave)."""
         ctx, host = self.ctx, self.host
         runs = host.runs
         with runs.lock:

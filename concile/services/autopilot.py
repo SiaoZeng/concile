@@ -46,6 +46,11 @@ class AutopilotService:
         self.rolling_grace_s: Optional[float] = None
         # Test observation of coordinator transitions: `hook(coordinator, transition, info)`.
         self.transition_hook: Optional[Callable[[Any, Any, Dict[str, Any]], None]] = None
+        admission = getattr(scheduler, "admission", None)
+        if admission is not None:
+            # A drain stops every session (`shutting_down`): wake the coordinators instead of letting them notice
+            # it at their next seat completion or the end of a grace window.
+            admission.on_drain(self.wake_sessions)
 
     # ------------------------------------------------------------------ coordinator host (`AutopilotHost`)
 
@@ -113,6 +118,16 @@ class AutopilotService:
             ))
             coordinator.start_wave(wave)
         return wave
+
+    def wake_sessions(self) -> None:
+        """Re-enter every coordinator of this process (`wakeup_cb`), e.g. when the worker starts to drain."""
+        with self._runs.lock:
+            wakers = [entry.wakeup_cb for entry in self.all_sessions_locked() if entry.wakeup_cb is not None]
+        for waker in wakers:
+            try:
+                waker()
+            except Exception:
+                logger.warning("autopilot: waking a coordinator failed", exc_info=True)
 
     def end_autopilot_session(self, coordinator: AutopilotCoordinator) -> None:
         """The coordinator reached DONE: unlist the session, settle its effect, release the root run."""

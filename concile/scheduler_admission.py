@@ -230,6 +230,7 @@ class DispatchAdmission:
         self._draining = False
         self._closed = False
         self._submitting = 0
+        self._drain_listeners: List[Callable[[], None]] = []
 
     @contextmanager
     def admit(self, *, while_draining: bool = False):
@@ -249,10 +250,22 @@ class DispatchAdmission:
                     self._submitting -= 1
                     self._condition.notify_all()
 
+    def on_drain(self, listener: Callable[[], None]) -> None:
+        """Call `listener` (outside the lock, must not block) each time draining is switched on."""
+        with self._condition:
+            self._drain_listeners.append(listener)
+
     def set_draining(self, enabled: bool) -> None:
         with self._condition:
             self._draining = enabled
-            if enabled:
+            listeners = list(self._drain_listeners) if enabled else []
+        for listener in listeners:
+            try:
+                listener()
+            except Exception:
+                logger.warning("drain listener failed", exc_info=True)
+        if enabled:
+            with self._condition:
                 self._condition.wait_for(lambda: self._submitting == 0)
 
     def is_draining(self) -> bool:

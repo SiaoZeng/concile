@@ -88,6 +88,10 @@ _AUTOPILOT_CANCELLED = frozenset({"user_stop", "shutdown", "superseded"})
 _AUTOPILOT_FAILED = frozenset({"seat_error", "seat_timeout", "usage_limit"})
 # `error` of a `room.autopilot` effect whose coordinator failed (it ended after its running seats).
 COORDINATOR_ERROR = "coordinator_error"
+# A seat turn whose combined lease-release/settle transaction failed (C.6) settles its effect and releases its
+# leases in separate transactions, each retried after these pauses (every attempt itself already waits up to
+# the SQLite busy timeout). The happy path stays one transaction.
+SETTLE_RETRY_DELAYS: Tuple[float, ...] = (0.05, 0.25)
 
 
 class RoomDeletionRejected(RuntimeError):
@@ -472,6 +476,20 @@ class EffectStore:
         return {"cancelled": cancelled, "released": released}
 
 
+def _retry_write(what: str, op: Callable[[], Any]) -> bool:
+    """Run the write `op` up to `1 + len(SETTLE_RETRY_DELAYS)` times; True once it returned. Logs every failure."""
+    delays = (0.0, *SETTLE_RETRY_DELAYS)
+    for attempt, delay in enumerate(delays, start=1):
+        if delay > 0.0:
+            time.sleep(delay)
+        try:
+            op()
+            return True
+        except Exception:
+            logger.warning("%s failed (attempt %d of %d)", what, attempt, len(delays), exc_info=True)
+    return False
+
+
 class SeatTurnClaim:
     """The `seat.turn.start` effect of one seat turn: claimed at seat start, settled with the lease release."""
 
@@ -511,7 +529,13 @@ class SeatTurnClaim:
         return result
 
     def settle(self, results: Sequence[Dict[str, Any]], release: Callable[[Optional[Callable[[sqlite3.Connection], None]]], Any]) -> None:
-        """Release the seat's leases (`release(guard)`) and settle the effect in that one transaction (C.6)."""
+        """Release the seat's leases (`release(guard)`) and settle the effect in that one transaction (C.6).
+
+        If that transaction fails (it rolled back as a whole: SQLITE_BUSY after the busy timeout, an I/O
+        error), the effect is settled and the leases are released in transactions of their own
+        (`_settle_apart`), so a live owner never keeps a `running` seat effect that blocks the room's
+        deletion barrier and keeps its owner lease alive. `effect_id` stays set while the effect is open.
+        """
         if self.effect_id is None:
             release(None)
             return
@@ -522,8 +546,27 @@ class SeatTurnClaim:
             if not self.store._settle_locked(conn, effect_id, status, error):
                 logger.debug("seat effect %s was already settled (shutdown or owner death)", effect_id)
 
-        release(_settle)
+        try:
+            release(_settle)
+        except Exception:
+            logger.warning("seat @%s of room %s: releasing its leases and settling effect %s in one transaction "
+                           "failed; settling and releasing them apart", self.handle, self.room_id, effect_id,
+                           exc_info=True)
+            self._settle_apart(effect_id, status, error, release)
+            return
         self.effect_id, self.outcome = None, status
+
+    def _settle_apart(self, effect_id: str, status: str, error: Optional[str],
+                      release: Callable[[Optional[Callable[[sqlite3.Connection], None]]], Any]) -> None:
+        """The split settlement after a failed combined transaction: the effect first (it gates the room's
+        deletion), then the leases; each in its own bounded retry. Both are idempotent (compare-and-set)."""
+        if _retry_write(f"settling seat effect {effect_id}", lambda: self.store.settle(effect_id, status, error)):
+            # `settle` is False when shutdown or owner death settled it already: closed either way.
+            self.effect_id, self.outcome = None, status
+        else:
+            logger.warning("seat effect %s stays running: its lane settles it at its next claim, shutdown or "
+                           "start-up recovery", effect_id)
+        _retry_write(f"releasing the leases of seat @{self.handle}", lambda: release(None))
 
 
 class RunAdmission:

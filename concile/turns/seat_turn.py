@@ -1471,7 +1471,9 @@ class SeatTurn:
                     if st.leases.hb_slot_id:
                         host.heartbeat.unregister(st.leases.hb_slot_id)
                     to_release = st.leases.to_release(host.owner_id)
-                    try:  # lease release and the seat effect's outcome in one transaction (Anhang C.6)
+                    # Lease release and the seat effect's outcome in one transaction (Anhang C.6); apart, with
+                    # bounded retries, if that transaction fails (`SeatTurnClaim.settle`).
+                    try:
                         st.claim.settle(w.results, lambda g: host.ledger.release_leases(to_release, guard=g))
                     except Exception:
                         logger.warning("could not release the leases / settle the effect of a seat", exc_info=True)

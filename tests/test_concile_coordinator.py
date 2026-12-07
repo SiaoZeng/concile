@@ -279,6 +279,83 @@ def test_a_failed_wave_launch_writes_the_same_terminal_note_in_both_loops(env, h
         log.close()
 
 
+@pytest.mark.parametrize("handles,kind", [(["codex"], "round"), (["codex", "pi"], "rolling")])
+def test_a_wave_refused_by_the_rooms_deletion_barrier_ends_the_session_as_a_user_stop(env, handles, kind):
+    """A deletion raises the room's barrier, then stops the room's sessions. A next wave launched in between is
+    refused (`RoomDeletionRejected`): the session ends `user_stop` as on the deletion's Stop (and as before the
+    coordinator refactoring, where the refused seats ended `cancelled`), not with a `seat_error` note."""
+    tmp_path, gates = env
+    providers = scripted_providers(gates)
+    for h in handles:
+        providers[h].default_text = "Step.\n" + _STATUS.format("continue", f"{h} continues with the next step")
+    log = EventLog(db_path=tmp_path / "concile.db")
+    orch = ConcileOrchestrator(event_log=log, **providers)
+    orch.autopilot.rolling_grace_s = 0.0
+    room_id = _session_room(tmp_path, log, handles)
+    policies: List[str] = []
+
+    def _hook(coord: Any, transition: Transition, _info: Dict[str, Any]) -> None:
+        if transition is Transition.EVALUATE and not policies:
+            policies.append("rolling" if coord.policy.stream_seats else "round")
+            assert orch.room_work.begin_room_deletion(room_id)  # the barrier rises; its Stop has not come yet
+
+    orch.autopilot.transition_hook = _hook
+    try:
+        prompt = " ".join(f"@{h}" for h in handles) + " Build the compiler"
+        out = orch.send_message(SendRequest(room_id=room_id, prompt=prompt, wait_seconds=SEND_WAIT))
+        assert policies == [kind]
+        assert out["autopilot"]["stop_reason"] == "user_stop"
+        terminal = [n for n in _autopilot_notes(log, room_id) if n["metadata"]["autopilot_event"] == "stop_andon"]
+        assert [(n["metadata"]["reason_code"], n["content"]) for n in terminal] == [
+            ("user_stop", t("autopilot.stop.user", "en"))]
+        with log._read() as conn:
+            (status,) = conn.execute("SELECT status FROM effects WHERE room_id = ? AND kind = 'room.autopilot'",
+                                     (room_id,)).fetchone()
+        assert status == "cancelled"
+        assert all(len(providers[h].calls) == 1 for h in handles)
+    finally:
+        orch.room_work.end_room_deletion(room_id)
+        orch.close()
+        log.close()
+
+
+def test_a_drain_ends_the_grace_window_of_a_rolling_session_at_once(env):
+    """A drain stops every Autopilot session (`shutdown`). A rolling session waiting in its grace window used
+    to notice it only at the window's end or the next seat completion; the drain now wakes the coordinator and
+    the window honors it like a Stop: the finished seat is evaluated and the session drains its running seat."""
+    tmp_path, gates = env
+    gates.add_gate("pi:hold")
+    providers = scripted_providers(gates)
+    providers["codex"].default_text = "Step.\n" + _STATUS.format("continue", "codex continues with the next step")
+    providers["pi"].script("reply", text="Docs.\n" + _STATUS.format("done", "documentation complete"), gate="pi:hold")
+    log = EventLog(db_path=tmp_path / "concile.db")
+    orch = ConcileOrchestrator(event_log=log, **providers)
+    orch.autopilot.rolling_grace_s = 600.0
+    room_id = _session_room(tmp_path, log, ["codex", "pi"])
+    seen: Dict[Transition, threading.Event] = {tr: threading.Event() for tr in (Transition.GRACE, Transition.DRAIN)}
+
+    def _hook(_coord: Any, transition: Transition, _info: Dict[str, Any]) -> None:
+        if transition in seen:
+            seen[transition].set()
+
+    orch.autopilot.transition_hook = _hook
+    admission = orch.scheduler.admission
+    try:
+        box = _send_async(orch, room_id, "@codex @pi Build the parser")
+        assert seen[Transition.GRACE].wait(SEND_WAIT)  # @codex finished; @pi still runs: the window is open
+        admission.set_draining(True)
+        assert seen[Transition.DRAIN].wait(SEND_WAIT / 2), "the drain must end the grace window at once"
+        gates.release("pi:hold")
+        out = _finish(box)
+        assert out["autopilot"]["stop_reason"] == "shutdown"
+        assert len(providers["codex"].calls) == 1  # no further wave after the drain
+    finally:
+        admission.set_draining(False)
+        gates.release_all()
+        orch.close()
+        log.close()
+
+
 # --------------------------------------------------------------------------- stop report and auto off (E-6, E-7)
 
 
