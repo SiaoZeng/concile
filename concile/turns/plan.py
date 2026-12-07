@@ -23,7 +23,7 @@ from concile.autopilot import clamp_auto_max_rounds, normalize_auto_mode
 from concile.orchestrator_common import _MENTION_RE, parse_mentions
 from concile.redaction import normalize_seat_handle
 from concile.slash_commands import AGY_NATIVE_SLASH, LONG_HORIZON_SLASH, expands_natively, find_embedded_agy_slash
-from concile.workflows import WORKFLOW_KINDS
+from concile.workflow.kinds import WORKFLOW_KINDS
 
 ROUTE_STOP = "stop"
 ROUTE_TURN = "turn"

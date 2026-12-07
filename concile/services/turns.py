@@ -91,7 +91,7 @@ from concile.turns.waves import (
     WaveSpec,
     WaveSubmitError,
 )
-from concile.workflows import WorkflowError
+from concile.workflow.store import WorkflowError
 from concile.workspace_evidence import capture_workspace_anchor
 from concile.worktree_manager import WorktreeError
 from concile.log import get_logger

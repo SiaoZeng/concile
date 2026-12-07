@@ -60,7 +60,7 @@ from concile.services.slash import SlashService
 from concile.services.turns import TurnService
 from concile.turns.effects import ROOM_DELETE, EffectStore, EffectWorker
 from concile.turns.waves import WaveRunner, WaveSpec
-from concile.workflows import WorkflowEngine
+from concile.workflow.engine import WorkflowEngine
 from concile.workspace_evidence import apply_rewind_patch  # noqa: F401 (re-exported)
 from concile.worktree_manager import WorktreeManager
 

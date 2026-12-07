@@ -15,7 +15,8 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
-from concile import autopilot, cron_expr, db_schema, ledger_common, workflows
+from concile import autopilot, cron_expr, db_schema, ledger_common
+from concile.workflow import store as workflows
 from concile.event_log import EventLog
 from concile.execution_ledger import ExecutionLedger
 from concile.ledger_common import (

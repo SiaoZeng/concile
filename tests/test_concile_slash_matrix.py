@@ -30,7 +30,7 @@ from concile.slash_commands import (
     get_slash_commands,
     parse_slash_command,
 )
-from concile.workflows import WORKFLOW_KINDS
+from concile.workflow.kinds import WORKFLOW_KINDS
 
 ALL_8_HARNESSES = (
     "codex",

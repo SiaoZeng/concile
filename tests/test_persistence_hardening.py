@@ -399,10 +399,13 @@ def test_no_function_shadows_i18n_t_in_persistence_modules():
 
 
 def test_workflow_d4_invariant_is_not_an_assert():
-    tree = ast.parse((REPO_ROOT / "concile" / "workflows.py").read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assert) and "D4" in ast.dump(node):
-            pytest.fail("D4 invariant must raise WorkflowError, not rely on `assert` (stripped by -O)")
+    modules = sorted((REPO_ROOT / "concile" / "workflow").glob("*.py"))
+    assert modules, "concile/workflow/ package not found"
+    for module in modules:
+        tree = ast.parse(module.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert) and "D4" in ast.dump(node):
+                pytest.fail(f"{module.name}: D4 invariant must raise WorkflowError, not rely on `assert` (stripped by -O)")
 
 
 # ---------------------------------------------------------------------------- F30
