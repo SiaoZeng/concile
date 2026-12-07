@@ -70,8 +70,6 @@ OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
     "concile/orchestrator_goals.py::OrchestratorGoalMixin._reconcile_goals": 208,
     "concile/orchestrator_interactions.py::OrchestratorInteractionMixin.resolve_interaction": 352,
     "concile/orchestrator_slash.py::OrchestratorSlashMixin._handle_concile_slash": 560,
-    # Moved verbatim out of `send_message` (4C-b, an explicit `WaveContext` instead of the closure); 4C-c splits it.
-    "concile/orchestrator_turns.py::OrchestratorTurnMixin._run_seat": 1140,
     "concile/scheduler.py::ConcileScheduler._dispatch_claim": 230,
     "concile/server_dispatch.py::ServerDispatchMixin._execute_room_action": 430,
     "concile/slash_commands.py::parse_slash_command": 152,

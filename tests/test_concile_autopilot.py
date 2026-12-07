@@ -1400,7 +1400,7 @@ def test_btw_skips_workspace_write_lease_and_enforces_readonly_where_supported(
     """/btw vs. an active workspace write lease (fail-closed, CONTRIBUTING #4).
 
     `/btw` downgrades a seat to read-only only when the provider's read-only policy is not `blocked`
-    (`orchestrator_turns._run_seat`); the writer fence is then skipped only if that policy blocks file writes.
+    (`turns/seat_turn.SeatTurn._resolve`); the writer fence is then skipped only if that policy blocks file writes.
 
     * Read-only enforceable (agy; codex pinned to an enforced contract): downgrade, no writer fence, runs.
     * Read-only NOT enforceable (codex's real contract: `blocked`, because shell and external MCP stay

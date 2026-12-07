@@ -35,6 +35,7 @@ from concile.orchestrator_common import detect_dissent
 from concile.redaction import redact_text
 
 from concile.turns.plan import CommandRoute, SendCommand
+from concile.turns.seat_turn import SeatTurn, SeatTurnRequest
 
 logger = get_logger(__name__)
 
@@ -219,10 +220,16 @@ class WaveContext:
     def ap_cancel_ev(self) -> Optional[threading.Event]:
         return self.ap_session.cancel_ev if self.ap_session is not None else None
 
-    def seat_defaults(self) -> Dict[str, Any]:
+    def seat_request(self, queued_notes: Sequence[Dict[str, Any]] = ()) -> SeatTurnRequest:
         """The slash command and timeout every regular seat turn of the wave runs with."""
-        return {"parsed_slash": self.parsed_slash, "slash_payload": self.slash_payload,
-                "timeout_clamped": self.timeout_clamped}
+        return SeatTurnRequest(parsed_slash=self.parsed_slash, slash_payload=self.slash_payload,
+                               timeout_clamped=self.timeout_clamped, queued_notes=queued_notes)
+
+    def seat_cancelled(self, handle: str) -> bool:
+        """Stop of the run, of the seat, or of the run's Autopilot session."""
+        seat_ev = self.seat_cancel_evs.get(handle) or self.cancel_ev
+        ap_ev = self.ap_cancel_ev
+        return self.cancel_ev.is_set() or seat_ev.is_set() or (ap_ev is not None and ap_ev.is_set())
 
     def seat_result(self, handle: str) -> Optional[Dict[str, Any]]:
         with self.res_lock:
@@ -243,8 +250,8 @@ Settled = Callable[["WaveRunner"], None]
 class WaveRunner:
     """Executes one wave (one run) and settles it; see the module docstring for the four shapes.
 
-    `host` is the orchestrator: `_run_seat`, `_execute_workflow_turn`, `log`, `ledger`, `workflows`, the seat
-    pool `_pool` and the run registries under `_run_lock`.
+    `host` is the orchestrator (`_execute_workflow_turn`, `log`, `ledger`, `workflows`, the seat pool `_pool`,
+    the run registries under `_run_lock`); every seat runs as a `turns/seat_turn.SeatTurn` on it.
     """
 
     def __init__(self, host: Any, ctx: WaveContext, kind: WaveKind, *, session_root: bool = False) -> None:
@@ -312,7 +319,7 @@ class WaveRunner:
     # ------------------------------------------------------------------ PARALLEL
 
     def _parallel_seat(self, cfg: Dict[str, Any]) -> None:
-        self.host._run_seat(self.ctx, cfg, **self.ctx.seat_defaults())
+        SeatTurn(self.host, self.ctx, cfg, self.ctx.seat_request()).run()
 
     def _parallel_future_done(self, cfg: Dict[str, Any], fut: "concurrent.futures.Future[Any]") -> None:
         exc = concurrent.futures.CancelledError() if fut.cancelled() else fut.exception()
@@ -383,7 +390,7 @@ class WaveRunner:
             if idx + 1 < len(ctx.targets):
                 self.mark_serial_peers_waiting(ctx.targets[idx + 1:], handle)
             try:
-                self.host._run_seat(ctx, cfg, queued_notes=seat_queued_notes, **ctx.seat_defaults())
+                SeatTurn(self.host, ctx, cfg, ctx.seat_request(seat_queued_notes)).run()
             except Exception as exc:
                 # A seat may fail outside its provider handler during lease cleanup.
                 # Close this round without starting a second writer on an uncertain outcome.
@@ -419,7 +426,7 @@ class WaveRunner:
         handle = cfg["handle"]
         seat_res: Optional[Dict[str, Any]] = None
         try:
-            self.host._run_seat(self.ctx, cfg, **self.ctx.seat_defaults())
+            SeatTurn(self.host, self.ctx, cfg, self.ctx.seat_request()).run()
             seat_res = self.ctx.seat_result(handle)
         except Exception as exc:
             logger.warning("rolling-wave seat crashed outside its provider handler", exc_info=True)
