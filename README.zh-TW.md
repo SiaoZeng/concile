@@ -10,7 +10,7 @@
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20純標準函式庫-3776AB)](#)
 [![協定](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
 [![UI 封裝](https://img.shields.io/badge/UI%20單檔-471.2%20KiB%20CSP%20安全-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc--26-acyclic-typescript-modules)
-[![測試](https://img.shields.io/badge/測試-1972%20項通過-brightgreen)](#測試與開發)
+[![測試](https://img.shields.io/badge/測試-1990%20項通過-brightgreen)](#測試與開發)
 
 <p>
   <a href="README.md">English</a> ·
@@ -150,7 +150,7 @@ Concile 採用 **Fail-Closed（預設封閉）** 權限模型：全新建立的�
 # 驗證 Python 3.9+ 語法與位元組碼相容性
 /usr/bin/python3 -m compileall -q concile concile_server.py
 
-# 執行完整回歸測試套件（1972 項測試 — CI 驗證 Python 3.9 via uv、3.12 與 3.13）
+# 執行完整回歸測試套件（1990 項測試 — CI 驗證 Python 3.9 via uv、3.12 與 3.13）
 uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
 
 # 修改 ui/src/* 後重新建置單檔 UI（型別檢查 + 建置 + 大小預算）

@@ -136,7 +136,7 @@ CONCILE_CODEX_MCP_ALLOWLIST="github,postgres" \
 npm --prefix ui install
 npm --prefix ui run build
 
-# 3. Run the complete 1972-test suite (CI verifies Python 3.9 via uv, 3.12 & 3.13)
+# 3. Run the complete 1990-test suite (CI verifies Python 3.9 via uv, 3.12 & 3.13)
 uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
 ```
 
