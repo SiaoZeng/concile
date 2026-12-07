@@ -1356,17 +1356,19 @@ class SeatTurn:
             w.pending_guidance.pop(st.handle, None)
         try:
             with st.control_lock:
-                st.leases.heartbeat_stop.set()
-                if st.leases.hb_slot_id:
-                    host._unregister_hb_slot(st.leases.hb_slot_id)
-                to_release = st.leases.to_release(host._owner_id)
-                try:  # lease release and the seat effect's outcome in one transaction (Anhang C.6)
-                    st.claim.settle(w.results, lambda g: host.ledger.release_leases(to_release, guard=g))
-                except Exception:
-                    logger.warning("could not release the leases / settle the effect of a seat", exc_info=True)
-                self._unregister_active_seat()
+                try:
+                    st.leases.heartbeat_stop.set()
+                    if st.leases.hb_slot_id:
+                        host._unregister_hb_slot(st.leases.hb_slot_id)
+                    to_release = st.leases.to_release(host._owner_id)
+                    try:  # lease release and the seat effect's outcome in one transaction (Anhang C.6)
+                        st.claim.settle(w.results, lambda g: host.ledger.release_leases(to_release, guard=g))
+                    except Exception:
+                        logger.warning("could not release the leases / settle the effect of a seat", exc_info=True)
+                finally:
+                    # Still under the control lock: a Stop or steer that waited for it no longer finds this turn.
+                    self._unregister_active_seat()
         finally:
-            self._unregister_active_seat()
             if st.lock_acquired:
                 st.seat_lock.release()
 
