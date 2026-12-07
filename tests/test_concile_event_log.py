@@ -73,6 +73,36 @@ def test_event_log_rejects_symlink_db(tmp_path):
         EventLog(db_path=link_db)
 
 
+def test_projection_never_carries_a_same_round_peer_answer(tmp_path):
+    """A parallel round's prompt is the same whether a peer's answer of that round landed before it or not.
+
+    Regression (4S): the discuss/critique projection included a peer's answer to the round being answered
+    whenever it was appended before the slower seat's prompt was built, so the prompt depended on scheduling.
+    """
+    log = EventLog(tmp_path / "events.db")
+    try:
+        room = log.ensure_room()["room_id"]
+        log.append_event(room, author_seat="user", kind="question", round_id="r1", content="Which engine?")
+        prior = [log.append_event(room, author_seat=seat, kind="proposal", round_id="r1", content=f"{seat}: A.")["seq"]
+                 for seat in ("codex", "antigravity")]
+        for mode in ("chat", "discuss", "critique"):
+            before = log.build_projection(room, target_seat="codex", mode=mode, current_round_id="r2")
+            assert before["projected_seqs"][-2:] == prior
+            # The peer answers round r2 first (it is in flight in parallel with codex) ...
+            peer = log.append_event(room, author_seat="antigravity", kind="critique", round_id="r2",
+                                    content=f"Peer answer to r2 ({mode}).")
+            after = log.build_projection(room, target_seat="codex", mode=mode, current_round_id="r2")
+            # ... and codex's r2 prompt is unchanged: no same-round peer answer, nothing acknowledged for it.
+            assert after["text"] == before["text"]
+            assert after["projected_seqs"] == before["projected_seqs"]
+            assert peer["seq"] not in after["projected_seqs"]
+            # The answer is settled history for the next round.
+            nxt = log.build_projection(room, target_seat="codex", mode=mode, current_round_id=f"r3-{mode}")
+            assert peer["seq"] in nxt["projected_seqs"]
+    finally:
+        log.close()
+
+
 def test_long_handover_and_peer_replies_are_not_truncated(tmp_path):
     log = EventLog(db_path=tmp_path / "concile.db")
     room = log.ensure_room(title="Long Handover", workspace_path=str(tmp_path))
