@@ -22,6 +22,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from concile.agy_adapter import AgyAdapter
 from concile.providers.timeouts import ProgressDeadline
+from concile.providers.transport import oneshot
 from concile.providers.transport.oneshot import (
     MAX_STDERR_LINE_CHARS,
     OneShotStreamRunner,
@@ -233,3 +234,82 @@ def test_agy_large_prompt_travels_as_a_stdin_frame_not_argv(tmp_path):
     assert argv[:4] == ["--input-format", "stream-json", "--output-format", "stream-json"]
     assert not any("QQQQ" in arg or arg.startswith("--print") for arg in argv)
     assert os.path.getsize(argv_log) < 4096
+
+
+_BG_HOLDER = "\n".join([
+    "import json, subprocess, sys",
+    "sys.stdin.read()",
+    # A tool's background job: inherits stdout (and the process group) and outlives the CLI.
+    "job = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])",
+    "open(sys.argv[1], 'w').write(str(job.pid))",
+    "print(json.dumps({'type': 'result', 'result': 'done'}), flush=True)",
+])
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _wait_gone(pid: int, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_leader_exit_while_a_background_job_holds_stdout_ends_the_turn(tmp_path):
+    """The CLI exited normally but a group member kept stdout open: the group is reaped after the orphan
+    grace instead of the turn waiting for the job (or the deadline)."""
+    pid_file = tmp_path / "job.pid"
+    runner = _runner(_script(tmp_path, "bg.py", _BG_HOLDER) + [str(pid_file)], deadline=ProgressDeadline(60, 60))
+    started = time.monotonic()
+    with runner:
+        records = list(runner.records())
+    elapsed = time.monotonic() - started
+    assert records == [{"type": "result", "result": "done"}]
+    assert (runner.outcome.status, runner.outcome.returncode) == ("exited", 0)
+    assert elapsed < 8, f"the turn waited {elapsed:.1f}s for a background job"
+    assert _wait_gone(int(pid_file.read_text(encoding="utf-8")))
+
+
+def test_deadline_and_stop_stay_in_force_after_the_leader_exited(tmp_path, monkeypatch):
+    """While a group member holds stdout after the CLI exited, the watchdog keeps enforcing the deadline and a
+    Stop still reaches the group (`ProcessTable.cancel` used to return False for a dead leader)."""
+    monkeypatch.setattr(oneshot, "ORPHAN_GRACE_S", 60.0)  # keep the holder alive: only deadline/Stop may end it
+    pid_file = tmp_path / "job.pid"
+    argv = _script(tmp_path, "bg.py", _BG_HOLDER) + [str(pid_file)]
+
+    timed = _runner(argv, deadline=ProgressDeadline(60, 1))
+    started = time.monotonic()
+    with timed:
+        list(timed.records())
+    assert timed.outcome.status == "timeout" and timed.outcome.timeout_reason == "idle after 1s"
+    assert time.monotonic() - started < 8
+    assert _wait_gone(int(pid_file.read_text(encoding="utf-8")))
+
+    procs = ProcessTable()
+    stopped = _runner(argv, procs=procs, run_key="room:seat")
+    box: Dict[str, Any] = {}
+
+    def consume() -> None:
+        with stopped:
+            box["records"] = list(stopped.records())
+
+    worker = threading.Thread(target=consume)
+    worker.start()
+    deadline = time.monotonic() + 5
+    while (stopped.proc is None or stopped.proc.poll() is None) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert stopped.proc is not None and stopped.proc.poll() is not None, "the CLI should have exited"
+    assert procs.cancel("room:seat") is True
+    worker.join(10)
+    assert not worker.is_alive() and box["records"] == [{"type": "result", "result": "done"}]
+    assert stopped.outcome.status == "cancelled"
+    assert _wait_gone(int(pid_file.read_text(encoding="utf-8")))
+    assert procs.cancel("room:seat") is False

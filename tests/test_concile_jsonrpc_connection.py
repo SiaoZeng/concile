@@ -3,16 +3,20 @@
 Every test drives the real connection against `replay.fake_popen` processes (real OS pipes,
 transcript-driven child). Interleavings are ordered with `ReplayGates` labels and
 `threading.Event`s; no test sleeps. The only real wait is the request-timeout test, whose late
-answer is held back by a gate until the timeout has fired.
+answer is held back by a gate until the timeout has fired. The leader-exit tests at the end spawn real
+Python children, because they need a descendant in the child's process group that inherits stdout.
 """
 
 from __future__ import annotations
 
 import itertools
 import logging
+import os
+import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -24,6 +28,7 @@ for _p in (ROOT, ROOT / "tests"):
         sys.path.insert(0, str(_p))
 
 from concile import jsonrpc
+from concile.proc_utils import popen_group_kwargs
 from concile.providers.transport import (
     CONNECTION_CLOSED,
     DEFERRED,
@@ -782,3 +787,69 @@ def test_custom_codec_drives_a_non_jsonrpc_dialect(rpc) -> None:
     assert events == ["agent_start"]
     conn.close()
     factory.assert_complete()
+
+
+# --------------------------------------------------------------------------- leader exit, stdout still held open
+# These need a real process group (a descendant inheriting the stdout pipe), so they spawn small Python children.
+_ORPHAN_CHILD = """
+import subprocess, sys
+sys.stdin.readline()  # the request
+job = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                       start_new_session=sys.argv[2] == "escaped")
+open(sys.argv[1], "w").write(str(job.pid))
+sys.exit(3)  # never answers; the job keeps stdout open
+"""
+
+
+def _orphan_connection(tmp_path: Path, mode: str) -> tuple:
+    script = tmp_path / "orphan_child.py"
+    script.write_text(_ORPHAN_CHILD, encoding="utf-8")
+    pid_file = tmp_path / f"{mode}.pid"
+    proc = subprocess.Popen([sys.executable, str(script), str(pid_file), mode], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, **popen_group_kwargs())
+    conn = JsonRpcConnection(proc, name=f"t{next(_names)}", close_grace=0.5, orphan_grace=0.2).start()
+    return conn, proc, pid_file
+
+
+def _pid_of(pid_file: Path) -> int:
+    """The holder's pid, or 0 when the child did not write one (never a group/broadcast pid)."""
+    text = pid_file.read_text(encoding="utf-8").strip() if pid_file.exists() else ""
+    return int(text) if text.isdigit() and int(text) > 1 else 0
+
+
+def _holder_gone(pid: int, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+@pytest.mark.parametrize("mode", ["group", "escaped"])
+def test_leader_exit_fails_pending_requests_although_a_descendant_holds_stdout(tmp_path, mode) -> None:
+    """A tool's background job inherited stdout: the exit watcher reaps the group (`group`) or, for a holder
+    outside it (`escaped`), terminates the connection itself; pending requests never wait for a gone process."""
+    conn, proc, pid_file = _orphan_connection(tmp_path, mode)
+    started = time.monotonic()
+    try:
+        with pytest.raises(RpcConnectionClosed) as info:
+            conn.request("ping", {}, timeout=GUARD)
+        assert time.monotonic() - started < 8
+        assert info.value.exit_code == 3 and conn.closed and not conn.is_alive()
+        holder = _pid_of(pid_file)
+        assert holder, "the child did not report its background job"
+        if mode == "group":
+            assert _holder_gone(holder, 5.0), "the process group of the exited leader was not reaped"
+    finally:
+        holder = _pid_of(pid_file)
+        if holder and not _holder_gone(holder, 0.0):
+            try:
+                os.kill(holder, signal.SIGKILL)  # outside the group: the test cleans up what Concile cannot reach
+            except ProcessLookupError:
+                pass
+        conn.close()
+    assert proc.poll() == 3

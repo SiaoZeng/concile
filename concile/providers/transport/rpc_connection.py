@@ -24,6 +24,12 @@ onto an event loop, while the adapters' callers are plain blocking threads):
   that stopped reading stdin.
 * **stderr** (one thread): drains stderr continuously (an unread pipe would stall the child) into a
   bounded, redacted tail.
+* **Exit watcher** (one thread, blocked in `wait()` until the child exits): stdout EOF normally ends the
+  connection, but a descendant that inherited stdout (a tool's background job) keeps the pipe open after the
+  child exited. When the connection has not terminated `orphan_grace` seconds after the exit, the watcher
+  terminates the child's process group; if stdout is still open and the reader has read nothing for another
+  `orphan_grace` (a holder outside the group), it terminates the connection itself (`process exited`), so
+  pending requests never wait for a process that is gone.
 
 Keyed requests: a request sent with `key=` is a barrier in that key's lane. Its response is
 delivered after every frame of that key read before it has been handled, so e.g. ACP's
@@ -78,6 +84,7 @@ DEFAULT_WRITE_QUEUE_FRAMES = 1024
 DEFAULT_LANE_HIGH_WATER = 10_000
 DEFAULT_CLOSE_GRACE = 2.0
 DEFAULT_EXIT_WAIT = 0.5
+DEFAULT_ORPHAN_GRACE = 1.0
 _STDERR_CHUNK = 16384
 _MESSAGE_TAIL_CHARS = 300
 _METHOD_LOG_CHARS = 120
@@ -444,6 +451,7 @@ class JsonRpcConnection:
         lane_high_water: int = DEFAULT_LANE_HIGH_WATER,
         close_grace: float = DEFAULT_CLOSE_GRACE,
         exit_wait: float = DEFAULT_EXIT_WAIT,
+        orphan_grace: float = DEFAULT_ORPHAN_GRACE,
         critical_path: Optional[str] = None,
     ) -> None:
         if getattr(proc, "stdin", None) is None or getattr(proc, "stdout", None) is None:
@@ -458,6 +466,7 @@ class JsonRpcConnection:
         self._lane_high_water = max(1, int(lane_high_water))
         self._close_grace = max(0.0, float(close_grace))
         self._exit_wait = max(0.0, float(exit_wait))
+        self._orphan_grace = max(0.0, float(orphan_grace))
         self._critical_path = critical_path
         self._text_stdin = isinstance(proc.stdin, io.TextIOBase)
 
@@ -488,6 +497,8 @@ class JsonRpcConnection:
         self._reader_thread: Optional[threading.Thread] = None
         self._writer_thread: Optional[threading.Thread] = None
         self._stderr_thread: Optional[threading.Thread] = None
+        self._exit_thread: Optional[threading.Thread] = None
+        self._lines_read = 0  # reader progress (written by the reader only), read by the exit watcher
 
     # ------------------------------------------------------------------ setup
     def on_notification(self, method: Optional[str], handler: NotificationHandler) -> None:
@@ -519,7 +530,8 @@ class JsonRpcConnection:
         prefix = f"concile-rpc-{self.name}"
         self._reader_thread = threading.Thread(target=self._read_loop, daemon=True, name=f"{prefix}-reader")
         self._writer_thread = threading.Thread(target=self._write_loop, daemon=True, name=f"{prefix}-writer")
-        threads = [self._writer_thread, self._reader_thread]
+        self._exit_thread = threading.Thread(target=self._exit_watch, daemon=True, name=f"{prefix}-exit")
+        threads = [self._writer_thread, self._reader_thread, self._exit_thread]
         if getattr(self._proc, "stderr", None) is not None:
             self._stderr_thread = threading.Thread(target=self._stderr_loop, daemon=True, name=f"{prefix}-stderr")
             threads.insert(0, self._stderr_thread)
@@ -695,6 +707,7 @@ class JsonRpcConnection:
                 raw = stream.readline()
                 if not raw:
                     break
+                self._lines_read += 1
                 self._handle_line(raw)
         except Exception:  # noqa: BLE001 - logged with traceback below (warn_critical or logger.warning)
             self._log_failure("%s: stdout reader stopped unexpectedly", self.name)
@@ -716,6 +729,30 @@ class JsonRpcConnection:
         if stderr_thread is not None and stderr_thread is not threading.current_thread():
             stderr_thread.join(self._exit_wait)  # the last stderr lines belong into the termination error
         return exit_code
+
+    def _exit_watch(self) -> None:
+        """End the connection when the child exited but a descendant keeps its stdout open (module docstring)."""
+        proc = self._proc
+        try:
+            exit_code: Optional[int] = proc.wait()
+        except Exception:  # noqa: BLE001 - logged with traceback below (warn_critical or logger.warning)
+            self._log_failure("%s: waiting for the process exit failed", self.name, key="exit")
+            return
+        if self._closed_event.wait(self._orphan_grace):
+            return
+        # Reaping the group after the leader exited is always right (`_await_exit` does it at EOF, too).
+        if terminate_tree(proc, grace=self._close_grace, wait=False):
+            logger.info("%s: process exited (%s) but its group kept stdout open; terminated the group",
+                        self.name, exit_code)
+        seen = self._lines_read
+        while not self._closed_event.wait(self._orphan_grace):
+            if self._lines_read != seen:  # the reader is still draining what was written before the exit
+                seen = self._lines_read
+                continue
+            logger.warning("%s: process exited (%s) but stdout is still held open; closing the connection",
+                           self.name, exit_code)
+            self._terminate("process exited", exit_code)
+            return
 
     def _handle_line(self, raw: Union[str, bytes]) -> None:
         line = (raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw).strip()
@@ -981,7 +1018,7 @@ class JsonRpcConnection:
             logger.warning("%s: close callback failed", self.name, exc_info=True)
 
     def _owns(self, thread: threading.Thread) -> bool:
-        if thread in (self._reader_thread, self._writer_thread, self._stderr_thread):
+        if thread in (self._reader_thread, self._writer_thread, self._stderr_thread, self._exit_thread):
             return True
         with self._lanes_lock:
             return thread in self._lane_threads
@@ -1026,7 +1063,7 @@ class JsonRpcConnection:
             terminate_tree(proc, grace=grace, wait=True)
         else:
             terminate_tree(proc, grace=grace, wait=False)
-        for thread in (writer, self._reader_thread, self._stderr_thread):
+        for thread in (writer, self._reader_thread, self._stderr_thread, self._exit_thread):
             if thread is not None and thread is not me:
                 thread.join(grace + self._exit_wait)
                 if thread.is_alive():
