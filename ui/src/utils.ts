@@ -1,5 +1,5 @@
 import { getLocale, localizedAccessBadge, t } from './i18n';
-import { D, H, S } from './state';
+import { D, H, S, ST } from './state';
 import type { ModelEntry, ProviderId, SeatConfig } from './types';
 
 export function mk<K extends keyof HTMLElementTagNameMap>(
@@ -38,10 +38,12 @@ export function confirmDialog(opts: { title: string; body?: string; confirmLabel
     ok.value = 'confirm';
     form.append(ok, cancel);
     dlg.appendChild(form);
+    const opener = focusReturner(document.activeElement);
     dlg.addEventListener('close', () => {
       const confirmed = dlg.returnValue === 'confirm';
       dlg.returnValue = '';
       dlg.remove();
+      opener();
       resolve(confirmed);
     }, { once: true });
     document.body.appendChild(dlg);
@@ -52,6 +54,65 @@ export function confirmDialog(opts: { title: string; body?: string; confirmLabel
       resolve(window.confirm(opts.body ? `${opts.title}\n\n${opts.body}` : opts.title));
     }
   });
+}
+
+/**
+ * Native modal dialog (`<dialog>` + `showModal()`: focus containment, inert page, `Esc`) with a labelled title,
+ * a close button and focus return to the element that opened it. `build` fills the body; returns the dialog.
+ */
+/**
+ * Returns a function that puts the focus back on `el`, or on its replacement when a re-render rebuilt it (rows
+ * of the sidebar and the transcript are rebuilt from state): by id, else by the nearest keyed ancestor
+ * (`data-room-id`, `data-seq`) and the element's first class. The keyed ancestor is focused first, because
+ * controls such as a row's ⋮ trigger are only displayed while their row has the focus.
+ */
+export function focusReturner(el: Element | null): () => void {
+  if (!(el instanceof HTMLElement) || el === document.body) return () => {};
+  const id = el.id;
+  const keyed = el.closest<HTMLElement>('[data-room-id], [data-seq]');
+  const keySel = keyed?.dataset.roomId !== undefined
+    ? `[data-room-id="${CSS.escape(keyed.dataset.roomId)}"]`
+    : keyed?.dataset.seq !== undefined ? `[data-seq="${CSS.escape(keyed.dataset.seq)}"]` : '';
+  const cls = el.classList[0] ? `.${CSS.escape(el.classList[0])}` : '';
+  return () => {
+    if (el.isConnected) {
+      el.focus();
+      return;
+    }
+    if (id) {
+      document.getElementById(id)?.focus();
+      return;
+    }
+    const scope = keySel ? document.querySelector<HTMLElement>(keySel) : null;
+    if (!scope) return;
+    scope.focus({ preventScroll: true });
+    if (keyed !== el && cls) scope.querySelector<HTMLElement>(cls)?.focus({ preventScroll: true });
+  };
+}
+
+export function openModal(opts: { title: string; className: string; build: (body: HTMLElement, close: () => void) => void }): HTMLDialogElement {
+  const opener = focusReturner(document.activeElement);
+  const dlg = mk('dialog', `modal ${opts.className}`);
+  const titleId = `md-${Math.random().toString(36).slice(2)}`;
+  dlg.setAttribute('aria-labelledby', titleId);
+  const head = mk('div', 'modal-head');
+  const h = mk('h1', 'modal-title', opts.title);
+  h.id = titleId;
+  const close = () => dlg.close();
+  const x = mk('button', 'icon-btn modal-close', '×');
+  x.setAttribute('aria-label', t('dialog.close'));
+  x.onclick = close;
+  head.append(h, x);
+  const body = mk('div', 'modal-body');
+  dlg.append(head, body);
+  dlg.addEventListener('close', () => {
+    dlg.remove();
+    opener();
+  }, { once: true });
+  opts.build(body, close);
+  document.body.appendChild(dlg);
+  dlg.showModal();
+  return dlg;
 }
 
 export function formatTime(ts: number): string {
@@ -74,6 +135,16 @@ export function formatRelativeAge(ts: number): string {
   const days = Math.floor(hrs / 24);
   if (days < 30) return t('time.day', { n: days });
   return t('time.month', { n: Math.floor(days / 30) });
+}
+
+/**
+ * Reads `message` to screen readers through the polite live region (status changes, new replies, notices).
+ * A repeat of the same text is changed by a no-break space so assistive tech announces it again.
+ */
+export function announce(message: string): void {
+  const region = D.elLiveRegion;
+  if (!region || !message) return;
+  region.textContent = region.textContent === message ? `${message}\u00a0` : message;
 }
 
 export function showToast(message: string): void {
@@ -218,16 +289,16 @@ export function isAutoDerivedHandle(cfg: SeatConfig, prevModel?: ModelEntry): bo
 
 export function isSeatHandleLocked(handle: string): boolean {
   if (!handle) return false;
-  if (S.currentRoom?.worktree_enabled && S.currentRoom.primary_writer === handle) return true;
-  for (const run of S.activeRuns) {
+  if (ST.currentRoom?.worktree_enabled && ST.currentRoom.primary_writer === handle) return true;
+  for (const run of ST.activeRuns) {
     const st = run?.seat_states?.[handle];
     if (st && !TERMINAL_SEAT_STATUSES.has(String(st.status || '').toLowerCase())) return true;
   }
-  if (S.roomGoals.some((g) => g.seat_handle === handle && !TERMINAL_GOAL_STATUSES.has(String(g.status || '').toLowerCase()))) {
+  if (ST.roomGoals.some((g) => g.seat_handle === handle && !TERMINAL_GOAL_STATUSES.has(String(g.status || '').toLowerCase()))) {
     return true;
   }
   if (
-    S.roomWorkflows.some(
+    ST.roomWorkflows.some(
       (wf) =>
         !TERMINAL_GOAL_STATUSES.has(String(wf.status || '').toLowerCase()) &&
         (wf.builder_seat === handle ||
@@ -237,8 +308,8 @@ export function isSeatHandleLocked(handle: string): boolean {
   ) {
     return true;
   }
-  if (S.roomWorktrees.some((w) => w.seat_handle === handle)) return true;
-  if (S.pendingInteractions.some((i) => i.seat_handle === handle)) return true;
+  if (ST.roomWorktrees.some((w) => w.seat_handle === handle)) return true;
+  if (ST.pendingInteractions.some((i) => i.seat_handle === handle)) return true;
   return false;
 }
 
@@ -319,7 +390,7 @@ export function decodeHtmlEntities(raw: string): string {
 }
 
 export function seatSupportsLiveSteer(handle: string, provider?: string): boolean {
-  const steerCmd = (S.catalog?.slashCommands || []).find((c) => c.name === 'steer');
+  const steerCmd = (ST.catalog?.slashCommands || []).find((c) => c.name === 'steer');
   const cap = steerCmd?.seat_capabilities?.[handle];
   if (cap !== undefined) return cap.available !== false;
   return provider === 'codex' || provider === 'pi';

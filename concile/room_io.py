@@ -26,7 +26,9 @@ directories, the primary writer and worktrees are dropped, and live states are s
 
 from __future__ import annotations
 
+import base64
 import bisect
+import hashlib
 import json
 import math
 import time
@@ -70,6 +72,10 @@ logger = get_logger(__name__)
 FORMAT = "concile.room"
 SCHEMA_VERSION = 1
 MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
+# Chunked export (`export_room_chunk`): a chunk is sent base64 (4/3 of its bytes), so the largest chunk plus its
+# envelope stays well below the 1 MiB cap Antigravity puts on an app tool result.
+MIN_CHUNK_BYTES = 64 * 1024
+MAX_CHUNK_BYTES = 512 * 1024
 MAX_SEATS = 64
 MAX_SEAT_VALUE_CHARS = 256
 MAX_RECORDS: Dict[str, int] = {
@@ -211,9 +217,11 @@ def _export_rows(conn: Any, coll_fields: Sequence[Field], table: str, where: str
     return [{key: _export_value(kind, row[i]) for i, (key, _, kind) in enumerate(coll_fields)} for row in rows]
 
 
-def export_room(log: Any, room_id: str, *, locale: Optional[str] = None) -> Tuple[str, Dict[str, int]]:
+def export_room(log: Any, room_id: str, *, locale: Optional[str] = None,
+                exported_at: Optional[float] = None) -> Tuple[str, Dict[str, int]]:
     """The room's export document (UTF-8 JSON text) and its record counts, read in one snapshot.
 
+    `exported_at` pins the document's timestamp (default: now), so equal room states export to equal bytes.
     Raises `RoomDeletionRejected` for a room under its barrier and `RoomDocumentError` beyond the limits.
     """
     with log._read() as conn:
@@ -231,7 +239,7 @@ def export_room(log: Any, room_id: str, *, locale: Optional[str] = None) -> Tupl
         if len(records) > MAX_RECORDS[name]:
             raise RoomDocumentError(t("room_io.too_many", locale, path=name, limit=MAX_RECORDS[name]))
     doc = {"format": FORMAT, "schema_version": SCHEMA_VERSION, "concile_version": __version__,
-           "exported_at": time.time(), "room": room, "seats": redact_nested(seats), **collections}
+           "exported_at": time.time() if exported_at is None else float(exported_at), "room": room, "seats": redact_nested(seats), **collections}
     text = json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     size = len(text.encode("utf-8"))
     if size > MAX_DOCUMENT_BYTES:
@@ -239,6 +247,34 @@ def export_room(log: Any, room_id: str, *, locale: Optional[str] = None) -> Tupl
     counts = {name: len(records) for name, records in collections.items()}
     counts["bytes"] = size
     return text, counts
+
+
+def export_room_chunk(log: Any, room_id: str, *, byte_offset: int = 0, chunk_bytes: int = MAX_CHUNK_BYTES,
+                      exported_at: Optional[float] = None, locale: Optional[str] = None) -> Dict[str, Any]:
+    """One byte range of the room's export document, for clients whose tool results are size-capped.
+
+    The document is exported with `exported_at` (now for the first chunk), so a client that passes the first
+    reply's `exported_at` back gets slices of one and the same document as long as the room is unchanged; each
+    reply carries the whole document's `total_bytes` and `sha256`, so the client detects a room that changed
+    between two chunks (another hash) and verifies the assembled bytes. The chunk is the base64 of
+    `document[byte_offset:byte_offset + chunk_bytes]` (UTF-8 bytes; a slice may split a character, the client
+    joins bytes, not text). Raises `RoomDocumentError` for an offset beyond the end.
+    """
+    chunk_bytes = max(MIN_CHUNK_BYTES, min(int(chunk_bytes), MAX_CHUNK_BYTES))
+    stamp = time.time() if exported_at is None else float(exported_at)
+    text, counts = export_room(log, room_id, locale=locale, exported_at=stamp)
+    raw = text.encode("utf-8")
+    total = len(raw)
+    start = int(byte_offset)
+    if start < 0 or start >= total:
+        raise RoomDocumentError(t("room_io.chunk_offset", locale, offset=start, total=total))
+    part = raw[start:start + chunk_bytes]
+    end = start + len(part)
+    return {
+        "exported_at": stamp, "byte_offset": start, "chunk_length": len(part), "total_bytes": total,
+        "sha256": hashlib.sha256(raw).hexdigest(), "chunk_base64": base64.b64encode(part).decode("ascii"),
+        "next_offset": end if end < total else None, "counts": counts,
+    }
 
 
 # ---------------------------------------------------------------------- import: validation

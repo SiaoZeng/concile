@@ -1,5 +1,5 @@
 import { localizedExecutionKind, t } from './i18n';
-import { D, H, S } from './state';
+import { D, H, S, setStatusError, ST } from './state';
 import type { SlashCommandSpec } from './types';
 import {
   parseLeadingSlashQuery,
@@ -9,7 +9,7 @@ import {
 } from './utils';
 
 export function getSlashCatalog(): SlashCommandSpec[] {
-  return S.catalog?.slashCommands || [];
+  return ST.catalog?.slashCommands || [];
 }
 
 function getSlashUnavailableHint(entry: SlashCommandSpec): string {
@@ -18,8 +18,8 @@ function getSlashUnavailableHint(entry: SlashCommandSpec): string {
   }
   if (entry.unavailable_reason) return entry.unavailable_reason;
   if (entry.seat_capabilities) {
-    const enabledHandles = S.currentRoom
-      ? new Set(S.currentRoom.seat_configs.filter((s) => s.enabled).map((s) => s.handle))
+    const enabledHandles = ST.currentRoom
+      ? new Set(ST.currentRoom.seat_configs.filter((s) => s.enabled).map((s) => s.handle))
       : null;
     for (const [handle, cap] of Object.entries(entry.seat_capabilities)) {
       if (enabledHandles && !enabledHandles.has(handle)) continue;
@@ -39,11 +39,11 @@ export function getSlashBlockedMessage(entry: SlashCommandSpec, mode: 'insert' |
     if (mode === 'insert') return null;
     if (/\/worktree(?:\s+(?:enable|disable|status)\b|\s*$)/i.test(D.elComposerTa.value || '')) return null;
   }
-  if (entry.seat_capabilities && S.currentRoom) {
+  if (entry.seat_capabilities && ST.currentRoom) {
     const rawText = D.elComposerTa.value || '';
     const isGoalEntry = entry.name === 'goal' || entry.name.startsWith('goal ');
     const targetSource = isGoalEntry ? rawText.split('/')[0] : rawText;
-    const { targets, isMention } = resolvePreviewTargets(targetSource, S.currentRoom.seat_configs);
+    const { targets, isMention } = resolvePreviewTargets(targetSource, ST.currentRoom.seat_configs);
     if (mode === 'insert' && !isMention) {
       if (targets.length > 0 && targets.every((s) => entry.seat_capabilities?.[s.handle]?.available === false)) {
         const denied = targets[0];
@@ -55,7 +55,7 @@ export function getSlashBlockedMessage(entry: SlashCommandSpec, mode: 'insert' |
       if (entry.requires_single_seat && targets.length !== 1) {
         const sampleSeat =
           targets.find((s) => entry.seat_capabilities?.[s.handle]?.available !== false)?.handle ||
-          S.currentRoom.seat_configs.find((s) => s.enabled)?.handle ||
+          ST.currentRoom.seat_configs.find((s) => s.enabled)?.handle ||
           'codex';
         return t('slash.unavailableBlocked', {
           reason: `@${sampleSeat} /${entry.name} … (${targets.map((s) => '@' + s.handle).join(', ')})`,
@@ -83,15 +83,24 @@ export function closeSlashPopup(): void {
     D.elSlashPopup.style.display = 'none';
     D.elSlashPopup.innerHTML = '';
   }
+  syncSlashAria();
+}
+
+/** Combobox wiring of the composer and the popup (listbox): expanded state and the active option. */
+function syncSlashAria(): void {
+  if (!D.elComposerTa) return;
+  const open = S.slashPopupOpen && S.slashMatches.length > 0;
+  D.elComposerTa.setAttribute('aria-expanded', String(open));
+  const active = open ? D.elSlashPopup.children[S.slashSelectedIndex] : undefined;
+  if (active?.id) D.elComposerTa.setAttribute('aria-activedescendant', active.id);
+  else D.elComposerTa.removeAttribute('aria-activedescendant');
 }
 
 export function applySlashChoice(entry: SlashCommandSpec): void {
   const blockedMsg = getSlashBlockedMessage(entry, 'insert');
   if (blockedMsg) {
     closeSlashPopup();
-    S.statusError = blockedMsg;
-    S.statusErrorSource = 'action';
-    H.updateBanners();
+    setStatusError(blockedMsg, 'action');
     showToast(blockedMsg);
     D.elComposerTa.focus();
     return;
@@ -100,8 +109,8 @@ export function applySlashChoice(entry: SlashCommandSpec): void {
   const parsed = parseLeadingSlashQuery(val);
   let prefix =
     parsed ? parsed.prefix : val.match(/^((?:@[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,63}\s+)*)/)?.[1] || '';
-  if (entry.requires_single_seat && !prefix.trim() && S.currentRoom) {
-    const enabledSeats = S.currentRoom.seat_configs.filter((s) => s.enabled);
+  if (entry.requires_single_seat && !prefix.trim() && ST.currentRoom) {
+    const enabledSeats = ST.currentRoom.seat_configs.filter((s) => s.enabled);
     if (enabledSeats.length > 1) {
       const compat = enabledSeats.filter((s) => entry.seat_capabilities?.[s.handle]?.available !== false);
       const preferred =
@@ -123,18 +132,22 @@ export function updateSlashSelection(prevIdx: number): void {
   const children = D.elSlashPopup.children;
   if (prevIdx >= 0 && prevIdx < children.length) {
     children[prevIdx].classList.remove('selected');
+    children[prevIdx].setAttribute('aria-selected', 'false');
   }
   const nextEl = children[S.slashSelectedIndex] as HTMLElement | undefined;
   if (nextEl) {
     nextEl.classList.add('selected');
+    nextEl.setAttribute('aria-selected', 'true');
     nextEl.scrollIntoView({ block: 'nearest' });
   }
+  syncSlashAria();
 }
 
 function renderSlashPopup(): void {
   if (!S.slashPopupOpen || S.slashMatches.length === 0) {
     D.elSlashPopup.style.display = 'none';
     D.elSlashPopup.innerHTML = '';
+    syncSlashAria();
     return;
   }
   D.elSlashPopup.innerHTML = '';
@@ -153,6 +166,10 @@ function renderSlashPopup(): void {
       isNativeUiOnly ? ' native-ui-only' : ''
     }${isUnavailable ? ' unavailable' : ''}`;
     if (isUnavailable) row.setAttribute('aria-disabled', 'true');
+    row.id = `slash-opt-${idx}`;
+    row.setAttribute('role', 'option');
+    row.setAttribute('aria-selected', String(idx === S.slashSelectedIndex));
+    row.tabIndex = -1;
     row.onmousedown = (e) => {
       e.preventDefault();
       applySlashChoice(entry);
@@ -218,6 +235,7 @@ function renderSlashPopup(): void {
   });
 
   D.elSlashPopup.appendChild(frag);
+  syncSlashAria();
   if (selectedEl) {
     (selectedEl as HTMLButtonElement).scrollIntoView({ block: 'nearest' });
   }

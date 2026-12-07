@@ -1,6 +1,6 @@
 import { localizedSeatStatus, t } from './i18n';
 import { escapeHtml, renderMarkdownHtml } from './markdown';
-import { D, H, hasRunningRun, S, updateEmptyStateFlag } from './state';
+import { D, H, hasRunningRun, S, ST, updateEmptyStateFlag } from './state';
 import type { ConcileEvent, Room, SeatConfig } from './types';
 import { accessLabel, formatTime, providerBadgeMeta, providerClass, showToast, stripModelPath } from './utils';
 
@@ -179,8 +179,8 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
         contBtn.dataset.pauseAction = 'continue';
         contBtn.textContent = t('autopilot.continueBtn');
         contBtn.onclick = () => {
-          if (!S.currentRoom || S.currentRoom.room_id !== eventRoomId || S.dispatching || hasRunningRun()) return;
-          const curMode = S.currentRoom.auto_mode && S.currentRoom.auto_mode !== 'off' ? S.currentRoom.auto_mode : '';
+          if (!ST.currentRoom || ST.currentRoom.room_id !== eventRoomId || S.dispatching || hasRunningRun()) return;
+          const curMode = ST.currentRoom.auto_mode && ST.currentRoom.auto_mode !== 'off' ? ST.currentRoom.auto_mode : '';
           const modeForPrompt = curMode || pauseAutoMode || 'complete';
           const prompt =
             modeForPrompt === 'consensus'
@@ -416,6 +416,7 @@ export function appendCommittedEvents(newEvents: ConcileEvent[], room: Room): vo
       }
     }
     const node = createCommittedNode(ev, seatByHandle);
+    node.dataset.seq = String(ev.seq); // search jump target (`search.revealEvent`)
 
     if (room.layout === 'split' && ev.round_id && ev.author_seat !== 'user' && ev.kind !== 'system_note') {
       let grid = S.lastSplitRoundId === ev.round_id ? S.splitGridsByRound.get(ev.round_id) : undefined;
@@ -486,7 +487,7 @@ export function syncAutopilotPauseCards(): void {
       return false;
     });
   const busy = S.dispatching || hasRunningRun();
-  const autoOff = (S.currentRoom?.auto_mode || 'off') === 'off';
+  const autoOff = (ST.currentRoom?.auto_mode || 'off') === 'off';
 
   for (const note of Array.from(nodes)) {
     const seq = Number(note.dataset.pauseSeq || -1);

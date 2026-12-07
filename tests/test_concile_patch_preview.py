@@ -1,4 +1,5 @@
-"""Worktree patch preview (P0-4): file list with risk highlighting, truncation banner, Apply gating.
+"""Worktree patch preview (P0-4): file list with risk highlighting, truncation banner, Apply gating
+(including the 5E diff viewer's large-file guard).
 
 Runs `ui/src/banners.ts` under Node via esbuild with a minimal fake DOM, so the real render path
 (`updateBanners`) is exercised: Apply stays disabled until the whole patch is on screen, and a
@@ -26,7 +27,7 @@ const built = await esbuild.build({
   stdin: {
     contents: `
       export * from './src/banners.ts';
-      export { D, H, S } from './src/state.ts';
+      export { D, H, S, ST, store } from './src/state.ts';
       export { setLocale } from './src/i18n.ts';
     `,
     resolveDir: process.cwd(),
@@ -39,7 +40,7 @@ const built = await esbuild.build({
 });
 const mod = await import('data:text/javascript;base64,' + Buffer.from(built.outputFiles[0].text).toString('base64'));
 const { parsePatchFiles, patchFileRisks, patchReviewGate, PATCH_PREVIEW_CHARS } = mod;
-const { updateBanners, D, H, S, setLocale } = mod;
+const { refreshBanners, D, H, ST, store, setLocale } = mod;
 
 // ---------------------------------------------------------------- parser + risk highlighting
 const patch = [
@@ -123,7 +124,7 @@ class El {
   set textContent(v) { this._t = String(v); this.children = []; }
   set innerHTML(v) { this._t = String(v); this.children = []; }
   setAttribute() {}
-  addEventListener() {}
+  addEventListener(type, fn) { (this.listeners ||= {})[type] = fn; }
   contains(n) { return n === this || this.children.some((c) => c.contains?.(n)); }
 }
 globalThis.document = { createElement: (tag) => new El(tag), activeElement: null };
@@ -133,8 +134,8 @@ D.elBannerSlot = slot;
 const calls = [];
 H.dispatch = async (args) => { calls.push(args); return {}; };
 H.handleActionError = (err) => { throw err; };
-S.currentRoom = { room_id: 'r1', seat_configs: [] };
-S.roomWorktrees = [{ room_id: 'r1', seat_handle: 'codex', changed_files: ['pkg/package.json'], clean: false }];
+store.set({ currentRoom: { room_id: 'r1', seat_configs: [] } });
+store.set({ roomWorktrees: [{ room_id: 'r1', seat_handle: 'codex', changed_files: ['pkg/package.json'], clean: false }] });
 
 const buttons = () => all(slot).filter((e) => e.tagName === 'BUTTON');
 const button = (label) => buttons().find((b) => b.textContent === label);
@@ -142,12 +143,11 @@ const pre = () => all(slot).find((e) => e.tagName === 'PRE');
 const banner = () => all(slot).find((e) => e.className === 'banner');
 const flush = () => new Promise((r) => setTimeout(r, 0));
 const show = (diff_text, extra = {}) => {
-  S.worktreePatchPreview = {
+  store.set({ worktreePatchPreview: {
     room_id: 'r1', seat_handle: 'codex', base_commit: 'a'.repeat(40), patch_sha256: 'b'.repeat(64),
     can_apply: true, changed_files: ['pkg/package.json'], diff_stat: '', diff_text, ...extra,
-  };
-  S.lastBannerKey = '';
-  updateBanners();
+  } });
+  refreshBanners();
 };
 const header = ['diff --git a/pkg/package.json b/pkg/package.json', 'index 1..2 100644',
   '--- a/pkg/package.json', '+++ b/pkg/package.json', '@@ -1 +1 @@', ''].join('\n');
@@ -176,7 +176,7 @@ await flush();
 assert.equal(calls.length, 1);
 assert.deepEqual(calls[0].payload, { expected_base_commit: 'a'.repeat(40), expected_patch_sha256: 'b'.repeat(64) });
 assert.equal(calls[0].subaction, 'apply_patch');
-assert.equal(S.worktreePatchPreview, null);
+assert.equal(ST.worktreePatchPreview, null);
 
 // 3. Server-truncated patch: never "reviewed"; apply only via arm -> confirm (Cancel in between).
 const cut = big + SERVER_MARK;
@@ -218,6 +218,21 @@ assert.match(banner().textContent, /Gekürzt: 8000 von/);
 setLocale('zh-TW', false);
 show(big);
 assert.match(banner().textContent, /已截斷/);
+
+// 7. Large-diff guard: a complete patch whose large file is collapsed is not reviewed until it was opened.
+setLocale('en', false);
+const largeBody = Array.from({ length: 450 }, (_, i) => `+l${i}`).join('\n');
+show(header.replace('@@ -1 +1 @@', '@@ -0,0 +1,450 @@') + largeBody);
+assert.equal(banner(), undefined);
+assert.equal(button('Apply this patch').disabled, true);
+assert.match(slot.textContent, /1 large files collapsed/);
+const det = all(slot).find((e) => e.tagName === 'DETAILS');
+assert.equal(det.open, false);
+assert.equal(pre(), undefined);   // collapsed by the guard: no rows built
+det.open = true;
+det.listeners.toggle();           // first opening re-renders the banners through refreshBanners
+assert.equal(button('Apply this patch').disabled, false);
+assert.doesNotMatch(slot.textContent, /large files collapsed/);
 
 console.log('PATCH_PREVIEW_OK');
 """

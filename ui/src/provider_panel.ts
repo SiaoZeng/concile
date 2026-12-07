@@ -1,7 +1,7 @@
 import { instanceAction } from './actions';
 import { getLocale, isSharedKey, localizedAccessModeOption, localizedProviderLabel, t } from './i18n';
 import { escapeHtml } from './markdown';
-import { D, H, S } from './state';
+import { D, H, S, ST, store } from './state';
 import {
   ALL_PROVIDERS,
   type DriverConfigField,
@@ -282,8 +282,8 @@ const driverLabel = (driver: string): string =>
   driver === 'openai_http' ? t('instance.driver.openai_http') : localizedProviderLabel(driver);
 
 /** The catalog's instances (`providerInstances`, null until the catalog is loaded) and driver schemas. */
-const catalogInstances = (): ProviderInstance[] | null => (S.catalog ? S.catalog.providerInstances || [] : null);
-const catalogDrivers = (): DriverDescriptor[] => S.catalog?.providerDrivers || [];
+const catalogInstances = (): ProviderInstance[] | null => (ST.catalog ? ST.catalog.providerInstances || [] : null);
+const catalogDrivers = (): DriverDescriptor[] => ST.catalog?.providerDrivers || [];
 
 // Panel-local state: the open editor draft and the error / focus to restore.
 let instError = '';
@@ -326,7 +326,7 @@ async function runInstanceAction(args: InstanceActionArgs, onOk?: () => void): P
   }
   rerenderInstances(); // the user's own button / checkbox: show the result at once
   // Seat policies follow the instance state (enabled / available): pull a fresh snapshot.
-  if (S.currentRoom) void H.fetchState(S.currentRoom.room_id);
+  if (ST.currentRoom) void H.fetchState(ST.currentRoom.room_id);
 }
 
 function buildSeatInstanceField(cfg: SeatConfig, locked: boolean, onPick: (instanceId: string) => void): HTMLElement | null {
@@ -713,7 +713,7 @@ function buildInstancesSection(): HTMLDetailsElement {
 }
 
 export function updateProviderPanel(): void {
-  if (!S.currentRoom) return;
+  if (!ST.currentRoom) return;
   if (!S.showConfigPanel) {
     if (S.lastProviderKey !== 'hidden') {
       S.lastProviderKey = 'hidden';
@@ -721,12 +721,12 @@ export function updateProviderPanel(): void {
     }
     return;
   }
-  const room = S.currentRoom;
+  const room = ST.currentRoom;
   const lockedSeats = room.seat_configs.map((c) => isSeatHandleLocked(c.handle));
   if (S.editingSeatHandle && isSeatHandleLocked(S.editingSeatHandle)) {
     S.editingSeatHandle = null;
   }
-  const catModelsFp = ALL_PROVIDERS.map((p) => (S.catalog?.providers?.[p]?.models?.length || 0)).join(',');
+  const catModelsFp = ALL_PROVIDERS.map((p) => (ST.catalog?.providers?.[p]?.models?.length || 0)).join(',');
   const key = JSON.stringify({
     loc: getLocale(),
     roomId: room.room_id,
@@ -736,13 +736,13 @@ export function updateProviderPanel(): void {
     mcpProfile: room.mcp_profile || 'lean',
     autoCompact: room.auto_compact !== false,
     autoMaxRounds: Number(room.auto_max_rounds || 12),
-    policies: S.effectiveSeatPolicies,
-    catLoaded: Boolean(S.catalog),
-    catRev: S.catalog?.catalogRevision || '',
+    policies: ST.effectiveSeatPolicies,
+    catLoaded: Boolean(ST.catalog),
+    catRev: ST.catalog?.catalogRevision || '',
     catModelsFp,
     editing: S.editingSeatHandle || '',
     lockedSeats,
-    instances: S.catalog?.providerInstances || null,
+    instances: ST.catalog?.providerInstances || null,
     instError,
     instRev,
   });
@@ -753,7 +753,7 @@ export function updateProviderPanel(): void {
   const safeModeFor = (p: ProviderId, want: string) => {
     const full = defaultMode(p);
     const m = want === 'turbo' || want === 'full-access' ? full : want;
-    const list = S.catalog?.providers?.[p]?.accessModes || [];
+    const list = ST.catalog?.providers?.[p]?.accessModes || [];
     if (list.length > 0) {
       if (!list.find((a) => a.id === m)?.blocked) return m;
       // Fail closed (CONTRIBUTING #4): fall back to the LEAST permissive enforceable mode.
@@ -788,7 +788,7 @@ export function updateProviderPanel(): void {
     b.className = isSerial === serialVal ? 'active' : '';
     b.textContent = lbl;
     b.onclick = () => {
-      const curRoom = S.currentRoom;
+      const curRoom = ST.currentRoom;
       if (!curRoom || Boolean(curRoom.serial_writers) === serialVal) return;
       H.optimisticRoomPatch(curRoom.room_id, { serial_writers: serialVal });
       void H.dispatch({ action: 'update_room', room_id: curRoom.room_id, serial_writers: serialVal }).catch(H.handleActionError);
@@ -809,7 +809,7 @@ export function updateProviderPanel(): void {
     b.className = curMcp === mcpVal ? 'active' : '';
     b.textContent = lbl;
     b.onclick = () => {
-      const curRoom = S.currentRoom;
+      const curRoom = ST.currentRoom;
       const activeMcp = curRoom?.mcp_profile === 'full' ? 'full' : 'lean';
       if (!curRoom || activeMcp === mcpVal) return;
       H.optimisticRoomPatch(curRoom.room_id, { mcp_profile: mcpVal });
@@ -827,7 +827,7 @@ export function updateProviderPanel(): void {
     acBtn.textContent = curAutoCompact ? t('provider.autoCompactOn') : t('provider.autoCompactOff');
     acBtn.title = t('provider.autoCompactTitle');
     acBtn.onclick = () => {
-      const curRoom = S.currentRoom;
+      const curRoom = ST.currentRoom;
       if (!curRoom) return;
       const nextVal = !(curRoom.auto_compact !== false);
       H.optimisticRoomPatch(curRoom.room_id, { auto_compact: nextVal });
@@ -850,7 +850,7 @@ export function updateProviderPanel(): void {
       rSel.appendChild(opt);
     }
     rSel.onchange = () => {
-      const curRoom = S.currentRoom;
+      const curRoom = ST.currentRoom;
       const nextR = Number(rSel.value || 12);
       if (!curRoom || nextR === Number(curRoom.auto_max_rounds || 12)) return;
       H.optimisticRoomPatch(curRoom.room_id, { auto_max_rounds: nextR });
@@ -864,7 +864,7 @@ export function updateProviderPanel(): void {
   const pbar = document.createElement('div');
   pbar.className = 'provider-bar';
 
-  const liveSeats = () => S.currentRoom?.seat_configs || room.seat_configs;
+  const liveSeats = () => ST.currentRoom?.seat_configs || room.seat_configs;
   const seatAt = (handle: string, fallbackIdx: number) => {
     const seats = liveSeats();
     const byHandle = seats.findIndex((s) => s.handle === handle);
@@ -872,8 +872,8 @@ export function updateProviderPanel(): void {
   };
 
   room.seat_configs.forEach((cfg, idx) => {
-    const provCat = S.catalog?.providers?.[cfg.provider];
-    const models = seatModels(cfg, provCat?.models || [], S.catalog?.providerInstances || []);
+    const provCat = ST.catalog?.providers?.[cfg.provider];
+    const models = seatModels(cfg, provCat?.models || [], ST.catalog?.providerInstances || []);
     const activeModel = findActiveModelEntry(cfg, models);
     const locked = lockedSeats[idx];
 
@@ -978,10 +978,10 @@ export function updateProviderPanel(): void {
         if (fromBlur) {
           // Swap only the input in-place so a simultaneous click on another card's control is never swallowed.
           restoreBtn(nextHandle);
-          if (S.currentRoom) {
-            S.currentRoom = { ...S.currentRoom, seat_configs: nextSeats };
+          if (ST.currentRoom) {
+            store.set({ currentRoom: { ...ST.currentRoom, seat_configs: nextSeats } });
             H.updateMentionBar();
-            void H.dispatch({ action: 'update_seats', room_id: S.currentRoom.room_id, seat_configs: nextSeats }).catch(
+            void H.dispatch({ action: 'update_seats', room_id: ST.currentRoom.room_id, seat_configs: nextSeats }).catch(
               H.handleActionError,
             );
           }
@@ -1074,7 +1074,7 @@ export function updateProviderPanel(): void {
     for (const pKey of ALL_PROVIDERS) {
       const opt = document.createElement('option');
       opt.value = pKey;
-      opt.textContent = localizedProviderLabel(pKey, S.catalog?.providers?.[pKey]?.label || pKey);
+      opt.textContent = localizedProviderLabel(pKey, ST.catalog?.providers?.[pKey]?.label || pKey);
       if (cfg.provider === pKey) {
         opt.selected = true;
         provSel.title = locked ? t('provider.handleLockedTitle') : opt.textContent;
@@ -1087,7 +1087,7 @@ export function updateProviderPanel(): void {
       if (!curSeat || isSeatHandleLocked(curSeat.handle)) return;
       const otherLow = new Set(seats.filter((_, j) => j !== i).map((x) => x.handle.toLowerCase()));
       const newProv = provSel.value as ProviderId;
-      const newProvCat = S.catalog?.providers?.[newProv];
+      const newProvCat = ST.catalog?.providers?.[newProv];
       const firstModel = newProvCat?.models?.[0];
       const nextModel = firstModel?.id || '';
       const nextProfile = newProv === 'hermes' ? firstModel?.profile || 'default' : '';
@@ -1288,7 +1288,7 @@ export function updateProviderPanel(): void {
     });
     if (instField) grid.appendChild(instField);
     card.appendChild(grid);
-    const seatPol = S.effectiveSeatPolicies[cfg.handle];
+    const seatPol = ST.effectiveSeatPolicies[cfg.handle];
     if (seatPol && seatPol.blocked) {
       const warn = document.createElement('div');
       warn.className = 'seat-policy-warn';
@@ -1341,14 +1341,14 @@ export function updateProviderPanel(): void {
     const existingHandles = new Set(seats.map((s) => s.handle.toLowerCase()));
     const usedAgyModels = new Set(seats.filter((s) => s.provider === 'antigravity').map((s) => s.model));
     const hasClaude = seats.some((s) => s.provider === 'claude');
-    const isClaude = !hasClaude && Boolean(S.catalog?.providers?.claude?.available);
+    const isClaude = !hasClaude && Boolean(ST.catalog?.providers?.claude?.available);
     const addProv: ProviderId = isClaude ? 'claude' : 'antigravity';
-    const agyModels = S.catalog?.providers?.antigravity?.models || [];
+    const agyModels = ST.catalog?.providers?.antigravity?.models || [];
     const pickedAgy =
       agyModels.find((m) => !usedAgyModels.has(m.id)) ||
       agyModels.find((m) => m.id.includes('claude')) ||
       agyModels[0];
-    const pickedEntry = isClaude ? S.catalog?.providers?.claude?.models?.[0] : pickedAgy;
+    const pickedEntry = isClaude ? ST.catalog?.providers?.claude?.models?.[0] : pickedAgy;
     const addModel = isClaude ? pickedEntry?.id || 'opus' : pickedAgy?.id || 'gemini-4-carbon';
     const handle = pickUniqueHandle(
       deriveModelHandleBase(addProv, addModel, { resolvedModel: pickedEntry?.resolvedModel }),
@@ -1361,8 +1361,8 @@ export function updateProviderPanel(): void {
         label: (pickedEntry?.displayName || stripModelPath(addModel) || handle).slice(0, 60),
         provider: addProv,
         model: addModel,
-        effort: pickedEntry?.defaultEffort || S.catalog?.providers?.[addProv]?.defaultEffort || 'medium',
-        access_mode: safeModeFor(addProv, (S.currentRoom || room).default_access_mode || 'full-access'),
+        effort: pickedEntry?.defaultEffort || ST.catalog?.providers?.[addProv]?.defaultEffort || 'medium',
+        access_mode: safeModeFor(addProv, (ST.currentRoom || room).default_access_mode || 'full-access'),
         profile: '',
         enabled: true,
       },

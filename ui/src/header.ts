@@ -1,6 +1,8 @@
 import { getLocale, LOCALE_OPTIONS, normalizeLocale, setLocale, t, type Locale } from './i18n';
-import { D, H, S } from './state';
-import { confirmDialog } from './utils';
+import { D, H, S, ST } from './state';
+import { openCostDashboard } from './costs';
+import { browserNotificationsOn, toggleBrowserNotifications } from './notify';
+import { confirmDialog, mk } from './utils';
 
 async function switchLocale(nextLoc: Locale): Promise<void> {
   if (getLocale() === nextLoc) return;
@@ -11,7 +13,7 @@ async function switchLocale(nextLoc: Locale): Promise<void> {
     await H.dispatch({
       action: 'set_locale',
       locale: nextLoc,
-      ...(S.currentRoom?.room_id ? { room_id: S.currentRoom.room_id } : {}),
+      ...(ST.currentRoom?.room_id ? { room_id: ST.currentRoom.room_id } : {}),
     });
     void H.fetchCatalog(false);
   } catch {
@@ -21,8 +23,8 @@ async function switchLocale(nextLoc: Locale): Promise<void> {
 
 
 export function updateHeader(): void {
-  if (!S.currentRoom) return;
-  const room = S.currentRoom;
+  if (!ST.currentRoom) return;
+  const room = ST.currentRoom;
   const key = JSON.stringify({
     loc: getLocale(),
     id: room.room_id,
@@ -33,7 +35,8 @@ export function updateHeader(): void {
     sidebarOpen: S.sidebarOpen,
     showConfigPanel: S.showConfigPanel,
     customWsEditing: S.customWsEditing,
-    wsCount: S.catalog?.workspaces?.length || 0,
+    wsCount: ST.catalog?.workspaces?.length || 0,
+    bell: browserNotificationsOn(),
   });
   if (key === S.lastHeaderKey) return;
   S.lastHeaderKey = key;
@@ -123,7 +126,7 @@ export function updateHeader(): void {
     noneOpt.textContent = t('header.chooseProject');
     wsSel.appendChild(noneOpt);
 
-    const choices = new Set<string>(S.catalog?.workspaces || []);
+    const choices = new Set<string>(ST.catalog?.workspaces || []);
     if (room.workspace_path) choices.add(room.workspace_path);
     for (const p of choices) {
       const opt = document.createElement('option');
@@ -155,6 +158,8 @@ export function updateHeader(): void {
   const accSeg = document.createElement('div');
   accSeg.className = 'seg';
   accSeg.title = t('header.accessAllTitle');
+  accSeg.setAttribute('role', 'group');
+  accSeg.setAttribute('aria-label', t('header.accessAllTitle'));
   for (const [id, lbl, danger] of [
     ['read-only', t('header.accessRead'), false],
     ['workspace-edit', t('header.accessEdit'), false],
@@ -169,7 +174,7 @@ export function updateHeader(): void {
     b.onclick = async () => {
       // Fresh read (the render-cache key does not cover seat edits) + explicit consent before
       // granting shell/file-write access to every seat at once (fail-closed UX).
-      const live = S.currentRoom?.room_id === room.room_id ? S.currentRoom : room;
+      const live = ST.currentRoom?.room_id === room.room_id ? ST.currentRoom : room;
       if (id === 'full-access' && !isCur) {
         const ok = await confirmDialog({
           title: t('confirm.fullAccessTitle'),
@@ -191,6 +196,8 @@ export function updateHeader(): void {
 
   const laySeg = document.createElement('div');
   laySeg.className = 'seg';
+  laySeg.setAttribute('role', 'group');
+  laySeg.setAttribute('aria-label', t('a11y.layout'));
   for (const [id, lbl] of [
     ['stream', t('header.layoutStream')],
     ['split', t('header.layoutSplit')],
@@ -198,6 +205,7 @@ export function updateHeader(): void {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = room.layout === id ? 'active' : '';
+    b.setAttribute('aria-pressed', String(room.layout === id));
     b.textContent = lbl;
     b.onclick = () => {
       if (room.layout !== id) void H.setRoomLayout(room.room_id, id);
@@ -233,7 +241,25 @@ export function updateHeader(): void {
     if (picked) void switchLocale(picked);
   };
 
-  headerRight.append(accSeg, laySeg, cfgBtn, langSel);
+  const bell = mk('button', 'icon-btn notify-btn', browserNotificationsOn() ? '🔔' : '🔕');
+  bell.title = t('notify.toggle');
+  bell.setAttribute('aria-label', t('notify.toggle'));
+  bell.setAttribute('aria-pressed', String(browserNotificationsOn()));
+  bell.onclick = () => {
+    void toggleBrowserNotifications().then(() => {
+      S.lastHeaderKey = '';
+      updateHeader();
+    });
+  };
+
+  const costsBtn = mk('button', 'icon-btn costs-btn', '¤');
+  costsBtn.id = 'concile-costs-btn'; // stable across header re-renders (dialog focus return)
+  costsBtn.title = t('costs.open');
+  costsBtn.setAttribute('aria-label', t('costs.open'));
+  costsBtn.setAttribute('aria-haspopup', 'dialog');
+  costsBtn.onclick = openCostDashboard;
+
+  headerRight.append(accSeg, laySeg, cfgBtn, costsBtn, bell, langSel);
   D.elHeader.append(toggleSide, titleInput, wsWrap, headerRight);
 }
 

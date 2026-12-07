@@ -3614,6 +3614,66 @@
    },
    "legacy_validated": true,
    "expect": "accept"
+  },
+  {
+   "source": "ui/src/search.ts:124",
+   "action": "search",
+   "args": {
+    "action": "search",
+    "query": "export \"room id\"",
+    "limit": 20,
+    "offset": 20,
+    "room_id": "room_0a1b2c3d"
+   },
+   "legacy_validated": false,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/search.ts:124",
+   "action": "search",
+   "args": {
+    "action": "search",
+    "query": "你好",
+    "limit": 20,
+    "offset": 0
+   },
+   "legacy_validated": false,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/room_io_ui.ts:118",
+   "action": "export_room_chunk",
+   "args": {
+    "action": "export_room_chunk",
+    "room_id": "room_0a1b2c3d",
+    "byte_offset": 0,
+    "chunk_bytes": 524288
+   },
+   "legacy_validated": false,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/room_io_ui.ts:118",
+   "action": "export_room_chunk",
+   "args": {
+    "action": "export_room_chunk",
+    "room_id": "room_0a1b2c3d",
+    "byte_offset": 524288,
+    "chunk_bytes": 524288,
+    "exported_at": 1765100000.123456
+   },
+   "legacy_validated": false,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/room_io_ui.ts:144",
+   "action": "import_room",
+   "args": {
+    "action": "import_room",
+    "document": "{\"format\": \"concile.room\"}"
+   },
+   "legacy_validated": false,
+   "expect": "accept"
   }
  ]
 }

@@ -40,7 +40,7 @@ from concile.log import get_logger
 from concile.providers.drivers import DRIVER_SPECS, ROOM_STEER_DISPATCH_ACTION, is_valid_instance_id
 from concile.providers.instances import validate_instance
 from concile.redaction import VALID_EVENT_KINDS, redact_text
-from concile.room_io import MAX_DOCUMENT_BYTES
+from concile.room_io import MAX_CHUNK_BYTES, MAX_DOCUMENT_BYTES, MIN_CHUNK_BYTES
 from concile.search import DEFAULT_LIMIT, MAX_LIMIT, MAX_OFFSET, SearchQueryError, parse_query
 
 logger = get_logger(__name__)
@@ -512,6 +512,28 @@ class ExportRoomRequest(DispatchRequest):
 
 
 @dataclass(frozen=True)
+class ExportRoomChunkRequest(DispatchRequest):
+    """`export_room_chunk`: one byte range of the room's export document, base64, with its total size and SHA-256.
+
+    App tool results are capped (Antigravity: 1 MiB), so the UI downloads a large export in chunks. Every chunk is
+    cut from the same document: the first reply names its `exported_at`, and the later requests pass it back.
+    """
+
+    byte_offset: int = field(default=0, metadata=_meta(minimum=0, maximum=MAX_DOCUMENT_BYTES))
+    chunk_bytes: int = field(default=MAX_CHUNK_BYTES, metadata=_meta(minimum=MIN_CHUNK_BYTES, maximum=MAX_CHUNK_BYTES))
+    exported_at: Optional[float] = field(default=None, metadata=_meta(
+        minimum=0, description="`exported_at` of the first chunk's reply; omit it for the first chunk."))
+
+    def check(self) -> None:
+        if not self.room_id.strip():
+            raise DispatchInputError(t("dispatch.app.id_invalid", field="room_id"))
+        if not MIN_CHUNK_BYTES <= self.chunk_bytes <= MAX_CHUNK_BYTES or not 0 <= self.byte_offset:
+            raise DispatchInputError(t("room_io.chunk_invalid", min_bytes=MIN_CHUNK_BYTES, max_bytes=MAX_CHUNK_BYTES))
+        if self.exported_at is not None and not (0 <= self.exported_at < float("inf")):
+            raise DispatchInputError(t("room_io.chunk_invalid", min_bytes=MIN_CHUNK_BYTES, max_bytes=MAX_CHUNK_BYTES))
+
+
+@dataclass(frozen=True)
 class ImportRoomRequest(DispatchRequest):
     """`import_room`: create a NEW room from an export document (`room_id` only scopes the request journal)."""
 
@@ -552,6 +574,7 @@ REQUEST_TYPES: Dict[str, Type[DispatchRequest]] = {
     "instance_action": InstanceActionRequest,
     "search": SearchRequest,
     "export_room": ExportRoomRequest,
+    "export_room_chunk": ExportRoomChunkRequest,
     "import_room": ImportRoomRequest,
 }
 DISPATCH_ACTIONS: List[str] = list(REQUEST_TYPES)

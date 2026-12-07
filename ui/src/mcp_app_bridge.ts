@@ -237,6 +237,18 @@ export class App {
     return this._request('ui/open-link', params, options);
   }
 
+  /**
+   * `ui/download-file` (MCP Apps): the host saves the embedded resources (the app sandbox has no
+   * `allow-downloads`). Only call it when `getHostCapabilities().downloadFile` is present.
+   */
+  async downloadFile(
+    params: { contents: Array<{ type: 'resource'; resource: { uri: string; mimeType: string; blob: string } }> },
+    options?: RequestOptions,
+  ): Promise<Record<string, unknown>> {
+    this._assertInitialized('downloadFile');
+    return this._request('ui/download-file', params, options);
+  }
+
   async sendSizeChanged(params: { width?: number; height?: number }): Promise<void> {
     if (!this._transport) return;
     await this._notify('ui/notifications/size-changed', params);

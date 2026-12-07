@@ -1,4 +1,5 @@
 import { App } from './mcp_app_bridge';
+import { Store } from './store';
 import { readUrlLocale, type Locale } from './i18n';
 import type { ScrollController } from './scroll';
 import type {
@@ -26,44 +27,121 @@ export const CONCILE_VERSION: string = typeof __CONCILE_VERSION__ === 'string' ?
 
 export const app = new App({ name: 'Concile', version: CONCILE_VERSION }, {});
 
+export type StatusErrorSource = '' | 'poll' | 'action';
+
+/**
+ * Server-derived room state and the user-visible status: the store's domain (plan 5E, P2-13). Written only by
+ * `store.set` (snapshot application, optimistic patches, dispatch results), read through `ST` and observed with
+ * `store.subscribe(selector, …)` (banners, notifications). `S` keeps the imperative render
+ * bookkeeping (timers, poll cursors, DOM caches, live cards) that no subscriber renders from.
+ */
+export interface AppState {
+  currentRoom: Room | null;
+  allRooms: Room[];
+  latestRuns: ConcileRun[];
+  activeRun: ConcileRun | null;
+  activeRuns: ConcileRun[];
+  roomGoals: GoalSummary[];
+  seatSessions: SeatSessionRecord[];
+  effectiveSeatPolicies: Record<string, EffectiveSeatPolicy>;
+  pendingInteractions: PendingInteraction[];
+  workspaceRecoveryInteractions: PendingInteraction[];
+  roomAttachments: AttachmentRecord[];
+  roomWorkflows: WorkflowRecord[];
+  roomWorktrees: WorktreeRecord[];
+  worktreePatchPreview: WorktreePatchPreview | null;
+  catalog: Catalog | null;
+  statusError: string;
+  statusErrorSource: StatusErrorSource;
+  httpAuthRequired: boolean;
+  httpAuthError: string;
+}
+
+export const store = new Store<AppState>({
+  currentRoom: null,
+  allRooms: [],
+  latestRuns: [],
+  activeRun: null,
+  activeRuns: [],
+  roomGoals: [],
+  seatSessions: [],
+  effectiveSeatPolicies: {},
+  pendingInteractions: [],
+  workspaceRecoveryInteractions: [],
+  roomAttachments: [],
+  roomWorkflows: [],
+  roomWorktrees: [],
+  worktreePatchPreview: null,
+  catalog: null,
+  statusError: '',
+  statusErrorSource: '',
+  httpAuthRequired: false,
+  httpAuthError: '',
+});
+
+/** Read-only view of the store state (stable object; assignments are type errors, write with `store.set`). */
+export const ST: Readonly<AppState> = store.state;
+
+/** Shows `message` in the alert banner (the banner subscribes to `selectAlert`). */
+export function setStatusError(message: string, source: 'poll' | 'action'): void {
+  store.set({ statusError: message, statusErrorSource: source });
+}
+
+/** Clears the alert; with `source`, only an alert raised by that source (a poll success keeps an action error). */
+export function clearStatusError(source?: 'poll' | 'action'): void {
+  if (!ST.statusError && !ST.statusErrorSource) return;
+  if (source && ST.statusErrorSource !== source) return;
+  store.set({ statusError: '', statusErrorSource: '' });
+}
+
+// ------------------------------------------------------------------ selectors (pure over the store state)
+
+export const selectRunningRuns = (s: Readonly<AppState>): ConcileRun[] => s.activeRuns.filter((r) => r.status === 'running');
+
+export function selectBusySeats(s: Readonly<AppState>): Set<string> {
+  const busy = new Set<string>();
+  for (const r of selectRunningRuns(s)) {
+    for (const [h, st] of Object.entries(r.seat_states || {})) {
+      if (st.status === 'running' || st.status === 'streaming' || st.status === 'queued') busy.add(h);
+    }
+  }
+  return busy;
+}
+
+/** Alert banner input: auth state and the status error. */
+export const selectAlert = (s: Readonly<AppState>): unknown[] => [s.httpAuthRequired, s.httpAuthError, s.statusError];
+
+/** Interactive banner input: every slice the banner body renders (identity tuple; content memo inside). */
+export const selectBannerInputs = (s: Readonly<AppState>): unknown[] => [
+  s.httpAuthRequired, s.currentRoom, s.latestRuns, s.activeRuns, s.pendingInteractions,
+  s.workspaceRecoveryInteractions, s.roomWorkflows, s.roomWorktrees, s.worktreePatchPreview,
+];
+
+/** Interactions of the current room that wait for the user (approval, user input, handover confirmation). */
+export function selectWaitingInteractions(s: Readonly<AppState>): PendingInteraction[] {
+  return s.pendingInteractions.filter((it) => it.status === 'pending'
+    && (it.kind === 'approval' || it.kind === 'user_input' || it.kind === 'handover_confirm'));
+}
+
 export const S = {
   urlForcedLocale: readUrlLocale() as Locale | null,
   localeSyncedFromDb: false,
   transportMode: 'mcp' as 'mcp' | 'http',
-  httpAuthRequired: false,
-  httpAuthError: '',
   sessionProof: '',
 
-  currentRoom: null as Room | null,
-  allRooms: [] as Room[],
   allEvents: [] as ConcileEvent[],
-  latestRuns: [] as ConcileRun[],
-  activeRun: null as ConcileRun | null,
-  activeRuns: [] as ConcileRun[],
-  roomGoals: [] as GoalSummary[],
   editingSeatHandle: null as string | null,
-  seatSessions: [] as SeatSessionRecord[],
-  effectiveSeatPolicies: {} as Record<string, EffectiveSeatPolicy>,
-  pendingInteractions: [] as PendingInteraction[],
-  workspaceRecoveryInteractions: [] as PendingInteraction[],
-  roomAttachments: [] as AttachmentRecord[],
   draftAttachments: new Map<string, Set<string>>(),
-  roomWorkflows: [] as WorkflowRecord[],
-  roomWorktrees: [] as WorktreeRecord[],
-  worktreePatchPreview: null as WorktreePatchPreview | null,
   lastCatalogScopeKey: '',
   lastCatalogRevision: '',
   lastRenderedRoomId: '',
   lastRenderedLayout: 'stream' as 'stream' | 'split',
   lastEventSeq: 0,
 
-  catalog: null as Catalog | null,
   sidebarOpen: true,
   showConfigPanel: true,
   customWsEditing: false,
   customWsDraft: '',
-  statusError: '',
-  statusErrorSource: '' as '' | 'poll' | 'action',
   dispatching: false,
   pollTimer: null as number | null,
 
@@ -102,8 +180,6 @@ export const S = {
   lastSidebarKey: '',
   lastHeaderKey: '',
   lastProviderKey: '',
-  lastAlertKey: '',
-  lastBannerKey: '',
   lastMentionKey: '',
   lastAttachmentKey: '',
   lastActionKey: '',
@@ -121,6 +197,10 @@ export const D = {
   elBrand: null as unknown as HTMLSpanElement,
   elVersion: null as unknown as HTMLSpanElement,
   elNewChatBtn: null as unknown as HTMLButtonElement,
+  elSearchBtn: null as unknown as HTMLButtonElement,
+  elImportBtn: null as unknown as HTMLButtonElement,
+  /** Polite live region for notices (turn ended, input waiting) and status changes; visually hidden. */
+  elLiveRegion: null as HTMLDivElement | null,
   elRoomList: null as unknown as HTMLDivElement,
   elHeader: null as unknown as HTMLElement,
   elProviderSlot: null as unknown as HTMLDivElement,
@@ -145,7 +225,7 @@ export interface UiHooks {
   mountShell: () => void;
   updateShellLocale: () => void;
   rerenderAllForLocale: () => void;
-  closeRoomMenu: () => void;
+  closeRoomMenu: (restoreFocus?: boolean) => void;
   updateSidebar: () => void;
   updateHeader: () => void;
   updateProviderPanel: () => void;
@@ -213,21 +293,12 @@ export function jumpToBottom(): void {
 
 
 export function getBusySeats(): Set<string> {
-  const busy = new Set<string>();
-  for (const r of S.activeRuns) {
-    if (r.status !== 'running') continue;
-    for (const [h, st] of Object.entries(r.seat_states || {})) {
-      if (st.status === 'running' || st.status === 'streaming' || st.status === 'queued') {
-        busy.add(h);
-      }
-    }
-  }
-  return busy;
+  return selectBusySeats(ST);
 }
 
 export function canAttachComposerQueuedNote(handles: string[]): boolean {
   if (!handles.length) return false;
-  for (const r of S.activeRuns) {
+  for (const r of ST.activeRuns) {
     if (r.status !== 'running') continue;
     const states = r.seat_states || {};
     if (handles.every((h) => states[h]?.status === 'queued' && states[h]?.queued_note_mode === 'both')) {
@@ -239,7 +310,7 @@ export function canAttachComposerQueuedNote(handles: string[]): boolean {
 
 
 export function updateEmptyStateFlag(hasPending = S.pendingUserBubbles.length > 0): void {
-  const showEmpty = S.allEvents.length === 0 && !hasPending && !S.activeRuns.some((r) => r.status === 'running');
+  const showEmpty = S.allEvents.length === 0 && !hasPending && !ST.activeRuns.some((r) => r.status === 'running');
   const display = showEmpty ? 'block' : 'none';
   if (D.elEmptyZone.style.display !== display) D.elEmptyZone.style.display = display;
 }
@@ -250,13 +321,13 @@ export function updateEmptyState(): void {
 
 
 export function hasRunningRun(): boolean {
-  return S.activeRuns.some((r) => r.status === 'running');
+  return selectRunningRuns(ST).length > 0;
 }
 
 export function pruneStoppingRoom(roomId: string): void {
   const ids = S.stoppingRooms.get(roomId);
   if (!ids) return;
-  const running = S.activeRuns.filter((r) => r.status === 'running');
+  const running = ST.activeRuns.filter((r) => r.status === 'running');
   if (!running.length || (ids.size > 0 && running.some((r) => !ids.has(r.run_id)))) {
     S.stoppingRooms.delete(roomId);
   }

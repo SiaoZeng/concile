@@ -1,5 +1,5 @@
 import { t } from './i18n';
-import { app, H, S } from './state';
+import { app, S, ST, store } from './state';
 
 export function extractAndStripUrlCapability(): string {
   try {
@@ -54,12 +54,11 @@ export async function callServerTool(name: string, args: Record<string, any>, si
       data = null;
     }
     if (resp.status === 401) {
-      S.httpAuthRequired = true;
       if (S.pollTimer !== null) {
         window.clearTimeout(S.pollTimer);
         S.pollTimer = null;
       }
-      H.updateBanners();
+      store.set({ httpAuthRequired: true });
       const err: any = new Error(String(data?.error || t('auth.requiredTitle')));
       err.status = 401;
       throw err;
@@ -71,8 +70,7 @@ export async function callServerTool(name: string, args: Record<string, any>, si
       });
     }
     if (data === null) throw new TypeError(t('error.loadFailed'));
-    S.httpAuthRequired = false;
-    S.httpAuthError = '';
+    if (ST.httpAuthRequired || ST.httpAuthError) store.set({ httpAuthRequired: false, httpAuthError: '' });
     return data;
   }
   // MCP Apps transport: normalize in-band tool errors (`isError`) into the same thrown shape as HTTP,

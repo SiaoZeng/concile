@@ -1,8 +1,8 @@
 import { getLocale, localizedSeatStatus, t } from './i18n';
 import { escapeHtml, StreamingMarkdownView } from './markdown';
-import { D, H, pruneStoppingRoom, S } from './state';
+import { D, H, pruneStoppingRoom, S, ST } from './state';
 import type { LiveCardRefs, Room, SeatRunState } from './types';
-import { providerBadgeMeta, providerClass, seatSupportsLiveSteer, showToast, stripModelPath } from './utils';
+import { announce, providerBadgeMeta, providerClass, seatSupportsLiveSteer, showToast, stripModelPath } from './utils';
 
 function rescueDraftToComposer(handle: string, draft: string): void {
   const clean = draft.trim();
@@ -76,7 +76,7 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
       .then(() => {
         showToast(t('toast.stopped'));
         window.setTimeout(() => {
-          if (S.currentRoom?.room_id === roomId) void H.fetchState(roomId);
+          if (ST.currentRoom?.room_id === roomId) void H.fetchState(roomId);
         }, 350);
       })
       .catch((err) => {
@@ -226,14 +226,14 @@ export function reconcileLiveZone(room: Room): void {
   if (D.elLiveZone.className !== liveCls) D.elLiveZone.className = liveCls;
 
   const liveHandles = new Set<string>();
-  for (const run of S.activeRuns) {
+  for (const run of ST.activeRuns) {
     if (run.status !== 'running') continue;
     for (const [handle, st] of Object.entries(run.seat_states || {})) {
       if (st.status === 'queued' || st.status === 'running' || st.status === 'streaming') liveHandles.add(handle);
     }
   }
   const pendingEntries: Array<{ key: string; runId: string; handle: string; st: SeatRunState }> = [];
-  for (const run of S.activeRuns) {
+  for (const run of ST.activeRuns) {
     if (run.status !== 'running') continue;
     for (const [handle, st] of Object.entries(run.seat_states || {})) {
       if (st.status === 'completed') continue;
@@ -262,6 +262,7 @@ export function reconcileLiveZone(room: Room): void {
       refs = createLiveCard(handle, st, room.room_id, runId);
       S.liveCards.set(key, refs);
       D.elLiveZone.appendChild(refs.card);
+      announce(t('a11y.seatStatus', { seat: handle, status: localizedSeatStatus(st.status) }));
     }
     refs.lastTurnId = st.turn_id || refs.lastTurnId;
     refs.lastRawStatus = st.status || refs.lastRawStatus;
@@ -277,6 +278,13 @@ export function reconcileLiveZone(room: Room): void {
     if (stopIds?.size && stopIds.has(runId) && (isQueued || isActive)) S.stoppingSeats.add(key);
 
     if (effectiveStatusKey !== refs.lastStatus) {
+      // Status transitions of a seat card are spoken (not the first render, not every streamed token).
+      if (refs.lastStatus) {
+        announce(t('a11y.seatStatus', {
+          seat: handle,
+          status: isStopping && (isQueued || isActive) ? t('msg.statusStopping') : localizedSeatStatus(st.status),
+        }));
+      }
       refs.lastStatus = effectiveStatusKey;
       if (isStopping && (isQueued || isActive)) {
         refs.statusPill.textContent = t('msg.statusStopping');

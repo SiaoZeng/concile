@@ -10,12 +10,20 @@
  */
 import { applyDocumentTheme, applyHostStyleVariables } from './mcp_app_bridge';
 import { t } from './i18n';
-import { app, H, registerUiHooks, S } from './state';
+import {
+  app,
+  H,
+  registerUiHooks,
+  S,
+  setStatusError,
+  ST,
+  store,
+} from './state';
 import { exchangeHttpCapability, extractAndStripUrlCapability } from './transport';
 import { closeRoomMenu, updateSidebar } from './sidebar';
 import { updateHeader } from './header';
 import { updateProviderPanel } from './provider_panel';
-import { updateBanners } from './banners';
+import { bindBanners, updateBanners } from './banners';
 import {
   applySlashChoice,
   closeSlashPopup,
@@ -40,6 +48,8 @@ import {
   syncAutopilotPauseCards,
 } from './transcript';
 import { reconcileLiveZone } from './live_zone';
+import { bindNotifications } from './notify';
+import { bindSearchShortcut } from './search';
 import {
   applySnapshot,
   copyRoomItem,
@@ -113,6 +123,10 @@ registerUiHooks({
   handleDiscuss,
 });
 
+bindBanners();
+bindSearchShortcut();
+bindNotifications();
+
 // Register handlers BEFORE connect()
 app.ontoolinput = () => {
   mountShell();
@@ -167,16 +181,14 @@ async function boot(): Promise<void> {
     if (cap) {
       const ok = await exchangeHttpCapability(cap);
       if (!ok) {
-        S.httpAuthRequired = true;
-        S.httpAuthError = t('auth.exchangeFailed');
-        H.updateBanners();
+        store.set({ httpAuthRequired: true, httpAuthError: t('auth.exchangeFailed') });
         return;
       }
     }
   }
 
   document.addEventListener('visibilitychange', () => {
-    if (S.httpAuthRequired) return;
+    if (ST.httpAuthRequired) return;
     if (document.hidden) {
       // Release a long-poll held by a background tab; slow cadence takes over.
       if (S.pollAbort) {
@@ -189,20 +201,18 @@ async function boot(): Promise<void> {
     }
   });
   window.addEventListener('online', () => {
-    if (!S.httpAuthRequired) void H.fetchState();
+    if (!ST.httpAuthRequired) void H.fetchState();
   });
 
   // Fetch initial state first so `applySnapshot` resolves `currentRoom` and fires a single
   // room-scoped `fetchCatalog(false, room.room_id)` instead of racing two catalog requests on boot.
   await H.fetchState(undefined, true);
-  if (!S.catalog && !S.lastCatalogScopeKey) {
+  if (!ST.catalog && !S.lastCatalogScopeKey) {
     void H.fetchCatalog(false);
   }
 }
 
 
 boot().catch((err: unknown) => {
-  S.statusError = String((err as Error)?.message || err || t('error.mcpConnectFailed'));
-  S.statusErrorSource = 'action';
-  H.updateBanners();
+  setStatusError(String((err as Error)?.message || err || t('error.mcpConnectFailed')), 'action');
 });

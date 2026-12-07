@@ -1,5 +1,7 @@
 import { getLocale, localizedSeatStatus, normalizeLocale, setLocale, t } from './i18n';
 import {
+  type AppState,
+  clearStatusError,
   D,
   H,
   hasRunningRun,
@@ -7,20 +9,42 @@ import {
   pruneStoppingRoom,
   S,
   scrollToEndIfFollowing,
+  setStatusError,
+  ST,
+  store,
   updateEmptyState,
   updateJumpButton,
   useLongPoll,
 } from './state';
 import { callServerTool } from './transport';
-import type { Catalog, ConcileEvent, InstanceActionArgs, ProviderInstance, Room, SeatConfig, Snapshot } from './types';
+import type {
+  Catalog,
+  ConcileEvent,
+  InstanceActionArgs,
+  ProviderInstance,
+  Room,
+  SeatConfig,
+  SeatSessionRecord,
+  Snapshot,
+} from './types';
 import {
   copyTextToClipboard,
   deferPanelRefreshOnBlur,
+  announce,
   detectActiveSlash,
   safeDigestHex,
   safeRandomUuid,
   showToast,
 } from './utils';
+
+/** The transcript log is `aria-live=off`; replies and notes that arrive while the room is open are spoken here. */
+function announceArrivals(events: ConcileEvent[]): void {
+  const replies = events.filter((ev) => ev.author_seat !== 'user' && ['proposal', 'critique', 'decision'].includes(ev.kind));
+  const notes = events.filter((ev) => ev.kind === 'system_note');
+  if (replies.length === 1) announce(t('a11y.newReply', { seat: replies[0].author_seat }));
+  else if (replies.length > 1) announce(t('a11y.newReplies', { count: replies.length }));
+  else if (notes.length) announce(t('a11y.newNote', { text: notes[notes.length - 1].content.slice(0, 200) }));
+}
 
 export async function createConversationInProject(
   workspacePath: string,
@@ -35,13 +59,11 @@ export async function createConversationInProject(
       action: 'create_room',
       title: workspacePath ? `${baseName} Concile` : defaultTitle,
       workspace: workspacePath,
-      layout: layout || S.currentRoom?.layout || 'stream',
+      layout: layout || ST.currentRoom?.layout || 'stream',
     });
     D.elComposerTa?.focus();
   } catch (err: any) {
-    S.statusError = String(err?.message || err);
-    S.statusErrorSource = 'action';
-    H.updateBanners();
+    setStatusError(String(err?.message || err), 'action');
   }
 }
 
@@ -57,21 +79,20 @@ export async function copyRoomItem(roomId: string, copyMode: 'markdown' | 'last_
     const ok = await copyTextToClipboard(text);
     showToast(ok ? t('toast.copied', { label }) : t('toast.clipboardBlocked'));
   } catch (err: any) {
-    S.statusError = String(err?.message || err);
-    S.statusErrorSource = 'action';
-    H.updateBanners();
+    setStatusError(String(err?.message || err), 'action');
   }
 }
 
 
 /** Patch a room locally (sidebar/header/provider panel) before the server confirms. */
 export function optimisticRoomPatch(roomId: string, patch: Partial<Room>): void {
-  S.allRooms = S.allRooms.map((r) => (r.room_id === roomId ? { ...r, ...patch } : r));
-  if (S.currentRoom && S.currentRoom.room_id === roomId) {
-    const layoutBefore = S.currentRoom.layout;
-    S.currentRoom = { ...S.currentRoom, ...patch };
-    if (patch.layout && patch.layout !== layoutBefore) H.relayoutHistory(S.currentRoom);
-  }
+  const cur = ST.currentRoom;
+  const nextRoom = cur && cur.room_id === roomId ? { ...cur, ...patch } : cur;
+  store.set({
+    allRooms: ST.allRooms.map((r) => (r.room_id === roomId ? { ...r, ...patch } : r)),
+    currentRoom: nextRoom,
+  });
+  if (cur && nextRoom && nextRoom !== cur && patch.layout && patch.layout !== cur.layout) H.relayoutHistory(nextRoom);
   S.roomsHash = '';
   S.lastSidebarKey = '';
   H.updateSidebar();
@@ -82,11 +103,9 @@ export function optimisticRoomPatch(roomId: string, patch: Partial<Room>): void 
 }
 
 export function handleActionError(err: any): void {
-  S.statusError = String(err?.message || err);
-  S.statusErrorSource = 'action';
-  H.updateBanners();
+  setStatusError(String(err?.message || err), 'action');
   // Re-sync with the server so optimistic state never sticks after a failure.
-  void fetchState(S.desiredRoomId || S.currentRoom?.room_id, true);
+  void fetchState(S.desiredRoomId || ST.currentRoom?.room_id, true);
 }
 
 export function setRoomFlags(roomId: string, flags: { pinned?: boolean; unread?: boolean; archived?: boolean }): Promise<boolean> {
@@ -110,7 +129,7 @@ export function requestStop(roomId: string): Promise<any> {
   // Empty Set marks a room-wide stop_run in-flight (wildcard) until dispatch() hydrates authoritative stopped_run_ids.
   S.stoppingRooms.set(roomId, new Set());
   const addedSeatKeys: string[] = [];
-  if (S.currentRoom?.room_id === roomId) {
+  if (ST.currentRoom?.room_id === roomId) {
     for (const [key, refs] of S.liveCards.entries()) {
       if (S.stoppingSeats.has(key)) continue;
       S.stoppingSeats.add(key);
@@ -125,9 +144,9 @@ export function requestStop(roomId: string): Promise<any> {
   return dispatch({ action: 'stop_run', room_id: roomId })
     .then((sc) => {
       showToast(t('toast.stopped'));
-      if (S.currentRoom?.room_id === roomId && S.activeRuns.some((r) => r.status === 'running')) {
+      if (ST.currentRoom?.room_id === roomId && ST.activeRuns.some((r) => r.status === 'running')) {
         window.setTimeout(() => {
-          if (S.currentRoom?.room_id === roomId) void fetchState(roomId);
+          if (ST.currentRoom?.room_id === roomId) void fetchState(roomId);
         }, 350);
       } else {
         S.stoppingRooms.delete(roomId);
@@ -137,7 +156,7 @@ export function requestStop(roomId: string): Promise<any> {
     .catch((err) => {
       S.stoppingRooms.delete(roomId);
       for (const k of addedSeatKeys) S.stoppingSeats.delete(k);
-      if (S.currentRoom?.room_id === roomId) {
+      if (ST.currentRoom?.room_id === roomId) {
         for (const [key, refs] of S.liveCards.entries()) {
           if (S.stoppingSeats.has(key)) continue;
           refs.card.classList.remove('stopping');
@@ -148,7 +167,7 @@ export function requestStop(roomId: string): Promise<any> {
       handleActionError(err);
     })
     .finally(() => {
-      if (S.currentRoom?.room_id === roomId) pruneStoppingRoom(roomId);
+      if (ST.currentRoom?.room_id === roomId) pruneStoppingRoom(roomId);
       S.lastActionKey = '';
       H.updateComposerActions();
     });
@@ -165,11 +184,47 @@ export function markSwitchingRoom(roomId: string): void {
 
 export function switchRoom(roomId: string): void {
   if (!roomId) return;
-  if (roomId === S.currentRoom?.room_id && roomId === S.desiredRoomId) return;
+  if (roomId === ST.currentRoom?.room_id && roomId === S.desiredRoomId) return;
   markSwitchingRoom(roomId);
   void fetchState(roomId, true);
 }
 
+
+/**
+ * The store patch of a room snapshot: lists the snapshot carries replace the stored ones; a list it omits
+ * (compact poll) keeps the stored one, except after a room switch, where it is cleared.
+ */
+export function snapshotPatch(snap: Snapshot, roomChanged: boolean): Partial<AppState> {
+  const keep = <K extends keyof AppState>(key: K, value: AppState[K] | undefined, empty: AppState[K]): AppState[K] =>
+    value !== undefined ? value : roomChanged ? empty : ST[key];
+  let seatSessions: SeatSessionRecord[] | undefined;
+  if (Array.isArray(snap.seat_sessions)) {
+    seatSessions = snap.seat_sessions;
+  } else if (snap.seat_sessions && typeof snap.seat_sessions === 'object') {
+    seatSessions = Object.entries(snap.seat_sessions).map(([handle, rec]) => ({
+      ...rec,
+      seat_handle: rec?.seat_handle || handle,
+    }));
+  }
+  const list = <T,>(value: T[] | undefined): T[] | undefined => (Array.isArray(value) ? value : undefined);
+  const activeRun = snap.active_run || null;
+  return {
+    currentRoom: snap.room,
+    allRooms: snap.rooms || ST.allRooms,
+    seatSessions: keep('seatSessions', seatSessions, []),
+    effectiveSeatPolicies: snap.effective_seat_policies || {},
+    roomGoals: keep('roomGoals', list(snap.goals), []),
+    worktreePatchPreview: roomChanged ? null : ST.worktreePatchPreview,
+    pendingInteractions: list(snap.pending_interactions) || [],
+    workspaceRecoveryInteractions: list(snap.workspace_recovery_interactions) || [],
+    roomAttachments: keep('roomAttachments', list(snap.attachments), []),
+    roomWorkflows: keep('roomWorkflows', list(snap.workflows), []),
+    roomWorktrees: keep('roomWorktrees', list(snap.worktrees), []),
+    latestRuns: keep('latestRuns', list(snap.runs), []),
+    activeRun,
+    activeRuns: list(snap.active_runs) || (activeRun ? [activeRun] : []),
+  };
+}
 
 export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): void {
   if (!next || !next.room || !Array.isArray(next.events) || next.unchanged) return;
@@ -185,14 +240,12 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
       S.lastSidebarKey = '';
       S.lastHeaderKey = '';
       S.lastProviderKey = '';
-      S.lastAlertKey = '';
-      S.lastBannerKey = '';
       S.lastMentionKey = '';
       S.lastAttachmentKey = '';
       S.lastActionKey = '';
       for (const refs of S.liveCards.values()) refs.card.remove();
       S.liveCards.clear();
-      if (S.currentRoom) H.relayoutHistory(S.currentRoom);
+      if (ST.currentRoom) H.relayoutHistory(ST.currentRoom);
     }
   }
 
@@ -214,34 +267,13 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
     S.runsHash = '';
   }
 
-  S.currentRoom = room;
-  S.allRooms = snap.rooms || S.allRooms;
-  if (Array.isArray(snap.seat_sessions)) {
-    S.seatSessions = snap.seat_sessions;
-  } else if (snap.seat_sessions && typeof snap.seat_sessions === 'object') {
-    S.seatSessions = Object.entries(snap.seat_sessions).map(([handle, rec]) => ({
-      ...rec,
-      seat_handle: rec?.seat_handle || handle,
-    }));
-  } else if (roomChanged) {
-    S.seatSessions = [];
-  }
-  S.effectiveSeatPolicies = snap.effective_seat_policies || {};
-  if (Array.isArray(snap.goals)) S.roomGoals = snap.goals;
-  else if (roomChanged) S.roomGoals = [];
   if (roomChanged) {
     S.editingSeatHandle = null;
     S.customWsEditing = false;
     S.customWsDraft = '';
-    S.worktreePatchPreview = null;
     H.closeSlashPopup();
   }
-  S.pendingInteractions = Array.isArray(snap.pending_interactions) ? snap.pending_interactions : [];
-  S.workspaceRecoveryInteractions = Array.isArray(snap.workspace_recovery_interactions)
-    ? snap.workspace_recovery_interactions
-    : [];
   if (Array.isArray(snap.attachments)) {
-    S.roomAttachments = snap.attachments;
     const draftSet = S.draftAttachments.get(room.room_id);
     if (draftSet && draftSet.size > 0) {
       const liveIds = new Set(snap.attachments.map((a) => a.attachment_id));
@@ -249,21 +281,9 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
         if (!liveIds.has(id)) draftSet.delete(id);
       }
     }
-  } else if (roomChanged) {
-    S.roomAttachments = [];
   }
-  if (Array.isArray(snap.workflows)) S.roomWorkflows = snap.workflows;
-  else if (roomChanged) S.roomWorkflows = [];
-  if (Array.isArray(snap.worktrees)) S.roomWorktrees = snap.worktrees;
-  else if (roomChanged) S.roomWorktrees = [];
-  if (Array.isArray(snap.runs)) S.latestRuns = snap.runs;
-  else if (roomChanged) S.latestRuns = [];
-  S.activeRun = snap.active_run || null;
-  S.activeRuns = Array.isArray(snap.active_runs)
-    ? snap.active_runs
-    : S.activeRun
-      ? [S.activeRun]
-      : [];
+  // One store write: subscribers (banners, notifications) render once per snapshot.
+  store.set(snapshotPatch(snap, roomChanged));
 
   if (roomChanged) {
     S.lastRenderedRoomId = room.room_id;
@@ -319,6 +339,7 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
         }
       }
       H.appendCommittedEvents(newlyArrived, room);
+      announceArrivals(newlyArrived);
     }
   }
 
@@ -331,7 +352,6 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
   if (!deferPanelRefreshOnBlur(D.elProviderSlot, () => { S.lastProviderKey = ''; H.updateProviderPanel(); })) {
     H.updateProviderPanel();
   }
-  H.updateBanners();
   H.updateMentionBar();
   H.updateAttachmentBar();
   H.updateComposerActions();
@@ -344,7 +364,7 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
     Boolean(room.worktree_enabled),
     room.primary_writer || '',
     (room.seat_configs || []).map((s) => [s.handle, s.provider, s.access_mode, s.plan_mode, s.enabled]),
-    S.effectiveSeatPolicies,
+    ST.effectiveSeatPolicies,
     next.acp_command_revision || "",
   ]);
   const snapCatRev = typeof next.catalog_revision === 'string' ? next.catalog_revision : '';
@@ -367,15 +387,16 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
 export async function fetchCatalog(forceRefresh = false, roomIdOverride?: string): Promise<void> {
   try {
     const sequence = ++S.catalogRequest;
-    const targetRoomId = roomIdOverride ?? S.currentRoom?.room_id ?? (S.desiredRoomId || undefined);
+    const targetRoomId = roomIdOverride ?? ST.currentRoom?.room_id ?? (S.desiredRoomId || undefined);
     const args: Record<string, any> = { force_refresh: forceRefresh, locale: getLocale(), compact: true };
     if (targetRoomId) args.room_id = targetRoomId;
     const res = await callServerTool('concile_app_catalog', args);
-    if (sequence !== S.catalogRequest || (targetRoomId && S.currentRoom && targetRoomId !== S.currentRoom.room_id)) return;
+    if (sequence !== S.catalogRequest || (targetRoomId && ST.currentRoom && targetRoomId !== ST.currentRoom.room_id)) return;
     if (res?.structuredContent?.providers) {
-      S.catalog = res.structuredContent as unknown as Catalog;
-      if (typeof S.catalog.catalogRevision === 'string' && S.catalog.catalogRevision) {
-        S.lastCatalogRevision = S.catalog.catalogRevision;
+      const catalog = res.structuredContent as unknown as Catalog;
+      store.set({ catalog });
+      if (typeof catalog.catalogRevision === 'string' && catalog.catalogRevision) {
+        S.lastCatalogRevision = catalog.catalogRevision;
       }
       // Server answered from a stale cache while revalidating: pick up fresh models shortly.
       if ((res.structuredContent as any).refreshing && S.catalogRetryTimer === null) {
@@ -397,10 +418,8 @@ export async function fetchCatalog(forceRefresh = false, roomIdOverride?: string
       if (S.slashPopupOpen) H.updateSlashPopup(true);
     }
   } catch (err: any) {
-    if (!S.statusError || S.statusErrorSource === 'poll') {
-      S.statusError = String(err?.message || err);
-      S.statusErrorSource = 'poll';
-      H.updateBanners();
+    if (!ST.statusError || ST.statusErrorSource === 'poll') {
+      setStatusError(String(err?.message || err), 'poll');
     }
   }
 }
@@ -419,7 +438,7 @@ export async function fetchState(roomId?: string, fullReload = false): Promise<v
     window.clearTimeout(S.pollTimer);
     S.pollTimer = null;
   }
-  const targetRoomId = roomId || S.desiredRoomId || S.currentRoom?.room_id;
+  const targetRoomId = roomId || S.desiredRoomId || ST.currentRoom?.room_id;
   const sameRoom = Boolean(targetRoomId && targetRoomId === S.lastRenderedRoomId);
   const args: Record<string, any> = {};
   if (targetRoomId) args.room_id = targetRoomId;
@@ -446,11 +465,7 @@ export async function fetchState(roomId?: string, fullReload = false): Promise<v
     const res = await callServerTool('concile_app_state', args, controller?.signal);
     if (seq !== S.stateReqSeq) return; // superseded by a room switch / dispatch
     const sc = res?.structuredContent;
-    if (S.statusError && S.statusErrorSource === 'poll') {
-      S.statusError = '';
-      S.statusErrorSource = '';
-      H.updateBanners();
-    }
+    clearStatusError('poll');
     if (sc?.unchanged) return;
     if (sc) {
       if (!fullReload && S.desiredRoomId && sc.room?.room_id && sc.room.room_id !== S.desiredRoomId) return;
@@ -460,9 +475,7 @@ export async function fetchState(roomId?: string, fullReload = false): Promise<v
     if (err?.name === 'AbortError' || seq !== S.stateReqSeq) return;
     failed = true;
     S.stateVersion = '';
-    S.statusError = String(err?.message || err || t('error.loadFailed'));
-    S.statusErrorSource = 'poll';
-    H.updateBanners();
+    setStatusError(String(err?.message || err || t('error.loadFailed')), 'poll');
   } finally {
     if (S.pollAbort === controller) S.pollAbort = null;
     if (S.activePollSeq === seq) {
@@ -477,7 +490,7 @@ export function schedulePoll(delayOverride?: number): void {
     window.clearTimeout(S.pollTimer);
     S.pollTimer = null;
   }
-  if (S.httpAuthRequired) return;
+  if (ST.httpAuthRequired) return;
   if (S.activePollSeq !== null) return; // the in-flight request reschedules itself when it settles
   const running = hasRunningRun();
   let delay: number;
@@ -551,19 +564,16 @@ export async function dispatch(args: Record<string, any>): Promise<any> {
     throw new Error(String(sc.error));
   }
   forget();
-  if (S.statusError && S.statusErrorSource === 'action') {
-    S.statusError = '';
-    S.statusErrorSource = '';
-    H.updateBanners();
-  }
+  clearStatusError('action');
   const actName = String(args.action || '');
   const navSwitchAction =
     actName === 'create_room' ||
     actName === 'fork_room' ||
+    actName === 'import_room' ||
     (actName === 'send' && Boolean(sc?.forked_room)) ||
-    (actName === 'delete_room' && Boolean(args.room_id && (args.room_id === S.currentRoom?.room_id || args.room_id === S.desiredRoomId))) ||
-    (actName === 'set_room_flags' && args.archived === true && Boolean(args.room_id && (args.room_id === S.currentRoom?.room_id || args.room_id === S.desiredRoomId)));
-  const activeTargetRoom = S.desiredRoomId || S.currentRoom?.room_id || '';
+    (actName === 'delete_room' && Boolean(args.room_id && (args.room_id === ST.currentRoom?.room_id || args.room_id === S.desiredRoomId))) ||
+    (actName === 'set_room_flags' && args.archived === true && Boolean(args.room_id && (args.room_id === ST.currentRoom?.room_id || args.room_id === S.desiredRoomId)));
+  const activeTargetRoom = S.desiredRoomId || ST.currentRoom?.room_id || '';
   const isBgRoomAction =
     !navSwitchAction &&
     Boolean(activeTargetRoom) &&
@@ -581,7 +591,7 @@ export async function dispatch(args: Record<string, any>): Promise<any> {
   }
   if (isBgRoomAction) {
     if (Array.isArray(sc.rooms)) {
-      S.allRooms = sc.rooms;
+      store.set({ allRooms: sc.rooms });
       S.roomsHash = '';
       S.lastSidebarKey = '';
       H.updateSidebar();
@@ -606,21 +616,20 @@ export async function dispatch(args: Record<string, any>): Promise<any> {
 export async function instanceAction(args: InstanceActionArgs): Promise<ProviderInstance[]> {
   const sc = await dispatch({ action: 'instance_action', ...args });
   const list: ProviderInstance[] = Array.isArray(sc?.instances) ? sc.instances : [];
-  if (S.catalog) S.catalog.providerInstances = list;
+  if (ST.catalog) store.set({ catalog: { ...ST.catalog, providerInstances: list } });
   return list;
 }
 
 export async function saveSeats(nextSeats: SeatConfig[]): Promise<void> {
-  if (!S.currentRoom) return;
-  optimisticRoomPatch(S.currentRoom.room_id, { seat_configs: nextSeats });
+  if (!ST.currentRoom) return;
+  optimisticRoomPatch(ST.currentRoom.room_id, { seat_configs: nextSeats });
   try {
     await dispatch({
       action: 'update_seats',
-      room_id: S.currentRoom.room_id,
+      room_id: ST.currentRoom.room_id,
       seat_configs: nextSeats,
     });
-    S.statusError = '';
-    S.statusErrorSource = '';
+    clearStatusError();
   } catch (err: any) {
     handleActionError(err);
   }
@@ -630,8 +639,8 @@ export async function sendPrompt(
   rawText: string,
   opts?: { expectedRoomId?: string; attachmentIds?: string[]; restoreDraftOnError?: boolean },
 ): Promise<boolean> {
-  if (!S.currentRoom || S.dispatching) return false;
-  const roomId = S.currentRoom.room_id;
+  if (!ST.currentRoom || S.dispatching) return false;
+  const roomId = ST.currentRoom.room_id;
   if (opts?.expectedRoomId && opts.expectedRoomId !== roomId) return false;
   if (S.desiredRoomId && S.desiredRoomId !== roomId) return false;
   const text = rawText.trim();
@@ -640,8 +649,7 @@ export async function sendPrompt(
 
   S.dispatching = true;
   S.scrollCtrl?.setFollowing(true);
-  S.statusError = '';
-  S.statusErrorSource = '';
+  clearStatusError();
   H.closeSlashPopup();
   const isMeta = /^\/(?:stop)\b/i.test(text);
   const pendingEl = isMeta ? null : H.addPendingUserBubble(text);
@@ -656,7 +664,6 @@ export async function sendPrompt(
   }
   S.lastActionKey = '';
   H.updateComposerActions();
-  H.updateBanners();
   H.syncAutopilotPauseCards();
   jumpToBottom();
   let ok = false;
@@ -675,9 +682,7 @@ export async function sendPrompt(
       D.elComposerTa.value = text;
       H.updateRoutePreview();
     }
-    S.statusError = String(err?.message || err);
-    S.statusErrorSource = 'action';
-    H.updateBanners();
+    setStatusError(String(err?.message || err), 'action');
   } finally {
     if (pendingEl && pendingEl.isConnected) H.removePendingUserBubble(pendingEl);
     updateEmptyState();
@@ -691,9 +696,9 @@ export async function sendPrompt(
 }
 
 export async function handleSend(): Promise<void> {
-  if (!S.currentRoom || S.dispatching) return;
-  const roomId = S.currentRoom.room_id;
-  const selected = S.roomAttachments.map(a => a.attachment_id).filter(id => S.draftAttachments.get(roomId)?.has(id));
+  if (!ST.currentRoom || S.dispatching) return;
+  const roomId = ST.currentRoom.room_id;
+  const selected = ST.roomAttachments.map(a => a.attachment_id).filter(id => S.draftAttachments.get(roomId)?.has(id));
   const text = D.elComposerTa.value.trim();
   if (!text) return;
   const activeSlash = detectActiveSlash(text);
@@ -705,9 +710,7 @@ export async function handleSend(): Promise<void> {
       const blockedMsg = H.getSlashBlockedMessage(matchedCmd, 'submit');
       if (blockedMsg) {
         H.closeSlashPopup();
-        S.statusError = blockedMsg;
-        S.statusErrorSource = 'action';
-        H.updateBanners();
+        setStatusError(blockedMsg, 'action');
         showToast(blockedMsg);
         return;
       }
@@ -717,22 +720,19 @@ export async function handleSend(): Promise<void> {
 }
 
 export async function handleDiscuss(): Promise<void> {
-  if (!S.currentRoom || S.dispatching) return;
+  if (!ST.currentRoom || S.dispatching) return;
   S.dispatching = true;
   S.scrollCtrl?.setFollowing(true);
-  S.statusError = '';
-  S.statusErrorSource = '';
+  clearStatusError();
   H.updateComposerActions();
   try {
     await dispatch({
       action: 'discuss',
-      room_id: S.currentRoom.room_id,
+      room_id: ST.currentRoom.room_id,
     });
     jumpToBottom();
   } catch (err: any) {
-    S.statusError = String(err?.message || err);
-    S.statusErrorSource = 'action';
-    H.updateBanners();
+    setStatusError(String(err?.message || err), 'action');
   } finally {
     S.dispatching = false;
     H.updateComposerActions();

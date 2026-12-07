@@ -1329,9 +1329,9 @@ import assert from 'node:assert/strict';
 const combined = await esbuild.build({{
   stdin: {{
     contents: `
-      import {{ S, D }} from './src/state';
+      import {{ S, D, store }} from './src/state';
       import {{ getSlashBlockedMessage }} from './src/slash_popup';
-      export {{ S, D, getSlashBlockedMessage }};
+      export {{ S, D, store, getSlashBlockedMessage }};
     `,
     resolveDir: process.cwd(),
     loader: 'ts',
@@ -1342,7 +1342,7 @@ const combined = await esbuild.build({{
   write: false,
 }});
 const ui = await import('data:text/javascript;base64,' + Buffer.from(combined.outputFiles[0].text).toString('base64'));
-ui.S.currentRoom = {{ room_id: 'r1', seat_configs: {json.dumps(seats)} }};
+ui.store.set({{ currentRoom: {{ room_id: 'r1', seat_configs: {json.dumps(seats)} }} }});
 const entry = {json.dumps(wt_entry)};
 ui.D.elComposerTa = {{ value: '/worktree' }};
 assert.equal(ui.getSlashBlockedMessage(entry, 'insert'), null, 'Insert of /worktree must be allowed');
@@ -1413,7 +1413,7 @@ def test_regression_f03_stop_state_must_be_room_scoped() -> None:
     assert "stopRequestedAt" not in composer_src
     assert "stopRequestedAt" not in state_src
     assert "stopRequestedAt" not in actions_src
-    assert "S.stoppingRooms.has(S.currentRoom.room_id)" in composer_src
+    assert "S.stoppingRooms.has(ST.currentRoom.room_id)" in composer_src
 
 
 def test_regression_f04_dispatch_must_not_override_newer_desired_room() -> None:
@@ -1424,9 +1424,9 @@ import assert from 'node:assert/strict';
 const combined = await esbuild.build({
   stdin: {
     contents: `
-      import { S, H } from './src/state';
+      import { S, H, ST, store } from './src/state';
       import { dispatch } from './src/actions';
-      export { S, H, dispatch };
+      export { S, H, ST, store, dispatch };
     `,
     resolveDir: process.cwd(),
     loader: 'ts',
@@ -1439,7 +1439,7 @@ const combined = await esbuild.build({
 const ui = await import('data:text/javascript;base64,' + Buffer.from(combined.outputFiles[0].text).toString('base64'));
 ui.S.transportMode = 'http';
 ui.S.sessionProof = 'test-proof';
-ui.S.currentRoom = { room_id: 'roomB', title: 'B', seat_configs: [] };
+ui.store.set({ currentRoom: { room_id: 'roomB', title: 'B', seat_configs: [] } });
 ui.S.desiredRoomId = 'roomB';
 ui.S.rooms = [{ room_id: 'roomA' }, { room_id: 'roomB' }];
 ui.H.updateSidebar = () => {};
@@ -1459,7 +1459,7 @@ globalThis.fetch = async () => ({
 // Dispatch a non-navigation room-scoped action (e.g. send_prompt) for roomA while user is already in roomB.
 await ui.dispatch({ action: 'send_prompt', room_id: 'roomA', prompt: 'hi' });
 assert.equal(ui.S.desiredRoomId, 'roomB', 'Stale roomA dispatch must not overwrite desiredRoomId');
-assert.equal(ui.S.currentRoom.room_id, 'roomB', 'Stale roomA dispatch must not yank currentRoom back to roomA');
+assert.equal(ui.ST.currentRoom.room_id, 'roomB', 'Stale roomA dispatch must not yank currentRoom back to roomA');
 """
     proc = _run_node_esm(script)
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"

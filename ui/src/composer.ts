@@ -1,5 +1,5 @@
 import { getLocale, t } from './i18n';
-import { canAttachComposerQueuedNote, D, getBusySeats, H, pruneStoppingRoom, S } from './state';
+import { canAttachComposerQueuedNote, D, getBusySeats, H, pruneStoppingRoom, S, ST } from './state';
 import {
   decodeHtmlEntities,
   detectActiveSlash,
@@ -15,12 +15,12 @@ import {
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
 export async function handleAttachmentFileSelected(file: File): Promise<void> {
-  if (!S.currentRoom) return;
+  if (!ST.currentRoom) return;
   if (file.size > MAX_ATTACHMENT_BYTES) {
     showToast(t('attachment.tooLarge'));
     return;
   }
-  const roomId = S.currentRoom.room_id;
+  const roomId = ST.currentRoom.room_id;
   try {
     const base64Data = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
@@ -54,24 +54,24 @@ export async function handleAttachmentFileSelected(file: File): Promise<void> {
 
 export function updateAttachmentBar(): void {
   if (!D.elAttachmentBar) return;
-  const roomId = S.currentRoom?.room_id || '';
+  const roomId = ST.currentRoom?.room_id || '';
   const key = JSON.stringify({
     loc: getLocale(),
     roomId,
     selected: Array.from(S.draftAttachments.get(roomId) || []),
-    items: S.roomAttachments.map((a) => [a.attachment_id, a.filename, a.size_bytes, (a.preview || '').length]),
+    items: ST.roomAttachments.map((a) => [a.attachment_id, a.filename, a.size_bytes, (a.preview || '').length]),
   });
   if (key === S.lastAttachmentKey) return;
   S.lastAttachmentKey = key;
 
   D.elAttachmentBar.innerHTML = '';
-  if (S.roomAttachments.length === 0 || !roomId) {
+  if (ST.roomAttachments.length === 0 || !roomId) {
     D.elAttachmentBar.style.display = 'none';
     return;
   }
   D.elAttachmentBar.style.display = 'flex';
 
-  for (const att of S.roomAttachments) {
+  for (const att of ST.roomAttachments) {
     const chip = document.createElement('div');
     chip.className = 'attachment-chip';
 
@@ -136,13 +136,13 @@ export function updateAttachmentBar(): void {
 
 
 export function updateRoutePreview(): void {
-  if (!S.currentRoom) return;
+  if (!ST.currentRoom) return;
   const raw = D.elComposerTa.value;
   const activeSlash = detectActiveSlash(raw);
   const isGoal = activeSlash?.cmd === 'goal';
   const isLeadingOnlySlash = isGoal || activeSlash?.cmd === 'btw';
   const targetSource = isLeadingOnlySlash ? raw.split('/')[0] : raw;
-  const { targets, isMention } = resolvePreviewTargets(targetSource, S.currentRoom.seat_configs);
+  const { targets, isMention } = resolvePreviewTargets(targetSource, ST.currentRoom.seat_configs);
   const names = targets.map((t) => `@${t.handle}`).join(', ') || t('composer.noOneActive');
   const busy = getBusySeats();
   const busyTargets = targets.filter((t) => busy.has(t.handle)).map((t) => `@${t.handle}`);
@@ -157,7 +157,7 @@ export function updateRoutePreview(): void {
     } else if (activeSlash.cmd === 'review') {
       slashTag = t('composer.slashReview');
     } else if (activeSlash.cmd === 'btw') {
-      const autoOn = S.currentRoom.auto_mode === 'consensus' || S.currentRoom.auto_mode === 'complete';
+      const autoOn = ST.currentRoom.auto_mode === 'consensus' || ST.currentRoom.auto_mode === 'complete';
       slashTag = t(autoOn ? 'composer.slashBtw' : 'composer.slashBtwIdle');
     } else {
       slashTag = `⚡ /${activeSlash.cmd} · `;
@@ -181,10 +181,10 @@ export function updateRoutePreview(): void {
   const isGoalControl = isGoal && ['status', 'pause', 'clear', 'budget'].includes(activeSlash?.sub || '');
   const isGoalResume = isGoal && activeSlash?.sub === 'resume';
   const writerTargets = targets.filter((cfg) => {
-    const pol = S.effectiveSeatPolicies[cfg.handle];
+    const pol = ST.effectiveSeatPolicies[cfg.handle];
     if (pol) return !pol.blocked && !pol.blocks_file_writes;
     if (cfg.plan_mode) return false;
-    const mode = cfg.access_mode || S.currentRoom?.default_access_mode || 'read-only';
+    const mode = cfg.access_mode || ST.currentRoom?.default_access_mode || 'read-only';
     return mode !== 'read-only';
   });
   let effectiveGoalWriters = writerTargets.length;
@@ -192,9 +192,9 @@ export function updateRoutePreview(): void {
     const resumeArg = raw.replace(/^.*\/goal\s+resume\b/i, '').trim();
     if (resumeArg) {
       effectiveGoalWriters = 1;
-    } else if (S.roomGoals.length > 0) {
+    } else if (ST.roomGoals.length > 0) {
       const openGoalSeats = new Set(
-        S.roomGoals
+        ST.roomGoals
           .filter((g) => !['completed', 'cancelled', 'failed'].includes(g.status))
           .map((g) => g.seat_handle),
       );
@@ -202,11 +202,11 @@ export function updateRoutePreview(): void {
     }
   }
   const isSerialGoalWarn =
-    isGoal && !isGoalControl && !S.currentRoom.worktree_enabled && effectiveGoalWriters > 1;
+    isGoal && !isGoalControl && !ST.currentRoom.worktree_enabled && effectiveGoalWriters > 1;
   const goalSerialHint = isSerialGoalWarn ? t('composer.routeGoalSerialWarn') : '';
-  const draftIds = S.draftAttachments.get(S.currentRoom.room_id);
+  const draftIds = S.draftAttachments.get(ST.currentRoom.room_id);
   const hasDraftAttachments = Boolean(
-    draftIds && draftIds.size > 0 && S.roomAttachments.some((a) => draftIds.has(a.attachment_id)),
+    draftIds && draftIds.size > 0 && ST.roomAttachments.some((a) => draftIds.has(a.attachment_id)),
   );
   const allTargetsQueued =
     isMention &&
@@ -221,7 +221,7 @@ export function updateRoutePreview(): void {
     !allTargetsQueued &&
     targets.length === 1 &&
     seatSupportsLiveSteer(targets[0].handle, targets[0].provider) &&
-    S.activeRuns.some((r) => {
+    ST.activeRuns.some((r) => {
       const st = r.seat_states?.[targets[0].handle]?.status;
       return st === 'running' || st === 'streaming';
     });
@@ -285,9 +285,9 @@ function summarizeSeatContext(usage: Record<string, any> | undefined): { label: 
 }
 
 export function updateMentionBar(): void {
-  if (!S.currentRoom) return;
-  const room = S.currentRoom;
-  const sessSummary = S.seatSessions.map((ss) => [ss.seat_handle, ss.external_thread_id || '', ss.last_usage || null]);
+  if (!ST.currentRoom) return;
+  const room = ST.currentRoom;
+  const sessSummary = ST.seatSessions.map((ss) => [ss.seat_handle, ss.external_thread_id || '', ss.last_usage || null]);
   const key = JSON.stringify({
     loc: getLocale(),
     roomId: room.room_id,
@@ -413,7 +413,7 @@ export function updateMentionBar(): void {
       effSel.appendChild(opt);
     }
     effSel.onchange = () => {
-      const curRoom = S.currentRoom;
+      const curRoom = ST.currentRoom;
       if (!curRoom || !effSel.value) return;
       const nextEffort = effSel.value;
       const next = curRoom.seat_configs.map((s) => (s.enabled ? { ...s, effort: nextEffort } : s));
@@ -441,7 +441,7 @@ export function updateMentionBar(): void {
       autoSel.appendChild(opt);
     }
     autoSel.onchange = () => {
-      const curRoom = S.currentRoom;
+      const curRoom = ST.currentRoom;
       const nextAuto = autoSel.value as 'off' | 'consensus' | 'complete';
       if (!curRoom || (curRoom.auto_mode || 'off') === nextAuto) return;
       H.optimisticRoomPatch(curRoom.room_id, { auto_mode: nextAuto });
@@ -452,7 +452,7 @@ export function updateMentionBar(): void {
 
   // Compact context-usage chips with 1-click `/compact`
   const enabledSet = new Set(enabledSeats.map((c) => c.handle));
-  for (const ss of S.seatSessions) {
+  for (const ss of ST.seatSessions) {
     if (!enabledSet.has(ss.seat_handle) || !ss.external_thread_id) continue;
     const summary = summarizeSeatContext(ss.last_usage);
     if (!summary) continue;
@@ -463,7 +463,7 @@ export function updateMentionBar(): void {
     ctxBtn.textContent = `${seatHandle}: ${summary.label}`;
     ctxBtn.title = t('composer.compactTooltip', { seat: seatHandle });
     ctxBtn.onclick = () => {
-      const curRoom = S.currentRoom;
+      const curRoom = ST.currentRoom;
       if (!curRoom) return;
       void H.dispatch({
         action: 'send',
@@ -479,17 +479,17 @@ export function updateMentionBar(): void {
 }
 
 export function updateComposerActions(): void {
-  if (!S.currentRoom) return;
-  const isRunning = S.activeRuns.some((r) => r.status === 'running');
-  pruneStoppingRoom(S.currentRoom.room_id);
+  if (!ST.currentRoom) return;
+  const isRunning = ST.activeRuns.some((r) => r.status === 'running');
+  pruneStoppingRoom(ST.currentRoom.room_id);
   const hasEvents = S.allEvents.length > 0;
-  const stopping = S.stoppingRooms.has(S.currentRoom.room_id);
-  const key = `${getLocale()}:${S.dispatching}:${isRunning}:${hasEvents}:${S.currentRoom.room_id}:${stopping}`;
+  const stopping = S.stoppingRooms.has(ST.currentRoom.room_id);
+  const key = `${getLocale()}:${S.dispatching}:${isRunning}:${hasEvents}:${ST.currentRoom.room_id}:${stopping}`;
   if (key === S.lastActionKey) return;
   S.lastActionKey = key;
   H.syncAutopilotPauseCards?.();
 
-  const roomId = S.currentRoom.room_id;
+  const roomId = ST.currentRoom.room_id;
   D.elComposerActions.innerHTML = '';
 
   const sendBtn = document.createElement('button');
