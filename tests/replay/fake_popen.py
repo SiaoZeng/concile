@@ -62,6 +62,19 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[n:]
 
 
+def _fatal_signal_tail(entries: Sequence[Dict[str, Any]]) -> int:
+    """Index of the first entry of the trailing `emit_inbound` run before `runtime_exit(trigger=signal)`.
+
+    `len(entries)` when the transcript does not end by a signal.
+    """
+    if not entries or entries[-1]["type"] != "runtime_exit" or entries[-1].get("trigger") != "signal":
+        return len(entries)
+    start = len(entries) - 1
+    while start > 0 and entries[start - 1]["type"] == "emit_inbound":
+        start -= 1
+    return start
+
+
 class FakePopen:
     """Popen-compatible fake; instantiate through `ReplayProcessFactory.popen_class`."""
 
@@ -100,6 +113,9 @@ class FakePopen:
         self._lock = threading.Lock()
         self._exited = threading.Event()
         self._signalled = threading.Event()
+        # Set while the transcript can only go on after a signal (`expect_signal`,
+        # `runtime_exit(trigger=signal)`) and once the process exited: nothing more happens on its own.
+        self.quiescent = threading.Event()
         self._outq: "queue.Queue[Tuple[str, Any, str]]" = queue.Queue()
         self._teardown = False
         self._threads: List[threading.Thread] = []
@@ -109,6 +125,7 @@ class FakePopen:
 
         transcript = factory._take_transcript(self.argv)
         self.transcript = transcript
+        self._fatal_tail = _fatal_signal_tail(transcript.entries)
         self._gates = factory.gates
         self._placeholders = factory.placeholders
         self._expect_timeout = factory.expect_timeout
@@ -309,7 +326,14 @@ class FakePopen:
                 except OSError:
                     pass
         self._exited.set()
+        self.quiescent.set()
         self._gates.wake()
+
+    def wait_quiescent(self, timeout: float = DEFAULT_TIMEOUT) -> None:
+        """Block until the process waits only for a signal or exited (failure guard: `timeout`)."""
+        if not self.quiescent.wait(timeout):
+            stuck = self.transcript.describe(min(self.cursor, len(self.transcript.entries) - 1))
+            raise AssertionError(f"{self!r} never became quiescent; at entry #{self.cursor + 1} ({stuck})")
 
     def _signal_error(self, sig: int, index: int) -> None:
         if self._teardown:
@@ -371,11 +395,17 @@ class FakePopen:
 
     def _emit(self, index: int, entry: Dict[str, Any]) -> bool:
         where = self.transcript.describe(index)
-        if not self._gates.before(entry.get("label"), abort=self._signalled):
+        # The recorder only writes inbound entries before `runtime_exit(trigger=signal)` without an
+        # `expect_signal` between them when Concile had READ them before it sent that fatal signal. A
+        # Stop that reaches the fake earlier only raced the replay's scheduling: the recorded output
+        # comes first, as it did in the recording (it was already in the pipe), then the signal ends the
+        # process. Anywhere else an early signal is a replay error.
+        fatal_tail = index >= self._fatal_tail and not self._teardown
+        if not self._gates.before(entry.get("label"), abort=None if fatal_tail else self._signalled):
             sig = self.signals[-1] if self.signals else signal.SIGTERM
             self._signal_error(int(sig), index)
             return False
-        if self._signalled.is_set():
+        if self._signalled.is_set() and not fatal_tail:
             self._signal_error(int(self.signals[-1]), index)
             return False
         try:
@@ -396,6 +426,7 @@ class FakePopen:
         """Wait until the adapter signals the process; the process survives and the transcript continues."""
         where = self.transcript.describe(index)
         wanted_sig = signal_number(entry["signal"]) if entry.get("signal") else None
+        self.quiescent.set()
         while True:
             try:
                 kind, value, text = self._outq.get(timeout=self._expect_timeout)
@@ -408,6 +439,7 @@ class FakePopen:
                 continue
             self._fail(f"{where}: expected the adapter to signal the process, got outbound {kind} {text!r}")
             return False
+        self.quiescent.clear()
         sig = int(value)
         if wanted_sig is not None and sig != wanted_sig and not self._teardown:
             self._fail(f"{where}: expected {entry['signal']}, received signal {sig}", returncode=-sig)
@@ -427,6 +459,8 @@ class FakePopen:
         if trigger == "self":
             self._finish(-wanted_sig if wanted_sig else code)
             return
+        if trigger == "signal":
+            self.quiescent.set()
         stdin_closed = False
         while True:
             kind, value, text = self._outq.get()
