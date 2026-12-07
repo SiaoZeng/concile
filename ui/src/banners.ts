@@ -1,6 +1,7 @@
 import { getLocale, t, type MessageKey } from './i18n';
 import { escapeHtml } from './markdown';
-import { D, H, S } from './state';
+import { clearStatusError, D, H, S, selectAlert, selectBannerInputs, ST, store } from './state';
+import { shallowEqual } from './store';
 import type { WorktreePatchPreview } from './types';
 import {
   deferPanelRefreshOnBlur,
@@ -21,7 +22,7 @@ function mkActionBtn(
   btn.disabled = Boolean(opts.disabled);
   if (opts.title) btn.title = opts.title;
   btn.onclick = () => {
-    if (!S.currentRoom) return;
+    if (!ST.currentRoom) return;
     btn.disabled = true;
     void onRun()
       .then(() => {
@@ -175,9 +176,21 @@ let reviewFor: WorktreePatchPreview | null = null;
 let reviewFull = false;
 let reviewArmed = false;
 
-function refreshBanners(): void {
-  S.lastBannerKey = '';
+// Content memos of the two banner slots (the store notifies on identity; equal content is not re-rendered).
+let alertKey = '';
+let bannerKey = '';
+
+/** Re-renders the banners even when their content memo is unchanged (local review state changed). */
+export function refreshBanners(): void {
+  bannerKey = '';
   updateBanners();
+}
+
+/** Subscribes the banners to their store selectors; called once by `main.ts` after the hooks are registered. */
+export function bindBanners(): () => void {
+  const offAlert = store.subscribe(selectAlert, () => updateAlertBanners(), shallowEqual);
+  const offBody = store.subscribe(selectBannerInputs, () => updateBanners(), shallowEqual);
+  return () => { offAlert(); offBody(); };
 }
 
 /** Worktree patch preview: header pills, risk-flagged file list, truncation banner and gated Apply. */
@@ -214,8 +227,7 @@ function renderPatchPreview(activePreview: WorktreePatchPreview, wtRoomId: strin
         seat_handle: activePreview.seat_handle,
         payload: { expected_base_commit: activePreview.base_commit, expected_patch_sha256: activePreview.patch_sha256 },
       }).catch(H.handleActionError).finally(() => {
-        S.worktreePatchPreview = null;
-        refreshBanners();
+        store.set({ worktreePatchPreview: null });
       });
     };
     return btn;
@@ -228,7 +240,8 @@ function renderPatchPreview(activePreview: WorktreePatchPreview, wtRoomId: strin
 
   // Enabled only once the whole patch is on screen; otherwise see the truncation banner below.
   if (applicable) prevHead.appendChild(applyBtn(t('worktree.confirmApply'), 'btn-primary', !gate.reviewed));
-  const closeBtn = stateBtn(t('worktree.closePreview'), '', () => { S.worktreePatchPreview = null; });
+  const closeBtn = mk('button', 'btn btn-xs', t('worktree.closePreview'));
+  closeBtn.onclick = () => store.set({ worktreePatchPreview: null });
   closeBtn.style.marginLeft = 'auto';
   prevHead.appendChild(closeBtn);
   prevBox.appendChild(prevHead);
@@ -287,27 +300,26 @@ function renderPatchPreview(activePreview: WorktreePatchPreview, wtRoomId: strin
 
 function updateAlertBanners(): void {
   const alertSlot = D.elAlertSlot || D.elBannerSlot;
-  const alertKey = JSON.stringify([getLocale(), S.httpAuthRequired, S.httpAuthError, S.statusError]);
-  if (alertKey === S.lastAlertKey) return;
-  S.lastAlertKey = alertKey;
+  if (!alertSlot) return; // not mounted yet: `mountShell` renders the current state
+  const key = JSON.stringify([getLocale(), ST.httpAuthRequired, ST.httpAuthError, ST.statusError]);
+  if (key === alertKey) return;
+  alertKey = key;
   alertSlot.innerHTML = '';
 
-  if (S.httpAuthRequired) {
+  if (ST.httpAuthRequired) {
     const b = mk('div', 'banner error');
-    b.innerHTML = `<strong>${escapeHtml(t('auth.requiredTitle'))}:</strong> ${escapeHtml(S.httpAuthError || t('auth.requiredBody'))}`;
+    b.innerHTML = `<strong>${escapeHtml(t('auth.requiredTitle'))}:</strong> ${escapeHtml(ST.httpAuthError || t('auth.requiredBody'))}`;
     alertSlot.appendChild(b);
     return;
   }
-  if (S.statusError) {
+  if (ST.statusError) {
     const b = mk('div', 'banner error');
     const closeBtn = mk('button', 'banner-close', '×');
     closeBtn.setAttribute('aria-label', t('worktree.closePreview'));
     closeBtn.onclick = () => {
-      S.statusError = '';
-      S.statusErrorSource = '';
-      updateBanners();
+      clearStatusError();
     };
-    b.append(mk('span', 'banner-text', S.statusError), closeBtn);
+    b.append(mk('span', 'banner-text', ST.statusError), closeBtn);
     alertSlot.appendChild(b);
   }
 }
@@ -316,54 +328,55 @@ export function updateBanners(): void {
   // Critical auth & error alerts always render immediately into D.elAlertSlot, never suppressed by form focus.
   updateAlertBanners();
   const bodySlot = D.elInteractiveBannerSlot || D.elBannerSlot;
-  if (S.httpAuthRequired) {
-    if (S.lastBannerKey !== '__auth__') {
-      S.lastBannerKey = '__auth__';
+  if (!bodySlot) return;
+  if (ST.httpAuthRequired) {
+    if (bannerKey !== '__auth__') {
+      bannerKey = '__auth__';
       bodySlot.innerHTML = '';
     }
     return;
   }
 
-  const latestDissent = S.latestRuns[0]?.dissent;
+  const latestDissent = ST.latestRuns[0]?.dissent;
   const hasActivePreview = Boolean(
-    S.worktreePatchPreview && S.currentRoom && S.worktreePatchPreview.room_id === S.currentRoom.room_id,
+    ST.worktreePatchPreview && ST.currentRoom && ST.worktreePatchPreview.room_id === ST.currentRoom.room_id,
   );
   // O(1) fast path for normal rooms with no active interactions, workflows, worktrees, or dissent.
   if (
     !latestDissent?.detected &&
-    S.pendingInteractions.length === 0 &&
-    S.workspaceRecoveryInteractions.length === 0 &&
-    S.roomWorkflows.length === 0 &&
-    S.roomWorktrees.length === 0 &&
+    ST.pendingInteractions.length === 0 &&
+    ST.workspaceRecoveryInteractions.length === 0 &&
+    ST.roomWorkflows.length === 0 &&
+    ST.roomWorktrees.length === 0 &&
     !hasActivePreview
   ) {
-    if (S.lastBannerKey !== '__empty__') {
-      S.lastBannerKey = '__empty__';
+    if (bannerKey !== '__empty__') {
+      bannerKey = '__empty__';
       bodySlot.innerHTML = '';
     }
     return;
   }
   const seenRec = new Set<string>();
-  const recoveryItems = [...S.pendingInteractions, ...S.workspaceRecoveryInteractions].filter((it) => {
+  const recoveryItems = [...ST.pendingInteractions, ...ST.workspaceRecoveryInteractions].filter((it) => {
     if (it.kind !== 'reconcile_confirm' || it.status !== 'pending' || seenRec.has(it.interaction_id)) return false;
     seenRec.add(it.interaction_id);
     return true;
   });
-  const interactiveItems = S.pendingInteractions.filter(
+  const interactiveItems = ST.pendingInteractions.filter(
     (it) => (it.kind === 'approval' || it.kind === 'user_input') && it.status === 'pending',
   );
-  const rewindItems = S.pendingInteractions.filter((it) => it.kind === 'rewind_confirm' && it.status === 'pending');
-  const handoverItems = S.pendingInteractions.filter((it) => it.kind === 'handover_confirm' && it.status === 'pending');
-  const visibleWorkflows = S.roomWorkflows.slice(0, 4);
+  const rewindItems = ST.pendingInteractions.filter((it) => it.kind === 'rewind_confirm' && it.status === 'pending');
+  const handoverItems = ST.pendingInteractions.filter((it) => it.kind === 'handover_confirm' && it.status === 'pending');
+  const visibleWorkflows = ST.roomWorkflows.slice(0, 4);
   const activePreview =
-    S.worktreePatchPreview && S.currentRoom && S.worktreePatchPreview.room_id === S.currentRoom.room_id
-      ? S.worktreePatchPreview
+    ST.worktreePatchPreview && ST.currentRoom && ST.worktreePatchPreview.room_id === ST.currentRoom.room_id
+      ? ST.worktreePatchPreview
       : null;
 
   const key = JSON.stringify({
     loc: getLocale(),
-    roomId: S.currentRoom?.room_id || '',
-    enabledSeats: (S.currentRoom?.seat_configs || []).filter((s) => s.enabled).map((s) => s.handle),
+    roomId: ST.currentRoom?.room_id || '',
+    enabledSeats: (ST.currentRoom?.seat_configs || []).filter((s) => s.enabled).map((s) => s.handle),
     latestDissent,
     recoveryItems: recoveryItems.map((it) => [
       it.interaction_id,
@@ -393,12 +406,12 @@ export function updateBanners(): void {
       w.current_step_index,
       w.builder_seat || '',
       w.verifier_seat || '',
-      S.activeRuns.some((run) => run.run_id === w.driver_run_id && run.status === 'running'),
+      ST.activeRuns.some((run) => run.run_id === w.driver_run_id && run.status === 'running'),
       Array.isArray(w.steps) ? w.steps.length : 0,
       w.verifier_result?.verdict || '',
       w.verifier_result?.passed,
     ]),
-    worktrees: S.roomWorktrees.map((wt) => [
+    worktrees: ST.roomWorktrees.map((wt) => [
       wt.seat_handle,
       Boolean(wt.clean),
       Array.isArray(wt.changed_files) ? wt.changed_files.length : 0,
@@ -408,11 +421,11 @@ export function updateBanners(): void {
     ]),
     preview: activePreview ? [activePreview.seat_handle, activePreview.patch_sha256, activePreview.can_apply] : null,
   });
-  if (key === S.lastBannerKey) return;
-  if (deferPanelRefreshOnBlur(bodySlot, () => { S.lastBannerKey = ''; updateBanners(); })) {
+  if (key === bannerKey) return;
+  if (deferPanelRefreshOnBlur(bodySlot, refreshBanners)) {
     return;
   }
-  S.lastBannerKey = key;
+  bannerKey = key;
 
   bodySlot.innerHTML = '';
 
@@ -444,8 +457,8 @@ export function updateBanners(): void {
         if (vr?.summary) vBadge.title = String(vr.summary);
         pill.appendChild(vBadge);
       }
-      if (S.currentRoom && ['created', 'paused', 'failed', 'rejected', 'verifying', 'running'].includes(stNorm)) {
-        const room = S.currentRoom;
+      if (ST.currentRoom && ['created', 'paused', 'failed', 'rejected', 'verifying', 'running'].includes(stNorm)) {
+        const room = ST.currentRoom;
         const configuredVerifier =
           wf.verifier_seat && room.seat_configs.some((seat) => seat.enabled && seat.handle === wf.verifier_seat)
             ? wf.verifier_seat
@@ -460,7 +473,7 @@ export function updateBanners(): void {
             action: 'workflow_action', subaction: verify ? 'verify' : 'resume', room_id: room.room_id,
             payload: { workflow_id: wf.workflow_id, verifier_seat: verifier },
           }),
-          { disabled: (verify && !verifier) || S.activeRuns.some((r) => r.status === 'running' && r.run_id === wf.driver_run_id) },
+          { disabled: (verify && !verifier) || ST.activeRuns.some((r) => r.status === 'running' && r.run_id === wf.driver_run_id) },
         ));
       }
       wfStrip.appendChild(pill);
@@ -469,13 +482,13 @@ export function updateBanners(): void {
   }
 
   // Compact Worktree status strip (P2-E2)
-  if (S.roomWorktrees.length > 0 && S.currentRoom) {
-    const wtRoomId = S.currentRoom.room_id;
+  if (ST.roomWorktrees.length > 0 && ST.currentRoom) {
+    const wtRoomId = ST.currentRoom.room_id;
     const wtBar = mk('div', 'worktree-bar');
     const row = mk('div', 'worktree-row');
     row.appendChild(mk('span', 'worktree-title', t('worktree.label')));
 
-    for (const wt of S.roomWorktrees) {
+    for (const wt of ST.roomWorktrees) {
       const item = mk('div', 'worktree-item');
       const changedCount = Array.isArray(wt.changed_files) ? wt.changed_files.length : 0;
       const filesEl = mk('span', undefined, t('worktree.filesCount', { count: changedCount }));
@@ -498,8 +511,7 @@ export function updateBanners(): void {
               changed_files: Array.isArray(res.changed_files) ? res.changed_files : wt.changed_files,
               patch_bytes_len: typeof res.patch_bytes_len === 'number' ? res.patch_bytes_len : undefined,
             };
-            S.worktreePatchPreview = preview;
-            refreshBanners();
+            store.set({ worktreePatchPreview: preview });
           })
           .catch(H.handleActionError)
           .finally(() => { previewBtn.disabled = false; });
@@ -560,7 +572,7 @@ export function updateBanners(): void {
     const actions = mk('div', 'recovery-actions');
     const resolvePayload = (decision: string, extra: Record<string, any> = {}) => ({
       action: 'resolve_interaction',
-      room_id: S.currentRoom?.room_id,
+      room_id: ST.currentRoom?.room_id,
       interaction_id: inter.interaction_id,
       seat_handle: inter.seat_handle,
       decision,
@@ -629,7 +641,7 @@ export function updateBanners(): void {
       const cancelBtn = mkActionBtn(t('interaction.cancelBtn'), '', () => H.dispatch(resolvePayload('cancel')), { toastKey: 'interaction.resolvedToast' });
       form.onsubmit = (ev) => {
         ev.preventDefault();
-        if (!S.currentRoom || submitBtn.disabled) return;
+        if (!ST.currentRoom || submitBtn.disabled) return;
         for (const el of Array.from(form.querySelectorAll<HTMLInputElement>('input.interaction-input[required]'))) {
           el.setCustomValidity(el.value.trim() ? '' : 'Required');
         }
@@ -689,7 +701,7 @@ export function updateBanners(): void {
     const runRewind = (decision: 'confirm_chat_only' | 'confirm_chat_and_files' | 'cancel') => {
       const payloadArgs: Record<string, any> = {
         action: 'resolve_interaction',
-        room_id: S.currentRoom?.room_id,
+        room_id: ST.currentRoom?.room_id,
         interaction_id: inter.interaction_id,
         decision,
       };
@@ -739,7 +751,7 @@ export function updateBanners(): void {
     const runHandover = (decision: 'approve' | 'deny') => {
       const payloadArgs: Record<string, any> = {
         action: 'resolve_interaction',
-        room_id: S.currentRoom?.room_id,
+        room_id: ST.currentRoom?.room_id,
         interaction_id: inter.interaction_id,
         seat_handle: inter.seat_handle,
         decision,
@@ -762,7 +774,7 @@ export function updateBanners(): void {
     const card = mk('div', 'banner recovery');
     const p = inter.payload || {};
     const sc = inter.scope || {};
-    const isCrossRoom = Boolean(S.currentRoom && inter.room_id && inter.room_id !== S.currentRoom.room_id);
+    const isCrossRoom = Boolean(ST.currentRoom && inter.room_id && inter.room_id !== ST.currentRoom.room_id);
     const srcTag = isCrossRoom ? ` (${escapeHtml(String(p.source_room_title || inter.room_id))})` : '';
     const title = mk('div');
     title.innerHTML = `<strong>${escapeHtml(t('recovery.title', { seat: inter.seat_handle || 'codex' }))}${srcTag}</strong> · ${escapeHtml(String(p.objective || inter.goal_id || ''))}`;
@@ -773,7 +785,7 @@ export function updateBanners(): void {
     if (changedFiles.length > 0) recParts.push(t('recovery.changedFiles', { files: changedFiles.slice(0, 6).join(', ') }));
     const meta = mk('div', 'recovery-meta', recParts.join(' · '));
     const actions = mk('div', 'recovery-actions');
-    const curRoomId = S.currentRoom?.room_id || '';
+    const curRoomId = ST.currentRoom?.room_id || '';
     const runRecovery = (decision: 'resume_from_checkpoint' | 'discard_goal') => H.dispatch({
       action: 'resolve_interaction',
       room_id: inter.room_id || curRoomId,
@@ -785,7 +797,7 @@ export function updateBanners(): void {
       expected_workspace_anchor_hash: sc.workspace_anchor_hash,
     });
     const onDone = isCrossRoom
-      ? () => { void H.fetchState(S.desiredRoomId || S.currentRoom?.room_id || curRoomId, true); }
+      ? () => { void H.fetchState(S.desiredRoomId || ST.currentRoom?.room_id || curRoomId, true); }
       : undefined;
     actions.append(
       mkActionBtn(t('recovery.resumeBtn'), 'primary', () => runRecovery('resume_from_checkpoint'), { toastKey: 'recovery.resolvedToast', onDone }),

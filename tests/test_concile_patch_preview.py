@@ -26,7 +26,7 @@ const built = await esbuild.build({
   stdin: {
     contents: `
       export * from './src/banners.ts';
-      export { D, H, S } from './src/state.ts';
+      export { D, H, S, ST, store } from './src/state.ts';
       export { setLocale } from './src/i18n.ts';
     `,
     resolveDir: process.cwd(),
@@ -39,7 +39,7 @@ const built = await esbuild.build({
 });
 const mod = await import('data:text/javascript;base64,' + Buffer.from(built.outputFiles[0].text).toString('base64'));
 const { parsePatchFiles, patchFileRisks, patchReviewGate, PATCH_PREVIEW_CHARS } = mod;
-const { updateBanners, D, H, S, setLocale } = mod;
+const { refreshBanners, D, H, ST, store, setLocale } = mod;
 
 // ---------------------------------------------------------------- parser + risk highlighting
 const patch = [
@@ -133,8 +133,8 @@ D.elBannerSlot = slot;
 const calls = [];
 H.dispatch = async (args) => { calls.push(args); return {}; };
 H.handleActionError = (err) => { throw err; };
-S.currentRoom = { room_id: 'r1', seat_configs: [] };
-S.roomWorktrees = [{ room_id: 'r1', seat_handle: 'codex', changed_files: ['pkg/package.json'], clean: false }];
+store.set({ currentRoom: { room_id: 'r1', seat_configs: [] } });
+store.set({ roomWorktrees: [{ room_id: 'r1', seat_handle: 'codex', changed_files: ['pkg/package.json'], clean: false }] });
 
 const buttons = () => all(slot).filter((e) => e.tagName === 'BUTTON');
 const button = (label) => buttons().find((b) => b.textContent === label);
@@ -142,12 +142,11 @@ const pre = () => all(slot).find((e) => e.tagName === 'PRE');
 const banner = () => all(slot).find((e) => e.className === 'banner');
 const flush = () => new Promise((r) => setTimeout(r, 0));
 const show = (diff_text, extra = {}) => {
-  S.worktreePatchPreview = {
+  store.set({ worktreePatchPreview: {
     room_id: 'r1', seat_handle: 'codex', base_commit: 'a'.repeat(40), patch_sha256: 'b'.repeat(64),
     can_apply: true, changed_files: ['pkg/package.json'], diff_stat: '', diff_text, ...extra,
-  };
-  S.lastBannerKey = '';
-  updateBanners();
+  } });
+  refreshBanners();
 };
 const header = ['diff --git a/pkg/package.json b/pkg/package.json', 'index 1..2 100644',
   '--- a/pkg/package.json', '+++ b/pkg/package.json', '@@ -1 +1 @@', ''].join('\n');
@@ -176,7 +175,7 @@ await flush();
 assert.equal(calls.length, 1);
 assert.deepEqual(calls[0].payload, { expected_base_commit: 'a'.repeat(40), expected_patch_sha256: 'b'.repeat(64) });
 assert.equal(calls[0].subaction, 'apply_patch');
-assert.equal(S.worktreePatchPreview, null);
+assert.equal(ST.worktreePatchPreview, null);
 
 // 3. Server-truncated patch: never "reviewed"; apply only via arm -> confirm (Cancel in between).
 const cut = big + SERVER_MARK;

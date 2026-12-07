@@ -1,6 +1,6 @@
 import { getLocale, t } from './i18n';
 import { escapeHtml } from './markdown';
-import { D, H, S } from './state';
+import { D, H, S, ST, store } from './state';
 import type { Room } from './types';
 import { confirmDialog, deferPanelRefreshOnBlur, formatRelativeAge, formatTime, showToast } from './utils';
 
@@ -37,7 +37,7 @@ function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
 
   const isRunning = Boolean(
     room.has_running ||
-      (room.room_id === S.currentRoom?.room_id && S.activeRuns.some((r) => r.status === 'running')),
+      (room.room_id === ST.currentRoom?.room_id && ST.activeRuns.some((r) => r.status === 'running')),
   );
 
   const mkItem = (
@@ -209,7 +209,7 @@ function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
           danger: true,
         });
         if (!confirmed) return;
-        S.allRooms = S.allRooms.filter((x) => x.room_id !== room.room_id);
+        store.set({ allRooms: ST.allRooms.filter((x) => x.room_id !== room.room_id) });
         S.draftAttachments.delete(room.room_id);
         S.lastSidebarKey = '';
         updateSidebar();
@@ -225,9 +225,9 @@ function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
 }
 
 function buildConversationRow(r: Room): HTMLDivElement {
-  const isActive = r.room_id === S.currentRoom?.room_id;
+  const isActive = r.room_id === ST.currentRoom?.room_id;
   const isRunning = Boolean(
-    r.has_running || (isActive && S.activeRuns.some((run) => run.status === 'running')),
+    r.has_running || (isActive && ST.activeRuns.some((run) => run.status === 'running')),
   );
   const item = document.createElement('div');
   item.className = `room-item${isActive ? ' active' : ''}${r.unread ? ' unread' : ''}${
@@ -362,17 +362,17 @@ function buildConversationRow(r: Room): HTMLDivElement {
 export function updateSidebar(): void {
   const sideCls = S.sidebarOpen ? 'sidebar' : 'sidebar collapsed';
   if (D.elSidebar.className !== sideCls) D.elSidebar.className = sideCls;
-  const isCurRunning = S.activeRuns.some((r) => r.status === 'running');
+  const isCurRunning = ST.activeRuns.some((r) => r.status === 'running');
   const key = JSON.stringify({
     loc: getLocale(),
-    cur: S.currentRoom?.room_id,
+    cur: ST.currentRoom?.room_id,
     curRun: isCurRunning,
     ren: S.renamingRoomId,
     menu: S.openMenuRoomId,
     arch: S.archiveExpanded,
     col: Array.from(S.collapsedProjects).sort(),
-    ws: (S.catalog?.workspaces || []).slice(0, 12),
-    rs: S.allRooms.map((r) => [
+    ws: (ST.catalog?.workspaces || []).slice(0, 12),
+    rs: ST.allRooms.map((r) => [
       r.room_id,
       r.title,
       r.workspace_path,
@@ -391,8 +391,8 @@ export function updateSidebar(): void {
 
   D.elRoomList.innerHTML = '';
 
-  const nonArchived = S.allRooms.filter((r) => !r.archived);
-  const archived = S.allRooms.filter((r) => r.archived);
+  const nonArchived = ST.allRooms.filter((r) => !r.archived);
+  const archived = ST.allRooms.filter((r) => r.archived);
   const pinnedRooms = nonArchived.filter((r) => r.pinned);
 
   // 1. Pinned section (top, just like Antigravity)
@@ -421,7 +421,7 @@ export function updateSidebar(): void {
     grouped.get(r.workspace_path || '')!.push(r);
   }
   // Surface top discovered local workspaces so user can click `+` ("New Conversation in Project") on any repo!
-  for (const ws of (S.catalog?.workspaces || []).slice(0, 8)) {
+  for (const ws of (ST.catalog?.workspaces || []).slice(0, 8)) {
     ensureGroup(ws);
   }
 

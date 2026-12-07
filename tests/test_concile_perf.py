@@ -1433,7 +1433,7 @@ import assert from 'node:assert/strict';
 
 const built = await esbuild.build({
   stdin: {
-    contents: 'export { optimisticRoomPatch } from "./src/actions.ts"; export { S, registerUiHooks } from "./src/state.ts";',
+    contents: 'export { optimisticRoomPatch } from "./src/actions.ts"; export { S, ST, store, registerUiHooks } from "./src/state.ts";',
     resolveDir: process.cwd(),
     loader: 'ts',
   },
@@ -1443,7 +1443,7 @@ const built = await esbuild.build({
   write: false,
 });
 const modUrl = 'data:text/javascript;base64,' + Buffer.from(built.outputFiles[0].text).toString('base64');
-const { optimisticRoomPatch, S, registerUiHooks } = await import(modUrl);
+const { optimisticRoomPatch, ST, store, registerUiHooks } = await import(modUrl);
 
 const calls = [];
 registerUiHooks({
@@ -1463,12 +1463,12 @@ const room = {
   default_access_mode: 'ask',
   updated_at: 1,
 };
-S.allRooms = [room];
-S.currentRoom = room;
+store.set({ allRooms: [room] });
+store.set({ currentRoom: room });
 optimisticRoomPatch('r1', { layout: 'split', pinned: true });
-assert.equal(S.currentRoom.layout, 'split');
-assert.equal(S.currentRoom.pinned, true);
-assert.equal(S.allRooms[0].layout, 'split');
+assert.equal(ST.currentRoom.layout, 'split');
+assert.equal(ST.currentRoom.pinned, true);
+assert.equal(ST.allRooms[0].layout, 'split');
 assert.deepEqual(calls, ['relayout', 'sidebar', 'header', 'provider', 'mention']);
 console.log('OPTIMISTIC_OK');
 """

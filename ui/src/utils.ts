@@ -1,5 +1,5 @@
 import { getLocale, localizedAccessBadge, t } from './i18n';
-import { D, H, S } from './state';
+import { D, H, S, ST } from './state';
 import type { ModelEntry, ProviderId, SeatConfig } from './types';
 
 export function mk<K extends keyof HTMLElementTagNameMap>(
@@ -218,16 +218,16 @@ export function isAutoDerivedHandle(cfg: SeatConfig, prevModel?: ModelEntry): bo
 
 export function isSeatHandleLocked(handle: string): boolean {
   if (!handle) return false;
-  if (S.currentRoom?.worktree_enabled && S.currentRoom.primary_writer === handle) return true;
-  for (const run of S.activeRuns) {
+  if (ST.currentRoom?.worktree_enabled && ST.currentRoom.primary_writer === handle) return true;
+  for (const run of ST.activeRuns) {
     const st = run?.seat_states?.[handle];
     if (st && !TERMINAL_SEAT_STATUSES.has(String(st.status || '').toLowerCase())) return true;
   }
-  if (S.roomGoals.some((g) => g.seat_handle === handle && !TERMINAL_GOAL_STATUSES.has(String(g.status || '').toLowerCase()))) {
+  if (ST.roomGoals.some((g) => g.seat_handle === handle && !TERMINAL_GOAL_STATUSES.has(String(g.status || '').toLowerCase()))) {
     return true;
   }
   if (
-    S.roomWorkflows.some(
+    ST.roomWorkflows.some(
       (wf) =>
         !TERMINAL_GOAL_STATUSES.has(String(wf.status || '').toLowerCase()) &&
         (wf.builder_seat === handle ||
@@ -237,8 +237,8 @@ export function isSeatHandleLocked(handle: string): boolean {
   ) {
     return true;
   }
-  if (S.roomWorktrees.some((w) => w.seat_handle === handle)) return true;
-  if (S.pendingInteractions.some((i) => i.seat_handle === handle)) return true;
+  if (ST.roomWorktrees.some((w) => w.seat_handle === handle)) return true;
+  if (ST.pendingInteractions.some((i) => i.seat_handle === handle)) return true;
   return false;
 }
 
@@ -319,7 +319,7 @@ export function decodeHtmlEntities(raw: string): string {
 }
 
 export function seatSupportsLiveSteer(handle: string, provider?: string): boolean {
-  const steerCmd = (S.catalog?.slashCommands || []).find((c) => c.name === 'steer');
+  const steerCmd = (ST.catalog?.slashCommands || []).find((c) => c.name === 'steer');
   const cap = steerCmd?.seat_capabilities?.[handle];
   if (cap !== undefined) return cap.available !== false;
   return provider === 'codex' || provider === 'pi';

@@ -1,7 +1,7 @@
 import { getLocale, normalizeLocale, readStoredLocale, setLocale, t } from './i18n';
 import { escapeHtml } from './markdown';
 import { ScrollController } from './scroll';
-import { app, CONCILE_VERSION, D, H, jumpToBottom, S } from './state';
+import { app, CONCILE_VERSION, D, H, jumpToBottom, S, ST } from './state';
 import { copyTextToClipboard } from './utils';
 
 export function updateShellLocale(): void {
@@ -20,15 +20,13 @@ export function rerenderAllForLocale(): void {
   S.lastSidebarKey = '';
   S.lastHeaderKey = '';
   S.lastProviderKey = '';
-  S.lastAlertKey = '';
-  S.lastBannerKey = '';
   S.lastMentionKey = '';
   S.lastAttachmentKey = '';
   S.lastActionKey = '';
-  if (S.currentRoom) {
+  if (ST.currentRoom) {
     for (const refs of S.liveCards.values()) refs.card.remove();
     S.liveCards.clear();
-    H.relayoutHistory(S.currentRoom);
+    H.relayoutHistory(ST.currentRoom);
     H.updateSidebar();
     H.updateHeader();
     H.updateProviderPanel();
@@ -65,7 +63,7 @@ export function mountShell(): void {
   D.elNewChatBtn.textContent = '+';
   D.elNewChatBtn.title = t('sidebar.newChatTitle');
   D.elNewChatBtn.onclick = () => {
-    void H.createConversationInProject(S.currentRoom?.workspace_path || S.catalog?.workspaces?.[0] || '');
+    void H.createConversationInProject(ST.currentRoom?.workspace_path || ST.catalog?.workspaces?.[0] || '');
   };
   sHead.append(D.elBrand, D.elVersion, D.elNewChatBtn);
 

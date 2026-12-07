@@ -1,6 +1,6 @@
 import { getLocale, localizedSeatStatus, t } from './i18n';
 import { escapeHtml, StreamingMarkdownView } from './markdown';
-import { D, H, pruneStoppingRoom, S } from './state';
+import { D, H, pruneStoppingRoom, S, ST } from './state';
 import type { LiveCardRefs, Room, SeatRunState } from './types';
 import { providerBadgeMeta, providerClass, seatSupportsLiveSteer, showToast, stripModelPath } from './utils';
 
@@ -76,7 +76,7 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
       .then(() => {
         showToast(t('toast.stopped'));
         window.setTimeout(() => {
-          if (S.currentRoom?.room_id === roomId) void H.fetchState(roomId);
+          if (ST.currentRoom?.room_id === roomId) void H.fetchState(roomId);
         }, 350);
       })
       .catch((err) => {
@@ -226,14 +226,14 @@ export function reconcileLiveZone(room: Room): void {
   if (D.elLiveZone.className !== liveCls) D.elLiveZone.className = liveCls;
 
   const liveHandles = new Set<string>();
-  for (const run of S.activeRuns) {
+  for (const run of ST.activeRuns) {
     if (run.status !== 'running') continue;
     for (const [handle, st] of Object.entries(run.seat_states || {})) {
       if (st.status === 'queued' || st.status === 'running' || st.status === 'streaming') liveHandles.add(handle);
     }
   }
   const pendingEntries: Array<{ key: string; runId: string; handle: string; st: SeatRunState }> = [];
-  for (const run of S.activeRuns) {
+  for (const run of ST.activeRuns) {
     if (run.status !== 'running') continue;
     for (const [handle, st] of Object.entries(run.seat_states || {})) {
       if (st.status === 'completed') continue;

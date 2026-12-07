@@ -2969,7 +2969,7 @@ const built = await esbuild.build({
     contents: `
       export { reconcileLiveZone } from './src/live_zone.ts';
       export { appendCommittedEvents, resetHistoryDOM, syncAutopilotPauseCards } from './src/transcript.ts';
-      export { D, H, S, pruneStoppingRoom, registerUiHooks } from './src/state.ts';
+      export { D, H, S, ST, store, pruneStoppingRoom, registerUiHooks } from './src/state.ts';
       export { isSeatHandleLocked } from './src/utils.ts';
     `,
     resolveDir: process.cwd(),
@@ -3077,7 +3077,7 @@ globalThis.document = {
 globalThis.window = { setTimeout, clearTimeout };
 
 const modUrl = 'data:text/javascript;base64,' + Buffer.from(built.outputFiles[0].text).toString('base64');
-const { reconcileLiveZone, appendCommittedEvents, resetHistoryDOM, syncAutopilotPauseCards, D, S, pruneStoppingRoom, isSeatHandleLocked, registerUiHooks } = await import(modUrl);
+const { reconcileLiveZone, appendCommittedEvents, resetHistoryDOM, syncAutopilotPauseCards, D, S, ST, store, pruneStoppingRoom, isSeatHandleLocked, registerUiHooks } = await import(modUrl);
 
 for (const k of Object.keys(D)) {
   if (!D[k]) D[k] = new FakeEl('div');
@@ -3109,10 +3109,10 @@ const room = {
   default_access_mode: 'full-access',
   updated_at: 1,
 };
-S.currentRoom = room;
+store.set({ currentRoom: room });
 
 // 1. UX-1: Production oldest-first `active_runs` ([run_1, run_2]) WITHOUT `partial_event_id` on `run_1:antigravity`!
-S.activeRuns = [
+store.set({ activeRuns: [
   {
     run_id: 'run_1', room_id: 'room_1', round_id: 'rnd_1', mode: 'chat', status: 'running', prompt_preview: 'R1', created_at: 10,
     seat_states: {
@@ -3127,7 +3127,7 @@ S.activeRuns = [
       antigravity: { status: 'streaming', provider: 'antigravity', partial_text: 'wave2' },
     },
   },
-];
+] });
 reconcileLiveZone(room);
 assert.deepEqual(
   Array.from(S.liveCards.keys()).sort(),
@@ -3137,7 +3137,7 @@ assert.deepEqual(
 assert.equal(D.elLiveZone.children.length, 2);
 
 // 2. UX-6: Idle terminal seats (`error` / `interrupted`) must NOT stay handle-locked while sibling `@carbon` streams!
-S.activeRuns = [S.activeRuns[0]];
+store.set({ activeRuns: [ST.activeRuns[0]] });
 assert.equal(isSeatHandleLocked('antigravity'), false, 'error seat in open run_1 must be unlocked');
 assert.equal(isSeatHandleLocked('codex'), false, 'interrupted seat in open run_1 must be unlocked');
 assert.equal(isSeatHandleLocked('carbon'), true, 'streaming seat in open run_1 must stay locked');
@@ -3145,7 +3145,7 @@ assert.equal(isSeatHandleLocked('carbon'), true, 'streaming seat in open run_1 m
 // 3. UX-5: `S.stoppingRooms` clears when a brand-new `run_3` starts while stopped `run_1` is still winding down.
 S.stoppingRooms.set('room_1', new Set(['run_1']));
 S.stoppingSeats.add('run_1:carbon');
-S.activeRuns = [
+store.set({ activeRuns: [
   {
     run_id: 'run_1', room_id: 'room_1', round_id: 'rnd_1', mode: 'chat', status: 'running', prompt_preview: 'R1', created_at: 10,
     seat_states: { carbon: { status: 'streaming', provider: 'antigravity' } },
@@ -3154,7 +3154,7 @@ S.activeRuns = [
     run_id: 'run_3', room_id: 'room_1', round_id: 'rnd_3', mode: 'chat', status: 'running', prompt_preview: 'R3', created_at: 30,
     seat_states: { antigravity: { status: 'streaming', provider: 'antigravity' } },
   },
-];
+] });
 reconcileLiveZone(room);
 assert.equal(S.stoppingRooms.has('room_1'), false, 'New run_3 must clear room-wide stopping lock');
 assert.equal(S.liveCards.get('run_1:carbon').card.classList.contains('stopping'), true, 'Old run_1:carbon keeps stopping state');
@@ -3200,7 +3200,7 @@ assert.equal(btwGrid.children.length, 2, 'Multi-seat /btw replies must sit side-
 // 5. UX-4: Superseded Wave 2 (`rnd_2` with Autopilot transition note) arriving after Session B pause card MUST NOT supersede pause card!
 resetHistoryDOM();
 S.allEvents = [];
-S.activeRuns = [];
+store.set({ activeRuns: [] });
 pushEvs([
   mkEv(10, 'rnd_a1', 'user', 'question', 'Session A'),
   mkEv(11, 'rnd_a2', 'user', 'system_note', '[Autopilot · Round 2/6] Continuing with @antigravity…', { autopilot: true, autopilot_event: 'continue_work', reason_code: 'rolling_work' }),
@@ -3247,7 +3247,7 @@ const built = await esbuild.build({
     contents: `
       export { requestStop, dispatch, applySnapshot, markSwitchingRoom } from './src/actions.ts';
       export { reconcileLiveZone } from './src/live_zone.ts';
-      export { D, H, S, pruneStoppingRoom, registerUiHooks } from './src/state.ts';
+      export { D, H, S, ST, store, pruneStoppingRoom, registerUiHooks } from './src/state.ts';
     `,
     resolveDir: process.cwd(),
     loader: 'ts',
@@ -3334,7 +3334,7 @@ globalThis.window = {
 
 const code = built.outputFiles[0].text;
 const mod = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
-const { requestStop, applySnapshot, markSwitchingRoom, reconcileLiveZone, D, H, S, registerUiHooks } = mod;
+const { requestStop, applySnapshot, markSwitchingRoom, reconcileLiveZone, D, H, S, ST, store, registerUiHooks } = mod;
 
 for (const k of Object.keys(D)) {
   if (!D[k]) D[k] = new FakeEl('div');
@@ -3418,9 +3418,9 @@ const resolveStopTool = async (sc) => {
 // === Case 1 (UX5-A): Background sidebar Stop on room_B -> switch into room_B before stop_run settles -> new run_B2 ===
 const roomA = mkRoom('room_A');
 const roomB = mkRoom('room_B');
-S.currentRoom = roomA;
+store.set({ currentRoom: roomA });
 S.desiredRoomId = 'room_A';
-S.activeRuns = [];
+store.set({ activeRuns: [] });
 
 const stopPromiseB = requestStop('room_B');
 assert.equal(S.stoppingRooms.has('room_B'), true);
@@ -3494,9 +3494,9 @@ S.stoppingRooms.clear();
 S.stoppingSeats.clear();
 D.elLiveZone.innerHTML = '';
 S.liveCards.clear();
-S.currentRoom = roomA;
+store.set({ currentRoom: roomA });
 S.desiredRoomId = 'room_A';
-S.activeRuns = [];
+store.set({ activeRuns: [] });
 const stopPromiseOverlap = requestStop('room_B');
 markSwitchingRoom('room_B');
 await resolveStopTool({

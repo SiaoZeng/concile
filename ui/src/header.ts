@@ -1,5 +1,5 @@
 import { getLocale, LOCALE_OPTIONS, normalizeLocale, setLocale, t, type Locale } from './i18n';
-import { D, H, S } from './state';
+import { D, H, S, ST } from './state';
 import { confirmDialog } from './utils';
 
 async function switchLocale(nextLoc: Locale): Promise<void> {
@@ -11,7 +11,7 @@ async function switchLocale(nextLoc: Locale): Promise<void> {
     await H.dispatch({
       action: 'set_locale',
       locale: nextLoc,
-      ...(S.currentRoom?.room_id ? { room_id: S.currentRoom.room_id } : {}),
+      ...(ST.currentRoom?.room_id ? { room_id: ST.currentRoom.room_id } : {}),
     });
     void H.fetchCatalog(false);
   } catch {
@@ -21,8 +21,8 @@ async function switchLocale(nextLoc: Locale): Promise<void> {
 
 
 export function updateHeader(): void {
-  if (!S.currentRoom) return;
-  const room = S.currentRoom;
+  if (!ST.currentRoom) return;
+  const room = ST.currentRoom;
   const key = JSON.stringify({
     loc: getLocale(),
     id: room.room_id,
@@ -33,7 +33,7 @@ export function updateHeader(): void {
     sidebarOpen: S.sidebarOpen,
     showConfigPanel: S.showConfigPanel,
     customWsEditing: S.customWsEditing,
-    wsCount: S.catalog?.workspaces?.length || 0,
+    wsCount: ST.catalog?.workspaces?.length || 0,
   });
   if (key === S.lastHeaderKey) return;
   S.lastHeaderKey = key;
@@ -123,7 +123,7 @@ export function updateHeader(): void {
     noneOpt.textContent = t('header.chooseProject');
     wsSel.appendChild(noneOpt);
 
-    const choices = new Set<string>(S.catalog?.workspaces || []);
+    const choices = new Set<string>(ST.catalog?.workspaces || []);
     if (room.workspace_path) choices.add(room.workspace_path);
     for (const p of choices) {
       const opt = document.createElement('option');
@@ -169,7 +169,7 @@ export function updateHeader(): void {
     b.onclick = async () => {
       // Fresh read (the render-cache key does not cover seat edits) + explicit consent before
       // granting shell/file-write access to every seat at once (fail-closed UX).
-      const live = S.currentRoom?.room_id === room.room_id ? S.currentRoom : room;
+      const live = ST.currentRoom?.room_id === room.room_id ? ST.currentRoom : room;
       if (id === 'full-access' && !isCur) {
         const ok = await confirmDialog({
           title: t('confirm.fullAccessTitle'),
