@@ -9,14 +9,18 @@ the same room state always exports to the same bytes apart from `exported_at`.
 
 **Never exported:** provider credentials and instances (seats carry only an instance id), provider session
 bindings (`seat_sessions`, external thread/turn/goal/request ids), leases, effects, the request journal,
-schedules, attachments, worktree bindings, rewind bases and staged handover workspace payloads. Every free text
-is passed through `redact_text` and every JSON value through `redact_nested` on export and again on import.
+schedules, attachments, worktree bindings, rewind bases and staged handover workspace payloads. Every string
+field (free text, handles, the workspace path, settings) is passed through `redact_text` and every JSON value
+through `redact_nested` where the document is built, so the document needs no further egress redaction: the
+single-reply export and the base64 chunks (`export_room_chunk`) carry the same bytes. Free text and JSON values are
+redacted again on import.
 
 **Import** always creates a new room: every id (room, event, run, round, goal, attempt, interaction, workflow,
 and the event `seq`s) gets a fresh value, consistently in the columns and inside the JSON values (exact string
 matches and dict keys; `seq`-valued keys are mapped order-preservingly). The document is validated strictly
 (exact key sets, types, enumerations, unique ids, references), then written in one transaction (all or nothing).
-An imported room is quarantined: every seat and the room default are `read-only`, Autopilot is `off`, extra
+An imported room is quarantined: it gets no workspace (the document's `workspace_path` is ignored; the user
+picks one), the `lean` MCP profile, every seat and the room default are `read-only`, Autopilot is `off`, extra
 directories, the primary writer and worktrees are dropped, and live states are settled (a `running` run is
 `interrupted`, an open goal `paused`, a reserved/running attempt `interrupted`, a pending interaction
 `cancelled`, an active workflow `paused`).
@@ -60,7 +64,6 @@ from concile.event_log_rooms import RoomNotFoundError
 from concile.redaction import (
     VALID_EVENT_KINDS,
     normalize_seat_handle,
-    normalize_workspace_path,
     redact_nested,
     redact_text,
     validate_id,
@@ -207,7 +210,9 @@ def _export_value(kind: str, value: Any) -> Any:
         return redact_text(str(value or ""))
     if kind == "bool":
         return bool(value)
-    return value
+    # Every other string (ids, handles, enums, the workspace path, settings) is redacted as well: the document
+    # leaves the process without egress redaction (`pre_redacted`), so nothing in it may carry a secret.
+    return redact_text(value) if isinstance(value, str) else value
 
 
 def _export_rows(conn: Any, coll_fields: Sequence[Field], table: str, where: str, order: str,
@@ -514,18 +519,19 @@ def _room_row(room: Mapping[str, Any], seats_raw: Sequence[Dict[str, Any]], ids:
               now: float) -> Tuple[Any, ...]:
     seats = [dict(seat, access_mode="read-only") for seat in sanitize_seat_configs(redact_nested(list(seats_raw)))]
     active = [seat["handle"] for seat in seats if seat.get("enabled")]
-    return (ids.room_id, redact_text(room["title"]).strip()[:MAX_TITLE_CHARS] or ids.room_id,
-            normalize_workspace_path(room["workspace_path"]), json.dumps(active),
+    return (ids.room_id, redact_text(room["title"]).strip()[:MAX_TITLE_CHARS] or ids.room_id, json.dumps(active),
             json.dumps(seats, ensure_ascii=False), room["layout"], 1 if room["serial_writers"] else 0,
-            room["mcp_profile"], int(room["auto_max_rounds"]), 1 if room["auto_compact"] else 0,
-            room["created_at"], now)
+            int(room["auto_max_rounds"]), 1 if room["auto_compact"] else 0, room["created_at"], now)
 
 
+# The quarantined settings are literals: an imported room never takes its workspace (a directory the document
+# names, e.g. the home directory), its MCP profile, access modes, Autopilot, extra directories, primary writer or
+# worktrees from the untrusted document.
 _ROOM_INSERT = (
-    "INSERT INTO rooms (room_id, title, workspace_path, active_seats_json, seat_configs_json, layout, "
-    "serial_writers, mcp_profile, auto_max_rounds, auto_compact, created_at, updated_at, default_access_mode, "
+    "INSERT INTO rooms (room_id, title, active_seats_json, seat_configs_json, layout, serial_writers, "
+    "auto_max_rounds, auto_compact, created_at, updated_at, workspace_path, mcp_profile, default_access_mode, "
     "auto_mode, extra_dirs_json, primary_writer, worktree_enabled) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'read-only', 'off', '[]', '', 0)"
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'lean', 'read-only', 'off', '[]', '', 0)"
 )
 
 

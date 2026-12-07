@@ -149,6 +149,11 @@ def test_export_import_round_trip_is_equal_modulo_ids(log, tmp_path):
     assert new_rid != rid and imported["counts"]["events"] == 2
     copy, _ = export_room(log, new_rid)
     source_doc, copy_doc = json.loads(text), json.loads(copy)
+    # The import quarantine drops the workspace and resets the MCP profile; everything else round-trips.
+    assert (source_doc["room"]["workspace_path"], source_doc["room"]["mcp_profile"]) == (str(tmp_path.resolve()),
+                                                                                         "full")
+    assert (copy_doc["room"]["workspace_path"], copy_doc["room"]["mcp_profile"]) == ("", "lean")
+    source_doc["room"].update(workspace_path="", mcp_profile="lean")
     assert _canonical(copy_doc) == _canonical(source_doc)
     # Every id is new, and the references inside JSON values follow their records.
     source_ids = set(re.findall(r'"((?:evt|run|rnd|goal|att|int|wf)_[0-9a-f]{8,10})"', text))
@@ -192,7 +197,7 @@ def test_imported_rooms_are_quarantined_and_live_states_settled(log, tmp_path):
     assert room["default_access_mode"] == "read-only" and room["auto_mode"] == "off"
     assert room["extra_dirs"] == [] and room["primary_writer"] == "" and room["worktree_enabled"] is False
     assert {s["access_mode"] for s in room["seat_configs"]} == {"read-only"}
-    assert room["parent_room_id"] == "" and room["workspace_path"] == str(tmp_path.resolve())
+    assert room["parent_room_id"] == ""
     copy = json.loads(export_room(log, new_rid)[0])
     assert [r["status"] for r in copy["runs"]] == ["completed", "interrupted"]
     assert copy["runs"][1]["completed_at"] is not None
@@ -202,6 +207,25 @@ def test_imported_rooms_are_quarantined_and_live_states_settled(log, tmp_path):
     assert copy["interactions"][0]["status"] == "cancelled"
     assert copy["workflows"][0]["status"] == "paused"
     assert log.list_seat_sessions(new_rid) == {}
+
+
+def test_imported_rooms_get_no_workspace_and_the_lean_mcp_profile(log, tmp_path):
+    """A crafted document cannot point the new room at a directory of its choice or widen the MCP profile."""
+    doc = json.loads(export_room(log, _populate(log, tmp_path))[0])
+    target = tmp_path / "ssh-like"
+    target.mkdir()
+    doc["room"].update(workspace_path=str(target), mcp_profile="full")
+    new_rid = import_room(log, json.dumps(doc))["room_id"]
+    room = log.get_room(new_rid)
+    assert (room["workspace_path"], room["mcp_profile"]) == ("", "lean")
+    with log._read() as conn:
+        stored = conn.execute("SELECT workspace_path, mcp_profile FROM rooms WHERE room_id = ?", (new_rid,)).fetchone()
+    assert tuple(stored) == ("", "lean")
+    # The room without a workspace is an ordinary room: the snapshot renders it and the user can pick one.
+    orch = ConcileOrchestrator(event_log=log)
+    assert orch.get_snapshot(new_rid)["room"]["workspace_path"] == ""
+    log.ensure_room(room_id=new_rid, workspace_path=str(tmp_path), must_exist=True)
+    assert log.get_room(new_rid)["workspace_path"] == str(tmp_path.resolve())
 
 
 def test_exports_carry_no_secrets_or_provider_bindings(log, tmp_path):
@@ -475,3 +499,31 @@ def test_export_room_chunk_dispatch_action(log, tmp_path):
                 {"exported_at": -1.0}, {"byte_offset": 2 * len(raw)}):
         refused = _call(srv, {"action": "export_room_chunk", "room_id": rid, **bad})
         assert refused["isError"] is True, bad
+
+
+def test_export_document_is_redacted_field_by_field_and_both_export_paths_agree(log, tmp_path, monkeypatch):
+    """Every string of the document is redacted where it is built (not only `text`/`json:*` fields), so the
+    `pre_redacted` base64 chunks and the single-reply export deliver the same, redacted bytes."""
+    raw = "Hunter2Hunter2"
+    workspace = tmp_path / f"proj_password={raw}"
+    workspace.mkdir()
+    rid = log.create_room(title="t", workspace_path=str(workspace), default_access_mode="read-only")["room_id"]
+    assert raw in log.get_room(rid)["workspace_path"]  # stored as the user chose it
+    log.append_event(rid, author_seat="user", kind="question", content="x" * (2 * MIN_CHUNK_BYTES))
+    text, _ = export_room(log, rid, exported_at=1234.5)
+    assert raw not in text and "<REDACTED>" in json.loads(text)["room"]["workspace_path"]
+    doc = json.loads(text)
+    assert room_io.redact_nested(doc) == doc  # nothing left for egress redaction to change
+
+    monkeypatch.setattr(room_io, "time", type("FixedClock", (), {"time": staticmethod(lambda: 1234.5),
+                                                                  "monotonic": staticmethod(time.monotonic)}))
+    srv = concile_server.ConcileServer(ConcileOrchestrator(event_log=log))
+    single = _call(srv, {"action": "export_room", "room_id": rid})["structuredContent"]["document"].encode("utf-8")
+
+    def fetch(offset, size, stamp):
+        args = {"action": "export_room_chunk", "room_id": rid, "byte_offset": offset, "chunk_bytes": size}
+        if stamp is not None:
+            args["exported_at"] = stamp
+        return _call(srv, args)["structuredContent"]
+
+    assert _download(fetch, MIN_CHUNK_BYTES) == single == text.encode("utf-8")
