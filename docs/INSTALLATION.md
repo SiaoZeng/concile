@@ -101,7 +101,7 @@ Normally, the first MCP host invocation automatically starts and connects to the
 
 # Verified database backup (safe while the worker runs) and offline maintenance (see §8)
 /usr/bin/python3 concile_server.py --backup --data-dir ~/.concile
-/usr/bin/python3 concile_server.py --maintenance [--vacuum] --data-dir ~/.concile
+/usr/bin/python3 concile_server.py --maintenance [--vacuum] [--reredact-events] --data-dir ~/.concile
 ```
 
 ### How Loopback HTTP Authentication Works
@@ -189,12 +189,14 @@ Writes `<data_dir>/backups/concile-<UTC timestamp>-v<schema version>.db` with SQ
 /usr/bin/python3 concile_server.py --backup --data-dir ~/.concile         # recommended before --vacuum
 /usr/bin/python3 concile_server.py --maintenance --data-dir ~/.concile    # check + optimize
 /usr/bin/python3 concile_server.py --maintenance --vacuum --data-dir ~/.concile   # also VACUUM (rewrites the file)
+/usr/bin/python3 concile_server.py --maintenance --reredact-events --data-dir ~/.concile   # also redact old events
 ```
 
 - **Owner lock.** `--maintenance` takes the data directory's owner lock (`run/worker.lock`). If a worker, standalone or HTTP server owns the directory, it refuses with exit code `2` and changes nothing: stop the worker with `--shutdown` (repeat `--status` until it fails), run the maintenance, then let your MCP host start the worker again. While maintenance runs, an MCP host cannot start the worker ("Concile worker unavailable"); retry afterwards.
 - **What it does.** `PRAGMA integrity_check` and `PRAGMA foreign_key_check`. Only on a database that passes the integrity check: `PRAGMA incremental_vacuum` (once `auto_vacuum` is `INCREMENTAL`), `VACUUM` with `--vacuum`, `PRAGMA optimize` and a WAL checkpoint. A damaged database is only reported, never written.
 - **auto_vacuum.** Databases created by Concile start with `auto_vacuum=NONE`. Switching to `INCREMENTAL` requires a full `VACUUM`, so it happens only with `--vacuum` (once); without it the report says `"auto_vacuum_switch": "pending"`. Afterwards every `--maintenance` run returns free pages to the file system without a full `VACUUM` (`"not_needed"`).
 - **Nothing is deleted.** Retention is unlimited: maintenance never removes events, runs, goals, interactions, workflows or backups. Foreign key violations (dangling references from old versions) are listed, not repaired.
+- **Re-redacting old events (`--reredact-events`, opt-in, never automatic).** Messages stored before a redaction rule existed may still hold text that today's rules would mask; new messages, forks and the search index are already redacted. With `--reredact-events` maintenance first writes a verified backup (under the owner lock, so it is exactly the state before the change; if the backup fails, nothing is changed and the exit code is `1`), then, on a database that passes the integrity check, rewrites in one transaction every event whose stored text or metadata differs from what Concile would store today. The search index is updated by its trigger and merged, and the old text is overwritten in the database file (`secure_delete`). The report's `reredact_events` holds counts only: `rows_scanned`, `content_changed`, `metadata_changed`, `search_index` (`reindexed` or `absent` without FTS5), `duration_ms`, `backup_path`, `done`. A second run changes nothing. **The backup still holds the unredacted rows**: delete it (`<data_dir>/backups/…`) once you no longer need it.
 - **Report (JSON on stdout).** `ok`, `integrity_ok`, `integrity_check` (up to 100 messages), `foreign_key_violation_count` / `foreign_key_violations`, `schema_version` / `latest_schema_version`, `journal_mode`, `auto_vacuum`, `auto_vacuum_switch` (`pending`, `done`, `not_needed`, `skipped`, `failed`), `vacuumed`, `optimized`, `incremental_vacuum_pages`, `wal_checkpoint`, `before` / `after` (`db_size_bytes`, `wal_size_bytes`, `page_size`, `page_count`, `free_pages`), `backups` (`dir`, `count`, `total_bytes`) and `messages`.
 - **Exit codes.** `0` healthy, `1` integrity check failed (restore the newest verified backup, see above) or the command failed, `2` refused (no database, or another process owns the data directory).
 

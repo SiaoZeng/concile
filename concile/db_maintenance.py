@@ -3,6 +3,8 @@
 Retention is unlimited (plan §1): nothing here deletes events, runs, goals, interactions, workflows or
 backups. `backup()` is online-safe and works while the worker runs; `maintenance()` needs exclusive
 ownership of the data directory and refuses while a worker, standalone or HTTP owner holds its flock.
+With `reredact_events=True` (opt-in, never automatic) `maintenance()` also applies today's redaction to
+event rows stored before a redaction rule existed, after a verified backup of the unchanged database.
 """
 
 from __future__ import annotations
@@ -10,11 +12,14 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Tuple, Union
 
 from concile.db_schema import _quote, backup_database, latest_schema_version, schema_signature
+from concile.event_log_write import reredact_event_rows
 from concile.log import get_logger
+from concile.migrations_007_search import SEARCH_TABLE, search_index_exists
 from concile.worker import WorkerAlreadyRunningError, acquire_owner_lock, canonical_data_dir
 
 logger = get_logger(__name__)
@@ -24,6 +29,7 @@ BACKUP_DIRNAME = "backups"
 _BUSY_TIMEOUT_S = 15.0
 _MAX_REPORTED_PROBLEMS = 100
 _AUTO_VACUUM_MODES = {0: "none", 1: "full", 2: "incremental"}
+_SEARCH_UPDATE_TRIGGER = "events_fts_au"
 
 
 class MaintenanceRefusedError(RuntimeError):
@@ -158,6 +164,38 @@ def _foreign_key_violations(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
     ]
 
 
+def _reredact_events(conn: sqlite3.Connection, result: Dict[str, Any]) -> None:
+    """Re-redact stored events in one write transaction; `result` gets counts only, never row contents."""
+    started = time.monotonic()
+    indexed = search_index_exists(conn)
+    if indexed and conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+                                (_SEARCH_UPDATE_TRIGGER,)).fetchone() is None:
+        # Without the update trigger the index would keep the raw text of every rewritten row.
+        raise MaintenanceRefusedError(
+            f"The search index {SEARCH_TABLE} has no update trigger {_SEARCH_UPDATE_TRIGGER}; events were not "
+            "re-redacted and nothing was changed.")
+    # Overwrite the replaced text (table and index pages) instead of leaving it in the file's free space.
+    conn.execute("PRAGMA secure_delete = ON")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        counts = reredact_event_rows(conn)
+        if indexed and counts["content_changed"]:
+            # Merge the index segments, so the deleted index entries of the old text are dropped as well.
+            conn.execute("INSERT INTO events_fts(events_fts) VALUES ('optimize')")
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    result.update(counts)
+    result["search_index"] = "reindexed" if indexed else "absent"
+    result["duration_ms"] = round((time.monotonic() - started) * 1000.0, 1)
+    result["done"] = True
+    logger.info("Re-redacted events: %d scanned, %d content and %d metadata values changed, search index %s (%.0f ms)",
+                counts["rows_scanned"], counts["content_changed"], counts["metadata_changed"], result["search_index"],
+                result["duration_ms"])
+
+
 def _maintain(conn: sqlite3.Connection, db_path: Path, vacuum: bool, report: Dict[str, Any]) -> None:
     report["before"] = _storage(conn, db_path)
     integrity = _integrity(conn)
@@ -175,6 +213,14 @@ def _maintain(conn: sqlite3.Connection, db_path: Path, vacuum: bool, report: Dic
     if violations:
         # Pre-existing dangling references (left unchanged by migration 001) are logical, not structural, damage.
         report["messages"].append(f"{len(violations)} foreign key violations found; they are reported, not changed.")
+    reredacted = report.get("reredact_events")
+    if reredacted is not None:
+        _reredact_events(conn, reredacted)
+        if reredacted["content_changed"] or reredacted["metadata_changed"]:
+            report["messages"].append(
+                f"Re-redacted {reredacted['content_changed']} event texts and {reredacted['metadata_changed']} event "
+                f"metadata values. The backup {reredacted['backup_path']} still holds them unredacted; delete it "
+                "once you no longer need it.")
     mode = int(conn.execute("PRAGMA auto_vacuum").fetchone()[0])
     if mode == 2:
         conn.execute("PRAGMA incremental_vacuum").fetchall()  # every step frees one page: run it to completion
@@ -203,12 +249,15 @@ def _maintain(conn: sqlite3.Connection, db_path: Path, vacuum: bool, report: Dic
     report["after"] = _storage(conn, db_path)
 
 
-def maintenance(data_dir: Union[str, Path], *, vacuum: bool = False) -> Dict[str, Any]:
+def maintenance(data_dir: Union[str, Path], *, vacuum: bool = False, reredact_events: bool = False) -> Dict[str, Any]:
     """Check and tidy the database while holding the data directory's owner flock.
 
     Runs `PRAGMA integrity_check` and `foreign_key_check`; on a healthy database also `incremental_vacuum`
     (when auto_vacuum is INCREMENTAL), the one-time switch to INCREMENTAL plus `VACUUM` (only with
     `vacuum=True`), `PRAGMA optimize` and a WAL checkpoint. A damaged database is only reported.
+    With `reredact_events=True` it first writes a verified `backup()` (under the flock, so the backup is exactly
+    the state before the rewrite; a failed backup raises before anything is written) and, on a healthy database,
+    re-redacts stored events (`event_log_write.reredact_event_rows`); the report's `reredact_events` holds counts.
     Raises `MaintenanceRefusedError` if there is no database or another Concile process owns the directory.
     """
     canon, db_path = _database_path(data_dir)
@@ -229,6 +278,8 @@ def maintenance(data_dir: Union[str, Path], *, vacuum: bool = False) -> Dict[str
             "incremental_vacuum_pages": 0, "foreign_key_violation_count": 0, "foreign_key_violations": [],
             "messages": [],
         }
+        if reredact_events:
+            report["reredact_events"] = {"backup_path": str(backup(canon)), "done": False}
         conn = _connect(db_path)
         try:
             report["schema_version"] = int(conn.execute("PRAGMA user_version").fetchone()[0])

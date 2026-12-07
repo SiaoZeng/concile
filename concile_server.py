@@ -599,6 +599,38 @@ def _build_local_server(data_dir: Path) -> tuple[ConcileOrchestrator, ConcileSer
     return orch, ConcileServer(orch)
 
 
+def _database_command(parsed: argparse.Namespace, data_dir: Path) -> Optional[int]:
+    """Run `--backup` / `--maintenance [--vacuum] [--reredact-events]`; the exit code, or None for other commands."""
+    if parsed.vacuum and not parsed.maintenance:
+        sys.stderr.write("Concile: --vacuum requires --maintenance\n")
+        return 2
+    if parsed.reredact_events and not parsed.maintenance:
+        sys.stderr.write("Concile: --reredact-events requires --maintenance\n")
+        return 2
+    if parsed.backup and parsed.maintenance:
+        sys.stderr.write("Concile: run --backup and --maintenance one after the other\n")
+        return 2
+    if not (parsed.backup or parsed.maintenance):
+        return None
+    # Exit codes: 0 ok, 1 failed (integrity failure, unverifiable backup), 2 refused (no database, owner busy).
+    command = "backup" if parsed.backup else "maintenance"
+    try:
+        if parsed.backup:
+            path = backup(data_dir)
+            result: Dict[str, Any] = {"ok": True, "backup_path": str(path), "size_bytes": path.stat().st_size}
+        else:
+            result = maintenance(data_dir, vacuum=parsed.vacuum, reredact_events=parsed.reredact_events)
+    except MaintenanceRefusedError as exc:
+        sys.stderr.write(f"Concile database {command} refused: {exc}\n")
+        return 2
+    except (BackupVerificationError, MigrationError, WorkerError, OSError, sqlite3.DatabaseError) as exc:
+        logger.debug("database %s failed", command, exc_info=True)
+        sys.stderr.write(f"Concile database {command} failed: {exc}\n")
+        return 1
+    sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+    return 0 if result["ok"] else 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Concile Multi-Provider Chat MCP-App, Worker & HTTP Server")
     parser.add_argument("--data-dir", dest="data_dir", default="", help="Persistent data directory (default: ~/.concile)")
@@ -612,6 +644,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--maintenance", action="store_true",
                         help="Check integrity and optimize the database (refused while a worker owns data_dir)")
     parser.add_argument("--vacuum", action="store_true", help="With --maintenance: VACUUM and switch to auto_vacuum=INCREMENTAL")
+    parser.add_argument("--reredact-events", dest="reredact_events", action="store_true",
+                        help="With --maintenance: back up, then apply today's redaction to stored events")
     parser.add_argument("--http", action="store_true", help="Serve local loopback HTTP bridge for Hermes Desktop / browser")
     parser.add_argument("--host", default="127.0.0.1", help="HTTP bind host (loopback only)")
     parser.add_argument("--port", type=int, default=8787, help="HTTP bind port (default: 8787)")
@@ -650,30 +684,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 sys.stderr.write(f"Concile worker {flag} failed: {exc}\n")
                 return 1
 
-    if parsed.vacuum and not parsed.maintenance:
-        sys.stderr.write("Concile: --vacuum requires --maintenance\n")
-        return 2
-    if parsed.backup and parsed.maintenance:
-        sys.stderr.write("Concile: run --backup and --maintenance one after the other\n")
-        return 2
-    if parsed.backup or parsed.maintenance:
-        # Exit codes: 0 ok, 1 failed (integrity failure, unverifiable backup), 2 refused (no database, owner busy).
-        command = "backup" if parsed.backup else "maintenance"
-        try:
-            if parsed.backup:
-                path = backup(data_dir)
-                result: Dict[str, Any] = {"ok": True, "backup_path": str(path), "size_bytes": path.stat().st_size}
-            else:
-                result = maintenance(data_dir, vacuum=parsed.vacuum)
-        except MaintenanceRefusedError as exc:
-            sys.stderr.write(f"Concile database {command} refused: {exc}\n")
-            return 2
-        except (BackupVerificationError, MigrationError, WorkerError, OSError, sqlite3.DatabaseError) as exc:
-            logger.debug("database %s failed", command, exc_info=True)
-            sys.stderr.write(f"Concile database {command} failed: {exc}\n")
-            return 1
-        sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
-        return 0 if result["ok"] else 1
+    db_exit = _database_command(parsed, data_dir)
+    if db_exit is not None:
+        return db_exit
 
     # Anti-recursion guard: when Concile spawns a child seat CLI (`agy`, `codex`, `claude`, ...),
     # that child inherits `CONCILE_CHILD_SEAT=1`. If the child CLI still starts this MCP server
