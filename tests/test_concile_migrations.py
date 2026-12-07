@@ -346,7 +346,7 @@ def test_second_start_runs_no_migration_and_no_one_time_fix(tmp_path, monkeypatc
     assert _file_state(db) == state  # the version check only reads
     with closing(EventLog(db)) as log:
         from concile.execution_ledger import ExecutionLedger
-        from concile.workflows import WorkflowEngine
+        from concile.workflow.engine import WorkflowEngine
         WorkflowEngine(log, ExecutionLedger(log))  # no per-start workflow schema step any more
     assert calls == [] and _rows(db) == rows
     assert len(list((tmp_path / "backups").iterdir())) == 1  # only the backup of the first start

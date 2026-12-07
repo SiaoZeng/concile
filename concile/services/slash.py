@@ -12,7 +12,7 @@ from concile.redaction import normalize_seat_handle
 from concile.services.ports import Instances, SeatScopes, Steering, TurnDispatcher
 from concile.slash import registry as slash_registry
 from concile.slash.spec import SlashContext, SlashDeps
-from concile.workflows import WorkflowError
+from concile.workflow.store import WorkflowError
 
 
 class SlashService:

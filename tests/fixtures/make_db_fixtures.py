@@ -47,7 +47,7 @@ def _populate(repo: Path, data_dir: Path) -> Path:
     from concile.event_log import EventLog
     from concile.execution_ledger import ExecutionLedger
     from concile.scheduler import ConcileScheduler
-    from concile.workflows import WorkflowEngine
+    from concile.workflow.engine import WorkflowEngine
 
     workspace = data_dir / "workspace"
     workspace.mkdir(parents=True)

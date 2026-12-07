@@ -45,10 +45,8 @@ from concile.orchestrator import ConcileOrchestrator
 from concile.pi_adapter import PiAdapter
 from concile.redaction import SessionResumeError
 from concile.worker import WorkerClient, WorkerServer
-from concile.workflows import (
-    VerifierBudgetExceededError,
-    WorkflowEngine,
-)
+from concile.workflow.engine import WorkflowEngine
+from concile.workflow.verifier import VerifierBudgetExceededError
 from concile.workspace_evidence import (
     capture_workspace_anchor,
     compare_anchors,
@@ -138,7 +136,7 @@ ALIEN_SCIENCE_ATOMS: Dict[str, Dict[str, Any]] = {
             "audit gate, structured counter_findings, and Hard D4 user-criteria immutability."
         ),
         "concile_components": [
-            "concile.workflows.WorkflowEngine.run_verifier",
+            "concile.workflow.engine.WorkflowEngine.run_verifier",
         ],
         "failure_mode_mitigated": "Unbacked builder completion claims, runaway verification cost, and criteria drift.",
         "falsifiable_claim": (

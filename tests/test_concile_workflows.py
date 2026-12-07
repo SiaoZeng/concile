@@ -11,15 +11,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from concile.db_schema import migrate_database
 from concile.event_log import EventLog
 from concile.execution_ledger import ExecutionLedger, StaleInteractionError
-from concile.workflows import (
-    WORKFLOW_KINDS,
-    HandoverPolicyError,
-    HandoverUnauthorizedError,
-    VerifierBudgetExceededError,
-    WorkflowDisabledError,
-    WorkflowEngine,
-    WorkflowSchemaError,
-)
+from concile.workflow.engine import WorkflowEngine
+from concile.workflow.handover import HandoverPolicyError, HandoverUnauthorizedError
+from concile.workflow.kinds import WORKFLOW_KINDS
+from concile.workflow.store import WorkflowDisabledError, WorkflowSchemaError
+from concile.workflow.verifier import VerifierBudgetExceededError
 
 
 def _setup_engine(tmp_path: Path):
@@ -120,7 +116,7 @@ def test_interrupt_and_resume_mid_workflow_without_repeating_completed_steps(tmp
             executed_calls.append(f"{s['name']}_resumed")
             return {
                 "summary": f"Completed {s['name']}",
-                "evidence": [{"command": "pytest -q", "exit_code": 0, "file": "concile/workflows.py"}],
+                "evidence": [{"command": "pytest -q", "exit_code": 0, "file": "concile/workflow/runner.py"}],
             }
 
         resumed = engine2.resume_workflow(wf_id, execute_step_fn=_finish_remaining, run_all=True)
@@ -560,7 +556,7 @@ def test_rollback_disables_new_workflows_while_preserving_export(tmp_path):
 
 
 def test_workflow_rejects_missing_files_incomplete_steps_and_late_completion(tmp_path):
-    from concile.workflows import WorkflowError
+    from concile.workflow.store import WorkflowError
     log, _, rid, engine = _setup_engine(tmp_path)
     try:
         wf = engine.start_workflow(rid, "teamwork", "Verify", builder_seat="build", verifier_seat="audit",

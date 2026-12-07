@@ -909,7 +909,7 @@ process.stdout.write(JSON.stringify({{ mathSplit, fencedHtml, advMs, same: h1 ==
 
 def test_stage1_sqlite_query_plans_have_zero_temp_btrees_and_use_dedup_index(tmp_path):
     from concile.execution_ledger import ExecutionLedger
-    from concile.workflows import WorkflowEngine
+    from concile.workflow.engine import WorkflowEngine
 
     log = EventLog(db_path=tmp_path / "concile.db")
     WorkflowEngine(log, ExecutionLedger(log))

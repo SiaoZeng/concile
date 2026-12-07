@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import Tuple
 
 from concile.slash.spec import MENTION_TOKEN_RE, SlashArgs, SlashCommandSpec, invalid
+from concile.workflow import kinds
 
 
 def parse_review(_name: str, arg: str) -> SlashArgs:
@@ -50,15 +51,10 @@ BROWSER = SlashCommandSpec(
     },
 )
 
-_MANDATE_REVIEW = (
-    "INDEPENDENT REVIEW MODE (`/review`): Audit the latest changes/proposals skeptically against primary code"
-    " and test evidence. Prioritize concrete bugs, regressions, edge cases, and missing verification."
-)
-
 REVIEW = SlashCommandSpec(
     name="review", family="control", execution_kind="native", insert="/review ",
     parser=parse_review,
-    mandate=_MANDATE_REVIEW,
+    mandate=kinds.get("review").mandate,  # `review` is a workflow kind: its preamble lives in the registry
     help={
         "en": {"usage": "/review [uncommitted|branch <ref>|commit <sha>|ultrareview|focus]", "description": "Independent code and diff review (Codex native review/start + structured review workflow).", "badges": ["Codex native", "All"]},
         "zh-TW": {"usage": "/review [uncommitted|branch <ref>|commit <sha>|ultrareview|焦點]", "description": "獨立程式碼與差異審查（Codex 原生 review/start + 所有供應商）。", "badges": ["Codex 原生", "全部"]},
