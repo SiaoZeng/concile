@@ -1,4 +1,5 @@
-"""Worktree patch preview (P0-4): file list with risk highlighting, truncation banner, Apply gating.
+"""Worktree patch preview (P0-4): file list with risk highlighting, truncation banner, Apply gating
+(including the 5E diff viewer's large-file guard).
 
 Runs `ui/src/banners.ts` under Node via esbuild with a minimal fake DOM, so the real render path
 (`updateBanners`) is exercised: Apply stays disabled until the whole patch is on screen, and a
@@ -123,7 +124,7 @@ class El {
   set textContent(v) { this._t = String(v); this.children = []; }
   set innerHTML(v) { this._t = String(v); this.children = []; }
   setAttribute() {}
-  addEventListener() {}
+  addEventListener(type, fn) { (this.listeners ||= {})[type] = fn; }
   contains(n) { return n === this || this.children.some((c) => c.contains?.(n)); }
 }
 globalThis.document = { createElement: (tag) => new El(tag), activeElement: null };
@@ -217,6 +218,21 @@ assert.match(banner().textContent, /Gekürzt: 8000 von/);
 setLocale('zh-TW', false);
 show(big);
 assert.match(banner().textContent, /已截斷/);
+
+// 7. Large-diff guard: a complete patch whose large file is collapsed is not reviewed until it was opened.
+setLocale('en', false);
+const largeBody = Array.from({ length: 450 }, (_, i) => `+l${i}`).join('\n');
+show(header.replace('@@ -1 +1 @@', '@@ -0,0 +1,450 @@') + largeBody);
+assert.equal(banner(), undefined);
+assert.equal(button('Apply this patch').disabled, true);
+assert.match(slot.textContent, /1 large files collapsed/);
+const det = all(slot).find((e) => e.tagName === 'DETAILS');
+assert.equal(det.open, false);
+assert.equal(pre(), undefined);   // collapsed by the guard: no rows built
+det.open = true;
+det.listeners.toggle();           // first opening re-renders the banners through refreshBanners
+assert.equal(button('Apply this patch').disabled, false);
+assert.doesNotMatch(slot.textContent, /large files collapsed/);
 
 console.log('PATCH_PREVIEW_OK');
 """

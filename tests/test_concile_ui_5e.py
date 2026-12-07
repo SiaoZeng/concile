@@ -284,3 +284,80 @@ const notice = ui.banner({ role: 'status', title: 'Notice', detail: 'a · b', se
 assert.equal(notice.textContent, 'Notice a · b');
 assert.notEqual(all(notice).find((e) => e.className === 'banner-title').id, title.id);
 """)
+
+
+def test_diff_viewer_parsing_side_by_side_pairing_collapse_and_large_file_guard():
+    _run("export * from './src/diff_view.ts'; export { setLocale } from './src/i18n.ts';", _FAKE_DOM + r"""
+El.prototype.addEventListener = function (type, fn) { (this.listeners ||= {})[type] = fn; };
+El.prototype.createTBody = function () { const b = document.createElement('tbody'); this.appendChild(b); return b; };
+El.prototype.querySelector = function (sel) {
+  const classes = sel.split(',').map((s) => s.trim().replace(/^\./, ''));
+  return all(this).slice(1).find((e) => classes.some((c) => (e.className || '').split(' ').includes(c))) || null;
+};
+ui.setLocale('en', false);
+const file = (name, body) => [`diff --git a/${name} b/${name}`, 'index 1..2 100644', `--- a/${name}`, `+++ b/${name}`, ...body].join('\n');
+const small = file('src/a.ts', ['@@ -10,4 +10,4 @@ fn', ' keep', '-old1', '-old2', '+new1', ' tail', '\\ No newline at end of file']);
+const renamed = ['diff --git a/old.txt b/new.txt', 'similarity index 90%', 'rename from old.txt', 'rename to new.txt',
+                 '--- a/old.txt', '+++ b/new.txt', '@@ -1 +1,2 @@', '+added', ' same'].join('\n');
+const quoted = file('x', []).replace(/a\/x b\/x/, '"a/\\303\\244 x" "b/\\303\\244 x"').replace(/--- a\/x\n\+\+\+ b\/x/, '');
+const large = file('big.txt', ['@@ -1,0 +1,450 @@', ...Array.from({ length: 450 }, (_, i) => `+line ${i}`)]);
+const text = ['stat line', small, renamed, quoted, large].join('\n');
+
+// Parsing: lines join back to the input, numbering follows the hunk headers, paths are decoded.
+const files = ui.parseUnifiedDiff(text);
+assert.equal(files.map((f) => f.lines.map((l) => l.text).join('\n')).join('\n'), text);
+assert.deepEqual(files.map((f) => f.path), ['', 'src/a.ts', 'new.txt', 'ä x', 'big.txt']);
+assert.deepEqual(files.map((f) => f.large), [false, false, false, false, true]);
+const a = files[1];
+assert.deepEqual([a.adds, a.dels], [1, 2]);
+assert.deepEqual(a.lines.filter((l) => l.kind !== 'meta' && l.kind !== 'hunk').map((l) => [l.kind, l.oldNo ?? null, l.newNo ?? null]),
+  [['ctx', 10, 10], ['del', 11, null], ['del', 12, null], ['add', null, 11], ['ctx', 13, 12], ['note', null, null]]);
+
+// Side by side: removals pair row by row with the following additions; context on both sides.
+const rows = ui.splitRows(a.lines).filter((r) => r.kind === 'pair');
+assert.deepEqual(rows.map((r) => [r.left?.text ?? null, r.right?.text ?? null]),
+  [[' keep', ' keep'], ['-old1', '+new1'], ['-old2', null], [' tail', ' tail'], ['\\ No newline at end of file', '\\ No newline at end of file']]);
+assert.deepEqual(ui.splitRows([{ kind: 'add', text: '+x', newNo: 1 }]).map((r) => [r.left, r.right.text]), [[undefined, '+x']]);
+
+// Render: large file collapsed with no body built; opening it builds it once and reports the review change.
+const state = { mode: 'inline', toggled: new Set(), opened: new Set() };
+let changes = 0;
+const view = ui.renderDiffView(files, state, () => { changes += 1; });
+const details = all(view).filter((e) => e.tagName === 'DETAILS');
+assert.deepEqual(details.map((d) => d.open), [true, true, true, false]);
+const bigDetails = details[3];
+assert.equal(bigDetails.querySelector('.diff-inline, .diff-split'), null);
+assert.equal(ui.unopenedLargeFiles(files, state), 1);
+assert.match(view.textContent, /1 large files collapsed/);
+bigDetails.open = true;
+bigDetails.listeners.toggle();
+assert.ok(bigDetails.querySelector('.diff-inline'));
+assert.equal(changes, 1);
+assert.equal(ui.unopenedLargeFiles(files, state), 0);
+assert.equal(ui.isOpen(files[4], 4, state), true);
+// Closing a normal file is remembered as a deviation from its default.
+details[0].open = false;
+details[0].listeners.toggle();
+assert.equal(ui.isOpen(files[1], 1, state), false);
+assert.equal(changes, 1);
+
+// Mode toggle (pressed state), side-by-side table with line numbers, collapse/expand all.
+const btn = (v, label) => all(v).find((e) => e.tagName === 'BUTTON' && e.textContent === label);
+assert.equal(btn(view, 'Inline').getAttribute('aria-pressed'), 'true');
+btn(view, 'Side by side').onclick();
+assert.equal(state.mode, 'split');
+const split = ui.renderDiffView(files, state, () => { changes += 1; });
+// src/a.ts stays collapsed (closed above, not rendered); the renamed file's table numbers both sides.
+const pairs = all(split).filter((e) => e.tagName === 'TR' && e.className === 'row pair').map((tr) => tr.children.map((c) => c.textContent));
+assert.deepEqual(pairs.slice(0, 2), [['', '', '1', '+added'], ['1', ' same', '2', ' same']]);
+assert.ok(!pairs.some((r) => r.includes('-old1')));
+details[0].open = true;
+details[0].listeners.toggle();
+const reopened = all(ui.renderDiffView(files, state, () => {})).filter((e) => e.tagName === 'TR' && e.className === 'row pair');
+assert.deepEqual(reopened[1].children.map((c) => c.textContent), ['11', '-old1', '11', '+new1']);
+btn(split, 'Collapse all').onclick();
+assert.ok(files.every((f, i) => !f.path || !ui.isOpen(f, i, state)));
+const collapsed = ui.renderDiffView(files, state, () => {});
+btn(collapsed, 'Expand all').onclick();
+assert.ok(files.every((f, i) => !f.path || ui.isOpen(f, i, state)));
+""")

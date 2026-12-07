@@ -503,6 +503,13 @@ const EN = {
   'costs.cost': 'Cost',
   'costs.sum': 'Total',
   'costs.unpriced': '{count} replies without a reported cost (not included).',
+  'diff.mode': 'Diff view',
+  'diff.inline': 'Inline',
+  'diff.split': 'Side by side',
+  'diff.collapseAll': 'Collapse all',
+  'diff.expandAll': 'Expand all',
+  'diff.largeFile': 'large: {lines} lines',
+  'diff.largeCollapsed': '{count} large files collapsed: open them to enable Apply',
 } as const;
 
 type UiKey = keyof typeof EN;
@@ -922,6 +929,13 @@ const ZH_TW: Record<UiKey, string> = {
   'costs.cost': '費用',
   'costs.sum': '合計',
   'costs.unpriced': '{count} 則回覆未回報費用（未計入）。',
+  'diff.mode': '差異檢視',
+  'diff.inline': '內嵌',
+  'diff.split': '並排',
+  'diff.collapseAll': '全部收合',
+  'diff.expandAll': '全部展開',
+  'diff.largeFile': '大型：{lines} 行',
+  'diff.largeCollapsed': '{count} 個大型檔案已收合：展開後才能套用',
 };
 
 const DE: Record<UiKey, string> = {
@@ -1338,6 +1352,13 @@ const DE: Record<UiKey, string> = {
   'costs.cost': 'Kosten',
   'costs.sum': 'Summe',
   'costs.unpriced': '{count} Antworten ohne gemeldete Kosten (nicht enthalten).',
+  'diff.mode': 'Diff-Ansicht',
+  'diff.inline': 'Inline',
+  'diff.split': 'Nebeneinander',
+  'diff.collapseAll': 'Alle einklappen',
+  'diff.expandAll': 'Alle ausklappen',
+  'diff.largeFile': 'groß: {lines} Zeilen',
+  'diff.largeCollapsed': '{count} große Dateien eingeklappt: zum Anwenden aufklappen',
 };
 
 const withShared = (locale: Locale, table: Record<UiKey, string>): Record<MessageKey, string> => {

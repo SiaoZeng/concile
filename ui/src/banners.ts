@@ -1,4 +1,13 @@
 import { banner } from './banner';
+import {
+  diffGitPath,
+  gitPath,
+  parseUnifiedDiff,
+  readDiffMode,
+  renderDiffView,
+  unopenedLargeFiles,
+  type DiffViewState,
+} from './diff_view';
 import { getLocale, t, type MessageKey } from './i18n';
 import { clearStatusError, D, H, S, selectAlert, selectBannerInputs, ST, store } from './state';
 import { shallowEqual } from './store';
@@ -73,26 +82,6 @@ const CI_PATH_RE =
   /(^|\/)(\.(github|gitlab|circleci|buildkite|husky|githooks|devcontainer|vscode)\/|((\.gitlab-ci|\.travis|azure-pipelines|bitbucket-pipelines|\.drone|lefthook|\.yarnrc)\.yml|\.pre-commit-config\.yaml|Jenkinsfile|(GNU)?[Mm]akefile|package\.json|\.npmrc|setup\.py|pyproject\.toml|conftest\.py|Dockerfile|\.envrc|\.gitmodules|\.gitattributes)$)/;
 // Appended by the server's `truncate_text` when `diff_text` exceeds its result budget.
 const SERVER_TRUNC_RE = /\n\.\.\. \[truncated \d+ chars\]$/;
-const GIT_ESCAPES: Record<string, string> = { a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r' };
-
-/** Decode a git path token: C-quoted (`"a/\303\244 x"`) or plain, without `a/`/`b/` prefix or trailing tab. */
-function gitPath(raw: string): string {
-  let p = raw.replace(/\t$/, '');
-  if (/^".+"$/.test(p)) {
-    p = p.slice(1, -1).replace(/\\([0-7]{3}|.)/g, (_m, e: string) =>
-      e.length > 1 ? String.fromCharCode(parseInt(e, 8)) : GIT_ESCAPES[e] ?? e);
-    try {
-      // Octal escapes are UTF-8 bytes; already-decoded non-Latin-1 chars mean quotePath=false.
-      if (!/[^\x00-\xff]/.test(p)) {
-        p = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(p, (c) => c.charCodeAt(0)));
-      }
-    } catch {
-      // Not valid UTF-8: keep the byte-per-char form, which still shows every escaped byte.
-    }
-  }
-  return p.replace(/^[ab]\//, '');
-}
-
 /**
  * File list from a unified git patch. Extended headers are only read between `diff --git` and the
  * first hunk/binary marker, so patch content lines (always prefixed) can never spoof them.
@@ -103,10 +92,8 @@ export function parsePatchFiles(text: string, listed: readonly string[] = []): P
   let cur: PatchFileEntry | null = null;
   for (const line of text.split('\n')) {
     if (line.startsWith('diff --git ')) {
-      const rest = line.slice(11);
-      // Unquoted `a/X b/X` is symmetric; renames are corrected by `rename to` / `+++` below.
-      const b = /"(?:[^"\\]|\\.)*"$/.exec(rest)?.[0] ?? rest.slice(Math.floor(rest.length / 2) + 1);
-      files.push((cur = { path: gitPath(b), status: 'M', shown: true }));
+      // Renames are corrected by `rename to` / `+++` below.
+      files.push((cur = { path: diffGitPath(line), status: 'M', shown: true }));
       continue;
     }
     if (!cur) continue;
@@ -175,6 +162,8 @@ export function patchReviewGate(diffText: string, showFull: boolean, limit = PAT
 let reviewFor: WorktreePatchPreview | null = null;
 let reviewFull = false;
 let reviewArmed = false;
+// View state of the diff viewer; the mode is a stored preference, collapse state belongs to one preview.
+const diffState: DiffViewState = { mode: readDiffMode(), toggled: new Set(), opened: new Set() };
 
 // Content memos of the two banner slots (the store notifies on identity; equal content is not re-rendered).
 let alertKey = '';
@@ -212,9 +201,14 @@ function renderPatchPreview(activePreview: WorktreePatchPreview, wtRoomId: strin
     reviewFor = activePreview;
     reviewFull = false;
     reviewArmed = false;
+    diffState.toggled.clear();
+    diffState.opened.clear();
   }
   const diffText = activePreview.diff_text || '';
   const gate = patchReviewGate(diffText, reviewFull);
+  const diffFiles = diffText ? parseUnifiedDiff(diffText.slice(0, gate.shown)) : [];
+  // Reviewed: the whole patch is rendered and every file the large-diff guard collapsed was opened once.
+  const reviewed = gate.reviewed && unopenedLargeFiles(diffFiles, diffState) === 0;
   const applicable = Boolean(activePreview.can_apply && activePreview.changed_files?.length &&
     activePreview.base_commit && activePreview.patch_sha256);
   const applyBtn = (label: string, cls: string, disabled = false): HTMLButtonElement => {
@@ -239,7 +233,7 @@ function renderPatchPreview(activePreview: WorktreePatchPreview, wtRoomId: strin
   };
 
   // Enabled only once the whole patch is on screen; otherwise see the truncation banner below.
-  if (applicable) prevHead.appendChild(applyBtn(t('worktree.confirmApply'), 'btn-primary', !gate.reviewed));
+  if (applicable) prevHead.appendChild(applyBtn(t('worktree.confirmApply'), 'btn-primary', !reviewed));
   const closeBtn = mk('button', 'btn btn-xs', t('worktree.closePreview'));
   closeBtn.onclick = () => store.set({ worktreePatchPreview: null });
   closeBtn.style.marginLeft = 'auto';
@@ -292,9 +286,9 @@ function renderPatchPreview(activePreview: WorktreePatchPreview, wtRoomId: strin
     prevBox.appendChild(trunc);
   }
 
-  prevBox.appendChild(mk('pre', 'worktree-preview-code', diffText
-    ? diffText.slice(0, gate.shown)
-    : activePreview.diff_stat || files.map((f) => f.path).join('\n') || t('worktree.noChanges')));
+  prevBox.appendChild(diffText
+    ? renderDiffView(diffFiles, diffState, refreshBanners)
+    : mk('pre', 'worktree-preview-code', activePreview.diff_stat || files.map((f) => f.path).join('\n') || t('worktree.noChanges')));
   return prevBox;
 }
 
