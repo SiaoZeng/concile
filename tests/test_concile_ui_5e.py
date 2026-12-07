@@ -240,3 +240,47 @@ assert.equal(Math.round(s.total.costUsd * 100), 76);
 assert.equal(s.total.unpricedTurns, 1);
 assert.equal(s.eventsScanned, events.length);
 """)
+
+
+_FAKE_DOM = r"""
+class El {
+  constructor(tag) { Object.assign(this, { tagName: tag.toUpperCase(), children: [], attrs: {}, _t: '', className: '', id: '', type: '' }); }
+  append(...xs) { for (const x of xs) this.children.push(typeof x === 'string' ? { textContent: x, children: [] } : x); }
+  appendChild(x) { this.children.push(x); return x; }
+  get textContent() { return this._t + this.children.map((c) => c.textContent).join(''); }
+  set textContent(v) { this._t = String(v); this.children = []; }
+  set innerHTML(_v) { throw new Error('innerHTML must not be used'); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+}
+globalThis.document = { createElement: (tag) => new El(tag) };
+const all = (el) => [el, ...(el.children || []).flatMap(all)];
+"""
+
+
+def test_banner_component_structure_roles_and_text_only_rendering():
+    _run("export { banner } from './src/banner.ts';", _FAKE_DOM + r"""
+let dismissed = 0;
+const action = document.createElement('button');
+const b = ui.banner({ role: 'group', variant: 'interaction approval', title: '<img src=x onerror=alert(1)>',
+                      detail: 'tool <b>x</b>', body: ['plain body'], actions: [action],
+                      dismiss: { label: 'Close', onDismiss: () => { dismissed += 1; } } });
+assert.equal(b.className, 'banner interaction approval');
+assert.equal(b.getAttribute('role'), 'group');
+const title = all(b).find((e) => e.className === 'banner-title');
+assert.equal(b.getAttribute('aria-labelledby'), title.id);
+assert.equal(title.textContent, '<img src=x onerror=alert(1)>');          // text, never markup
+assert.equal(all(b).find((e) => e.className === 'banner-head').textContent, '<img src=x onerror=alert(1)> · tool <b>x</b>');
+assert.ok(all(b).find((e) => e.className === 'recovery-actions').children.includes(action));
+const close = all(b).find((e) => e.className === 'banner-close');
+assert.equal(close.getAttribute('aria-label'), 'Close');
+close.onclick();
+assert.equal(dismissed, 1);
+// Alerts carry role=alert and no name; a bare note is exactly `banner` (the patch preview relies on it).
+const alert = ui.banner({ role: 'alert', variant: 'error', body: ['Boom'] });
+assert.deepEqual([alert.className, alert.getAttribute('role'), alert.getAttribute('aria-labelledby')], ['banner error', 'alert', null]);
+assert.equal(ui.banner({ role: 'note' }).className, 'banner');
+const notice = ui.banner({ role: 'status', title: 'Notice', detail: 'a · b', separator: ' ' });
+assert.equal(notice.textContent, 'Notice a · b');
+assert.notEqual(all(notice).find((e) => e.className === 'banner-title').id, title.id);
+""")

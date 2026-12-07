@@ -32,7 +32,7 @@ export type StatusErrorSource = '' | 'poll' | 'action';
 /**
  * Server-derived room state and the user-visible status: the store's domain (plan 5E, P2-13). Written only by
  * `store.set` (snapshot application, optimistic patches, dispatch results), read through `ST` and observed with
- * `store.subscribe(selector, …)` (banners, notifications, cost dashboard). `S` keeps the imperative render
+ * `store.subscribe(selector, …)` (banners, notifications). `S` keeps the imperative render
  * bookkeeping (timers, poll cursors, DOM caches, live cards) that no subscriber renders from.
  */
 export interface AppState {

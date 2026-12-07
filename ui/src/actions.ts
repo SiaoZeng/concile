@@ -282,7 +282,7 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
       }
     }
   }
-  // One store write: subscribers (banners, notifications, cost dashboard) render once per snapshot.
+  // One store write: subscribers (banners, notifications) render once per snapshot.
   store.set(snapshotPatch(snap, roomChanged));
 
   if (roomChanged) {

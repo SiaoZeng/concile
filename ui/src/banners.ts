@@ -1,5 +1,5 @@
+import { banner } from './banner';
 import { getLocale, t, type MessageKey } from './i18n';
-import { escapeHtml } from './markdown';
 import { clearStatusError, D, H, S, selectAlert, selectBannerInputs, ST, store } from './state';
 import { shallowEqual } from './store';
 import type { WorktreePatchPreview } from './types';
@@ -274,7 +274,7 @@ function renderPatchPreview(activePreview: WorktreePatchPreview, wtRoomId: strin
   }
 
   if (!gate.reviewed && (diffText || files.length > 0)) {
-    const trunc = mk('div', 'banner');
+    const trunc = banner({ role: 'note' });
     trunc.style.margin = '0';
     const bytes = (activePreview as PreviewWithSize).patch_bytes_len ?? '?';
     trunc.appendChild(mk('div', undefined, gate.complete
@@ -307,22 +307,22 @@ function updateAlertBanners(): void {
   alertSlot.innerHTML = '';
 
   if (ST.httpAuthRequired) {
-    const b = mk('div', 'banner error');
-    b.setAttribute('role', 'alert');
-    b.innerHTML = `<strong>${escapeHtml(t('auth.requiredTitle'))}:</strong> ${escapeHtml(ST.httpAuthError || t('auth.requiredBody'))}`;
-    alertSlot.appendChild(b);
+    alertSlot.appendChild(banner({
+      role: 'alert',
+      variant: 'error',
+      title: `${t('auth.requiredTitle')}:`,
+      detail: ST.httpAuthError || t('auth.requiredBody'),
+      separator: ' ',
+    }));
     return;
   }
   if (ST.statusError) {
-    const b = mk('div', 'banner error');
-    b.setAttribute('role', 'alert');
-    const closeBtn = mk('button', 'banner-close', '×');
-    closeBtn.setAttribute('aria-label', t('worktree.closePreview'));
-    closeBtn.onclick = () => {
-      clearStatusError();
-    };
-    b.append(mk('span', 'banner-text', ST.statusError), closeBtn);
-    alertSlot.appendChild(b);
+    alertSlot.appendChild(banner({
+      role: 'alert',
+      variant: 'error',
+      body: [mk('span', 'banner-text', ST.statusError)],
+      dismiss: { label: t('dialog.close'), onDismiss: () => clearStatusError() },
+    }));
   }
 }
 
@@ -561,17 +561,14 @@ export function updateBanners(): void {
   }
 
   for (const inter of interactiveItems) {
-    const card = mk('div', `banner interaction ${inter.kind === 'approval' ? 'approval' : 'user-input'}`);
     const p = inter.payload || {};
     const sc = inter.scope || {};
-    const title = mk('div');
     const titleKey = inter.kind === 'user_input' ? 'interaction.userInputTitle' : 'interaction.approvalTitle';
     const methodLabel = String(p.method || p.params?.tool_name || '');
-    title.innerHTML = `<strong>${escapeHtml(t(titleKey, { seat: inter.seat_handle || 'agent' }))}</strong>${methodLabel ? ' · ' + escapeHtml(methodLabel) : ''}`;
     const meta = mk('div', 'recovery-meta');
     const params = p.params || {};
     meta.appendChild(mk('pre', undefined, JSON.stringify(params, null, 2)));
-    const actions = mk('div', 'recovery-actions');
+    const actions: Node[] = [];
     const resolvePayload = (decision: string, extra: Record<string, any> = {}) => ({
       action: 'resolve_interaction',
       room_id: ST.currentRoom?.room_id,
@@ -584,7 +581,7 @@ export function updateBanners(): void {
     });
 
     if (inter.kind === 'approval') {
-      actions.append(
+      actions.push(
         mkActionBtn(t('interaction.approveBtn'), 'primary', () => H.dispatch(resolvePayload('approve')), { toastKey: 'interaction.resolvedToast' }),
         mkActionBtn(t('interaction.denyBtn'), '', () => H.dispatch(resolvePayload('deny')), { toastKey: 'interaction.resolvedToast' }),
       );
@@ -664,15 +661,20 @@ export function updateBanners(): void {
       const btnRow = mk('div', 'recovery-actions');
       btnRow.append(submitBtn, cancelBtn);
       form.appendChild(btnRow);
-      actions.appendChild(form);
+      actions.push(form);
     }
-    card.append(title, meta, actions);
-    bodySlot.appendChild(card);
+    bodySlot.appendChild(banner({
+      role: 'group',
+      variant: `interaction ${inter.kind === 'approval' ? 'approval' : 'user-input'}`,
+      title: t(titleKey, { seat: inter.seat_handle || 'agent' }),
+      detail: methodLabel,
+      body: [meta],
+      actions,
+    }));
   }
 
   // Rewind confirmation cards (`rewind_confirm`)
   for (const inter of rewindItems) {
-    const card = mk('div', 'banner interaction rewind');
     const p = inter.payload || {};
     const sc = inter.scope || {};
     const targetSeq = p.target_seq ?? sc.target_seq ?? 0;
@@ -681,8 +683,6 @@ export function updateBanners(): void {
     const baseHead = String(p.base_head || '').slice(0, 10);
     const expectedAnchorHash = sc.workspace_anchor_hash || p.workspace_anchor_hash || undefined;
 
-    const title = mk('div');
-    title.appendChild(mk('strong', undefined, t('interaction.rewindTitle', { seq: targetSeq })));
     const kvRow = mk('div', 'interaction-kv-row');
     kvRow.append(
       mk('span', 'interaction-kv-pill', t('interaction.rewindScope', { scope: rewindScope })),
@@ -699,7 +699,6 @@ export function updateBanners(): void {
     if (changedFiles.length > 0) metaParts.push(t('recovery.changedFiles', { files: changedFiles.join(', ') }));
     const meta = mk('div', 'recovery-meta', metaParts.join(' · '));
 
-    const actions = mk('div', 'recovery-actions');
     const runRewind = (decision: 'confirm_chat_only' | 'confirm_chat_and_files' | 'cancel') => {
       const payloadArgs: Record<string, any> = {
         action: 'resolve_interaction',
@@ -710,35 +709,30 @@ export function updateBanners(): void {
       if (expectedAnchorHash) payloadArgs.expected_workspace_anchor_hash = expectedAnchorHash;
       return H.dispatch(payloadArgs);
     };
-    actions.append(
-      mkActionBtn(t('interaction.rewindChatOnlyBtn'), 'btn-primary', () => runRewind('confirm_chat_only'), { toastKey: 'interaction.resolvedToast' }),
-      mkActionBtn(t('interaction.rewindChatAndFilesBtn'), 'btn-danger', () => runRewind('confirm_chat_and_files'), {
-        disabled: !gitVerified,
-        title: gitVerified ? undefined : t('interaction.rewindGitUnverified'),
-        toastKey: 'interaction.resolvedToast',
-      }),
-      mkActionBtn(t('interaction.cancelBtn'), '', () => runRewind('cancel'), { toastKey: 'interaction.resolvedToast' }),
-    );
-    card.append(title, kvRow);
-    if (meta.textContent) card.appendChild(meta);
-    card.appendChild(actions);
-    bodySlot.appendChild(card);
+    bodySlot.appendChild(banner({
+      role: 'group',
+      variant: 'interaction rewind',
+      title: t('interaction.rewindTitle', { seq: targetSeq }),
+      body: meta.textContent ? [kvRow, meta] : [kvRow],
+      actions: [
+        mkActionBtn(t('interaction.rewindChatOnlyBtn'), 'btn-primary', () => runRewind('confirm_chat_only'), { toastKey: 'interaction.resolvedToast' }),
+        mkActionBtn(t('interaction.rewindChatAndFilesBtn'), 'btn-danger', () => runRewind('confirm_chat_and_files'), {
+          disabled: !gitVerified,
+          title: gitVerified ? undefined : t('interaction.rewindGitUnverified'),
+          toastKey: 'interaction.resolvedToast',
+        }),
+        mkActionBtn(t('interaction.cancelBtn'), '', () => runRewind('cancel'), { toastKey: 'interaction.resolvedToast' }),
+      ],
+    }));
   }
 
   // Handover confirmation cards (`handover_confirm`)
   for (const inter of handoverItems) {
-    const card = mk('div', 'banner interaction handover');
     const p = inter.payload || {};
     const sc = inter.scope || {};
     const expectedGoalRevision = sc.goal_revision ?? p.goal_revision;
     const expectedPolicyHash = sc.policy_hash || p.target_policy?.policy_hash || undefined;
 
-    const title = mk('div');
-    title.appendChild(mk('strong', undefined, t('interaction.handoverTitle', {
-      source: String(p.source_seat || sc.source_seat || 'agent'),
-      target: String(p.target_seat || sc.target_seat || inter.seat_handle || 'agent'),
-      provider: String(p.target_provider || sc.target_provider || 'provider'),
-    })));
     const objEl = mk('div', 'recovery-meta', t('interaction.handoverObjective', { objective: String(p.objective || inter.goal_id || '—') }));
     const kvRow = mk('div', 'interaction-kv-row');
     kvRow.append(
@@ -749,7 +743,6 @@ export function updateBanners(): void {
     const preview = mk('pre', undefined, t('workflow.handoverEvidence', {
       diff: JSON.stringify(p.diff_ref || {}), tests: JSON.stringify(p.test_evidence || {}),
     }));
-    const actions = mk('div', 'recovery-actions');
     const runHandover = (decision: 'approve' | 'deny') => {
       const payloadArgs: Record<string, any> = {
         action: 'resolve_interaction',
@@ -764,29 +757,33 @@ export function updateBanners(): void {
       if (expectedPolicyHash) payloadArgs.expected_policy_hash = String(expectedPolicyHash);
       return H.dispatch(payloadArgs);
     };
-    actions.append(
-      mkActionBtn(t('interaction.approveBtn'), 'btn-primary', () => runHandover('approve'), { toastKey: 'interaction.resolvedToast' }),
-      mkActionBtn(t('interaction.denyBtn'), 'btn-danger', () => runHandover('deny'), { toastKey: 'interaction.resolvedToast' }),
-    );
-    card.append(title, objEl, kvRow, preview, actions);
-    bodySlot.appendChild(card);
+    bodySlot.appendChild(banner({
+      role: 'group',
+      variant: 'interaction handover',
+      title: t('interaction.handoverTitle', {
+        source: String(p.source_seat || sc.source_seat || 'agent'),
+        target: String(p.target_seat || sc.target_seat || inter.seat_handle || 'agent'),
+        provider: String(p.target_provider || sc.target_provider || 'provider'),
+      }),
+      body: [objEl, kvRow, preview],
+      actions: [
+        mkActionBtn(t('interaction.approveBtn'), 'btn-primary', () => runHandover('approve'), { toastKey: 'interaction.resolvedToast' }),
+        mkActionBtn(t('interaction.denyBtn'), 'btn-danger', () => runHandover('deny'), { toastKey: 'interaction.resolvedToast' }),
+      ],
+    }));
   }
 
   for (const inter of recoveryItems) {
-    const card = mk('div', 'banner recovery');
     const p = inter.payload || {};
     const sc = inter.scope || {};
     const isCrossRoom = Boolean(ST.currentRoom && inter.room_id && inter.room_id !== ST.currentRoom.room_id);
-    const srcTag = isCrossRoom ? ` (${escapeHtml(String(p.source_room_title || inter.room_id))})` : '';
-    const title = mk('div');
-    title.innerHTML = `<strong>${escapeHtml(t('recovery.title', { seat: inter.seat_handle || 'codex' }))}${srcTag}</strong> · ${escapeHtml(String(p.objective || inter.goal_id || ''))}`;
+    const srcTag = isCrossRoom ? ` (${String(p.source_room_title || inter.room_id)})` : '';
     const changedFiles = Array.isArray(p.changed_files) ? p.changed_files : [];
     const recParts: string[] = [];
     if (p.reason) recParts.push(String(p.reason));
     if (p.summary && String(p.summary) !== String(p.reason || '')) recParts.push(String(p.summary));
     if (changedFiles.length > 0) recParts.push(t('recovery.changedFiles', { files: changedFiles.slice(0, 6).join(', ') }));
     const meta = mk('div', 'recovery-meta', recParts.join(' · '));
-    const actions = mk('div', 'recovery-actions');
     const curRoomId = ST.currentRoom?.room_id || '';
     const runRecovery = (decision: 'resume_from_checkpoint' | 'discard_goal') => H.dispatch({
       action: 'resolve_interaction',
@@ -801,17 +798,20 @@ export function updateBanners(): void {
     const onDone = isCrossRoom
       ? () => { void H.fetchState(S.desiredRoomId || ST.currentRoom?.room_id || curRoomId, true); }
       : undefined;
-    actions.append(
-      mkActionBtn(t('recovery.resumeBtn'), 'primary', () => runRecovery('resume_from_checkpoint'), { toastKey: 'recovery.resolvedToast', onDone }),
-      mkActionBtn(t('recovery.discardBtn'), '', () => runRecovery('discard_goal'), { toastKey: 'recovery.resolvedToast', onDone }),
-    );
-    card.append(title, meta, actions);
-    bodySlot.appendChild(card);
+    bodySlot.appendChild(banner({
+      role: 'group',
+      variant: 'recovery',
+      title: `${t('recovery.title', { seat: inter.seat_handle || 'codex' })}${srcTag}`,
+      detail: String(p.objective || inter.goal_id || ''),
+      body: [meta],
+      actions: [
+        mkActionBtn(t('recovery.resumeBtn'), 'primary', () => runRecovery('resume_from_checkpoint'), { toastKey: 'recovery.resolvedToast', onDone }),
+        mkActionBtn(t('recovery.discardBtn'), '', () => runRecovery('discard_goal'), { toastKey: 'recovery.resolvedToast', onDone }),
+      ],
+    }));
   }
   if (latestDissent?.detected && Array.isArray(latestDissent.notes) && latestDissent.notes.length > 0) {
-    const b = mk('div', 'banner');
-    b.innerHTML = `<strong>${escapeHtml(t('banner.notice'))}</strong> ${escapeHtml(latestDissent.notes.join(' · '))}`;
-    bodySlot.appendChild(b);
+    bodySlot.appendChild(banner({ role: 'status', title: t('banner.notice'), detail: latestDissent.notes.join(' · '), separator: ' ' }));
   }
 }
 
