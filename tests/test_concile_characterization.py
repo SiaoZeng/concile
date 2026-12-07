@@ -743,6 +743,49 @@ def test_autopilot_serial_toggle_runs_next_wave_inline(harness_factory):
     compare_golden("send_message_autopilot_serial_toggle_inline", _autopilot_snapshot(h, [out]))
 
 
+def test_autopilot_serial_drain_while_seats_run(harness_factory):
+    """`serial_writers` switched on while @pi still runs wave 1 of a rolling session: the coordinator evaluates
+    @codex alone, must not start a second writer beside @pi and drains first (`Transition.SERIAL_DRAIN`; @codex
+    becomes a pending wake). Once @pi is back, the next two-seat chat wave runs serially; `quorum_done`.
+
+    The transition hook marks the drain, so @pi returns only after it (no timing)."""
+    from concile.turns.coordinator import Transition
+
+    h = harness_factory(gates=["codex:r1", "pi:r1"], auto_mode="complete", auto_max_rounds=5)
+    h.orch._autopilot_rolling_grace_s = 0.0
+    transitions: List[Any] = []
+
+    def _hook(_coord: Any, transition: Any, info: Dict[str, Any]) -> None:
+        transitions.append((transition, info))
+        if transition is Transition.SERIAL_DRAIN:
+            h.gates.mark("coord:serial_drain")
+
+    h.orch._autopilot_transition_hook = _hook
+    codex, pi = h.providers["codex"], h.providers["pi"]
+    codex.script("reply", text=_reply("Parser drafted.", "continue", "write unit tests for the parser next"),
+                 gate="codex:r1")
+    codex.script("reply", text=_reply("Tests written.", "done", "parser and tests complete"))
+    pi.script("reply", text=_reply("Outline drafted.", "continue", "write the usage section of the docs next"),
+              gate="pi:r1")
+    pi.script("reply", text=_reply("Docs written.", "done", "documentation complete"))
+    box = h.send_async("Build the parser and document it")
+    h.gates.wait_reached("codex:r1")
+    h.gates.wait_reached("pi:r1")
+    h.log.ensure_room(room_id=h.room_id, serial_writers=True)
+    h.gates.release("codex:r1")
+    h.gates.wait_passed("coord:serial_drain")
+    h.gates.release("pi:r1")
+    out = h.finish(box)
+    assert out["autopilot"]["stop_reason"] == "quorum_done"
+    drains = [info for tr, info in transitions if tr is Transition.SERIAL_DRAIN]
+    assert drains == [{"in_flight": ["pi"], "wakes": ["codex"]}]
+    launches = [info for tr, info in transitions if tr is Transition.LAUNCH]
+    assert [(launch["targets"], launch["kind"]) for launch in launches] == [(["codex", "pi"], "serial")]
+    hist = h.gates.history
+    assert hist.index("passed:codex:returning#2") < hist.index("passed:pi:entered#2")
+    compare_golden("send_message_autopilot_serial_drain", _autopilot_snapshot(h, [out]))
+
+
 def test_send_message_unknown_recipient_leaves_request_reserved(harness_factory):
     """Pinned as found (suspicious): an unresolvable `@mention` raises while targets are resolved, before the
     pre-dispatch rejection path exists, so a journaled request keeps its reserved status instead of `failed`."""
