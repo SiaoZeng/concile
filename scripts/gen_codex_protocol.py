@@ -9,8 +9,8 @@ The full bundle is ~6 MiB of JSON Schema (883 v2 definitions). Concile needs a c
 * every method name per direction (client requests / notifications, server requests / notifications), so the
   adapter can be checked against the protocol of the installed binary (unknown methods are warned about once);
 * the parameter shape (`required`, `properties`) of exactly the methods Concile's Codex code mentions as string
-  literals (found by AST over ``concile/codex_adapter.py`` and ``concile/providers/codex/*.py``), for the
-  runtime required-field check and the schema tests;
+  literals (found by AST over ``concile/codex_adapter.py``, ``concile/providers/codex/*.py`` and the live probe
+  ``scripts/live_restart_codex.py``), for the runtime required-field check and the schema tests;
 * the few enums the adapter branches on (turn status, thread item types, goal status, `codexErrorInfo` values).
 
 Usage: ``python3 scripts/gen_codex_protocol.py [--codex /path/to/codex] [--check]``. ``--check`` exits 1 when
@@ -33,7 +33,10 @@ from typing import Any, Dict, Iterable, List, Mapping, Set, Tuple
 
 REPO = Path(__file__).resolve().parents[1]
 OUT = REPO / "concile" / "providers" / "codex" / "_generated" / "app_server_protocol.py"
-SCANNED = [REPO / "concile" / "codex_adapter.py", *sorted((REPO / "concile" / "providers" / "codex").glob("*.py"))]
+# The live probe sends requests the adapter does not (`account/read`); its shapes belong in the digest too, or
+# `check_request` warns "no parameter shape in the digest" for a request that is correct.
+SCANNED = [REPO / "concile" / "codex_adapter.py", *sorted((REPO / "concile" / "providers" / "codex").glob("*.py")),
+           REPO / "scripts" / "live_restart_codex.py"]
 TIMEOUT_S = 60
 
 # (schema file, digest name, frames carry an `id`)

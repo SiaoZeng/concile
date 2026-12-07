@@ -324,7 +324,8 @@ def test_every_method_the_adapter_names_exists_in_the_installed_protocol() -> No
 
 def test_requests_the_adapter_sends_match_the_digest() -> None:
     sent = 0
-    for path in CODEX_SOURCES:
+    # The live probe's own requests (`account/read`) are in the digest too (`gen_codex_protocol.SCANNED`).
+    for path in [*CODEX_SOURCES, REPO / "scripts" / "live_restart_codex.py"]:
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                     and node.func.attr in ("_request", "_mutating_request") and node.args

@@ -952,7 +952,7 @@ def test_live_agy_acp_lean_profile_spawns_zero_child_mcp_servers(tmp_path):
     if not binary:
         pytest.skip("Local `agy` CLI is not installed")
     adapter = AgyAdapter(data_dir=tmp_path / "concile_data", prefer_acp=True)
-    client = adapter._build_acp_client(binary, "lean", isolated_app_data=True)
+    client = adapter._build_acp_client(adapter._acp_launch(binary, "lean", isolated_app_data=True))
     try:
         caps = client.connect(access_mode="read-only", cwd=str(tmp_path), timeout=20.0)
         assert caps["protocol_version"] == 1
