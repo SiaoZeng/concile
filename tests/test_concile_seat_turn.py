@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
 
 from concile.codex_adapter import CodexTurnError
 from concile.ledger_common import StaleInteractionError
-from concile.providers.base import InstanceSpec, TurnCallbacks, TurnTerminal, run_turn
+from concile.providers.base import InstanceSpec, ProviderFailure, TurnCallbacks, TurnTerminal, run_turn
 from concile.providers.codex.session import codex_failure
 from concile.providers.drivers import default_capabilities
 from concile.providers.failure import classify_failure
@@ -242,7 +242,8 @@ def test_fail_phase_checkpoints_and_records_the_classified_error() -> None:
     assert patches[1][0][2] == {"outcome_unknown": True}
     assert turn.st.total_tokens == 9 and turn.st.finished.is_set()
     assert turn.st.result == {"handle": "seat", "ok": False, "status": "error", "error": "boom", "text": "",
-                              "outcome_unknown": True, "timed_out": False, "user_stopped": True}
+                              "outcome_unknown": True, "timed_out": False, "user_stopped": True,
+                              "failure_class": "outcome_unknown", "reset_at": None}
     assert host.log.named("acknowledge_delivered_events") == []  # a failed turn acknowledges nothing
 
 
@@ -384,3 +385,176 @@ def test_retry_with_full_history_acknowledges_against_the_rebuilt_projection() -
     turn.finalize(out)
     acks = host.log.named("acknowledge_delivered_events")
     assert [(list(args[2]), kwargs["floor_seq"]) for args, kwargs in acks] == [([20, 21, 22], 19), ([20, 21, 22, 7], 19)]
+
+
+# --------------------------------------------------------------------------- retry/backoff (plan 5D)
+
+
+class _Clock:
+    def __init__(self, now: float = 1_800_000_000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _ClockEvent(threading.Event):
+    """The seat's Stop event: `wait` advances the fake clock (no real sleep); `stop_on_wait` sets it instead."""
+
+    def __init__(self, clock: _Clock, *, stop_on_wait: bool = False) -> None:
+        super().__init__()
+        self.clock, self.stop_on_wait = clock, stop_on_wait
+        self.waited = 0.0
+
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        if self.stop_on_wait:
+            self.set()
+        else:
+            self.clock.now += timeout or 0.0
+            self.waited += timeout or 0.0
+        return self.is_set()
+
+
+def _http_instance(retry: Tuple[str, ...] = ()) -> Instance:
+    from concile.providers.drivers import DRIVER_SPECS
+
+    config = DRIVER_SPECS["openai_http"].validate_config(
+        {"base_url": "http://127.0.0.1:8013/v1", **({"retry": list(retry)} if retry else {})})
+    spec = InstanceSpec(instance_id="local", driver="openai_http", label="Local", config=config)
+    return Instance(spec=spec, driver=_Driver(), capabilities=DRIVER_SPECS["openai_http"].capabilities(config))
+
+
+def _retrying_turn(outcomes: List[Any], *, instance: Optional[Instance] = None, stop_on_wait: bool = False,
+                   **turn_kwargs: Any) -> Tuple[SeatTurn, SimpleNamespace, _ClockEvent, List[Optional[str]]]:
+    """A seat turn whose provider attempts follow `outcomes`: a dict completes, `(exc, failure, before)` fails as
+    the driver classified it, after `before(turn)` simulated what the attempt did (stream, tools, ...)."""
+    from concile.turns.seat_turn import AttemptTrace
+
+    turn, host = _turn(instance=instance or _http_instance(), **turn_kwargs)
+    clock = _Clock()
+    stop = _ClockEvent(clock, stop_on_wait=stop_on_wait)
+    turn.st.cancel_ev = stop
+    turn.w.seat_cancelled = lambda _handle: stop.is_set()
+    turn.wall_clock = turn.mono_clock = clock  # type: ignore[assignment]
+    turn.jitter_source = lambda: 0.5  # type: ignore[assignment]
+    attempts: List[Optional[str]] = []
+
+    def _invoke_once(prompt_text: str, tid: Optional[str]) -> Dict[str, Any]:
+        attempts.append(tid)
+        turn.st.provider_failure = None
+        turn.st.trace = AttemptTrace(native_session_id=str(tid or ""))
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, dict):
+            return outcome
+        exc, failure, before = outcome
+        turn.st.provider_failure = (exc, failure)
+        if before is not None:
+            before(turn)
+        raise exc
+
+    turn._invoke_once = _invoke_once  # type: ignore[method-assign]
+    return turn, host, stop, attempts
+
+
+def _http_429(reset_in: Optional[float] = None, now: float = 1_800_000_000.0) -> Tuple[Any, ProviderFailure]:
+    from concile.providers.openai_http.runtime import HttpTurnError
+    from concile.providers.openai_http.session import _failure
+
+    exc = HttpTurnError("Local: HTTP 429", code="http_429", retryable=True, status=429,
+                        reset_at=None if reset_in is None else now + reset_in)
+    return exc, _failure(exc)
+
+
+def test_seat_turn_retries_a_rate_limit_after_retry_after_and_shows_the_wait() -> None:
+    first, second = _http_429(reset_in=7.0), _http_429()
+    turn, host, stop, attempts = _retrying_turn([(*first, None), (*second, None), {"response": "ok"}])
+    assert turn._invoke("prompt", "thr_1") == {"response": "ok"}
+    assert attempts == ["thr_1", "thr_1", "thr_1"]
+    assert stop.waited == pytest.approx(7.0 + 4.0)  # Retry-After, then base 2s * 2 for the 2nd retry
+    notes = [args[2]["activity"] for args, _ in host.log.coalescer.named("update_seat")]
+    assert notes == ["Retrying in 7s (rate limit), attempt 2/3…", "Retrying in 4s (rate limit), attempt 3/3…"]
+
+
+def test_seat_turn_gives_up_after_max_attempts_with_the_last_error() -> None:
+    errors = [_http_429() for _ in range(3)]
+    turn, _host, _stop, attempts = _retrying_turn([(*e, None) for e in errors])
+    with pytest.raises(TurnExecutionError) as info:
+        turn._invoke("prompt", None)
+    assert info.value is errors[-1][0] and len(attempts) == 3
+
+
+def test_stop_during_backoff_ends_the_turn_at_once_as_cancelled() -> None:
+    turn, host, stop, attempts = _retrying_turn(
+        [(*_http_429(reset_in=60.0), None), {"response": "never"}], stop_on_wait=True,
+        stop_directives=[{"room_id": "room_1", "cancel_all": False, "cancel_seats": ["seat"]}])
+    with pytest.raises(TurnCancelledError) as info:
+        turn._invoke("prompt", "thr_1")
+    assert attempts == ["thr_1"] and stop.waited == 0.0  # no second attempt, no time spent waiting
+    turn.fail(info.value)
+    assert turn.st.result["status"] == "cancelled" and turn.st.result["user_stopped"] is True
+    assert turn.st.result["error"] == "Stopped while waiting to retry."
+
+
+@pytest.mark.parametrize("what", ["streamed", "partial_text", "delivered", "new_session", "mutating", "tool",
+                                  "runtime_request", "outcome_unknown", "stopped"])
+def test_no_retry_after_delivery_side_effects_or_stop(what: str) -> None:
+    exc, failure = _http_429()
+    if what == "partial_text":
+        exc.partial_text = "half an answer"
+    if what == "outcome_unknown":
+        exc.outcome_unknown = True
+    before = {
+        "streamed": lambda tr: tr._on_delta("partial", ""),
+        "delivered": lambda tr: setattr(tr.st, "context_delivered", True),
+        "new_session": lambda tr: setattr(tr.st.trace, "new_session", True),
+        "mutating": lambda tr: setattr(tr.st, "mutating_sent", True),
+        "tool": lambda tr: tr._on_provider_activity("Tool: Bash"),
+        "runtime_request": lambda tr: setattr(tr.st.trace, "runtime_request", True),
+        "stopped": lambda tr: tr.st.cancel_ev.set(),
+    }.get(what)
+    turn, host, stop, attempts = _retrying_turn([(exc, failure, before), {"response": "never"}])
+    with pytest.raises(TurnExecutionError) as info:
+        turn._invoke("prompt", "thr_1")
+    assert info.value is exc and attempts == ["thr_1"] and stop.waited == 0.0
+    assert not any("activity" in args[2] and "Retrying" in str(args[2]["activity"])
+                   for args, _ in host.log.coalescer.named("update_seat"))
+
+
+def test_no_retry_of_an_error_the_driver_did_not_classify_or_a_cli_default() -> None:
+    exc, failure = _http_429()
+    other = TurnExecutionError("raised elsewhere")
+    classified_elsewhere = lambda tr: setattr(tr.st, "provider_failure", (exc, failure))
+    turn, _host, _stop, attempts = _retrying_turn([(other, failure, classified_elsewhere)])
+    with pytest.raises(TurnExecutionError):
+        turn._invoke("prompt", None)
+    assert len(attempts) == 1
+    cli = _instance(TEMPLATE_PROVIDER)  # CLI driver default: max_attempts=1
+    turn, _host, _stop, attempts = _retrying_turn([(exc, failure, None)], instance=cli)
+    with pytest.raises(TurnExecutionError):
+        turn._invoke("prompt", None)
+    assert len(attempts) == 1
+
+
+def test_per_instance_override_enables_a_cli_retry_and_switches_http_off() -> None:
+    from concile.providers.drivers import DRIVER_SPECS
+
+    exc = TurnExecutionError("Pi turn failed: rate limit")
+    limit = ProviderFailure("usage_limit", "rate limit", retryable=True)
+    config = DRIVER_SPECS["pi"].validate_config({"retry": ["max_attempts=2", "base_delay_s=5"]})
+    pi = Instance(spec=InstanceSpec(instance_id="pi-r", driver="pi", label="Pi", config=config), driver=_Driver(),
+                  capabilities=default_capabilities("pi"))
+    turn, _host, stop, attempts = _retrying_turn([(exc, limit, None), {"response": "ok"}], instance=pi)
+    assert turn._invoke("prompt", None) == {"response": "ok"} and len(attempts) == 2 and stop.waited == pytest.approx(5.0)
+    off = _http_instance(retry=("max_attempts=1",))
+    turn, _host, _stop, attempts = _retrying_turn([(*_http_429(), None)], instance=off)
+    with pytest.raises(TurnExecutionError):
+        turn._invoke("prompt", None)
+    assert len(attempts) == 1
+
+
+def test_fail_records_the_failure_class_and_reset_for_the_autopilot() -> None:
+    exc, failure = _http_429(reset_in=90.0)
+    turn, _host, _stop, _attempts = _retrying_turn([])
+    turn.st.provider_failure = (exc, failure)
+    turn.fail(exc)
+    assert (turn.st.result["failure_class"], turn.st.result["reset_at"]) == ("usage_limit", failure.reset_at)

@@ -417,10 +417,20 @@ def test_429_is_a_usage_limit_with_reset_at(fake):
 
 
 @pytest.mark.parametrize("locale", ["en", "de", "zh-TW"])
-def test_429_message_is_a_usage_limit_in_every_locale(locale):
-    from concile.autopilot import is_usage_limit_error
+def test_429_is_a_usage_limit_by_status_in_every_locale(locale):
+    """Plan 5D: the class comes from the HTTP status, not from the (localized) message text."""
+    from concile.providers.openai_http.runtime import HttpTurnError
+    from concile.providers.openai_http.session import _failure
 
-    assert is_usage_limit_error(t("http_provider.rate_limited", locale, provider="Local", retry="", detail="x"))
+    exc = HttpTurnError(t("http_provider.rate_limited", locale, provider="Local", retry="", detail="x"),
+                        code="http_429", retryable=True, reset_at=123.0, status=429)
+    assert (_failure(exc).cls, _failure(exc).reset_at, _failure(exc).retryable) == ("usage_limit", 123.0, True)
+    plain = HttpTurnError("Local: slow down", code="http_429", retryable=True, status=429)  # no limit wording
+    assert _failure(plain).cls == "usage_limit"
+    busy = HttpTurnError("Local: HTTP 503", code="http_503", retryable=True, reset_at=50.0, status=503)
+    assert (_failure(busy).cls, _failure(busy).reset_at, _failure(busy).retryable) == ("provider_error", 50.0, True)
+    auth = HttpTurnError("Local: HTTP 401", code="auth", retryable=False, status=401)
+    assert (_failure(auth).cls, _failure(auth).retryable) == ("provider_error", False)
 
 
 def test_401_is_an_auth_failure_without_the_secret(fake, secret_env):

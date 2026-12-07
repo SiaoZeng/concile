@@ -25,6 +25,7 @@ from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
 from concile.providers.acp.flavors import GENERIC_FLAVOR, AcpFlavor, build_acp_flavors
 from concile.providers.base import AccessModeOption, Capabilities
 from concile.providers.openai_http import config as openai_http_config
+from concile.providers.retry import RETRY_CONFIG_KEY, RetryPolicy, normalize_retry_lines, parse_retry_lines
 from concile.providers.timeouts import TimeoutPolicy
 
 # --------------------------------------------------------------------------- credential sets
@@ -179,6 +180,8 @@ class ConfigField:
     enum: Tuple[str, ...] = ()
     label_key: str = ""
     help_key: str = ""
+    # Absent from a normalized config unless set: the driver default applies (the generic `retry` field).
+    optional: bool = False
 
     def __post_init__(self) -> None:
         if self.kind not in CONFIG_FIELD_KINDS:
@@ -211,12 +214,25 @@ class ConfigField:
 
 
 def check_config_schema(kind: str, schema: Tuple[ConfigField, ...], config: Mapping[str, Any]) -> None:
-    """Structural schema check of a complete normalized config (every schema key present, no other key)."""
+    """Structural schema check of a complete normalized config (every non-optional key present, no other key)."""
     _reject_unknown_keys(kind, config, tuple(f.name for f in schema))
     for f in schema:
         if f.name not in config:
+            if f.optional:
+                continue
             raise ValueError(f"{kind}: config is missing `{f.name}`")
         f.check(kind, config[f.name])
+
+
+# Generic per-instance retry override of every driver (plan 5D, `providers.retry`): `key=value` lines over the
+# driver's `retry_default`; stored only when set, so configs without an override keep their exact shape.
+RETRY_FIELD = ConfigField(RETRY_CONFIG_KEY, "lines", optional=True)
+
+# Driver defaults. A CLI retries its own transport errors and its usage limits reset in hours, so the turn
+# engine does not retry it again unless an instance enables it (`max_attempts`); an HTTP endpoint gets the
+# usual bounded backoff for 429 / 5xx / network errors (only failures its driver marks `retryable`).
+CLI_RETRY_DEFAULT = RetryPolicy(max_attempts=1)
+HTTP_RETRY_DEFAULT = RetryPolicy(max_attempts=3, base_delay_s=2.0, max_delay_s=60.0, jitter=0.2)
 
 
 class DriverSpec:
@@ -229,8 +245,10 @@ class DriverSpec:
     # Drivers without it accept no `env` entries: an overlay they would silently ignore is rejected.
     env_overlay: bool = False
     credential_env: FrozenSet[str] = frozenset()
-    # Declarative config schema: the single source of the config keys (`config_keys`) and of the UI form.
-    config_schema: Tuple[ConfigField, ...] = ()
+    # Declarative config schema: the single source of the config keys (`config_keys`) and of the UI form. Every
+    # driver's schema ends with the generic optional `RETRY_FIELD`.
+    config_schema: Tuple[ConfigField, ...] = (RETRY_FIELD,)
+    retry_default: RetryPolicy = CLI_RETRY_DEFAULT
 
     @property
     def config_keys(self) -> Tuple[str, ...]:
@@ -240,10 +258,22 @@ class DriverSpec:
         return {}
 
     def validate_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
+        """The normalized config: the driver's own keys (`validate_driver_config`) plus a set `retry` override."""
         _reject_unknown_keys(self.kind, config, self.config_keys)
-        out = {**self.default_config(), **dict(config)}
+        out = self.validate_driver_config({k: v for k, v in config.items() if k != RETRY_CONFIG_KEY})
+        retry = normalize_retry_lines(self.kind, config.get(RETRY_CONFIG_KEY, []), self.retry_default)
+        if retry:
+            out[RETRY_CONFIG_KEY] = retry
         check_config_schema(self.kind, self.config_schema, out)
         return out
+
+    def validate_driver_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
+        """Hook: normalize the driver's own keys (`config` has no `retry`); raise ValueError."""
+        return {**self.default_config(), **dict(config)}
+
+    def retry_policy(self, config: Mapping[str, Any]) -> RetryPolicy:
+        """The retry policy of an instance with the (validated) `config`."""
+        return parse_retry_lines(self.kind, config.get(RETRY_CONFIG_KEY, []), self.retry_default)
 
     def describe(self) -> Dict[str, Any]:
         """Catalog entry of the driver (`providerDrivers`): what the instance editor needs, no capabilities."""
@@ -369,7 +399,7 @@ class AntigravityDriver(DriverSpec):
     label = "Antigravity (Gemini / Claude)"
     credential_env = ANTIGRAVITY_CREDENTIAL_ENV
     config_schema = (ConfigField("transport", "select", enum=AGY_TRANSPORTS, label_key="instance.field.transport",
-                                 help_key="instance.help.transport"),)
+                                 help_key="instance.help.transport"), RETRY_FIELD)
 
     def default_config(self) -> Dict[str, Any]:
         return {"transport": "auto"}
@@ -536,13 +566,15 @@ class AcpDriver(DriverSpec):
                     label_key="instance.field.flavor", help_key="instance.help.flavor"),
         ConfigField("command", "text", label_key="instance.field.command", help_key="instance.help.command"),
         ConfigField("args", "lines", label_key="instance.field.args"),
+        RETRY_FIELD,
     )
 
     def default_config(self) -> Dict[str, Any]:
         return {"flavor": GENERIC_FLAVOR, "command": "", "args": []}
 
-    def validate_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
-        out = super().validate_config(config)
+    def validate_driver_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
+        out = super().validate_driver_config(config)
+        check_config_schema(self.kind, self.config_schema, out)
         command = out["command"]
         if command != "":
             command = _clean_arg(self.kind, "command", command)
@@ -622,15 +654,14 @@ class OpenAIHttpDriverSpec(DriverSpec):
     kind = openai_http_config.DRIVER_KIND
     label = "OpenAI-compatible HTTP"
     multi_instance = True
-    config_schema = tuple(ConfigField(**field) for field in openai_http_config.CONFIG_SCHEMA)
+    config_schema = (*(ConfigField(**field) for field in openai_http_config.CONFIG_SCHEMA), RETRY_FIELD)
+    retry_default = HTTP_RETRY_DEFAULT
 
     def default_config(self) -> Dict[str, Any]:
         return openai_http_config.default_config()
 
-    def validate_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
-        out = openai_http_config.validate_config(config)
-        check_config_schema(self.kind, self.config_schema, out)
-        return out
+    def validate_driver_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
+        return openai_http_config.validate_config(config)
 
     def capabilities(self, config: Mapping[str, Any]) -> Capabilities:
         return Capabilities(

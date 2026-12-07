@@ -11,7 +11,12 @@
   prompt projection with the exact event seqs it carries (I7) plus queued guidance, the goal attempt start.
 * **execute** (`execute`): session binding, the pre-turn auto-compaction of native-compaction seats, slash
   routing of the prompt and the provider stream (`providers.base.run_turn`); every callback emits through the
-  seat coalescer. A provider-confirmed lost session is retried once with the full history.
+  seat coalescer. A provider-confirmed lost session is retried once with the full history. A failed provider
+  attempt is retried under the instance's `RetryPolicy` (`providers.retry`, plan 5D) in exactly one place,
+  `_invoke`: only a failure its driver classified and marked `retryable`, never after delivery, side effects or a
+  Stop (`attempt_facts`); the wait is cancellable (a Stop ends it at once as a cancelled turn) and keeps the
+  seat's leases (bounded by `max_delay_s` <= 300 s per wait; releasing them would let another turn take the seat
+  in the middle of this one and split its single `seat.turn.start` effect).
 * **finalize** (`finalize` on success, `fail` on error, `release` always): usage and cost, the reply event,
   the delivered-event acknowledgement (I7: `delivered_ack_seqs`) with the compaction baseline written only
   for a native compaction (`native_compaction`), goal checkpoints, the error classification
@@ -26,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import random
 import threading
 import time
 import uuid
@@ -55,9 +61,10 @@ from concile.ledger_common import (
 from concile.log import get_logger
 from concile.providers import registry
 from concile.providers.base import ProviderFailure, SeatRef, TurnCallbacks, TurnInput, run_turn
-from concile.providers.drivers import EXEC_RESUME_SEND_METHOD, ROOM_FORK_PENDING_TRANSPORT
+from concile.providers.drivers import DRIVER_SPECS, EXEC_RESUME_SEND_METHOD, ROOM_FORK_PENDING_TRANSPORT
 from concile.providers.failure import classify_failure
 from concile.providers.registry import Instance
+from concile.providers.retry import AttemptFacts, GiveUp, Retry, RetryPolicy, wait_for_retry
 from concile.providers.slash_modes import NATIVE_SKILL_SOURCE, SESSION_COMMAND_SOURCE
 from concile.redaction import (
     SessionResumeError,
@@ -137,6 +144,17 @@ class SeatLeases:
 
 
 @dataclass(eq=False)
+class AttemptTrace:
+    """What the current provider attempt did that the turn-level flags do not record (reset per attempt)."""
+
+    native_session_id: str = ""  # the session the attempt was started on ('' = a new one)
+    streamed: bool = False  # answer or thinking text arrived
+    tool_activity: bool = False  # the provider reported activity (tool use)
+    runtime_request: bool = False  # the provider asked for an approval / user input
+    new_session: bool = False  # the provider bound a session other than `native_session_id`
+
+
+@dataclass(eq=False)
 class SeatTurnState:
     """Shared state of one seat turn across its phases."""
 
@@ -188,6 +206,7 @@ class SeatTurnState:
     status_text: str = ""
     # the driver's classification of the error the provider turn raised (`TurnCallbacks.on_failure`)
     provider_failure: Optional[Tuple[BaseException, ProviderFailure]] = None
+    trace: AttemptTrace = field(default_factory=AttemptTrace)
     # accounting and outcome
     total_tokens: int = 0
     cost_usd: float = 0.0
@@ -256,6 +275,23 @@ def classify_seat_error(exc: BaseException, *, confirmed_resume: bool, stop_requ
         partial_thinking=str(getattr(exc, "partial_thinking", "") or "").strip(),
         thread_id=str(getattr(exc, "thread_id", "") or "").strip(),
         usage=getattr(exc, "usage", None),
+    )
+
+
+def attempt_facts(exc: BaseException, *, context_delivered: bool, mutating_sent: bool, trace: AttemptTrace,
+                  cancelled: bool) -> AttemptFacts:
+    """The retry-relevant facts of a failed provider attempt (`providers.retry.AttemptFacts`).
+
+    Delivered: the provider confirmed the prompt, streamed output (also as the error's partial text), or bound a
+    new native session. Side effects: a journaled mutating send, tool activity, a runtime request, or an
+    uncertain outcome. Cancelled: a Stop reached the seat or the attempt ended as a cancellation.
+    """
+    return AttemptFacts(
+        prompt_delivered=bool(context_delivered or trace.streamed or trace.new_session
+                              or getattr(exc, "partial_text", "") or getattr(exc, "partial_thinking", "")),
+        side_effects=bool(mutating_sent or trace.tool_activity or trace.runtime_request
+                          or getattr(exc, "outcome_unknown", False)),
+        cancelled=bool(cancelled or isinstance(exc, TurnCancelledError)),
     )
 
 
@@ -370,6 +406,11 @@ class SeatTurn:
 
     `run()` executes every phase and returns the seat's result, which is also appended to `w.results`.
     """
+
+    # Clocks and jitter source of the retry policy (plan 5D); tests replace them on the instance.
+    wall_clock: Callable[[], float] = staticmethod(time.time)  # the clock of `ProviderFailure.reset_at`
+    mono_clock: Callable[[], float] = staticmethod(time.monotonic)  # the clock of the backoff wait
+    jitter_source: Callable[[], float] = staticmethod(random.random)
 
     def __init__(self, host: Any, w: Any, cfg: Dict[str, Any], request: SeatTurnRequest) -> None:
         self.host = host
@@ -875,6 +916,55 @@ class SeatTurn:
         return self._invoke(st.proj["text"], None)
 
     def _invoke(self, prompt_text: str, tid: Optional[str]) -> Dict[str, Any]:
+        """The provider turn under the instance's retry policy: the single place a seat turn retries (plan 5D)."""
+        attempt = 1
+        while True:
+            try:
+                return self._invoke_once(prompt_text, tid)
+            except Exception as exc:
+                retry = self._retry_decision(exc, attempt)
+                if retry is None:
+                    raise
+                logger.debug("seat @%s: provider attempt %d failed; retrying", self.st.handle, attempt, exc_info=True)
+            self._wait_to_retry(retry)
+            attempt = retry.attempt
+
+    def _retry_policy(self) -> Optional[RetryPolicy]:
+        inst = self.st.instance
+        if not isinstance(inst, Instance) or inst.spec.driver not in DRIVER_SPECS:
+            return None
+        return DRIVER_SPECS[inst.spec.driver].retry_policy(inst.spec.config)
+
+    def _retry_decision(self, exc: BaseException, attempt: int) -> Optional[Retry]:
+        """Retry only a failure the driver classified (`TurnCallbacks.on_failure`) for this very error."""
+        st = self.st
+        classified = st.provider_failure
+        policy = self._retry_policy()
+        if classified is None or classified[0] is not exc or policy is None or not policy.enabled:
+            return None
+        facts = attempt_facts(exc, context_delivered=st.context_delivered, mutating_sent=st.mutating_sent,
+                              trace=st.trace, cancelled=self.cancelled())
+        decision = policy.decide(classified[1], attempt, self.wall_clock(), facts=facts, rand=self.jitter_source())
+        if isinstance(decision, GiveUp):
+            logger.debug("seat @%s: no retry of a %s failure (%s)", st.handle, classified[1].cls, decision.reason)
+            return None
+        return decision
+
+    def _wait_to_retry(self, retry: Retry) -> None:
+        """Show the wait, then wait it out unless a Stop ends it (as a cancelled turn, at once). The seat keeps
+        its leases (heartbeat running) and its `seat.turn.start` effect while it waits."""
+        st, w = self.st, self.w
+        policy = self._retry_policy()
+        note = t("retry.waiting", w.run_locale, seconds=int(math.ceil(retry.delay_s)),
+                 reason=t(f"retry.reason.{retry.reason}", w.run_locale), attempt=retry.attempt,
+                 max_attempts=policy.max_attempts if policy is not None else retry.attempt)
+        logger.info("seat @%s: %s failure; attempt %d after %.1fs", st.handle, retry.reason, retry.attempt,
+                    retry.delay_s)
+        self.host.log.coalescer.update_seat(w.run_id, st.handle, {"activity": note})
+        if not wait_for_retry(retry.delay_s, st.cancel_ev, self.cancelled, clock=self.mono_clock):
+            raise TurnCancelledError(t("retry.cancelled", w.run_locale))
+
+    def _invoke_once(self, prompt_text: str, tid: Optional[str]) -> Dict[str, Any]:
         st, w, host, req = self.st, self.w, self.host, self.req
         if w.scheduled_limits is not None and not dispatch_policy_current(host, w, st.handle):
             raise ValueError(t("scheduler.policy", w.run_locale))
@@ -896,6 +986,7 @@ class SeatTurn:
                 w.room.get("worktree_enabled") and not w.room.get("primary_writer")) else None,
         )
         st.provider_failure = None
+        st.trace = AttemptTrace(native_session_id=str(tid or ""))
         session = inst.open_session(SeatRef(w.room_id, st.handle))
         turn = TurnInput(
             room_id=w.room_id, seat=st.handle, run_id=w.run_id, run_key=st.run_key,
@@ -911,7 +1002,7 @@ class SeatTurn:
             cancellation_requested=self.cancelled,
         )
         return run_turn(session, turn, TurnCallbacks(
-            on_delta=self._on_delta, on_thinking=self._on_thinking, on_status=self._on_status,
+            on_delta=self._on_delta, on_thinking=self._on_thinking, on_status=self._on_provider_activity,
             on_session_bound=self._on_session_bound, on_context_delivered=self._on_context_delivered,
             on_turn_started=self._on_turn_started, on_request=self._on_provider_interaction,
             on_failure=self._on_failure,
@@ -943,15 +1034,21 @@ class SeatTurn:
     # provider callbacks (all emit through the seat coalescer)
 
     def _on_delta(self, full_text: str, _chunk: str) -> None:
+        self.st.trace.streamed = True
         if self.st.finished.is_set():
             return
         self.host.log.coalescer.update_seat(self.w.run_id, self.st.handle, {"status": "streaming", "partial_text": full_text})
 
     def _on_thinking(self, full_think: str, _chunk: str) -> None:
+        self.st.trace.streamed = True
         if self.st.finished.is_set():
             return
         self.host.log.coalescer.update_seat(
             self.w.run_id, self.st.handle, {"status": "streaming", "partial_thinking": full_think})
+
+    def _on_provider_activity(self, activity: str) -> None:
+        self.st.trace.tool_activity = True
+        self._on_status(activity)
 
     def _on_status(self, activity: str) -> None:
         st = self.st
@@ -988,6 +1085,8 @@ class SeatTurn:
         clean_tid = str(bound_tid or "").strip()
         if not clean_tid:
             raise ValueError("Provider returned an empty session identity.")
+        if clean_tid != st.trace.native_session_id:
+            st.trace.new_session = True
         if st.sidecar or st.btw_fork:
             # A stateless `/btw` sidecar or an ephemeral fork MUST NOT overwrite the canonical seat session.
             host.log.coalescer.update_seat(w.run_id, st.handle, {"transport": bound_transport})
@@ -1052,6 +1151,7 @@ class SeatTurn:
 
     def _on_provider_interaction(self, req_info: Dict[str, Any]) -> Dict[str, Any]:
         w, st = self.w, self.st
+        st.trace.runtime_request = True
         return self.host.interactions.request_provider_interaction(
             room_id=w.room_id, run_id=w.run_id, goal_id=st.goal_id, seat_handle=st.handle, req_info=req_info,
             dispatch_policy_hash=w.dispatch_policy_hashes[st.handle], cancel_ev=w.cancel_ev,
@@ -1292,6 +1392,9 @@ class SeatTurn:
             "outcome_unknown": err.outcome_unknown,
             "timed_out": is_timeout_exc,
             "user_stopped": is_user_stop_exc,
+            # The driver's failure class (the Autopilot's usage-limit stop reads it, plan 5D) and reset time.
+            "failure_class": err.failure.cls if err.failure is not None else "",
+            "reset_at": err.failure.reset_at if err.failure is not None else None,
         })
 
     def _classify(self, exc: BaseException) -> SeatError:
