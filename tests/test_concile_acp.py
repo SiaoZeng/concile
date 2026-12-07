@@ -1132,6 +1132,35 @@ def test_refusal_fails_the_turn_and_truncated_answers_complete_marked_incomplete
         adapter.close()
 
 
+def test_reset_warm_session_retires_the_seat_client_and_the_next_turn_spawns_a_fresh_one(tmp_path):
+    """A `broken` turn retires the seat's warm state (`SeatSession.reset_warm_session`): the ACP seat session
+    discards the seat's pooled `AcpClient` (closed now, it is idle), so the next turn of the seat starts a fresh
+    agent process; other seats keep their clients."""
+    fake = _write_fake_acp_server(tmp_path, "fake_acp_reset", FAKE_ACP_SERVER_SCRIPT)
+    adapter = AcpAdapter("agy_acp", command=[str(fake)])
+    session = registry.build_instance(default_instance_spec("hermes_acp"), adapter=adapter).open_session(
+        SeatRef("room", "seat"))
+    assert isinstance(session, AcpSeatSession)
+    opts = dict(access_mode="full-access", workspace_path=str(tmp_path), timeout=10)
+    try:
+        adapter.run_turn("first", run_key="room:seat", **opts)
+        adapter.run_turn("other seat", run_key="room:other", **opts)
+        old, other = adapter._seat_clients.peek("room:seat"), adapter._seat_clients.peek("room:other")
+        assert old is not None and old.is_connected() and other is not None
+        old_pid = old._proc.pid
+        session.reset_warm_session("room:seat")
+        assert adapter._seat_clients.peek("room:seat") is None and not old.is_connected()
+        assert adapter._seat_clients.peek("room:other") is other and other.is_connected()
+        out = adapter.run_turn("second", run_key="room:seat", **opts)
+        fresh = adapter._seat_clients.peek("room:seat")
+        assert out["response"].endswith(":second") and fresh is not None and fresh is not old
+        assert fresh._proc.pid != old_pid
+        session.reset_warm_session("")  # no seat key: nothing to retire
+        assert adapter._seat_clients.peek("room:seat") is fresh
+    finally:
+        adapter.close()
+
+
 def test_stop_between_session_bound_and_prompt_cancels_before_the_prompt_is_sent(tmp_path):
     """A Stop that lands after `on_session_bound` but before the prompt is registered (model selection) is kept
     and refuses the prompt; the next turn of the seat runs normally."""

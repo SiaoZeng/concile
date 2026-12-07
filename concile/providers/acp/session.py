@@ -323,8 +323,10 @@ class AcpSeatSession:
             self._resolve(request_id, decision, reason, payload)
 
     def reset_warm_session(self, run_key: str) -> None:
-        """Nothing to reset after a manual `/compact`: the agent compacts inside its ACP session, which the
-        seat's client keeps (unlike a warm stream-json process that must not outlive a compaction)."""
+        """Retire the seat's warm `AcpClient` (a `broken` turn: uncertain outcome, lost session, timeout mid-turn),
+        so its next turn starts on a fresh agent process. ACP instances have no native compaction, so a manual
+        `/compact` never calls this."""
+        self._adapter.reset_warm_session(run_key)
 
     def close(self) -> None:
         """Stop an active turn and release the session; the adapter itself stays owned by its instance."""

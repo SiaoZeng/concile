@@ -523,6 +523,7 @@ _AGY_STREAMING_CONTINUATION_SCRIPT = r"""
 import json, os, sys, threading, time
 GATE = os.environ.get("FAKE_AGY_GATE", "")
 STOP = os.environ.get("FAKE_AGY_STOP", "end_turn")
+CRASH_ONCE = os.environ.get("FAKE_AGY_CRASH_ONCE", "")  # marker file: the first prompt dies after some output
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -555,6 +556,9 @@ for raw in sys.stdin:
     elif method == "session/prompt":
         sid = params["sessionId"]
         update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Started."}})
+        if CRASH_ONCE and not os.path.exists(CRASH_ONCE):
+            open(CRASH_ONCE, "w").close()
+            os._exit(3)
         send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": STOP}})
         if GATE:
             threading.Thread(target=background, args=(sid,), daemon=True).start()
@@ -623,6 +627,52 @@ def test_agy_acp_turn_result_carries_an_incomplete_stop(tmp_path, monkeypatch, s
                                    access_mode="full-access", timeout=10)
         assert res["transport"] == "agy_acp_stdio" and res["response"].startswith("Started.")
         assert {k: res[k] for k in ("stop_reason", "incomplete") if k in res} == expected
+    finally:
+        adapter.close()
+
+
+def test_agy_acp_broken_turn_retires_the_seat_client_but_a_native_compaction_keeps_it(tmp_path, monkeypatch):
+    """`AntigravitySeatSession.reset_warm_session` on `agy acp`: after a `broken` turn of the session (the agent
+    died after answering: outcome unknown) the seat's pooled client is discarded and the next turn spawns a fresh
+    `agy acp`; a reset after a reusable turn, or from a session object that ran no turn (the turn engine's reset
+    after a native `/compact`), keeps the client, because agy compacts inside its ACP session."""
+    from concile.providers.base import SeatRef, TurnInput, TurnTerminal
+    from concile.providers.instances import default_instance_spec
+    from concile.providers.registry import build_instance
+
+    crash_marker = tmp_path / "crashed"
+    fake_bin = _write_exec(tmp_path / "fake_agy_reset", _AGY_STREAMING_CONTINUATION_SCRIPT)
+    adapter = AgyAdapter(agy_bin=fake_bin, prefer_acp=True, data_dir=tmp_path / "data")
+    inst = build_instance(default_instance_spec("antigravity"), adapter=adapter)
+    session = inst.open_session(SeatRef("room", "agy"))
+    assert session.caps.transport == "acp"
+
+    def turn(prompt: str) -> TurnTerminal:
+        events: List[Any] = []
+        session.start_turn(TurnInput(room_id="room", seat="agy", run_id="run", run_key="room:agy", prompt=prompt,
+                                     workspace_path=str(tmp_path), access_mode="full-access", timeout_s=10),
+                           events.append)
+        return events[-1]
+
+    try:
+        assert turn("first").disposition == "reusable"
+        first = adapter._acp.peek("room:agy")
+        assert first is not None
+        session.reset_warm_session("room:agy")  # the last turn was reusable
+        inst.open_session(SeatRef("room", "agy")).reset_warm_session("room:agy")  # native /compact's reset
+        assert adapter._acp.peek("room:agy") is first and first.is_connected()
+
+        monkeypatch.setenv("FAKE_AGY_CRASH_ONCE", str(crash_marker))
+        adapter.reset_warm_session("room:agy")  # the next spawn sees the crash marker env
+        broken = turn("dies")
+        assert (broken.status, broken.disposition) == ("failed", "broken") and crash_marker.exists()
+        dead = adapter._acp.peek("room:agy")
+        assert dead is not None
+        session.reset_warm_session("room:agy")
+        assert adapter._acp.peek("room:agy") is None
+        again = turn("again")
+        fresh = adapter._acp.peek("room:agy")
+        assert again.status == "completed" and fresh is not None and fresh is not dead and fresh.is_connected()
     finally:
         adapter.close()
 
