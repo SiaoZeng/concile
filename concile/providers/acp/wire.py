@@ -25,6 +25,14 @@ OUTPUT_UPDATES = MESSAGE_CHUNK_UPDATES | THOUGHT_CHUNK_UPDATES | TOOL_CALL_UPDAT
 TERMINAL_TOOL_STATUSES = frozenset({"completed", "done", "failed", "error", "cancelled", "canceled", "rejected", "denied"})
 CANCELLED_STOP_REASONS = frozenset({"cancelled", "canceled"})
 FAILED_STOP_REASONS = frozenset({"error", "failed"})
+# ACP v1 `StopReason`s besides `end_turn` / `cancelled`: the agent declined the prompt (a failed turn), or it
+# stopped before finishing its answer (a completed turn whose answer is incomplete).
+REFUSAL_STOP_REASONS = frozenset({"refusal"})
+INCOMPLETE_STOP_REASONS = frozenset({"max_tokens", "max_turn_requests"})
+# `data` fields of an agent error object that carry the real cause behind a generic message (the ACP SDKs answer
+# `Internal error` with e.g. `data.details`), and how much of each a failure text keeps.
+ERROR_DATA_FIELDS = ("details", "message")
+ERROR_DATA_CHARS = 500
 
 # ACP camelCase usage of a `session/prompt` result -> Concile's canonical snake_case keys.
 PROMPT_USAGE_KEYS: Tuple[Tuple[str, str], ...] = (
@@ -216,3 +224,21 @@ def thought_level_option(settings: Any) -> Tuple[str, str, List[str]]:
             current = str(option.get("currentValue") or option.get("current_value") or "").strip().lower()
             return str(option["id"]), current, allowed
     return "", "", []
+
+
+def remote_error_text(message: str, data: Any) -> str:
+    """Failure text of an agent's error object: its message plus the string `data.details` / `data.message`.
+
+    Each `data` string is redacted before it is cut to `ERROR_DATA_CHARS`, so a cut never leaves a partial secret
+    that redaction would no longer recognise. Classification stays with `providers.failure`; this only feeds it.
+    """
+    parts = [str(message or "").strip()]
+    if isinstance(data, Mapping):
+        for key in ERROR_DATA_FIELDS:
+            value = data.get(key)
+            if not isinstance(value, str):
+                continue
+            clean = redact_text(value.strip())[:ERROR_DATA_CHARS].strip()
+            if clean and clean not in parts:
+                parts.append(clean)
+    return ": ".join(part for part in parts if part)

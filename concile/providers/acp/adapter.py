@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from concile import __version__, jsonrpc
-from concile.i18n import current_locale, t
+from concile.i18n import current_locale, keyed_error, t
 from concile.log import RateLimiter, get_logger
 from concile.proc_utils import child_seat_env, popen_group_kwargs, run_probe, terminate_tree
 from concile.providers.acp import wire
@@ -353,6 +353,7 @@ class AcpClient:
         on_commands_updated: Optional[CommandsCallback] = None,
         on_models_updated: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
         on_continuation: Optional[ContinuationCallback] = None,
+        on_continuation_activity: Optional[Callable[[], None]] = None,
         flavor: Optional[str] = None,
     ) -> None:
         self._provider_id = (provider_id or "acp").strip().lower()
@@ -365,6 +366,9 @@ class AcpClient:
         self._on_commands_updated = on_commands_updated
         self._on_models_updated = on_models_updated
         self._on_continuation = on_continuation
+        # Called (never under `_state_lock`) for every update a post-settle continuation receives: the owner keeps
+        # the client's pool entry fresh while it works without a lease.
+        self._on_continuation_activity = on_continuation_activity
 
         self._connect_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -378,6 +382,10 @@ class AcpClient:
         # continuation turns their late output opened; both guarded by `_state_lock`.
         self._continuable_sessions: Dict[str, JsonRpcConnection] = {}
         self._continuations: Dict[str, _AcpTurnTracker] = {}
+        # Sessions whose turn is bound (`on_session_bound`) but whose prompt is not registered yet (model selection
+        # runs in between), and the Stops that arrived in that window; both guarded by `_state_lock`.
+        self._binding_sessions: set = set()
+        self._pending_cancels: set = set()
 
         # Handshake state (`initialize`), reset with the connection.
         self._flavor: AcpFlavor = self._configured
@@ -433,6 +441,12 @@ class AcpClient:
         with self._state_lock:
             conn = self._conn
         return conn is not None and conn.is_alive()
+
+    def has_open_continuation(self) -> bool:
+        """Whether a post-settle continuation is still receiving output (the pool's `busy` hook: such a client
+        works without a lease and must not be idled out, LRU- or budget-evicted)."""
+        with self._state_lock:
+            return bool(self._continuations)
 
     def available_commands(self, session_id: Optional[str] = None) -> List[Dict[str, Any]]:
         with self._state_lock:
@@ -713,8 +727,20 @@ class AcpClient:
             logger.debug("ACP (%s) dropped session/update %r for session %s without an active turn",
                          self._provider_id, utype or "?", sid or "?")
             return
+        self._continuation_activity()
         if finished is not None:
             self._deliver_continuation(finished, "usage_update")
+
+    def _continuation_activity(self) -> None:
+        """Report continuation output to the owner (`on_continuation_activity`; never under `_state_lock`)."""
+        callback = self._on_continuation_activity
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:
+            if _LOG_LIMITER.allow("ACP continuation activity callback failed"):
+                logger.warning("ACP (%s) continuation activity callback failed", self._provider_id, exc_info=True)
 
     def _deliver_continuation(self, cont: _AcpTurnTracker, reason: str) -> None:
         """Hand a finished continuation turn to `on_continuation` (never under `_state_lock`)."""
@@ -1108,7 +1134,11 @@ class AcpClient:
             tracker = self._turns_by_session.get(clean_sid)
             conn = self._conn
             if tracker is None:
-                return False
+                if clean_sid not in self._binding_sessions:
+                    return False
+                # Bound, prompt not registered yet (model selection): `_register_turn` refuses to send it.
+                self._pending_cancels.add(clean_sid)
+                return True
             tracker.cancelled = True
             tracker.cancel_event.set()
         grace = max(0.2, float(terminate_grace))
@@ -1243,9 +1273,18 @@ class AcpClient:
                 raise TurnCancelledError(cancel_msg) from exc
             raise
 
-    def _register_turn(self, sid: str, tracker: _AcpTurnTracker) -> Optional[JsonRpcConnection]:
-        """A new prompt supersedes an open continuation on its session: deliver it first (it precedes the reply)."""
+    def _cancel_pending_locked(self, sid: str) -> bool:
+        return self._startup_cancelled or sid in self._pending_cancels
+
+    def _register_turn(self, sid: str, tracker: _AcpTurnTracker, cancel_msg: str) -> Optional[JsonRpcConnection]:
+        """Make `tracker` the session's turn, unless a Stop arrived since the session was bound
+        (`TurnCancelledError`: the prompt is never sent). A new prompt supersedes an open continuation on its
+        session: deliver it first (it precedes the reply)."""
         with self._state_lock:
+            self._binding_sessions.discard(sid)
+            if self._cancel_pending_locked(sid):
+                self._pending_cancels.discard(sid)
+                raise TurnCancelledError(cancel_msg, thread_id=sid)
             superseded = self._continuations.pop(sid, None)
             self._continuable_sessions.pop(sid, None)
             self._turns_by_session[sid] = tracker
@@ -1295,7 +1334,7 @@ class AcpClient:
                 self._teardown()
 
     def _finish_turn(self, pending: PendingRequest, tracker: _AcpTurnTracker, sid: str,
-                     turn_conn: Optional[JsonRpcConnection], cancel_msg: str) -> Dict[str, Any]:
+                     turn_conn: Optional[JsonRpcConnection], cancel_msg: str, locale: str) -> Dict[str, Any]:
         error = pending.exception()
         if isinstance(error, RpcConnectionClosed) and turn_conn is not None:
             turn_conn.close(grace=_CLOSE_GRACE)  # drains the session lane: output read before the end counts
@@ -1304,10 +1343,15 @@ class AcpClient:
         if error is not None:
             if tracker.cancelled:
                 raise TurnCancelledError(cancel_msg, partial_text=text, partial_thinking=thinking, thread_id=sid)
-            detail = error.rpc_message if isinstance(error, RpcRemoteError) else str(error)
+            lost = isinstance(error, RpcConnectionClosed)
+            # The agent ended after it had the prompt (it answered with output, a tool call or a bridge request):
+            # what it did before is unknown, so the failure is neither a clean (usage-limit) end nor resendable,
+            # whatever its stderr says. A remote error is the agent's own report and keeps its known outcome.
+            unknown = lost and (tracker.delivered_emitted or bool(tracker.tool_calls))
+            detail = wire.remote_error_text(error.rpc_message, error.data) if isinstance(error, RpcRemoteError) else str(error)
             raise TurnExecutionError(f"ACP ({self._provider_id}) turn failed: {redact_text(detail)}", partial_text=text,
                                      partial_thinking=thinking, thread_id=sid, terminal_status="error",
-                                     exit_code=error.exit_code if isinstance(error, RpcConnectionClosed) else None)
+                                     exit_code=error.exit_code if lost else None, outcome_unknown=unknown)
         res = pending.result(0)
         res = res if isinstance(res, dict) else {}
         tracker.mark_delivered()
@@ -1320,7 +1364,18 @@ class AcpClient:
         if tracker.error or stop_reason in wire.FAILED_STOP_REASONS:
             raise TurnExecutionError(f"ACP ({self._provider_id}) turn failed: {tracker.error or stop_reason}", partial_text=text,
                                      partial_thinking=thinking, thread_id=sid, terminal_status="error")
-        return {"response": text, "thinking": thinking, "stop_reason": stop_reason or "end_turn"}
+        label = f"ACP ({self._provider_id})"
+        if stop_reason in wire.REFUSAL_STOP_REASONS:
+            refused = keyed_error(TurnExecutionError, "provider.refusal", provider=label)
+            refused.partial_text, refused.partial_thinking, refused.thread_id = text, thinking, sid
+            raise refused
+        out: Dict[str, Any] = {"response": text, "thinking": thinking, "stop_reason": stop_reason or "end_turn"}
+        if stop_reason in wire.INCOMPLETE_STOP_REASONS:
+            # A completed turn whose answer stopped early: the reply says so (the note is part of the stored answer,
+            # in the turn's locale) and the result carries the flag for the seat's metadata.
+            note = t(f"provider.incomplete.{stop_reason}", locale, provider=label)
+            out.update(response=f"{text}\n\n{note}" if text else note, incomplete=True)
+        return out
 
     def run_turn(
         self,
@@ -1364,19 +1419,28 @@ class AcpClient:
         sid, session_recreated, settings = self._start_session(
             mode=mode_norm, cwd=effective_cwd, session_id=session_id, strict_resume=strict_resume,
             fork_session=fork_session, timeout=timeout, cancel_msg=cancel_msg)
-        if required_command and (sid != session_id or not any(c["name"] == required_command for c in self.available_commands(sid))):
-            raise ValueError(f"ACP command /{required_command} is no longer available on this session.")
-        if sid and on_session_bound is not None:
-            on_session_bound(sid, transport)  # bound before `session/prompt` is sent
-        self._record_discovered_models(settings)
-        resolved_model = self._select_model(sid, settings, model, effort=effort)
         tracker = _AcpTurnTracker(
             sid, access_mode=mode_norm, workspace_path=norm_ws or effective_cwd,
             permission_timeout=self._permission_timeout if permission_timeout is None else permission_timeout,
             on_delta=on_delta, on_thinking=on_thinking, on_status=on_status, on_context_delivered=on_context_delivered,
             on_permission_request=on_permission_request, on_commands_updated=on_commands_updated)
-        turn_conn = self._register_turn(sid, tracker)
+        with self._state_lock:
+            self._binding_sessions.add(sid)  # a Stop from here on is kept until `_register_turn`
         try:
+            if required_command and (sid != session_id or not any(c["name"] == required_command for c in self.available_commands(sid))):
+                raise ValueError(f"ACP command /{required_command} is no longer available on this session.")
+            if sid and on_session_bound is not None:
+                on_session_bound(sid, transport)  # bound before `session/prompt` is sent
+            self._record_discovered_models(settings)
+            try:
+                resolved_model = self._select_model(sid, settings, model, effort=effort)
+            except Exception as exc:
+                with self._state_lock:
+                    stopped = self._cancel_pending_locked(sid)
+                if stopped:  # a Stop tore the process down under the model selection
+                    raise TurnCancelledError(cancel_msg, thread_id=sid) from exc
+                raise
+            turn_conn = self._register_turn(sid, tracker, cancel_msg)
             self._send_prompt(sid, tracker, prompt)
 
             def _timed_out(kind: str, limit: Any) -> None:
@@ -1389,7 +1453,7 @@ class AcpClient:
 
             pending = self._await_prompt(tracker, ProgressDeadline(timeout, idle_timeout, max_timeout),
                                          on_timeout=_timed_out, on_status=on_status)
-            out = self._finish_turn(pending, tracker, sid, turn_conn, cancel_msg)
+            out = self._finish_turn(pending, tracker, sid, turn_conn, cancel_msg, turn_locale)
             return {
                 "transport": transport, "provider_id": self._provider_id, "session_id": sid, "thread_id": sid,
                 "turn_id": "", "model": resolved_model or self._provider_id, **out, "usage": dict(tracker.usage),
@@ -1400,6 +1464,8 @@ class AcpClient:
             }
         finally:
             with self._state_lock:
+                self._binding_sessions.discard(sid)
+                self._pending_cancels.discard(sid)
                 if self._turns_by_session.get(sid) is tracker:
                     self._turns_by_session.pop(sid, None)
 
@@ -1437,8 +1503,11 @@ class AcpAdapter:
                                  on_continuation=self._continuation_sink(""))
         self._active_sessions: Dict[str, str] = {}
         self._pool_binding = PoolBinding()
+        # A seat client whose post-settle continuation is still streaming works without a lease: `busy` keeps it
+        # from being idled out or evicted mid-work, and every continuation update touches its entry.
         self._seat_clients = self._pool_binding.scope(
             GROUP_ACP, close=AcpClient.close, process=lambda client: client._proc,
+            busy=AcpClient.has_open_continuation,
             label=self._flavor.label if self._flavor.adapter_id else f"ACP ({self._provider_id})")
         self._cli_models_lock = threading.Lock()
         self._cli_models_fetch_lock = threading.Lock()
@@ -1589,7 +1658,8 @@ class AcpAdapter:
 
     def _new_seat_client(self, clean_key: str) -> AcpClient:
         return AcpClient(**self._client_options, approval_bridge_enabled=self._approval_bridge_enabled,
-                         on_continuation=self._continuation_sink(clean_key))
+                         on_continuation=self._continuation_sink(clean_key),
+                         on_continuation_activity=lambda: self._seat_clients.touch(clean_key))
 
     def _lease_seat_client(self, clean_key: str) -> Lease[AcpClient]:
         """Lease the seat's pooled client (created on first use) and mark the seat's turn active.

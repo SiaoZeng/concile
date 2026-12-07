@@ -11,10 +11,15 @@ Before 3J five warm pools followed five rule sets: Antigravity stream-json proce
   stale idle process (eviction `config`), or retires a leased one once its lease ends.
 * **Refcount.** `in_use` is changed atomically under the pool lock; a leased session is never evicted (TTL, LRU or
   budget). Only `close_all` (shutdown) and an adapter's own `close()` close leased sessions.
+* **Busy hook.** A scope may pass `busy(resource)`: a session that works without a lease (an ACP post-settle
+  continuation still streaming after its turn released the lease) counts as in use for the TTL reaper, LRU and
+  budget eviction, exactly like a leased one; the reaper restarts its idle deadline instead of closing it. The hook
+  is a cheap state read under the pool lock (it must never take a lock under which its owner calls the pool).
+  Explicit retirements (`config`, `dead`, `discard`) and closes (`close_all`, adapter `close()`) do not consult it.
 * **Caps.** Per scope (instance and group) at most `PoolConfig.group_max[group]` keyed sessions are kept; the least
   recently used idle one is evicted beyond it (`lru`). Across all groups and instances at most
   `PoolConfig.max_sessions` sessions live at once: a new session first evicts the least recently used idle session
-  anywhere (`budget`); when every session is leased the new one is refused (`SessionPoolExhausted`).
+  anywhere (`budget`); when every session is leased (or busy) the new one is refused (`SessionPoolExhausted`).
 * **TTL reaper (M13).** One daemon thread, started on demand, waits on the pool condition until the earliest idle
   deadline and exits as soon as no idle session is left: no polling and no wakeups while idle. Expiry is re-checked
   under the lock, and a victim leaves the index in the same critical section, so a session leased again after the
@@ -230,7 +235,7 @@ class PoolScope(Generic[T]):
 
     def __init__(self, binding: "PoolBinding", group: str, *, close: Callable[[T], Any],
                  process: Optional[Callable[[T], Any]] = None, alive: Optional[Callable[[T], bool]] = None,
-                 label: str = "") -> None:
+                 busy: Optional[Callable[[T], bool]] = None, label: str = "") -> None:
         self.binding = binding
         self.group = group
         self.token = next(_scope_tokens)
@@ -238,15 +243,20 @@ class PoolScope(Generic[T]):
         self._close = close
         self._process = process
         self._alive = alive
+        self._busy = busy
 
     @property
     def pool(self) -> "SessionPool":
         return self.binding.pool
 
     # ------------------------------------------------------------------ resource hooks (never under the pool lock
-    # for `close`; `alive` is a cheap state read and runs under it)
+    # for `close`; `alive` and `busy` are cheap state reads and run under it)
     def is_alive(self, resource: T) -> bool:
         return True if self._alive is None else bool(self._alive(resource))
+
+    def is_busy(self, resource: T) -> bool:
+        """Whether the unleased `resource` is still working (never evicted by TTL, LRU or budget then)."""
+        return False if self._busy is None else bool(self._busy(resource))
 
     def process_of(self, resource: T) -> Any:
         if self._process is None:
@@ -311,8 +321,10 @@ class PoolBinding:
             return self._pool
 
     def scope(self, group: str, *, close: Callable[[Any], Any], process: Optional[Callable[[Any], Any]] = None,
-              alive: Optional[Callable[[Any], bool]] = None, label: str = "") -> PoolScope[Any]:
-        scope: PoolScope[Any] = PoolScope(self, group, close=close, process=process, alive=alive, label=label)
+              alive: Optional[Callable[[Any], bool]] = None, busy: Optional[Callable[[Any], bool]] = None,
+              label: str = "") -> PoolScope[Any]:
+        scope: PoolScope[Any] = PoolScope(self, group, close=close, process=process, alive=alive, busy=busy,
+                                          label=label)
         with self._lock:
             self._scopes.append(scope)
         return scope
@@ -406,9 +418,15 @@ class SessionPool:
             entry.doomed = True
             self._evictions[reason] += 1
 
+    @staticmethod
+    def _idle_locked(entry: _Entry) -> bool:
+        """A keyed session nobody leases and that is not retired: subject to the TTL (busy ones restart it)."""
+        return entry.in_use == 0 and not entry.doomed and entry.session is not None
+
     def _lru_idle_locked(self, scope: Optional[PoolScope[Any]] = None) -> List[_Entry]:
+        """Evictable sessions (idle and not busy), least recently used first."""
         idle = [e for e in self._entries
-                if e.in_use == 0 and not e.doomed and e.session is not None and (scope is None or e.scope is scope)]
+                if self._idle_locked(e) and (scope is None or e.scope is scope) and not e.scope.is_busy(e.resource)]
         idle.sort(key=lambda e: e.last_used)
         return idle
 
@@ -423,7 +441,7 @@ class SessionPool:
             self._remove_locked(entry, "budget", victims)
 
     def _make_room_locked(self, victims: List[_Entry]) -> bool:
-        """Free one slot of the global budget for a new session; False when every session is leased."""
+        """Free one slot of the global budget for a new session; False when every session is leased or busy."""
         excess = len(self._entries) + 1 - self.config.max_sessions
         for entry in self._lru_idle_locked()[:max(0, excess)]:
             self._remove_locked(entry, "budget", victims)
@@ -559,7 +577,7 @@ class SessionPool:
         reaper.start()
 
     def _next_expiry_locked(self) -> Optional[float]:
-        idle = [e.last_used for e in self._entries if e.in_use == 0 and not e.doomed and e.session is not None]
+        idle = [e.last_used for e in self._entries if self._idle_locked(e)]
         return min(idle) + self.config.idle_ttl_s if idle else None
 
     def _reap_loop(self) -> None:
@@ -578,10 +596,13 @@ class SessionPool:
                     if remaining <= 0:
                         break
                     self._cond.wait(remaining)
-                cutoff = time.monotonic() - self.config.idle_ttl_s
-                for entry in [e for e in self._entries
-                              if e.in_use == 0 and not e.doomed and e.session is not None and e.last_used <= cutoff]:
-                    self._remove_locked(entry, "ttl", victims)
+                now = time.monotonic()
+                cutoff = now - self.config.idle_ttl_s
+                for entry in [e for e in self._entries if self._idle_locked(e) and e.last_used <= cutoff]:
+                    if entry.scope.is_busy(entry.resource):
+                        entry.last_used = now  # still working without a lease: its idle time starts afterwards
+                    else:
+                        self._remove_locked(entry, "ttl", victims)
             self._close_victims(victims)
 
     # ------------------------------------------------------------------ shutdown and metrics

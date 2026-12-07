@@ -252,6 +252,28 @@ while True:
             sys.stderr.flush()
             sys.exit(3)
 
+        elif "CRASH_AFTER_TOOL_429" in prompt_text:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "tc_edit", "title": "Edit file", "kind": "edit", "status": "in_progress"}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc_edit", "status": "completed"}}})
+            sys.stderr.write("upstream error: 429 Too Many Requests\n")
+            sys.stderr.flush()
+            sys.exit(1)
+
+        elif "CRASH_BEFORE_OUTPUT_429" in prompt_text:
+            sys.stderr.write("upstream error: 429 Too Many Requests\n")
+            sys.stderr.flush()
+            sys.exit(1)
+
+        elif "RPC_ERROR_DATA" in prompt_text:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Internal error", "data": {
+                "details": "You have hit your usage limit (429 Too Many Requests); try again at 14:00. key sk-ant-api03-" + "A" * 40,
+                "message": 31337, "trace": "usage limit in an ignored field"}}})
+
+        elif "STOP_REASON:" in prompt_text:
+            reason = prompt_text.split("STOP_REASON:", 1)[1].strip()
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "PARTIAL_" + reason}}}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": reason}})
+
         elif "RPC_ERROR_AFTER_PARTIAL" in prompt_text:
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "PARTIAL_BEFORE_RPC_ERR"}}}})
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32005, "message": "upstream model error"}})
@@ -1028,3 +1050,184 @@ def test_custom_generic_acp_instance_runs_end_to_end(tmp_path, monkeypatch):
     finally:
         orch.close()
         log.close()
+
+
+# --------------------------------------------------------------------------- provider review 6.1: failures, stop reasons,
+# Stop before the prompt, continuations in the session pool
+
+
+def test_agent_death_after_tool_call_is_outcome_unknown_whatever_its_stderr_says(tmp_path):
+    """An agent that dies after it worked on the prompt (a completed edit) left an unknown outcome: its `429` stderr
+    must not make the failure a clean, retryable usage-limit end. Dying before any output keeps the known outcome."""
+    from concile.providers.failure import classify_failure
+
+    fake = _write_fake_acp_server(tmp_path, "fake_acp_429", FAKE_ACP_SERVER_SCRIPT)
+    adapter = AcpAdapter("agy_acp", command=[str(fake)])
+    opts = dict(access_mode="full-access", workspace_path=str(tmp_path), timeout=10)
+    try:
+        with pytest.raises(TurnExecutionError) as after_tool:
+            adapter.run_turn("CRASH_AFTER_TOOL_429", **opts)
+        assert after_tool.value.outcome_unknown is True and after_tool.value.exit_code == 1
+        assert "429 Too Many Requests" in str(after_tool.value)  # the stderr tail stays in the message
+        failure = classify_failure(after_tool.value)
+        assert failure.cls == "outcome_unknown" and failure.retryable is False
+
+        with pytest.raises(TurnExecutionError) as before_output:
+            adapter.run_turn("CRASH_BEFORE_OUTPUT_429", **opts)
+        assert before_output.value.outcome_unknown is False
+        assert classify_failure(before_output.value).cls == "usage_limit"
+    finally:
+        adapter.close()
+
+
+def test_remote_error_data_details_reach_the_failure_text_redacted_and_bounded(tmp_path):
+    """ACP SDKs answer `Internal error` and carry the cause in `error.data.details`: it is part of the failure
+    text (redacted, strings only), so the shared classifier sees the usage limit."""
+    from concile.providers.failure import classify_failure
+
+    fake = _write_fake_acp_server(tmp_path, "fake_acp_data", FAKE_ACP_SERVER_SCRIPT)
+    adapter = AcpAdapter("agy_acp", command=[str(fake)])
+    try:
+        with pytest.raises(TurnExecutionError) as exc_info:
+            adapter.run_turn("RPC_ERROR_DATA", access_mode="full-access", workspace_path=str(tmp_path), timeout=10)
+    finally:
+        adapter.close()
+    message = str(exc_info.value)
+    assert message.startswith("ACP (agy_acp) turn failed: Internal error: You have hit your usage limit")
+    assert "sk-ant-api03" not in message and "<REDACTED>" in message
+    assert "31337" not in message and "ignored field" not in message  # non-string / other `data` fields stay out
+    assert classify_failure(exc_info.value).cls == "usage_limit"
+
+    from concile.providers.acp import wire
+    assert wire.remote_error_text("Internal error", {"details": "x" * 2000}) == "Internal error: " + "x" * wire.ERROR_DATA_CHARS
+    assert wire.remote_error_text("Internal error", {"message": "Internal error"}) == "Internal error"
+    assert wire.remote_error_text("boom", ["not", "a", "mapping"]) == "boom"
+
+
+def test_refusal_fails_the_turn_and_truncated_answers_complete_marked_incomplete(tmp_path):
+    from concile.i18n import error_text, t
+    from concile.providers.failure import classify_failure
+
+    fake = _write_fake_acp_server(tmp_path, "fake_acp_stop", FAKE_ACP_SERVER_SCRIPT)
+    adapter = AcpAdapter("agy_acp", command=[str(fake)])
+    opts = dict(access_mode="full-access", workspace_path=str(tmp_path), timeout=10)
+    try:
+        with pytest.raises(TurnExecutionError) as refused:
+            adapter.run_turn("STOP_REASON:refusal", **opts)
+        exc = refused.value
+        assert getattr(exc, "i18n_key", "") == "provider.refusal" and exc.partial_text == "PARTIAL_refusal"
+        assert exc.thread_id == "sess_new_1" and exc.outcome_unknown is False
+        assert str(exc) == t("provider.refusal", "en", provider="ACP (agy_acp)")
+        assert error_text(exc, "de") == t("provider.refusal", "de", provider="ACP (agy_acp)") != str(exc)
+        failure = classify_failure(exc)
+        assert failure.cls == "provider_error" and failure.retryable is False
+
+        for reason in ("max_tokens", "max_turn_requests"):
+            out = adapter.run_turn(f"STOP_REASON:{reason}", **opts)
+            note = t(f"provider.incomplete.{reason}", "en", provider="ACP (agy_acp)")
+            assert out["stop_reason"] == reason and out["incomplete"] is True
+            assert out["response"] == f"PARTIAL_{reason}\n\n{note}"
+        assert "incomplete" not in adapter.run_turn("plain", **opts)  # `end_turn`: no marker
+    finally:
+        adapter.close()
+
+
+def test_stop_between_session_bound_and_prompt_cancels_before_the_prompt_is_sent(tmp_path):
+    """A Stop that lands after `on_session_bound` but before the prompt is registered (model selection) is kept
+    and refuses the prompt; the next turn of the seat runs normally."""
+    fake = _write_fake_acp_server(tmp_path, "fake_acp_stop_window", FAKE_ACP_SERVER_SCRIPT)
+    log = tmp_path / "rpc.jsonl"
+    adapter = AcpAdapter("agy_acp", command=[str(fake)], env={"FAKE_ACP_LOG": str(log)})
+    cancelled: List[bool] = []
+    opts = dict(run_key="room:seat", access_mode="full-access", workspace_path=str(tmp_path), timeout=10)
+    try:
+        with pytest.raises(TurnCancelledError) as exc_info:
+            adapter.run_turn("must not be sent", on_session_bound=lambda *_a: cancelled.append(adapter.cancel("room:seat")),
+                             **opts)
+        assert cancelled == [True] and exc_info.value.thread_id == "sess_new_1"
+        methods = [json.loads(line).get("method") for line in log.read_text(encoding="utf-8").splitlines()]
+        assert "session/prompt" not in methods
+        out = adapter.run_turn("after stop", session_id="sess_new_1", **opts)
+        assert out["response"] == "ECHO:sess_new_1:after stop"
+        assert adapter.cancel("room:seat") is False  # nothing running: a Stop is not kept for a later turn
+    finally:
+        adapter.close()
+
+
+_STREAMING_CONTINUATION_AGENT = r"""
+import json, os, sys, threading, time
+GATE = os.environ["FAKE_GATE"]
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def update(sid, body):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": body}})
+
+def background(sid):
+    i = 0
+    while not os.path.exists(GATE):
+        update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"bg{i} "}})
+        i += 1
+        time.sleep(0.03)
+    update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done"}})
+    update(sid, {"sessionUpdate": "usage_update", "used": 7, "size": 100})
+
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    method, mid, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {},
+                                                      "agentInfo": {"name": "hermes-agent", "version": "0.22.5"}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "ses_bg"}})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Started."}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        threading.Thread(target=background, args=(sid,), daemon=True).start()
+"""
+
+
+def test_pool_ttl_never_closes_a_seat_client_while_its_continuation_streams(tmp_path):
+    """After the turn released its lease, a post-settle continuation keeps the seat client working: the pool's
+    `busy` hook keeps the TTL reaper (and LRU / budget) off it, every continuation update touches its entry, and
+    the continuation is delivered whole (`usage_update`), not cut by `connection_closed`."""
+    from concile.providers.pool import PoolConfig, SessionPool
+
+    gate = tmp_path / "gate"
+    fake = _write_fake_acp_server(tmp_path, "bg_agent", _STREAMING_CONTINUATION_AGENT)
+    pool = SessionPool(PoolConfig(idle_ttl_s=0.1))
+    delivered: List[Dict[str, Any]] = []
+    done = threading.Event()
+    adapter = AcpAdapter("my-hermes", command=[str(fake)], flavor="generic", env={"FAKE_GATE": str(gate)},
+                         on_continuation=lambda ev: (delivered.append(ev), done.set()))
+    pool.adopt(adapter)
+    touches: List[str] = []
+    real_touch = adapter._seat_clients.touch
+    adapter._seat_clients.touch = lambda key: (touches.append(key), real_touch(key))  # type: ignore[method-assign]
+    try:
+        res = adapter.run_turn("index", run_key="room:hermes", workspace_path=str(tmp_path), access_mode="full-access",
+                               timeout=10)
+        client = adapter._seat_clients.peek("room:hermes")
+        assert res["response"] == "Started." and client is not None and client.flavor.name == "hermes"
+        deadline = time.monotonic() + 5
+        while not client.has_open_continuation() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert client.has_open_continuation() and pool.metrics()["in_use"] == 0  # unleased, but working
+        time.sleep(0.6)  # six TTLs
+        assert client.is_connected() and pool.metrics()["evictions"]["ttl"] == 0
+        gate.write_text("go", encoding="utf-8")
+        assert done.wait(5)
+        assert len(touches) >= 10 and set(touches) == {"room:hermes"}
+        assert [(d["end_reason"], d["run_key"]) for d in delivered] == [("usage_update", "room:hermes")]
+        assert delivered[0]["response"].startswith("bg0 bg1 ") and delivered[0]["response"].endswith("done")
+        deadline = time.monotonic() + 5  # done working: now it idles out like any session
+        while pool.metrics()["evictions"]["ttl"] == 0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert pool.metrics()["evictions"]["ttl"] == 1 and adapter._seat_clients.peek("room:hermes") is None
+    finally:
+        pool.close_all()

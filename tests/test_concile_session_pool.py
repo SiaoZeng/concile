@@ -101,6 +101,34 @@ def test_session_in_use_is_never_evicted_by_cap_budget_or_ttl():
     assert pool.metrics()["evictions"]["ttl"] == 1
 
 
+def test_busy_hook_keeps_an_unleased_working_session_from_ttl_lru_and_budget_eviction():
+    """A session that works without a lease (an ACP post-settle continuation) counts as in use: the reaper
+    restarts its idle deadline instead of closing it, and LRU / budget pick other idle sessions or refuse."""
+    pool = _pool(max_sessions=2, group_max={"g": 1, "h": 16}, idle_ttl_s=0.05)
+    working: set = set()
+    binding = PoolBinding()
+    binding.bind(pool)
+    scope = binding.scope("g", close=_Res.close, alive=lambda r: r.alive, busy=lambda r: r.name in working)
+    worker = _use(scope, "worker")
+    working.add("worker")
+    other = _use(scope, "other")  # over the scope cap of 1: the busy one is skipped, the idle new one goes (lru)
+    assert other.closed.is_set() and not worker.closed.is_set()
+    h = _scope(pool, "h")
+    idle = _use(h, "idle")
+    with pytest.raises(SessionPoolExhausted):  # budget of 2: one busy, one leased -> nothing may be evicted
+        held = h.acquire("idle", lambda: _Res("idle"))
+        try:
+            h.acquire("new", lambda: _Res("new"))
+        finally:
+            held.release()
+    time.sleep(0.3)  # many TTLs while busy and unleased
+    assert not worker.closed.is_set() and scope.peek("worker") is worker
+    assert idle.closed.is_set()  # the reaper kept running and closed the idle session of the other scope
+    working.discard("worker")
+    assert worker.closed.wait(2.0)  # done working: idled out after the TTL
+    assert pool.metrics()["evictions"] == {**pool.metrics()["evictions"], "ttl": 2, "lru": 1, "budget": 0}
+
+
 def test_ttl_reaper_closes_idle_sessions_and_exits_without_polling(monkeypatch):
     pool = _pool(idle_ttl_s=0.4)
     scope = _scope(pool)
