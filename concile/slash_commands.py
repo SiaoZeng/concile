@@ -37,7 +37,8 @@ _SLASH_RE = re.compile(
 
 VALID_EXECUTION_KINDS = frozenset({"native", "concile", "prompt_template", "native_ui_only"})
 
-# Commands expanded natively by `agy --print` when slash expansion is enabled.
+# Commands agy expands itself when slash expansion is enabled (stream-json and `agy acp`; `/browser`: agy 1.5.25
+# answers it with its browser subagent, live verification 6.1). `/compact` is gated further (`NATIVE_REQUIRES`).
 AGY_NATIVE_SLASH = frozenset({
     "goal",
     "plan",
@@ -47,6 +48,7 @@ AGY_NATIVE_SLASH = frozenset({
     "teamwork",
     "swarm",
     "learn",
+    "browser",
 })
 
 # CLI-internal AGY commands that run as single `--print` probes (P1-C4 / S3).

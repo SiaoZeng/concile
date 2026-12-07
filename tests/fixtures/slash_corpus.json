@@ -351,8 +351,8 @@
     "name": "browser",
     "family": "control",
     "origin": "builtin",
-    "execution_kind": "prompt_template",
-    "execution_kind_label": "Prompt Template",
+    "execution_kind": "native",
+    "execution_kind_label": "Native",
     "is_control": false,
     "requires_single_seat": false,
     "required_access": "any",
@@ -1673,7 +1673,7 @@
     },
     {
      "name": "browser",
-     "execution_kind_label": "Prompt-Vorlage",
+     "execution_kind_label": "Nativ",
      "usage": "/browser <Aufgabe oder URL>",
      "description": "Web-Inspektion und Browser-Workflow.",
      "badges": [
@@ -2099,7 +2099,7 @@
     },
     {
      "name": "browser",
-     "execution_kind_label": "提示模板",
+     "execution_kind_label": "原生",
      "usage": "/browser <任務或網址>",
      "description": "網頁檢視與瀏覽器自動化工作流程。",
      "badges": [
@@ -3083,8 +3083,8 @@
     "name": "browser",
     "family": "control",
     "origin": "builtin",
-    "execution_kind": "prompt_template",
-    "execution_kind_label": "Prompt-Vorlage",
+    "execution_kind": "native",
+    "execution_kind_label": "Nativ",
     "is_control": false,
     "requires_single_seat": false,
     "required_access": "any",
@@ -7313,13 +7313,15 @@
    "format": {
     "[BROWSER WORKFLOW MODE (`/browser`): Inspect and verify the requested web page or UI flow carefully.]\n\n<projected>": [
      "codex",
-     "antigravity",
      "claude",
      "opencode",
      "pi",
      "hermes",
      "acp",
      "hermes_acp"
+    ],
+    "/browser https://example.org": [
+     "antigravity"
     ]
    }
   },
