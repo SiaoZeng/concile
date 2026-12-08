@@ -215,6 +215,9 @@
         },
         "configured_access_mode": "full-access",
         "cost_reported": false,
+        "delivered_seqs": [
+          1
+        ],
         "duration_ms": "<time>",
         "effective_access_mode": "full-access",
         "effort": "medium",
@@ -267,6 +270,9 @@
         },
         "configured_access_mode": "full-access",
         "cost_reported": false,
+        "delivered_seqs": [
+          1
+        ],
         "duration_ms": "<time>",
         "effective_access_mode": "full-access",
         "effort": "medium",
@@ -319,6 +325,11 @@
         },
         "configured_access_mode": "full-access",
         "cost_reported": false,
+        "delivered_seqs": [
+          1,
+          2,
+          4
+        ],
         "duration_ms": "<time>",
         "effective_access_mode": "full-access",
         "effort": "medium",
@@ -371,6 +382,11 @@
         },
         "configured_access_mode": "full-access",
         "cost_reported": false,
+        "delivered_seqs": [
+          1,
+          2,
+          4
+        ],
         "duration_ms": "<time>",
         "effective_access_mode": "full-access",
         "effort": "medium",
@@ -423,6 +439,13 @@
         },
         "configured_access_mode": "full-access",
         "cost_reported": false,
+        "delivered_seqs": [
+          1,
+          2,
+          4,
+          6,
+          8
+        ],
         "duration_ms": "<time>",
         "effective_access_mode": "full-access",
         "effort": "medium",
@@ -475,6 +498,13 @@
         },
         "configured_access_mode": "full-access",
         "cost_reported": false,
+        "delivered_seqs": [
+          1,
+          2,
+          4,
+          6,
+          8
+        ],
         "duration_ms": "<time>",
         "effective_access_mode": "full-access",
         "effort": "medium",

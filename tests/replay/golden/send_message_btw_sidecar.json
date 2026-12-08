@@ -138,6 +138,9 @@
         "access_mode": "read-only",
         "configured_access_mode": "read-only",
         "cost_reported": false,
+        "delivered_seqs": [
+          1
+        ],
         "duration_ms": "<time>",
         "effective_access_mode": "read-only",
         "effort": "medium",

@@ -25,6 +25,7 @@ from __future__ import annotations
 import concurrent.futures
 import enum
 import functools
+import itertools
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
@@ -38,6 +39,9 @@ from concile.turns.plan import CommandRoute, SendCommand
 from concile.turns.seat_turn import SeatTurn, SeatTurnRequest
 
 logger = get_logger(__name__)
+
+# Creation order of this process's waves: queued turns of one seat start in this order (`FifoSeatLock`).
+_WAVE_ORDER = itertools.count(1)
 
 
 class WaveKind(enum.Enum):
@@ -193,6 +197,7 @@ class WaveContext:
     ap_late_results: Tuple[str, ...] = ()
     ap_prompt_override: str = ""
     deadline_timer: Optional[threading.Timer] = None
+    queue_order: int = field(default_factory=lambda: next(_WAVE_ORDER))  # FIFO position of this run's seat turns
     results: List[Dict[str, Any]] = field(default_factory=list)
     res_lock: threading.Lock = field(default_factory=threading.Lock)
 

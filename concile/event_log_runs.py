@@ -178,6 +178,7 @@ class EventLogRunsMixin:
             return False
         return bool(
             meta.get("autopilot") is True
+            or meta.get("coalesced_turn") is True
             or "auto_compact" in meta
             or meta.get("external_artifacts_hint") is True
         )
@@ -439,6 +440,21 @@ class EventLogRunsMixin:
             row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (rid,)).fetchone()
             runs = self._runs_from_rows(conn, [row]) if row else []
         return runs[0] if runs else None
+
+    def seat_replies_after(self, room_id: str, seat_handle: str, after_seq: int, *,
+                           limit: int = 50) -> List[Dict[str, Any]]:
+        """The seat's replies (`proposal`/`critique`) after `after_seq`, oldest first (queued-turn coalescing)."""
+        rid = validate_id(room_id, "room_id")
+        if not rid:
+            return []
+        handle = normalize_seat_handle(seat_handle)
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM events WHERE room_id = ? AND seq > ? AND author_seat = ? "
+                "AND kind IN ('proposal', 'critique') ORDER BY seq ASC LIMIT ?",
+                (rid, max(0, int(after_seq)), handle, max(1, min(int(limit), 500))),
+            ).fetchall()
+        return [self._row_to_event(r) for r in rows]
 
     def list_runs(self, room_id: str, limit: int = 10, *, include_all_running: bool = False) -> List[Dict[str, Any]]:
         rid = validate_id(room_id, "room_id")
