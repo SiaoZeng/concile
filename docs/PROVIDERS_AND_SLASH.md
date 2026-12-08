@@ -125,7 +125,7 @@ A CLI retries its own transport errors, and its usage limits reset in hours, so 
  "config": {"base_url": "http://127.0.0.1:8013/v1", "retry": ["max_attempts=5", "max_delay_s=120"]}}
 ```
 
-The Autopilot stops on a usage limit when a seat's failure class is `usage_limit` (`ProviderFailure.cls`), not by matching error text; CLIs that report a limit only as text are classified at the provider boundary (`providers/failure.py`). When every limited seat reported a reset time, the stop note names it ("… resets at 2026-12-07 18:00 CET") and its metadata carries `reset_at`.
+The Autopilot detects a usage limit when a seat's failure class is `usage_limit` (`ProviderFailure.cls`), not by matching error text. It parks only that seat while the others go on, and pauses the session (`usage_limit`, resumable) once no other seat can go on; CLIs that report a limit only as text are classified at the provider boundary (`providers/failure.py`). When every limited seat reported a reset time, the stop note names it ("… resets at 2026-12-07 18:00 CET") and its metadata carries `reset_at`.
 
 ---
 

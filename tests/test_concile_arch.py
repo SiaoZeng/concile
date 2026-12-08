@@ -58,7 +58,7 @@ PROVIDER_LITERAL_ALLOWLIST: Dict[str, int] = {
 OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
     "concile/agy_adapter.py::AgyAdapter._run_warm_slot_turn": 399,
     "concile/agy_adapter.py::_AgyBrainMonitor._poll_locked": 187,
-    "concile/autopilot.py::evaluate_autopilot_round": 578,
+    "concile/autopilot.py::evaluate_autopilot_round": 556,
     "concile/codex_adapter.py::CodexAdapter.run_turn": 215,
     "concile/codex_adapter.py::run_codex_exec_fallback": 183,
     "concile/event_log_rooms.py::EventLogRoomsMixin.ensure_room": 229,
