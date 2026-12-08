@@ -545,6 +545,41 @@ class GoalService:
         with self.reconcile_lock:
             return self._reconcile_goals(room_id, auto_reap)
 
+    def _reconcile_control_request(self, goal: Dict[str, Any], att: Optional[Dict[str, Any]], tid: str) -> List[Dict[str, Any]]:
+        """Confirm an interrupted `clear_requested` / `pause_requested`, or report it as still unconfirmed.
+
+        A goal without provider-side state (no `thread_api` driver, or no thread was ever bound) waits for nothing
+        but stopped execution, exactly like the live `/goal clear|pause` control: once its seat is idle here and no
+        run of the goal is running (`record_orphan_observation` re-checks that atomically), the request is confirmed.
+        Before, such a request stayed open forever and, counted as an active goal, blocked `--shutdown`. A goal with
+        provider-side state is confirmed only by the provider probe; an unconfirmed request stays visible (I10).
+        """
+        gid, status = goal["goal_id"], goal["status"]
+        clearing = status == "clear_requested"
+        target = "cancelled" if clearing else "paused"
+        control = "clear" if clearing else "pause"
+        goal_api = self.thread_goal_api(goal.get("provider"))
+        if goal_api is None or not tid:
+            confirmed = self.wait_for_seat_idle(goal["room_id"], str(goal["seat_handle"]), timeout=0.05)
+            reason = f"{control}_confirmed_stopped"
+        else:
+            probe = self.probe_codex_readonly(tid, att, goal_api=goal_api)
+            p_goal = probe.get("goal") if isinstance(probe.get("goal"), dict) else None
+            provider_done = (
+                probe.get("goal_observed") and probe.get("goal") is None if clearing
+                else bool(p_goal and str(p_goal.get("status") or "").strip().lower() == "paused"
+                          and self._same_codex_goal(goal, p_goal))
+            )
+            confirmed = bool(provider_done and not probe.get("error") and (not att or self.prior_turn_stopped(probe, att)))
+            reason = f"{control}_confirmed"
+        if not confirmed:
+            # Preserve the visible request — never silently drop an unconfirmed clear or pause!
+            return [{"goal_id": gid, "stage": 4, "status": status, "reason": f"{control}_unconfirmed"}]
+        if self.ledger.record_orphan_observation(
+                goal, att, status=target, report={"stage": 3, "control": reason, "reconciled_at": time.time()}):
+            return [{"goal_id": gid, "stage": 3, "status": target, "reason": reason}]
+        return []
+
     def _reconcile_goals(self, room_id, auto_reap):
         reaped_runs = self.log.reap_orphaned_runs() if auto_reap else 0
         open_goals = self.ledger.list_open_goals(room_id=room_id, statuses=DRAIN_BLOCKING_GOAL_STATUSES)
@@ -574,31 +609,8 @@ class GoalService:
             tid = str(goal.get("external_thread_id") or (att or {}).get("external_thread_id") or "")
 
             # 1) Interrupted control requests (`clear_requested` / `pause_requested`)
-            if status == "clear_requested":
-                probe = self.probe_codex_readonly(tid, att, goal_api=self.thread_goal_api(goal.get("provider"))) if self.thread_goal_api(goal.get("provider")) is not None and tid else {"probed": False}
-                if (probe.get("goal_observed") and not probe.get("error") and probe.get("goal") is None
-                        and (not att or self.prior_turn_stopped(probe, att))):
-                    if self.ledger.record_orphan_observation(
-                            goal, att, status="cancelled", report={"stage": 3, "control": "clear_confirmed",
-                                                                  "reconciled_at": time.time()}):
-                        reconciled.append({"goal_id": gid, "stage": 3, "status": "cancelled", "reason": "clear_confirmed"})
-                else:
-                    # Preserve visible `clear_requested` — never silently drop an unconfirmed clear!
-                    reconciled.append({"goal_id": gid, "stage": 4, "status": "clear_requested", "reason": "clear_unconfirmed"})
-                continue
-
-            if status == "pause_requested":
-                probe = self.probe_codex_readonly(tid, att, goal_api=self.thread_goal_api(goal.get("provider"))) if self.thread_goal_api(goal.get("provider")) is not None and tid else {"probed": False}
-                p_goal = probe.get("goal") if isinstance(probe.get("goal"), dict) else None
-                if (p_goal and str(p_goal.get("status") or "").strip().lower() == "paused"
-                        and not probe.get("error") and self._same_codex_goal(goal, p_goal)
-                        and (not att or self.prior_turn_stopped(probe, att))):
-                    if self.ledger.record_orphan_observation(
-                            goal, att, status="paused", report={"stage": 3, "control": "pause_confirmed",
-                                                               "reconciled_at": time.time()}):
-                        reconciled.append({"goal_id": gid, "stage": 3, "status": "paused", "reason": "pause_confirmed"})
-                else:
-                    reconciled.append({"goal_id": gid, "stage": 4, "status": status, "reason": "pause_unconfirmed"})
+            if status in ("clear_requested", "pause_requested"):
+                reconciled.extend(self._reconcile_control_request(goal, att, tid))
                 continue
 
             # Only reconcile goals with interrupted/active/needs_reconcile/reserved attempts.

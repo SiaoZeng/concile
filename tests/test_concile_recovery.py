@@ -926,3 +926,54 @@ def test_codex_recovery_probes_complete_bounded_turn_history(tmp_path, case):
     finally:
         orch.close()
         log.close()
+
+
+def _agy_room(log: EventLog, workspace: Path) -> dict:
+    room = log.create_room(title="Goal control room", workspace_path=str(workspace))
+    seats = [{**cfg, "enabled": cfg["handle"] == "antigravity"} for cfg in room["seat_configs"]]
+    return log.ensure_room(room_id=room["room_id"], seat_configs=seats)
+
+
+def test_stop_only_goal_controls_are_confirmed_by_reconcile(tmp_path, monkeypatch):
+    """A clear/pause of a goal without provider-side state (Antigravity: `native_goal="none"`; or a `thread_api`
+    goal that never bound a thread) needs only stopped execution. Interrupted before the seat was idle, it used to
+    stay `clear_requested` forever: counted as an active goal it blocked `--shutdown` and stale-worker replacement."""
+    from concile.services.goals import GoalService
+
+    log = EventLog(db_path=tmp_path / "stop_only.db")
+    rid = _agy_room(log, tmp_path)["room_id"]
+    ledger = ExecutionLedger(log)
+    orch = ConcileOrchestrator(event_log=log)
+    try:
+        clear = ledger.create_goal(room_id=rid, seat_handle="antigravity", provider="antigravity",
+                                   objective="clear me", status="clear_requested")
+        pause = ledger.create_goal(room_id=rid, seat_handle="antigravity", provider="antigravity",
+                                   objective="pause me", status="pause_requested")
+        unbound = ledger.create_goal(room_id=rid, seat_handle="codex", provider="codex",
+                                     objective="never bound", status="clear_requested")
+        # Still executing: a running run row keeps the request open.
+        busy = ledger.create_goal(room_id=rid, seat_handle="antigravity", provider="antigravity",
+                                  objective="busy", status="clear_requested")
+        run = log.create_run(room_id=rid, round_id="round_busy", mode="chat", prompt_preview="busy",
+                             seat_configs=log.get_room(rid)["seat_configs"], goal_id=busy["goal_id"])
+        ledger.create_attempt(goal_id=busy["goal_id"], run_id=run["run_id"], seat_handle="antigravity",
+                              status="running")
+
+        # A seat turn still active in this worker keeps every stop-only request open.
+        monkeypatch.setattr(GoalService, "wait_for_seat_idle", lambda self, *a, **k: False)
+        orch.reconcile_goals(room_id=rid, auto_reap=False)
+        for g in (clear, pause, unbound, busy):
+            assert ledger.get_goal(g["goal_id"])["status"] == g["status"]
+
+        monkeypatch.undo()
+        report = orch.reconcile_goals(room_id=rid, auto_reap=False)
+        assert ledger.get_goal(clear["goal_id"])["status"] == "cancelled"
+        assert ledger.get_goal(pause["goal_id"])["status"] == "paused"
+        assert ledger.get_goal(unbound["goal_id"])["status"] == "cancelled"
+        assert ledger.get_goal(busy["goal_id"])["status"] == "clear_requested"
+        assert ledger.get_goal(clear["goal_id"])["last_reconcile"]["control"] == "clear_confirmed_stopped"
+        assert {r["goal_id"]: r["reason"] for r in report["reconciled"]}[pause["goal_id"]] == "pause_confirmed_stopped"
+        assert orch.ledger.worker_activity()["active_goal_count"] == 1  # only the still-running one
+    finally:
+        orch.close()
+        log.close()

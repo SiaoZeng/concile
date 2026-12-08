@@ -68,12 +68,12 @@ OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
     "concile/ledger_leases.py::LedgerLeaseMixin._acquire_lease_key": 172,
     "concile/scheduler.py::ConcileScheduler._dispatch_claim": 230,
     "concile/services/goals.py::GoalService.handle_goal_control": 185,
-    "concile/services/goals.py::GoalService._reconcile_goals": 208,
+    "concile/services/goals.py::GoalService._reconcile_goals": 185,
     "concile/services/interactions.py::InteractionService.resolve_interaction": 352,
     "concile/workspace_evidence.py::_capture_git_anchor": 176,
     "concile/worktree_manager.py::WorktreeManager.provision_worktree": 152,
     "concile_server.py::ConcileServer._tool_app_state": 191,
-    "concile_server.py::main": 197,
+    "concile_server.py::main": 192,
 }
 
 
