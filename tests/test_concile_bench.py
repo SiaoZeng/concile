@@ -65,7 +65,7 @@ def test_compare_flags_regressions_and_tolerates_noise():
         "poll_incremental_bytes": _metric("bytes", 14000.0 + 100),  # float/id length jitter
         "poll_unchanged_bytes": _metric("bytes", 278.0 + 16),
         "turn_2seat_write_txns": _metric("counter", 25.0),
-        "turn_4seat_write_txns": _metric("counter", 47.0),  # documented +1 race tolerance
+        "turn_4seat_write_txns": _metric("counter", 46.0),  # exact (seats sequenced)
         "idle_wakeups": _metric("counter", 0.0),
         "turn_2seat_flusher_txns": _metric("info", 9.0),  # informational only
         "catalog_warm_ms": _metric("timing", 0.2),
@@ -80,7 +80,7 @@ def test_compare_flags_regressions_and_tolerates_noise():
     slow["catalog_warm_ms"] = _metric("timing", 0.3 * 1.2)
     slow["poll_incremental_bytes"] = _metric("bytes", 14000.0 * 1.02)
     slow["turn_2seat_write_txns"] = _metric("counter", 26.0)  # one extra transaction
-    slow["turn_4seat_write_txns"] = _metric("counter", 48.0)
+    slow["turn_4seat_write_txns"] = _metric("counter", 47.0)
     slow["idle_wakeups"] = _metric("counter", 1.0)
     del slow["poll_unchanged_bytes"]
     failed = {f["metric"]: f["status"] for f in bench.failures(bench.compare(base, slow))}
@@ -482,3 +482,35 @@ def test_baseline_file_is_stable_sorted_json_with_metadata(path):
     for name, m in doc["metrics"].items():
         assert len(m["runs"]) == meta["runs"], name
         assert m["kind"] == bench.METRICS[name][0], name
+
+
+def test_seat_sequencer_starts_a_seat_only_after_the_previous_one_settled_the_run():
+    """Write counters/bytes come from sequenced turns: seat k waits for seat k-1 of the same run."""
+    seq = bench.SeatSequencer(("a", "b"), timeout=5.0)
+    seq.admit("run1", "b")  # disabled: never blocks
+    seq.enable(True)
+    order = []
+    started = threading.Event()
+
+    def seat_b():
+        started.set()
+        seq.admit("run1", "b")
+        order.append("b admitted")
+
+    t = threading.Thread(target=seat_b)
+    t.start()
+    started.wait(5.0)
+    seq.admit("run1", "a")  # first seat never waits
+    time.sleep(0.05)
+    order.append("a settles")
+    seq.settled("run1", "a")
+    t.join(5.0)
+    assert order == ["a settles", "b admitted"]
+    seq.admit("run1", "b")  # admitted once per run: later updates pass at once
+
+
+def test_seat_sequencer_reports_a_seat_that_never_settles():
+    seq = bench.SeatSequencer(("a", "b"), timeout=0.05)
+    seq.enable(True)
+    with pytest.raises(RuntimeError, match="did not settle run run1"):
+        seq.admit("run1", "b")

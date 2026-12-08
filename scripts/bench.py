@@ -14,7 +14,9 @@ Metrics (each scenario is executed in `RUNS` independent runs on a fresh databas
   the fake spent in its own code; orchestrator callbacks such as `on_delta` count as overhead).
   Each run does `TURN_WARMUP` warm-up turns, then the median of `TURN_ITERATIONS` measured turns.
 * `turn_{2,4}seat_write_txns` (counter): SQLite write transactions (`BEGIN IMMEDIATE`) issued by
-  non-background threads during one measured turn, counted at the single write chokepoint
+  non-background threads during one turn with the seats sequenced (`SeatSequencer`: seat k starts
+  once seat k-1 settled the run, so no peer is mid-turn at a transition and the count and bytes are
+  deterministic; the timing turns keep free parallelism), counted at the single write chokepoint
   `EventLog._write_impl` (used by both `_write` and `_write_quiet`). Writes issued by the
   timer-driven `concile-db-flusher` thread are timing-dependent and are reported separately as
   `turn_{2,4}seat_flusher_txns` (informational, not gated).
@@ -48,8 +50,7 @@ Comparison rule (`compare()`), applied per metric against `tests/bench_baseline.
             (+10 % with an absolute floor so sub-millisecond values are not flagged on jitter).
 * bytes   : fail if  current > baseline + max(BYTES_REL_TOL * baseline, BYTES_ABS_FLOOR)
             (payloads embed float timestamps/ids whose JSON length varies by a few bytes).
-* counter : fail if  current > baseline + tolerance (write transactions, wakeups, idle pollers;
-            tolerance is 0 = exact, except +1 txn for the 4-seat turn, see `METRICS`).
+* counter : fail if  current > baseline (exact: write transactions, wakeups, idle pollers).
 Values below the baseline are reported as `improved` and never fail; adopt them with
 `--update-baseline` (on a quiet machine). Timing values depend on the interpreter (CPython 3.14
 is ~30 % faster here than 3.9) and the CPU, so timing metrics are only gated when the baseline's
@@ -180,11 +181,10 @@ AUTOPILOT_STATUS_SCRIPT = ("continue", "done")
 AUTOPILOT_ROUNDS = len(AUTOPILOT_STATUS_SCRIPT)
 
 # metric name -> (kind, unit, scenario that produces it, absolute counter tolerance)
-# `turn_4seat_write_txns` gets +1: four parallel seats race their status transitions into
-# `EventLog._flush_run`, and one flush may cover two dirty seats, so single turns measure 45-47
-# (the 2-seat turn is exactly 25 in steady state). The same race can only remove a transaction from
-# the 2-round Autopilot message (51 in steady state, rarely 50 in one iteration; the median of
-# `TURN_ITERATIONS` is 51), so it is compared exactly like every other counter.
+# Write counters and bytes are measured with the seats sequenced (`SeatSequencer`): with free
+# parallelism, seats race their status transitions into one flush (the 4-seat turn measured 45-47
+# transactions) and pick up a varying number of peer streaming partials (bytes moved by 2-25 %), so
+# every counter is compared exactly.
 METRICS: Dict[str, Tuple[str, str, str, float]] = {
     "turn_2seat_overhead_ms": ("timing", "ms", "turn_2seat", 0.0),
     "turn_2seat_write_txns": ("counter", "txns", "turn_2seat", 0.0),
@@ -192,7 +192,7 @@ METRICS: Dict[str, Tuple[str, str, str, float]] = {
     "turn_2seat_write_bytes": ("bytes", "B", "turn_2seat", 0.0),
     "turn_2seat_flusher_bytes": ("info", "B", "turn_2seat", 0.0),
     "turn_4seat_overhead_ms": ("timing", "ms", "turn_4seat", 0.0),
-    "turn_4seat_write_txns": ("counter", "txns", "turn_4seat", 1.0),
+    "turn_4seat_write_txns": ("counter", "txns", "turn_4seat", 0.0),
     "turn_4seat_flusher_txns": ("info", "txns", "turn_4seat", 0.0),
     "turn_4seat_write_bytes": ("bytes", "B", "turn_4seat", 0.0),
     "turn_4seat_flusher_bytes": ("info", "B", "turn_4seat", 0.0),
@@ -525,6 +525,54 @@ def isolated_env(base: Path) -> Iterator[None]:
                 os.environ[k] = v
 
 
+class SeatSequencer:
+    """Serializes the seats of each run while enabled, so write counters and bytes are deterministic.
+
+    Parallel seats of one run share its live state: a seat's status transition flushes every dirty part
+    of the run, including the streaming partial of a peer that is mid-turn (by design, see
+    `concile/turns/coalescer.py`), and two seats' transitions can merge into one flush. Which of that
+    happens depends on thread scheduling, so with free parallelism one turn writes a varying number of
+    peer partials and status rewrites. While enabled, seat k's first status update of a run (and with it
+    the rest of its turn) waits until seat k-1 settled that run (terminal seat status persisted), so
+    seats never overlap. Timings are measured with the sequencer disabled (free parallelism).
+    """
+
+    def __init__(self, seats: Sequence[str], timeout: float) -> None:
+        self._seats = tuple(seats)
+        self._timeout = timeout
+        self._cond = threading.Condition()
+        self._enabled = False
+        self._admitted: set = set()
+        self._settled: set = set()
+
+    def enable(self, enabled: bool) -> None:
+        with self._cond:
+            self._enabled = enabled
+            self._admitted = set()
+            self._settled = set()
+            self._cond.notify_all()
+
+    def admit(self, run_id: str, seat: str) -> None:
+        """Block the first status update of `seat` in `run_id` until the previous seat settled the run."""
+        with self._cond:
+            if not self._enabled or seat not in self._seats or (run_id, seat) in self._admitted:
+                return
+            index = self._seats.index(seat)
+            if index:
+                prev = self._seats[index - 1]
+                if not self._cond.wait_for(lambda: not self._enabled or (run_id, prev) in self._settled,
+                                           self._timeout):
+                    raise RuntimeError(f"bench sequencer: seat {prev!r} did not settle run {run_id} "
+                                       f"within {self._timeout}s (before seat {seat!r})")
+            self._admitted.add((run_id, seat))
+
+    def settled(self, run_id: str, seat: str) -> None:
+        with self._cond:
+            if self._enabled:
+                self._settled.add((run_id, seat))
+                self._cond.notify_all()
+
+
 def _turn_sender(orch: Any) -> Callable[..., Dict[str, Any]]:
     """`orch.send_message` for the side's API: a typed `SendRequest` (plan 4E) or, on an older `--ab` REF,
     keyword arguments. Resolved once per rig (after the side's code root was selected), outside the timed path."""
@@ -562,6 +610,8 @@ class Rig:
         self.server = concile_server.ConcileServer(self.orch)
         self.send = _turn_sender(self.orch)
         self.seats = tuple(seats)
+        self.sequencer = SeatSequencer(self.seats, TURN_WAIT_SECONDS)
+        self._wrap_seat_settle()
         seat_configs = [
             {"handle": p, "provider": p, "label": p, "model": f"{p}-bench", "effort": "medium",
              "access_mode": SEAT_ACCESS[p], "enabled": True,
@@ -573,6 +623,22 @@ class Rig:
                                          **auto)
         self.room_id = self.room["room_id"]
         self._turn_no = 0
+
+    def _wrap_seat_settle(self) -> None:
+        """Route every seat update through the sequencer (a no-op while it is disabled)."""
+        from concile.ledger_common import TERMINAL_SEAT_STATUSES
+
+        coalescer = self.log.coalescer
+        orig = coalescer.update_seat
+        sequencer = self.sequencer
+
+        def _update_seat(run_id: str, seat_handle: str, patch: Dict[str, Any], **kw: Any) -> None:
+            sequencer.admit(run_id, seat_handle)
+            orig(run_id, seat_handle, patch, **kw)
+            if str((patch or {}).get("status") or "").strip().lower() in TERMINAL_SEAT_STATUSES:
+                sequencer.settled(run_id, seat_handle)
+
+        coalescer.update_seat = _update_seat
 
     def autopilot_turn(self) -> Tuple[float, float, int, int]:
         """Run one user message through `AUTOPILOT_ROUNDS` Autopilot waves until cross-seat quorum.
@@ -653,7 +719,11 @@ def _scenario_dir(prefix: str) -> "tempfile.TemporaryDirectory[str]":
 
 def _measure_turns(seats: Sequence[str], prefix: str, details: Optional[Dict[str, Any]], *,
                    autopilot: bool = False) -> Dict[str, float]:
-    """Warm up, then measure `TURN_ITERATIONS` turns (plain or Autopilot) on one fresh rig."""
+    """Warm up, then measure `TURN_ITERATIONS` turns (plain or Autopilot) on one fresh rig.
+
+    Timings come from turns with free seat parallelism; write counters and bytes from another
+    `TURN_ITERATIONS` turns with the seats sequenced (`SeatSequencer`), which makes them deterministic.
+    """
     with _scenario_dir("turn") as tmp:
         base = Path(tmp)
         with isolated_env(base):
@@ -663,18 +733,25 @@ def _measure_turns(seats: Sequence[str], prefix: str, details: Optional[Dict[str
                 for _ in range(TURN_WARMUP):
                     turn()
                 overheads: List[float] = []
+                for _ in range(TURN_ITERATIONS):
+                    wall, adapter, _fg, _bg = turn()
+                    overheads.append((wall - adapter) * 1000.0)
+                # Counters and bytes: same turns with the seats sequenced (deterministic, see `SeatSequencer`).
                 fgs: List[int] = []
                 bgs: List[int] = []
                 fg_bytes: List[int] = []
                 bg_bytes: List[int] = []
-                for _ in range(TURN_ITERATIONS):
-                    wall, adapter, fg, bg = turn()
-                    fgb, bgb = rig.txns.bytes_snapshot()
-                    overheads.append((wall - adapter) * 1000.0)
-                    fgs.append(fg)
-                    bgs.append(bg)
-                    fg_bytes.append(fgb)
-                    bg_bytes.append(bgb)
+                rig.sequencer.enable(True)
+                try:
+                    for _ in range(TURN_ITERATIONS):
+                        _wall, _adapter, fg, bg = turn()
+                        fgb, bgb = rig.txns.bytes_snapshot()
+                        fgs.append(fg)
+                        bgs.append(bg)
+                        fg_bytes.append(fgb)
+                        bg_bytes.append(bgb)
+                finally:
+                    rig.sequencer.enable(False)
             finally:
                 rig.close()
     if details is not None:
@@ -1347,7 +1424,7 @@ def metadata(code_commit: Optional[str] = None) -> Dict[str, Any]:
         "rules": {
             "timing": f"fail if current > baseline + max({TIMING_REL_TOL} * baseline, {TIMING_ABS_FLOOR_MS} ms)",
             "bytes": f"fail if current > baseline + max({BYTES_REL_TOL} * baseline, {BYTES_ABS_FLOOR} B)",
-            "counter": "fail if current > baseline + tolerance (0, or 1 for turn_4seat_write_txns)",
+            "counter": "fail if current > baseline (exact)",
             "info": "not gated",
         },
     }
