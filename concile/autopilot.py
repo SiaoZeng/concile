@@ -383,6 +383,46 @@ def explicit_stop_decision(*, shutting_down: bool, locale: Optional[str] = None)
     return {"action": "stop_andon", "reason_code": "user_stop", "reason_text": t("autopilot.stop.user", locale)}
 
 
+def _collect_handoff_targets(
+    signals: Dict[str, Dict[str, Any]],
+    *,
+    mention_universe: Sequence[str],
+    participants: Sequence[str],
+    prev_done: Set[str],
+    updated_done: Set[str],
+    inflight: Set[str],
+) -> List[str]:
+    """Peers that a seat's `to=` explicitly asks into the next wave, in first-mention order."""
+    targets: List[str] = []
+    for h, s in signals.items():
+        st = s["status"]
+        for tgt in s.get("to") or []:
+            if tgt in targets:
+                continue
+            if st == "handoff":
+                targets.append(tgt)
+            elif st == "done" and s.get("explicit"):
+                # `status=done to=@peer` addressing an enabled peer who has not yet completed is a handoff
+                # instead of silently dropping `to=`.
+                if tgt in mention_universe and tgt not in updated_done:
+                    targets.append(tgt)
+            elif st == "continue" and s.get("explicit"):
+                # `status=continue to=@peer` keeps the sender working AND asks a peer back in: one parked
+                # before this round (earlier `done`/`handoff`) or outside the current participants. A peer in
+                # flight or answering in this same wave has not seen the request yet, so it is left alone and
+                # the sender re-asks after reading its reply; a habitual `to=` thus wakes a peer at most every
+                # other wave, and the handoff stagnation grace (2) bounds the loop.
+                if (
+                    tgt != h
+                    and tgt in mention_universe
+                    and tgt not in signals
+                    and tgt not in inflight
+                    and (tgt in prev_done or tgt not in participants)
+                ):
+                    targets.append(tgt)
+    return targets
+
+
 def evaluate_autopilot_round(
     *,
     auto_mode: str,
@@ -572,18 +612,14 @@ def evaluate_autopilot_round(
     # Explicit structured signals take precedence over heuristic keyword dissent regexes.
     has_dissent = bool(raw_dissent and not all_explicit and not failed_seats)
     discuss_requesters = [h for h, s in signals.items() if s["status"] == "discuss"]
-    handoff_targets: List[str] = []
-    for s in signals.values():
-        if s["status"] == "handoff":
-            for tgt in s.get("to") or []:
-                if tgt not in handoff_targets:
-                    handoff_targets.append(tgt)
-        elif s["status"] == "done" and s.get("explicit"):
-            # If a seat explicitly emits `status=done to=@peer` addressing an enabled peer who has
-            # not yet completed, treat that target as a handoff instead of silently dropping `to=`.
-            for tgt in s.get("to") or []:
-                if tgt in mention_universe and tgt not in updated_done and tgt not in handoff_targets:
-                    handoff_targets.append(tgt)
+    handoff_targets = _collect_handoff_targets(
+        signals,
+        mention_universe=mention_universe,
+        participants=enabled_handles,
+        prev_done=prev_done,
+        updated_done=updated_done,
+        inflight=inflight_set,
+    )
     continue_seats = [h for h, s in signals.items() if s["status"] == "continue"]
 
     # Partition deferred wakes & handoffs between currently idle vs still in-flight seats.
