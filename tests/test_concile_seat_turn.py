@@ -36,7 +36,7 @@ from concile.turns.seat_turn import (
     SeatTurnState,
     TurnUsage,
     classify_seat_error,
-    delivered_ack_seqs,
+    delivered_seqs,
     native_compaction,
     usage_to_persist,
 )
@@ -304,10 +304,10 @@ def test_usage_to_persist_records_the_input_delta_of_active_compaction() -> None
 # --------------------------------------------------------------------------- I7 acknowledgement
 
 
-def test_ack_seqs_when_the_prompt_was_not_delivered() -> None:
-    assert delivered_ack_seqs([3, 4, 5], {"seq": 5}, 7, prompt_delivered=True) == [3, 4, 5, 7]
-    assert delivered_ack_seqs([3, 4, 5], {"seq": 5}, 7, prompt_delivered=False) == [5, 7]
-    assert delivered_ack_seqs([3, 4, 5], None, 7, prompt_delivered=False) == [7]
+def test_delivered_seqs_when_the_prompt_was_not_delivered() -> None:
+    assert delivered_seqs([3, 4, 5], {"seq": 5}, prompt_delivered=True) == [3, 4, 5]
+    assert delivered_seqs([3, 4, 5], {"seq": 5}, prompt_delivered=False) == [5]
+    assert delivered_seqs([3, 4, 5], None, prompt_delivered=False) == []
 
 
 @pytest.mark.parametrize("delivered,expected", [(None, [3, 4, 5, 7]), (True, [3, 4, 5, 7]), (False, [5, 7])])

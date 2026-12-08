@@ -7,7 +7,7 @@ several services read, each piece with exactly one owner.
 | `RunRegistry` (runs, seats, cancel events; `lock`) | `RunRegistry` | turns, waves, seat turns, room control | goals, lifecycle, instances, autopilot |
 | `Executors.coord` / `Executors.seat` | `Executors` | composition root (tests may swap a pool) | turns, autopilot, catalog, waves; lifecycle shuts them down |
 | lease heartbeat slots | `LeaseHeartbeat` | seat turns, the effect store's claim hook | the heartbeat thread |
-| seat locks | `SeatLocks` | seat turns | room control (evicts a deleted room's locks) |
+| seat locks (FIFO per seat) | `SeatLocks` | seat turns | room control (evicts a deleted room's locks) |
 
 The Autopilot session registry is owned by `AutopilotService` (`concile/services/autopilot.py`); other
 services reach it through the `AutopilotSessions` port. No class here holds service behavior.
@@ -15,10 +15,13 @@ services reach it through the `AutopilotSessions` port. No class here holds serv
 
 from __future__ import annotations
 
+import bisect
 import concurrent.futures
 import functools
+import itertools
+import math
 import threading
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from concile.execution_ledger import StaleLeaseOwnerError
 from concile.i18n import resolve_locale, t
@@ -112,19 +115,96 @@ class Executors:
         self.seat = concurrent.futures.ThreadPoolExecutor(max_workers=24, thread_name_prefix="concile-chat")
 
 
-class SeatLocks:
-    """One in-process lock per `room:seat` (a seat runs one turn at a time)."""
+SeatTicket = Tuple[float, int]  # (queue order, arrival) of a turn waiting for its seat
+
+
+class FifoSeatLock:
+    """The turn lock of one seat, granted in queue order and never to a caller that barges past a waiter.
+
+    A plain `threading.Lock` hands itself to whichever poller happens to retry first, so turns queued behind a
+    long turn of the same seat started in random order. A waiting turn `enqueue`s once with its run's creation
+    order (`WaveContext.queue_order`) and polls `wait_turn` (so it can watch its Stop event) until it is at the
+    head of the queue and the lock is free; a turn that gives up `withdraw`s its ticket. `acquire`/`release`
+    keep the `threading.Lock` protocol for holders outside the turn engine (they queue behind every waiter).
+    """
 
     def __init__(self) -> None:
-        self.locks: Dict[str, threading.Lock] = {}
+        self._cond = threading.Condition(threading.Lock())
+        self._held = threading.Lock()  # the seat itself; its `release` raises for an unheld seat
+        self._queue: List[SeatTicket] = []  # sorted; the head is granted next
+        self._arrivals = itertools.count()
+
+    def try_acquire(self) -> bool:
+        """Take the lock only if it is free and no turn waits for it."""
+        with self._cond:
+            return not self._queue and self._held.acquire(blocking=False)
+
+    def enqueue(self, order: float) -> SeatTicket:
+        with self._cond:
+            ticket = (float(order), next(self._arrivals))
+            bisect.insort(self._queue, ticket)
+            return ticket
+
+    def wait_turn(self, ticket: SeatTicket, timeout: float) -> bool:
+        """Take the lock once `ticket` is at the head of the queue and the lock is free; False on timeout."""
+        with self._cond:
+            if not self._cond.wait_for(lambda: not self._held.locked() and bool(self._queue)
+                                       and self._queue[0] == ticket, timeout):
+                return False
+            self._queue.pop(0)
+            return self._held.acquire(blocking=False)
+
+    def withdraw(self, ticket: SeatTicket) -> None:
+        """Leave the queue (a Stop, a failure while waiting); a no-op for a granted or unknown ticket."""
+        with self._cond:
+            if ticket in self._queue:
+                self._queue.remove(ticket)
+                self._cond.notify_all()
+
+    def queued(self) -> int:
+        with self._cond:
+            return len(self._queue)
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if self.try_acquire():
+            return True
+        if not blocking:
+            return False
+        ticket = self.enqueue(math.inf)
+        try:
+            return self.wait_turn(ticket, None if timeout < 0 else timeout)
+        finally:
+            self.withdraw(ticket)
+
+    def release(self) -> None:
+        with self._cond:
+            self._held.release()
+            self._cond.notify_all()
+
+    def locked(self) -> bool:
+        return self._held.locked()
+
+    def __enter__(self) -> "FifoSeatLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.release()
+
+
+class SeatLocks:
+    """One in-process FIFO turn lock per `room:seat` (a seat runs one turn at a time, in queue order)."""
+
+    def __init__(self) -> None:
+        self.locks: Dict[str, FifoSeatLock] = {}
         self._guard = threading.Lock()
 
-    def get(self, room_id: str, handle: str) -> threading.Lock:
+    def get(self, room_id: str, handle: str) -> FifoSeatLock:
         key = f"{room_id}:{handle}"
         with self._guard:
             lk = self.locks.get(key)
             if lk is None:
-                lk = threading.Lock()
+                lk = FifoSeatLock()
                 self.locks[key] = lk
             return lk
 

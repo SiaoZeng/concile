@@ -392,6 +392,46 @@ def btw_fork_allowed(*, is_btw: bool, sidecar: bool, session_id: str, can_fork: 
     return bool(is_btw and not sidecar and session_id and can_fork)
 
 
+def queued_turn_coalescible(*, mode: str, has_question: bool, is_btw: bool, workflow_turn: bool, verifier: bool,
+                            has_goal: bool, slash: bool, attachments: bool, scheduled: bool,
+                            autopilot_continuation: bool) -> bool:
+    """Whether a plain chat turn that waited for its busy seat may be answered by an earlier turn of that seat.
+
+    The earlier turn's prompt projects every room event its seat has not seen yet, so a plain message queued
+    behind it reaches the seat there; its own turn would start another provider turn with nothing new. Only a
+    `chat` turn opened by a user question qualifies: `/btw`, workflow and verifier turns, goal turns (their
+    attempts and leases, I6-I8), slash commands, attachments (carried only by their own turn), scheduled
+    prompts and Autopilot continuations always run.
+    """
+    return bool(mode == "chat" and has_question and not (
+        is_btw or workflow_turn or verifier or has_goal or slash or attachments or scheduled
+        or autopilot_continuation))
+
+
+def coalescing_reply(required_seqs: Sequence[int],
+                     replies: Sequence[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:
+    """The reply that already answered a queued turn, or None to run the turn.
+
+    `required_seqs`: the turn's question seq first, then the seqs of the queued notes attached to it.
+    `replies`: the seat's replies after the question, oldest first; each names the event seqs its turn
+    delivered (`metadata.delivered_seqs`, I7). The answer is the first reply that delivered the question; it
+    counts only if the seat's replies delivered every required seq (a note may have arrived after it).
+    """
+    need = [int(s) for s in required_seqs]
+    if not need or any(s <= 0 for s in need):
+        return None
+    delivered: set = set()
+    answer: Optional[Mapping[str, Any]] = None
+    for reply in replies:
+        meta = reply.get("metadata")
+        raw = meta.get("delivered_seqs") if isinstance(meta, Mapping) else None
+        seqs = {int(x) for x in raw if isinstance(x, int) and not isinstance(x, bool)} if isinstance(raw, list) else set()
+        delivered |= seqs
+        if answer is None and need[0] in seqs:
+            answer = reply
+    return answer if answer is not None and set(need) <= delivered else None
+
+
 def plan_timeouts(env: Mapping[str, str], *, timeout: Optional[int], long_horizon: bool,
                   scheduled_limits: Optional[Mapping[str, Any]], workflow_active: bool,
                   goal_budget: Optional[Tuple[int, int]]) -> TurnTimeouts:

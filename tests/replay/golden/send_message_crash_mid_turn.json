@@ -79,6 +79,10 @@
         "access_mode": "full-access",
         "configured_access_mode": "full-access",
         "cost_reported": false,
+        "delivered_seqs": [
+          2,
+          3
+        ],
         "duration_ms": "<time>",
         "effective_access_mode": "full-access",
         "effort": "medium",

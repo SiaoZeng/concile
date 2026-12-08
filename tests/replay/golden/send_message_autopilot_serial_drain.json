@@ -166,6 +166,9 @@
         },
         "configured_access_mode": "full-access",
         "cost_reported": false,
+        "delivered_seqs": [
+          1
+        ],
         "duration_ms": "<time>",
         "effective_access_mode": "full-access",
         "effort": "medium",
@@ -200,6 +203,9 @@
         },
         "configured_access_mode": "full-access",
         "cost_reported": false,
+        "delivered_seqs": [
+          1
+        ],
         "duration_ms": "<time>",
         "effective_access_mode": "full-access",
         "effort": "medium",
@@ -252,6 +258,9 @@
         },
         "configured_access_mode": "full-access",
         "cost_reported": false,
+        "delivered_seqs": [
+          3
+        ],
         "duration_ms": "<time>",
         "effective_access_mode": "full-access",
         "effort": "medium",
@@ -286,6 +295,9 @@
         },
         "configured_access_mode": "full-access",
         "cost_reported": false,
+        "delivered_seqs": [
+          2
+        ],
         "duration_ms": "<time>",
         "effective_access_mode": "full-access",
         "effort": "medium",

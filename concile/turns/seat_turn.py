@@ -18,7 +18,7 @@
   seat's leases (bounded by `max_delay_s` <= 300 s per wait; releasing them would let another turn take the seat
   in the middle of this one and split its single `seat.turn.start` effect).
 * **finalize** (`finalize` on success, `fail` on error, `release` always): usage and cost, the reply event,
-  the delivered-event acknowledgement (I7: `delivered_ack_seqs`) with the compaction baseline written only
+  the delivered-event acknowledgement (I7: `delivered_seqs` plus the reply, also recorded on the reply) with the compaction baseline written only
   for a native compaction (`native_compaction`), goal checkpoints, the error classification
   (`classify_seat_error`, failure class from `providers.failure.classify_failure`), and the lease release
   settling the effect in the same transaction (`SeatTurnClaim.settle`, Anhang C.6).
@@ -80,7 +80,13 @@ from concile.slash_commands import (
     seat_execution_kind,
 )
 from concile.turns.effects import RoomDeletionRejected, SeatTurnClaim
-from concile.turns.plan import btw_fork_allowed, btw_sidecar_allowed, plan_btw_access
+from concile.turns.plan import (
+    btw_fork_allowed,
+    btw_sidecar_allowed,
+    coalescing_reply,
+    plan_btw_access,
+    queued_turn_coalescible,
+)
 from concile.workspace_evidence import capture_workspace_anchor, compare_anchors, detect_git_root
 
 logger = get_logger(__name__)
@@ -304,13 +310,13 @@ def attempt_facts(exc: BaseException, *, context_delivered: bool, mutating_sent:
     )
 
 
-def delivered_ack_seqs(projected_seqs: Sequence[int], question_ev: Optional[Dict[str, Any]], reply_seq: int,
-                       prompt_delivered: bool) -> List[int]:
-    """I7: the event seqs a completed turn acknowledges: its projected events plus its own reply, or, when the
-    provider reports the prompt as not delivered, only the opening question and the reply."""
+def delivered_seqs(projected_seqs: Sequence[int], question_ev: Optional[Dict[str, Any]],
+                   prompt_delivered: bool) -> List[int]:
+    """I7: the room event seqs a completed turn delivered to its seat: its projected events, or, when the
+    provider reports the prompt as not delivered, only the opening question."""
     if prompt_delivered:
-        return [*projected_seqs, reply_seq]
-    return ([int(question_ev["seq"])] if question_ev else []) + [reply_seq]
+        return [int(s) for s in projected_seqs]
+    return [int(question_ev["seq"])] if question_ev else []
 
 
 def native_compaction(parsed_slash: Any, provider: str, instance: Any) -> bool:
@@ -563,7 +569,7 @@ class SeatTurn:
         # `--resume` process. Exception: a `/btw` to a busy seat runs at once as a stateless read-only sidecar,
         # but only where the provider *enforces* read-only (fail closed); otherwise it queues like any writer.
         st, w = self.st, self.w
-        st.lock_acquired = st.seat_lock.acquire(blocking=False)
+        st.lock_acquired = st.seat_lock.try_acquire()
         st.sidecar = btw_sidecar_allowed(
             lock_acquired=st.lock_acquired, is_btw=w.is_btw_slash,
             read_only_enforced=bool(st.policy.get("blocks_file_writes")), has_goal=bool(st.goal_id),
@@ -576,20 +582,109 @@ class SeatTurn:
         self.host.log.coalescer.update_seat(w.run_id, st.handle, {
             "status": "queued", "activity": t("status.queued_waiting", w.run_locale),
             "queued_note_mode": "" if w.is_workflow_run else "inline"})
-        while not st.seat_lock.acquire(timeout=0.2):
-            if self.cancelled():
-                with w.serial_lock:
-                    w.unstarted_seats.discard(st.handle)
-                    w.pending_guidance.pop(st.handle, None)
-                stopped = self._stop_requested()
-                status = "cancelled" if stopped else "interrupted"
-                self._finish_unstarted(stopped)
-                err_text = t("error.cancelled_queued", w.run_locale)
-                self._end_unstarted(status, err_text, {
-                    "status": status, "error": err_text, "activity": "", "queued_note_mode": "", "duration_ms": 0})
-                return False
+        # Queued turns of a seat start in the creation order of their runs (`FifoSeatLock`).
+        ticket = st.seat_lock.enqueue(w.queue_order)
+        try:
+            while not st.seat_lock.wait_turn(ticket, 0.2):
+                if self.cancelled():
+                    st.seat_lock.withdraw(ticket)
+                    with w.serial_lock:
+                        w.unstarted_seats.discard(st.handle)
+                        w.pending_guidance.pop(st.handle, None)
+                    stopped = self._stop_requested()
+                    status = "cancelled" if stopped else "interrupted"
+                    self._finish_unstarted(stopped)
+                    err_text = t("error.cancelled_queued", w.run_locale)
+                    self._end_unstarted(status, err_text, {
+                        "status": status, "error": err_text, "activity": "", "queued_note_mode": "", "duration_ms": 0})
+                    return False
+        except BaseException:
+            st.seat_lock.withdraw(ticket)
+            raise
         st.lock_acquired = True
+        try:
+            coalesced = self._coalesce_queued()
+        except BaseException:
+            self._unlock()
+            raise
+        if coalesced:
+            self._unlock()
+            return False
         return True
+
+    def _unlock(self) -> None:
+        if self.st.lock_acquired:
+            self.st.lock_acquired = False
+            self.st.seat_lock.release()
+
+    def _coalesce_queued(self) -> bool:
+        """A queued plain chat turn whose input an earlier turn of the seat already delivered and answered ends
+        `completed` without a provider turn, pointing to that answer (called once the seat lock is granted).
+
+        Several messages queued behind a long turn are thereby answered by ONE provider turn (the oldest queued
+        run, which projects every pending event); the others close here, and their runs and Autopilot sessions
+        settle as usual. False: run the turn (also when anything is uncertain).
+        """
+        st, w, req = self.st, self.w, self.req
+        if self.cancelled() or not queued_turn_coalescible(
+                mode=w.mode, has_question=bool(w.question_ev), is_btw=w.is_btw_slash,
+                workflow_turn=bool(w.is_workflow_run or req.workflow_prompt is not None), verifier=req.verifier,
+                has_goal=bool(st.goal_id or st.attempt_id), slash=bool(req.parsed_slash or w.command_entry),
+                attachments=bool(w.attachment_inputs), scheduled=bool(w.scheduled_limits),
+                autopilot_continuation=bool(w.ap_round > 1 or w.ap_prompt_override)):
+            return False
+        with w.serial_lock:
+            waiting_notes = list(w.pending_guidance.get(st.handle) or ())
+        notes = list(req.queued_notes or ()) + waiting_notes
+        required = [int(w.question_ev["seq"])]
+        for item in notes:
+            pub_ev = item.get("published")
+            if pub_ev is not None:
+                pub_ev.wait(timeout=2.0)
+            if not item.get("failed"):
+                required.append(int(item.get("seq") or 0))
+        try:
+            replies = self.host.log.seat_replies_after(w.room_id, st.handle, required[0])
+        except Exception:
+            logger.warning("could not read the replies of @%s; running its queued turn", st.handle, exc_info=True)
+            return False
+        answer = coalescing_reply(required, replies)
+        if answer is None:
+            return False
+        with w.serial_lock:
+            if len(w.pending_guidance.get(st.handle) or ()) != len(waiting_notes):
+                return False  # a note arrived while this was decided: the turn delivers it
+            w.unstarted_seats.discard(st.handle)
+            w.pending_guidance.pop(st.handle, None)
+        self._end_coalesced(dict(answer))
+        return True
+
+    def _end_coalesced(self, answer: Dict[str, Any]) -> None:
+        st, w, host = self.st, self.w, self.host
+        meta = answer.get("metadata") if isinstance(answer.get("metadata"), dict) else {}
+        answer_run = str(meta.get("run_id") or "")
+        text = str(answer.get("content") or "")
+        try:
+            host.log.append_event(
+                w.room_id, author_seat="user", kind="system_note", round_id=w.round_id, target_seats=[st.handle],
+                content=t("seat.queued_coalesced", w.run_locale, seat=f"@{st.handle}", run=answer_run or "-"),
+                metadata={"coalesced_turn": True, "seat_handle": st.handle, "run_id": w.run_id,
+                          "answered_by_run_id": answer_run, "answer_event_id": str(answer.get("event_id") or "")})
+        except Exception:
+            logger.warning("could not record the coalesced-turn note of @%s", st.handle, exc_info=True)
+        host.log.coalescer.update_seat(w.run_id, st.handle, {
+            "status": "completed", "activity": "", "queued_note_mode": "", "partial_text": "", "duration_ms": 0,
+            "event_id": str(answer.get("event_id") or ""), "coalesced_into": answer_run})
+        self._record({
+            "handle": st.handle,
+            "ok": True,
+            "status": "completed",
+            "text": text,
+            "event": answer,
+            "coalesced_into": answer_run,
+            **({"signal": parse_seat_signal(text, handle=st.handle, enabled_handles=w.all_enabled_handles,
+                                            mode=w.mode, ok=True)} if w.autopilot_active else {}),
+        })
 
     def _enter(self) -> None:
         """Register the running seat and create its lane claim (before the turn's `try`)."""
@@ -1207,10 +1302,15 @@ class SeatTurn:
         seat_signal = (
             parse_seat_signal(resp_text, handle=st.handle, enabled_handles=w.all_enabled_handles, mode=w.mode, ok=True)
             if w.autopilot_active else None)
+        # I7: what this turn delivered to the seat's session (none for a sidecar or a fork), recorded on the reply
+        # too, so a queued turn of the seat can see that its input was already answered (`_coalesce_queued`).
+        delivered = None if st.sidecar or st.btw_fork else delivered_seqs(
+            st.projected_seqs, w.question_ev, bool(out.get("prompt_delivered", True)))
         ev = self._append_reply(out, usage, resp_text=resp_text, resp_model=resp_model, thinking_text=thinking_text,
-                                transport=transport, elapsed_ms=elapsed_ms, seat_signal=seat_signal)
-        if not st.sidecar and not st.btw_fork:
-            self._acknowledge(out, ev, usage, new_tid=new_tid, transport=transport)
+                                transport=transport, elapsed_ms=elapsed_ms, seat_signal=seat_signal,
+                                delivered=delivered)
+        if delivered is not None:
+            self._acknowledge(ev, usage, delivered, new_tid=new_tid, transport=transport)
         if st.goal_id and st.attempt_id:
             self._checkpoint_goal(out, usage, resp_text=resp_text, new_tid=new_tid, elapsed_ms=elapsed_ms)
         st.finished.set()
@@ -1268,7 +1368,7 @@ class SeatTurn:
 
     def _append_reply(self, out: Dict[str, Any], usage: TurnUsage, *, resp_text: str, resp_model: str,
                       thinking_text: str, transport: str, elapsed_ms: int,
-                      seat_signal: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+                      seat_signal: Optional[Dict[str, Any]], delivered: Optional[List[int]]) -> Dict[str, Any]:
         st, w, slash = self.st, self.w, self.req.parsed_slash
         plan_payload = out.get("plan") if out.get("plan") else None
         diff_payload = out.get("diff") if out.get("diff") else None
@@ -1290,6 +1390,7 @@ class SeatTurn:
                 "effective_access_mode": st.effective_access_mode,
                 "transport": transport,
                 "duration_ms": elapsed_ms,
+                **({"delivered_seqs": delivered} if delivered is not None else {}),
                 **({"slash": slash.name} if slash else {}),
                 **({"btw_sidecar": True} if st.sidecar else {}),
                 **({"btw_fork": True} if st.btw_fork else {}),
@@ -1314,14 +1415,14 @@ class SeatTurn:
             },
         )
 
-    def _acknowledge(self, out: Dict[str, Any], ev: Dict[str, Any], usage: TurnUsage, *, new_tid: str,
+    def _acknowledge(self, ev: Dict[str, Any], usage: TurnUsage, delivered: List[int], *, new_tid: str,
                      transport: str) -> None:
         # I7: Acknowledge ONLY the exact events actually transmitted into this turn PLUS this seat's own reply
         # seq. Never jump `last_projected_seq` past parallel peer events or unprojected history (e.g. Codex
         # `review/start`, standalone `/compact`/`/goal clear`, or native AGY slash without history).
         st, w = self.st, self.w
         reply_seq = int(ev["seq"])
-        ack_seqs = delivered_ack_seqs(st.projected_seqs, w.question_ev, reply_seq, bool(out.get("prompt_delivered", True)))
+        ack_seqs = [*delivered, reply_seq]
         native_compact = native_compaction(self.req.parsed_slash, st.provider, st.instance)
         persisted = usage_to_persist(
             st.session.get("last_usage"), usage, native_compact=native_compact, reply_seq=reply_seq,
@@ -1499,8 +1600,7 @@ class SeatTurn:
                     # Still under the control lock: a Stop or steer that waited for it no longer finds this turn.
                     self._unregister_active_seat()
         finally:
-            if st.lock_acquired:
-                st.seat_lock.release()
+            self._unlock()
 
     def _unregister_active_seat(self) -> None:
         with self.host.runs.lock:
