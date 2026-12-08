@@ -281,8 +281,9 @@ def test_ab_same_code_passes_and_injected_slowdown_in_b_is_detected():
     assert bench.failures(same) == [], bench.format_ab_findings(same)
 
     # retries=0: a single attempt must already detect it (the retry path is unit-tested above and
-    # would only re-measure the same slowdown, ~12 s).
-    slowed = bench.ab_run(bench.ROOT, bench.ROOT, slowdown_b=0.2, retries=0)
+    # would only re-measure the same slowdown, ~12 s). +50 %, not the documented +20 % demo: on shared
+    # macOS CI runners a +20 % injection measured as little as +9.7 %, below the 10 % tolerance.
+    slowed = bench.ab_run(bench.ROOT, bench.ROOT, slowdown_b=0.5, retries=0)
     report = bench.format_ab_findings(slowed)
     print(report)
     flagged = {f["metric"] for f in bench.failures(slowed)}

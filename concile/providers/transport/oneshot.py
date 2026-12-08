@@ -130,16 +130,18 @@ class ProcessTable:
             if proc is None:
                 return False
             leader_alive = proc.poll() is None
-            if leader_alive:
-                self._cancelled.add(key)
+            # Mark before signalling: the signal ends the group, the reader sees EOF and `release`s the key at
+            # once, so a mark set only after `terminate_tree` raced it and a stopped turn finished as `exited`.
+            self._cancelled.add(key)
         if leader_alive:
             return terminate_tree(proc, grace=1.5)
-        if not terminate_tree(proc, grace=1.5):
-            return False  # nothing of the group is left: the turn is finishing on its own
+        if terminate_tree(proc, grace=1.5):
+            return True
         with self._lock:
-            if self._procs.get(key) is proc:  # still this turn (not released meanwhile)
-                self._cancelled.add(key)
-        return True
+            # Nothing of the group was left: the turn is finishing on its own, so it was not stopped.
+            if self._procs.get(key) is proc:
+                self._cancelled.discard(key)
+        return False
 
     def close(self) -> None:
         """Terminate every tracked process tree synchronously (server shutdown)."""

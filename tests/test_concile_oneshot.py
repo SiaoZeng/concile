@@ -313,3 +313,34 @@ def test_deadline_and_stop_stay_in_force_after_the_leader_exited(tmp_path, monke
     assert stopped.outcome.status == "cancelled"
     assert _wait_gone(int(pid_file.read_text(encoding="utf-8")))
     assert procs.cancel("room:seat") is False
+
+
+class _ExitedLeader:
+    """A Popen stand-in whose leader already exited (a group member may still hold stdout)."""
+
+    def poll(self) -> int:
+        return 0
+
+
+def test_stop_of_a_dead_leader_turn_is_marked_before_the_group_is_signalled(monkeypatch):
+    """The signal ends the group, the reader sees EOF and `release`s the key right away. The Stop mark used to be
+    set only after `terminate_tree` returned, so a stopped turn could finish as `exited` (macOS CI flake of
+    `test_deadline_and_stop_stay_in_force_after_the_leader_exited`)."""
+    procs = ProcessTable()
+    proc = _ExitedLeader()
+    procs.register("room:seat", proc)  # type: ignore[arg-type]
+    seen: Dict[str, bool] = {}
+
+    def signal_and_reader_releases(p: Any, grace: float) -> bool:
+        seen["released_as_cancelled"] = procs.release("room:seat", p)
+        return True
+
+    monkeypatch.setattr(oneshot, "terminate_tree", signal_and_reader_releases)
+    assert procs.cancel("room:seat") is True
+    assert seen["released_as_cancelled"] is True
+
+    # Nothing of the group left: the turn finishes on its own and is not reported as stopped.
+    procs.register("room:seat", proc)  # type: ignore[arg-type]
+    monkeypatch.setattr(oneshot, "terminate_tree", lambda p, grace: False)
+    assert procs.cancel("room:seat") is False
+    assert procs.release("room:seat", proc) is False  # type: ignore[arg-type]
