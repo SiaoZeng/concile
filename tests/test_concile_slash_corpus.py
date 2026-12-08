@@ -30,6 +30,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from concile import migrations_003_schedules, scheduler
+from concile.cron_expr import DetectedTimeZone
 from concile.dispatch_models import SendRequest
 from concile.event_log import EventLog
 from concile.orchestrator import ConcileOrchestrator
@@ -300,6 +302,11 @@ def _execute_layer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str,
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home" / ".hermes"))
     monkeypatch.setenv("CONCILE_LANG", "en")
+    # Schedules default to the host's time zone; pin it so the corpus does not depend on the machine (CI: UTC).
+    # A non-UTC zone keeps the zone visibly carried through `/schedule` replies.
+    pinned_tz = lambda: DetectedTimeZone("Asia/Taipei", "localtime")
+    monkeypatch.setattr(scheduler, "detect_user_tz", pinned_tz)
+    monkeypatch.setattr(migrations_003_schedules, "detect_user_tz", pinned_tz)
     repo = tmp_path / "repo"
     _fixture_repo(repo)
     extra = tmp_path / "extra"

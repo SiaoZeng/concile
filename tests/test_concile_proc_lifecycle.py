@@ -531,9 +531,15 @@ def test_real_zombie_only_group_is_not_reported_as_foreign():
         assert proc_utils._killpg(x, 0) == proc_utils._SENT  # G alive
         os.kill(g, signal.SIGTERM)
         deadline = time.monotonic() + 10
-        while proc_utils._group_member_states(x) != ["Z"] and time.monotonic() < deadline:
+        # `ps` may add flags to the state (macOS reports `Z<` for a raised-priority zombie); production
+        # classifies by the leading `Z` (`_classify_eperm`), so the test does too.
+        def zombie_only() -> bool:
+            states = proc_utils._group_member_states(x) or []
+            return len(states) == 1 and states[0].startswith("Z")
+
+        while not zombie_only() and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert proc_utils._group_member_states(x) == ["Z"], "G must be an unreaped zombie in group X"
+        assert zombie_only(), f"G must be an unreaped zombie in group X: {proc_utils._group_member_states(x)}"
         # macOS: EPERM -> classified as gone; Linux signals zombies successfully -> sent. Never "denied".
         assert proc_utils._killpg(x, 0) in (proc_utils._GONE, proc_utils._SENT)
     finally:
