@@ -693,3 +693,29 @@ def test_code_fingerprint_covers_subpackages_and_data_files(tmp_path):
     data.write_text('{"codex": {}}')
     third = compute_code_fingerprint(tmp_path)
     assert len({first, second, third}) == 3
+
+
+def test_cli_shutdown_reports_refusal_with_exit_2_and_stays_draining(tmp_path, capsys):
+    """`--shutdown` on a busy worker used to print the status and exit 0, so a refused stop that left the
+    worker draining (refusing every new run) looked like success."""
+    log = EventLog(tmp_path / "cli-shutdown.db")
+    orch = ConcileOrchestrator(event_log=log)
+    worker = WorkerServer(tmp_path, concile_server.ConcileServer(orch))
+    worker.start_background()
+    try:
+        rid = log.ensure_room(workspace_path=str(tmp_path))["room_id"]
+        goal = orch.ledger.create_goal(room_id=rid, seat_handle="codex", provider="codex",
+                                       objective="fixture", status="needs_reconcile")
+        assert concile_server.main(["--shutdown", "--data-dir", str(tmp_path)]) == 2
+        err = capsys.readouterr().err
+        assert "did not stop" in err and "1 active goal(s)" in err and goal["goal_id"] in err
+        assert "--undrain" in err
+        assert WorkerClient(tmp_path).call("worker/status", {})["draining"] is True
+
+        orch.ledger.transition_goal(goal["goal_id"], status="cancelled")
+        assert concile_server.main(["--shutdown", "--data-dir", str(tmp_path)]) == 0
+        assert "did not stop" not in capsys.readouterr().err
+    finally:
+        worker.stop()
+        orch.close()
+        log.close()

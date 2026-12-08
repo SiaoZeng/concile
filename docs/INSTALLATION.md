@@ -165,7 +165,7 @@ The database schema is versioned (`PRAGMA user_version`). When an updated worker
 - **Backups are never deleted automatically.** Remove old files from `<data_dir>/backups/` yourself once you no longer need them.
 - **Restore a backup** (always together with the Concile version that wrote it; `v<version>` in the file name is the schema version the backup holds, `v0` = written by 1.2.0 or older):
   ```bash
-  /usr/bin/python3 concile_server.py --shutdown --data-dir ~/.concile   # drains, then stops once idle
+  /usr/bin/python3 concile_server.py --shutdown --data-dir ~/.concile   # drains; stops if idle, else exit 2 and stays draining
   /usr/bin/python3 concile_server.py --status --data-dir ~/.concile     # repeat until it fails: worker stopped
   cp ~/.concile/backups/concile-<timestamp>-v<version>.db ~/.concile/concile.db
   rm -f ~/.concile/concile.db-wal ~/.concile/concile.db-shm
@@ -194,7 +194,7 @@ Writes `<data_dir>/backups/concile-<UTC timestamp>-v<schema version>.db` with SQ
 /usr/bin/python3 concile_server.py --maintenance --reredact-events --data-dir ~/.concile   # also redact old events
 ```
 
-- **Owner lock.** `--maintenance` takes the data directory's owner lock (`run/worker.lock`). If a worker, standalone or HTTP server owns the directory, it refuses with exit code `2` and changes nothing: stop the worker with `--shutdown` (repeat `--status` until it fails), run the maintenance, then let your MCP host start the worker again. While maintenance runs, an MCP host cannot start the worker ("Concile worker unavailable"); retry afterwards.
+- **Owner lock.** `--maintenance` takes the data directory's owner lock (`run/worker.lock`). If a worker, standalone or HTTP server owns the directory, it refuses with exit code `2` and changes nothing: stop the worker with `--shutdown` (repeat `--status` until it fails; exit code `2` means it was busy: it names the active runs and goals, stays draining and refuses new runs until you repeat `--shutdown` once idle or run `--undrain`), run the maintenance, then let your MCP host start the worker again. While maintenance runs, an MCP host cannot start the worker ("Concile worker unavailable"); retry afterwards.
 - **What it does.** `PRAGMA integrity_check` and `PRAGMA foreign_key_check`. Only on a database that passes the integrity check: `PRAGMA incremental_vacuum` (once `auto_vacuum` is `INCREMENTAL`), `VACUUM` with `--vacuum`, `PRAGMA optimize` and a WAL checkpoint. A damaged database is only reported, never written.
 - **auto_vacuum.** Databases created since 1.3.0 start with `auto_vacuum=INCREMENTAL`; databases created by older versions start with `auto_vacuum=NONE`. Switching to `INCREMENTAL` requires a full `VACUUM`, so it happens only with `--vacuum` (once); without it the report says `"auto_vacuum_switch": "pending"`. Afterwards every `--maintenance` run returns free pages to the file system without a full `VACUUM` (`"not_needed"`).
 - **Nothing is deleted.** Retention is unlimited: maintenance never removes events, runs, goals, interactions, workflows or backups. Foreign key violations (dangling references from old versions) are listed, not repaired.

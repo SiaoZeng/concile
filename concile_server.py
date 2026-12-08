@@ -636,6 +636,31 @@ def _database_command(parsed: argparse.Namespace, data_dir: Path) -> Optional[in
     return 0 if result["ok"] else 1
 
 
+def _worker_control_command(flag: str, data_dir: Any) -> int:
+    """`--drain` / `--undrain` / `--shutdown`: 0 done, 1 worker unreachable, 2 shutdown refused (worker busy)."""
+    try:
+        st = WorkerClient(data_dir).call(f"worker/{flag}", {}, timeout=5.0)
+    except WorkerError as exc:
+        sys.stderr.write(f"Concile worker {flag} failed: {exc}\n")
+        return 1
+    sys.stdout.write(json.dumps(st, ensure_ascii=False, indent=2) + "\n")
+    if flag == "shutdown" and not st.get("stopping"):
+        sys.stderr.write(_shutdown_refused_message(st) + "\n")
+        return 2
+    return 0
+
+
+def _shutdown_refused_message(status: Dict[str, Any]) -> str:
+    """Why `--shutdown` left the worker running: it stays draining (refuses new runs) until stopped or undrained."""
+    blockers = [f"{int(status.get('active_run_count') or 0)} active run(s)",
+                f"{int(status.get('active_goal_count') or 0)} active goal(s)"]
+    if status.get("scheduler_running"):
+        blockers.append("scheduler still running")
+    goals = ", ".join(f"{g.get('goal_id')} ({g.get('status')})" for g in status.get("active_goals") or [])
+    return ("Concile worker did not stop: " + ", ".join(blockers) + (f" [{goals}]" if goals else "")
+            + ". It stays draining and refuses new runs: repeat --shutdown once it is idle, or run --undrain to resume.")
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Concile Multi-Provider Chat MCP-App, Worker & HTTP Server")
     parser.add_argument("--data-dir", dest="data_dir", default="", help="Persistent data directory (default: ~/.concile)")
@@ -644,7 +669,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--status", action="store_true", help="Print live worker status over private UDS")
     parser.add_argument("--drain", action="store_true", help="Put the live worker into draining mode over private UDS")
     parser.add_argument("--undrain", action="store_true", help="Leave draining mode and accept mutations again")
-    parser.add_argument("--shutdown", action="store_true", help="Drain and stop the live worker once it is idle")
+    parser.add_argument("--shutdown", action="store_true", help=("Drain the live worker and stop it if it is idle; if busy it stays draining "
+                              "(exit 2): repeat once idle, or --undrain"))
     parser.add_argument("--backup", action="store_true", help="Write a verified database backup (works while the worker runs)")
     parser.add_argument("--maintenance", action="store_true",
                         help="Check integrity and optimize the database (refused while a worker owns data_dir)")
@@ -679,15 +705,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             sys.stderr.write(f"Concile worker status failed: {exc}\n")
             return 1
 
-    for flag, method in (("drain", "worker/drain"), ("undrain", "worker/undrain"), ("shutdown", "worker/shutdown")):
+    for flag in ("drain", "undrain", "shutdown"):
         if getattr(parsed, flag):
-            try:
-                st = WorkerClient(data_dir).call(method, {}, timeout=5.0)
-                sys.stdout.write(json.dumps(st, ensure_ascii=False, indent=2) + "\n")
-                return 0
-            except WorkerError as exc:
-                sys.stderr.write(f"Concile worker {flag} failed: {exc}\n")
-                return 1
+            return _worker_control_command(flag, data_dir)
 
     db_exit = _database_command(parsed, data_dir)
     if db_exit is not None:
