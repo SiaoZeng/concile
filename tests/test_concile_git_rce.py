@@ -532,7 +532,11 @@ def test_slash_diff_runs_through_the_hardened_facade(tmp_path):
 
 
 def _global_lfs(tmp_path: Path, monkeypatch, marker_dir: Path) -> Path:
-    """Install a fake `git lfs install` driver in a temporary *global* config."""
+    """Install a fake `git lfs install`-style driver in a temporary *global* config.
+
+    It is named `fakelfs`, not `lfs`: CI runners install git-lfs system-wide, and the system config's
+    `filter.lfs.process` (which Concile honours on purpose, see `git_utils`) would override this driver.
+    """
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -540,13 +544,13 @@ def _global_lfs(tmp_path: Path, monkeypatch, marker_dir: Path) -> Path:
     clean = _marker_script(tmp_path / "lfsbin" / "clean.sh", marker_dir / "global_clean", "sed s/REAL/POINTER/")
     smudge = _marker_script(tmp_path / "lfsbin" / "smudge.sh", marker_dir / "global_smudge", "sed s/POINTER/REAL/")
     for key, value in (("clean", str(clean)), ("smudge", str(smudge)), ("required", "true")):
-        _git(home, "config", "--global", f"filter.lfs.{key}", value)
+        _git(home, "config", "--global", f"filter.fakelfs.{key}", value)
     return home
 
 
 def _lfs_repo(repo: Path) -> str:
     head = _init_repo(repo)
-    (repo / ".gitattributes").write_text("*.bin filter=lfs\n", encoding="utf-8")
+    (repo / ".gitattributes").write_text("*.bin filter=fakelfs\n", encoding="utf-8")
     (repo / "asset.bin").write_text("REAL\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "lfs asset")
@@ -585,17 +589,17 @@ def test_repository_controlled_driver_keys_taint_and_blank_the_driver(tmp_path, 
     _lfs_repo(repo)
     local = _marker_script(tmp_path / "bin" / "local.sh", marker_dir / "local_filter", "sed s/POINTER/LOCAL/")
     if taint == "local_override":
-        _git(repo, "config", "filter.lfs.smudge", str(local))
+        _git(repo, "config", "filter.fakelfs.smudge", str(local))
     elif taint == "local_extra_key":
-        _git(repo, "config", "filter.lfs.required", "true")
+        _git(repo, "config", "filter.fakelfs.required", "true")
     elif taint == "worktree_config":
         _git(repo, "config", "extensions.worktreeConfig", "true")
-        _git(repo, "config", "--worktree", "filter.lfs.smudge", str(local))
+        _git(repo, "config", "--worktree", "filter.fakelfs.smudge", str(local))
     elif taint == "include_tracked":
-        (repo / "team.gitconfig").write_text(f'[filter "lfs"]\n\tsmudge = {local}\n', encoding="utf-8")
+        (repo / "team.gitconfig").write_text(f'[filter "fakelfs"]\n\tsmudge = {local}\n', encoding="utf-8")
         _git(repo, "config", "include.path", "../team.gitconfig")
     elif taint == "global_include_into_repo":
-        (repo / "team.gitconfig").write_text(f'[filter "lfs"]\n\tsmudge = {local}\n', encoding="utf-8")
+        (repo / "team.gitconfig").write_text(f'[filter "fakelfs"]\n\tsmudge = {local}\n', encoding="utf-8")
         _git(home, "config", "--global", "include.path", str(repo / "team.gitconfig"))
     elif taint == "global_symlink_into_repo":
         shutil.copy(str(home / ".gitconfig"), str(repo / "dot.gitconfig"))
@@ -641,7 +645,7 @@ def test_filter_classification_cache_hits_and_invalidates_on_config_change(tmp_p
     assert listings == []  # cached: only stat revalidation
 
     local = _marker_script(tmp_path / "bin" / "local.sh", marker_dir / "local_filter", "sed s/POINTER/LOCAL/")
-    _git(repo, "config", "filter.lfs.smudge", str(local))
+    _git(repo, "config", "filter.fakelfs.smudge", str(local))
     _clear(marker_dir)
     (wt / "asset.bin").write_text("dirty\n", encoding="utf-8")
     mgr.provision_worktree("room_cache", "codex", repo, base_commit=head, reset_dirty=True)
@@ -649,7 +653,7 @@ def test_filter_classification_cache_hits_and_invalidates_on_config_change(tmp_p
     assert (wt / "asset.bin").read_text(encoding="utf-8") == "POINTER\n"
     assert _markers(marker_dir) == []
 
-    _git(repo, "config", "--unset", "filter.lfs.smudge")
+    _git(repo, "config", "--unset", "filter.fakelfs.smudge")
     (wt / "asset.bin").write_text("dirty\n", encoding="utf-8")
     mgr.provision_worktree("room_cache", "codex", repo, base_commit=head, reset_dirty=True)
     assert (wt / "asset.bin").read_text(encoding="utf-8") == "REAL\n"  # trusted again
