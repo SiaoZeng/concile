@@ -41,7 +41,15 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
-from concile.autopilot import evaluate_autopilot_round, explicit_stop_decision, normalize_auto_mode, parse_seat_signal
+from concile.autopilot import (
+    evaluate_autopilot_round,
+    explicit_stop_decision,
+    normalize_auto_mode,
+    parked_seat_note,
+    parse_seat_signal,
+    result_signal,
+    usage_limit_stop_decision,
+)
 from concile.i18n import t
 from concile.log import get_logger
 from concile.orchestrator_common import detect_dissent
@@ -164,6 +172,7 @@ class CoordinatorState:
     seen_progress_sigs: Set[str] = field(default_factory=set)
     hint_emitted: bool = False
     pending_wakes: List[str] = field(default_factory=list)
+    parked: Dict[str, Optional[float]] = field(default_factory=dict)  # usage-limited seats -> reset time
     pending_discuss: bool = False
     pending_handoff_notes: Dict[str, List[str]] = field(default_factory=dict)
     rolled_past: Set[Tuple[str, str]] = field(default_factory=set)
@@ -521,9 +530,15 @@ class AutopilotCoordinator:
                 user_stopped: bool, inflight_now: List[str], late_arrivals_now: List[str],
                 batch_wave_rids: Set[str]) -> Dict[str, Any]:
         st = self.state
+        cur_results, newly_parked = self._park_usage_limited(cur_results)
+        if st.parked and not user_stopped and all(h in st.parked for h in dict.fromkeys(st.participants + inflight_now)):
+            # No seat that is not usage-limited is left: the session pauses (resumable once the limits reset).
+            return self._usage_limit_stop(st.done_seats - set(inflight_now))
+        active = [h for h in st.participants if h not in st.parked]
         kwargs: Dict[str, Any] = dict(
             auto_mode=self.auto_mode, round_num=st.round, max_rounds=self.max_rounds, results=cur_results,
-            enabled_handles=st.participants, room_enabled_handles=st.room_enabled, done_seats=st.done_seats,
+            enabled_handles=active, room_enabled_handles=[h for h in st.room_enabled if h not in st.parked],
+            done_seats=st.done_seats,
             dissent=cur_dissent, workspace_changed=progress.ws_changed, no_progress_streak=st.no_progress_streak,
             prev_stance_key=st.stance_key, phase=st.phase_mode, user_cancelled=user_stopped,
             shutting_down=self.host.shutting_down(), locale=self.locale, workspace_scan_capped=progress.scan_capped,
@@ -532,18 +547,29 @@ class AutopilotCoordinator:
         )
         # In-flight seats, pending wakes, late results and sync peers exist only in rolling sessions; a synchronous
         # session passes them empty, which `evaluate_autopilot_round` treats exactly like their absence.
-        sync_peers_now = [p for p in st.participants if st.pending_sync_sources.get(p)]
+        sync_peers_now = [p for p in active if st.pending_sync_sources.get(p)]
         sync_sources_now: List[str] = list(late_arrivals_now)
         for p in sync_peers_now:
             for src in st.pending_sync_sources.get(p) or ():
                 if src not in sync_sources_now:
                     sync_sources_now.append(src)
         kwargs.update(
-            in_flight_handles=inflight_now, pending_wakes=st.pending_wakes, late_result_handles=sync_sources_now,
+            in_flight_handles=inflight_now, pending_wakes=[h for h in st.pending_wakes if h not in st.parked],
+            late_result_handles=sync_sources_now,
             pending_sync_peers=sync_peers_now, pending_discuss=st.pending_discuss,
             allow_partial_failure_retry=any(st.wave_had_ok.get(wr, False) for wr in batch_wave_rids),
         )
         decision = evaluate_autopilot_round(**kwargs)
+        if st.parked and decision["reason_code"] in ("quorum_done", "quorum_consensus"):
+            # The other seats are done, but a parked seat never answered: pause instead of closing the session.
+            decision = self._usage_limit_stop(decision["done_seats"])
+        elif newly_parked and decision["action"] not in ("stop_done", "stop_andon"):
+            note = parked_seat_note({h: st.parked[h] for h in newly_parked}, self.locale)
+            self._note(note["reason_text"], {
+                "autopilot": True, "autopilot_event": "seat_parked", "reason_code": "usage_limit",
+                "parked": list(newly_parked), "auto_mode": self.auto_mode, "round": st.round,
+                **({"reset_at": note["reset_at"]} if "reset_at" in note else {}),
+            }, what="parked seat note")
         st.done_seats = decision["done_seats"]
         st.no_progress_streak = decision["no_progress_streak"]
         st.stance_key = decision["stance_key"]
@@ -556,6 +582,39 @@ class AutopilotCoordinator:
             st.progress_sig = next_sig
             st.seen_progress_sigs.add(next_sig)
         return decision
+
+    def _park_usage_limited(self, cur_results: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
+        """Park the seats of this batch whose provider usage limit is reached; return the other results and them.
+
+        Only the limited seat pauses while another seat can go on: a parked seat gets no wave, wake or handoff and
+        does not count for the quorum. It is woken once its reset time passed (an unknown or already past reset
+        time keeps it parked for the session); a parked seat that delivers another result is no longer parked.
+        """
+        st = self.state
+        kept: List[Dict[str, Any]] = []
+        newly: List[str] = []
+        now = time.time()
+        for res in cur_results:
+            h = str(res.get("handle") or "")
+            if result_signal(res, mention_universe=st.room_enabled, phase=st.phase_mode)["status"] == "usage_limit":
+                reset_at = res.get("reset_at")
+                # A reset time already past (stale or misparsed) would wake the seat into the same limit every round.
+                st.parked[h] = float(reset_at) if reset_at is not None and float(reset_at) > now else None
+                newly.append(h)
+            else:
+                st.parked.pop(h, None)
+                kept.append(res)
+        for h, reset_at in list(st.parked.items()):
+            if h not in newly and reset_at is not None and float(reset_at) <= now:
+                del st.parked[h]
+                self._add_wakes([h])
+        return kept, newly
+
+    def _usage_limit_stop(self, done_seats: Set[str]) -> Dict[str, Any]:
+        st = self.state
+        return usage_limit_stop_decision(dict(st.parked), done_seats=done_seats,
+                                         no_progress_streak=st.no_progress_streak, stance_key=st.stance_key,
+                                         locale=self.locale)
 
     def _advance(self, decision: Dict[str, Any], progress: Progress, prev_streak: int, prev_stance: str,
                  inflight_turns: Dict[str, str]) -> bool:
@@ -596,7 +655,8 @@ class AutopilotCoordinator:
             return True
         live_enabled = [c["handle"] for c in live_room["seat_configs"] if c.get("enabled")]
         st.room_enabled = live_enabled or st.room_enabled
-        next_targets = [h for h in decision["next_targets"] if h in live_enabled and h not in live_inflight]
+        next_targets = [h for h in decision["next_targets"]
+                        if h in live_enabled and h not in live_inflight and h not in st.parked]
         if not next_targets:
             if live_inflight:
                 self._defer(prev_streak, prev_stance, progress)

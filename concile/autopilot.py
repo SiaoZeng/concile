@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from concile.db_schema import VALID_AUTO_MODES
 from concile.i18n import t
@@ -358,17 +358,57 @@ def _build_progress_signature(
     return "|".join(parts), has_substantive_reason
 
 
-def _usage_limit_stop(signals: Dict[str, Dict[str, Any]], usage_limited: Sequence[str],
-                      locale: Optional[str]) -> Dict[str, Any]:
-    """`reason_code` / `reason_text` (and `reset_at` when known) of a usage-limit stop. The session can go on
-    once every limited seat has reset: the latest reset time, known only if every limited seat reported one."""
-    seats = ", ".join(f"@{h}" for h in usage_limited)
-    resets = [signals[h].get("reset_at") for h in usage_limited]
+def _usage_limit_text(limited: Mapping[str, Optional[float]], locale: Optional[str], key: str) -> Dict[str, Any]:
+    """`reason_text` (and `reset_at` when known) naming the usage-limited seats. They can go on once every one
+    has reset: the latest reset time, known only if every limited seat reported one."""
+    seats = ", ".join(f"@{h}" for h in limited)
+    resets = list(limited.values())
     if any(r is None for r in resets):
-        return {"reason_code": "usage_limit", "reason_text": t("autopilot.stop.usage_limit", locale, seats=seats)}
-    reset_at = max(resets)
-    return {"reason_code": "usage_limit", "reset_at": reset_at,
-            "reason_text": t("autopilot.stop.usage_limit_reset", locale, seats=seats, reset=format_reset_time(reset_at))}
+        return {"reason_text": t(key, locale, seats=seats)}
+    reset_at = max(r for r in resets if r is not None)
+    return {"reset_at": reset_at, "reason_text": t(f"{key}_reset", locale, seats=seats, reset=format_reset_time(reset_at))}
+
+
+def usage_limit_stop_decision(limited: Mapping[str, Optional[float]], *, done_seats: Set[str],
+                              no_progress_streak: int, stance_key: str, locale: Optional[str]) -> Dict[str, Any]:
+    """Resumable `usage_limit` stop: no seat that is not usage-limited (`limited`: handle -> reset time) is left
+    with work. The coordinator parks a limited seat while others can go on (`autopilot.seat_parked`)."""
+    return {
+        "action": "stop_andon",
+        "next_targets": [],
+        "next_mode": "chat",
+        "reason_code": "usage_limit",
+        **_usage_limit_text(limited, locale, "autopilot.stop.usage_limit"),
+        "done_seats": set(done_seats),
+        "no_progress_streak": no_progress_streak,
+        "stance_key": stance_key,
+        "pending_wakes": [],
+    }
+
+
+def parked_seat_note(limited: Mapping[str, Optional[float]], locale: Optional[str]) -> Dict[str, Any]:
+    """Note text (and `reset_at` when known) for seats parked on a usage limit while the session goes on."""
+    return _usage_limit_text(limited, locale, "autopilot.seat_parked")
+
+
+def result_signal(item: Mapping[str, Any], *, mention_universe: Sequence[str], phase: str) -> Dict[str, Any]:
+    """The seat signal of one seat result: its pre-parsed `signal`, else `parse_seat_signal` of its fields."""
+    sig = item.get("signal")
+    if isinstance(sig, dict):
+        return sig
+    return parse_seat_signal(
+        str(item.get("text") or ""),
+        handle=str(item.get("handle") or ""),
+        enabled_handles=mention_universe,
+        mode=phase,
+        ok=bool(item.get("ok", True)),
+        error=str(item.get("error") or ""),
+        seat_status=str(item.get("status") or ""),
+        timed_out=bool(item.get("timed_out", False)),
+        user_stopped=bool(item.get("user_stopped", False)),
+        failure_class=str(item.get("failure_class") or ""),
+        reset_at=item.get("reset_at"),
+    )
 
 
 def explicit_stop_decision(*, shutting_down: bool, locale: Optional[str] = None) -> Dict[str, str]:
@@ -480,25 +520,10 @@ def evaluate_autopilot_round(
         }
 
     mention_universe = list(room_enabled_handles) if room_enabled_handles is not None else list(enabled_handles)
-    signals: Dict[str, Dict[str, Any]] = {}
-    for item in results:
-        h = str(item.get("handle") or "")
-        sig = item.get("signal")
-        if not isinstance(sig, dict):
-            sig = parse_seat_signal(
-                str(item.get("text") or ""),
-                handle=h,
-                enabled_handles=mention_universe,
-                mode=phase,
-                ok=bool(item.get("ok", True)),
-                error=str(item.get("error") or ""),
-                seat_status=str(item.get("status") or ""),
-                timed_out=bool(item.get("timed_out", False)),
-                user_stopped=bool(item.get("user_stopped", False)),
-                failure_class=str(item.get("failure_class") or ""),
-                reset_at=item.get("reset_at"),
-            )
-        signals[h] = sig
+    signals: Dict[str, Dict[str, Any]] = {
+        str(item.get("handle") or ""): result_signal(item, mention_universe=mention_universe, phase=phase)
+        for item in results
+    }
 
     inflight_list: List[str] = [h for h in dict.fromkeys(in_flight_handles or ()) if h and h not in signals]
     inflight_set: Set[str] = set(inflight_list)
@@ -521,18 +546,11 @@ def evaluate_autopilot_round(
             "pending_wakes": [],
         }
 
-    usage_limited = [h for h, s in signals.items() if s["status"] == "usage_limit"]
+    usage_limited = {h: s.get("reset_at") for h, s in signals.items() if s["status"] == "usage_limit"}
     if usage_limited:
-        return {
-            "action": "stop_andon",
-            "next_targets": [],
-            "next_mode": "chat",
-            **_usage_limit_stop(signals, usage_limited, locale),
-            "done_seats": set(done_seats) - inflight_set,
-            "no_progress_streak": no_progress_streak,
-            "stance_key": prev_stance_key,
-            "pending_wakes": [],
-        }
+        return usage_limit_stop_decision(usage_limited, done_seats=set(done_seats) - inflight_set,
+                                         no_progress_streak=no_progress_streak, stance_key=prev_stance_key,
+                                         locale=locale)
 
     errored = [h for h, s in signals.items() if s["status"] == "error"]
     timed_out_seats = [h for h, s in signals.items() if s["status"] == "timeout"]

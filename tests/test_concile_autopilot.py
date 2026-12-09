@@ -276,16 +276,19 @@ def test_autopilot_stagnation_need_human_and_usage_limit_andon_stops(
         assert res_human["autopilot"]["stop_reason"] == "need_human"
         assert res_human["autopilot"]["rounds"] == 1
 
-        # 3. Provider usage limit stops autopilot cleanly
+        # 3. A provider usage limit parks only that seat: the other one keeps working (here into stagnation)
+        limited_calls = [0]
+
         def rate_limited(prompt: str, **kw: Any) -> Dict[str, Any]:
+            limited_calls[0] += 1
             raise RuntimeError("You've hit your usage limit. Try again at Dec 3rd, 2026 8:19 PM.")
 
         monkeypatch.setattr(orch.codex, "run_turn", rate_limited)
         monkeypatch.setattr(orch.agy, "run_warm_turn", idle_seat)
         monkeypatch.setattr(orch.agy, "run_turn", idle_seat)
         res_lim = orch.send_message(SendRequest(room_id=r_stag["room_id"], prompt="Keep going", wait_seconds=15))
-        assert res_lim["autopilot"]["stop_reason"] == "usage_limit"
-        assert res_lim["autopilot"]["rounds"] == 1
+        assert res_lim["autopilot"]["stop_reason"] == "stagnation"
+        assert limited_calls[0] == 1  # parked after round 1; its past reset time never wakes it
     finally:
         orch.close()
         log.close()
