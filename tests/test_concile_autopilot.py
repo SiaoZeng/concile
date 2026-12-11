@@ -11,10 +11,13 @@ import pytest
 
 from concile.dispatch_models import SendRequest
 from concile.autopilot import (
+    build_autopilot_instruction,
+    clamp_auto_max_rounds,
     evaluate_autopilot_round,
     explicit_stop_decision,
     parse_seat_signal,
     preserve_compact_baseline,
+    round_cap_label,
     should_auto_compact,
     strip_control_footer,
     with_compact_baseline,
@@ -66,19 +69,82 @@ def test_room_autopilot_and_autocompact_settings_persist_and_fork(tmp_path: Path
         updated = log.ensure_room(
             room_id=room["room_id"],
             auto_mode="complete",
-            auto_max_rounds=99,  # clamped to 50
+            auto_max_rounds=999,  # clamped to 120
             auto_compact=False,
         )
         assert updated["auto_mode"] == "complete"
-        assert updated["auto_max_rounds"] == 50
+        assert updated["auto_max_rounds"] == 120
         assert updated["auto_compact"] is False
 
         forked = log.fork_room(room["room_id"], title="ForkedAuto")
         assert forked["auto_mode"] == "complete"
-        assert forked["auto_max_rounds"] == 50
+        assert forked["auto_max_rounds"] == 120
         assert forked["auto_compact"] is False
     finally:
         log.close()
+
+
+def test_room_unlimited_auto_max_rounds_persists_and_forks(tmp_path: Path) -> None:
+    """`auto_max_rounds=0` (no round cap) is stored as 0, never mistaken for "unset" and replaced by 12."""
+    log = EventLog(tmp_path / "concile.db")
+    try:
+        room = log.create_room(title="Unlimited", workspace_path=str(tmp_path), seat_configs=_two_seat_configs(),
+                               default_access_mode="full-access", auto_max_rounds=0)
+        assert room["auto_max_rounds"] == 0
+        # An update that does not name the field keeps the unlimited cap.
+        kept = log.ensure_room(room_id=room["room_id"], auto_mode="complete")
+        assert kept["auto_max_rounds"] == 0
+        assert log.get_room(room["room_id"])["auto_max_rounds"] == 0
+        assert log.fork_room(room["room_id"], title="ForkedUnlimited")["auto_max_rounds"] == 0
+        # Negative values clamp to unlimited, the old ceiling (50) is no longer a cap.
+        assert log.ensure_room(room_id=room["room_id"], auto_max_rounds=-3)["auto_max_rounds"] == 0
+        assert log.ensure_room(room_id=room["room_id"], auto_max_rounds=60)["auto_max_rounds"] == 60
+    finally:
+        log.close()
+
+
+@pytest.mark.parametrize("raw, expected", [
+    (None, 12), ("", 12), ("x", 12), (True, 12), (0, 0), ("0", 0), (-5, 0), (60, 60), (120, 120), (500, 120),
+])
+def test_clamp_auto_max_rounds(raw: Any, expected: int) -> None:
+    assert clamp_auto_max_rounds(raw) == expected
+
+
+def test_unlimited_round_cap_never_trips_max_rounds() -> None:
+    """With `max_rounds=0` a progressing session continues past any round number; texts show `∞`."""
+    results = [{"handle": "codex", "ok": True,
+                "text": 'Parser done.\n[CONCILE_STATUS status=continue reason="implement the printer next"]'}]
+    for max_rounds, round_num, expect_stop in ((0, 500, False), (120, 119, False), (120, 120, True), (5, 5, True)):
+        dec = evaluate_autopilot_round(
+            auto_mode="complete", round_num=round_num, max_rounds=max_rounds, results=results,
+            enabled_handles=["codex"], done_seats=set(), dissent=None, workspace_changed=True, no_progress_streak=0,
+        )
+        assert (dec["reason_code"] == "max_rounds") is expect_stop, (max_rounds, round_num, dec)
+    dec = evaluate_autopilot_round(
+        auto_mode="complete", round_num=7, max_rounds=0, results=results, enabled_handles=["codex"],
+        done_seats=set(), dissent=None, workspace_changed=True, no_progress_streak=0,
+    )
+    assert dec["action"] == "continue_work"
+    assert "8/\u221e" in dec["reason_text"]
+    assert round_cap_label(0) == "\u221e" and round_cap_label(30) == "30"
+    footer = build_autopilot_instruction("complete", round_num=3, max_rounds=0, phase="chat", peer_handles=[])
+    assert "Autopilot Round 3/\u221e" in footer
+
+
+def test_unlimited_round_cap_still_stops_on_stagnation() -> None:
+    """No round cap does not mean no stop: repeated prose-only rounds still trip the stagnation Andon."""
+    results = [{"handle": "codex", "ok": True, "text": 'Working.\n[CONCILE_STATUS status=continue reason="same"]'}]
+    streak, sig, stop = 0, "", None
+    for rnd in range(1, 10):
+        dec = evaluate_autopilot_round(
+            auto_mode="complete", round_num=rnd, max_rounds=0, results=results, enabled_handles=["codex"],
+            done_seats=set(), dissent=None, workspace_changed=False, no_progress_streak=streak, prev_progress_sig=sig,
+        )
+        if dec["action"] == "stop_andon":
+            stop = (rnd, dec["reason_code"])
+            break
+        streak, sig = dec["no_progress_streak"], dec.get("progress_sig", "")
+    assert stop is not None and stop[1] == "stagnation"
 
 
 def test_autopilot_consensus_runs_until_agreement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

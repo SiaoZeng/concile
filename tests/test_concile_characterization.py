@@ -595,6 +595,20 @@ def test_autopilot_max_rounds_sync_recursion(harness_factory):
     compare_golden("send_message_autopilot_max_rounds", _autopilot_snapshot(h, [out]))
 
 
+def test_autopilot_unlimited_rounds_runs_until_done(harness_factory):
+    """`auto_max_rounds=0`: no round cap; the session runs until the seat reports `done`, and every round's
+    prompt shows the cap as `∞`."""
+    h = harness_factory(auto_mode="complete", auto_max_rounds=0)
+    codex = h.providers["codex"]
+    codex.script("reply", text=_reply("Tokenizer.", "continue", "implement the tokenizer stage now"))
+    codex.script("reply", text=_reply("Parser.", "continue", "implement the parser stage after that"))
+    codex.script("reply", text=_reply("Printer and tests.", "done", "compiler verified end to end"))
+    out = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@codex Build the compiler", wait_seconds=SEND_WAIT))
+    assert out["autopilot"]["stop_reason"] == "quorum_done"
+    assert len(codex.calls) == 3
+    assert "Autopilot Round 2/\u221e" in codex.calls[1]["prompt"]
+
+
 def test_autopilot_stagnation(harness_factory):
     """One seat repeats the same non-substantive `continue`: the second round trips `stagnation`."""
     h = harness_factory(auto_mode="complete", auto_max_rounds=5)

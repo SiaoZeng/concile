@@ -14,7 +14,11 @@ import re
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
-from concile.db_schema import VALID_AUTO_MODES
+from concile.db_schema import (  # noqa: F401 (`clamp_auto_max_rounds` is re-exported for Autopilot callers)
+    UNLIMITED_AUTO_MAX_ROUNDS,
+    VALID_AUTO_MODES,
+    clamp_auto_max_rounds,
+)
 from concile.i18n import t
 from concile.orchestrator_common import _MENTION_RE
 from concile.log import get_logger
@@ -23,9 +27,6 @@ from concile.providers.drivers import default_capabilities
 
 logger = get_logger(__name__)
 
-DEFAULT_AUTO_MAX_ROUNDS = 12
-MIN_AUTO_MAX_ROUNDS = 1
-MAX_AUTO_MAX_ROUNDS = 50
 DEFAULT_ROLLING_GRACE_S = 3.0
 
 DEFAULT_COMPACT_WINDOW_PCT = 75.0
@@ -121,12 +122,14 @@ def normalize_auto_mode(raw: Any, default: str = "off") -> str:
     return default if default in VALID_AUTO_MODES else "off"
 
 
-def clamp_auto_max_rounds(raw: Any, default: int = DEFAULT_AUTO_MAX_ROUNDS) -> int:
-    try:
-        num = int(raw)
-    except (TypeError, ValueError):
-        return default
-    return max(MIN_AUTO_MAX_ROUNDS, min(MAX_AUTO_MAX_ROUNDS, num))
+def round_cap_reached(round_num: int, max_rounds: int) -> bool:
+    """True once `round_num` hits the hard round cap; never for an unlimited (0) cap."""
+    return max_rounds > UNLIMITED_AUTO_MAX_ROUNDS and round_num >= max_rounds
+
+
+def round_cap_label(max_rounds: int) -> str:
+    """The round cap as shown in `Round n/<cap>` texts: the number, or `∞` for an unlimited cap."""
+    return str(max_rounds) if max_rounds > UNLIMITED_AUTO_MAX_ROUNDS else "\u221e"
 
 
 def format_reset_time(reset_at: float) -> str:
@@ -151,7 +154,7 @@ def build_autopilot_instruction(
     peers_txt = ", ".join(f"@{h}" for h in peer_handles) if peer_handles else "peers"
     if clean_mode == "consensus" or phase == "discuss":
         goal_line = (
-            f"Autopilot Round {round_num}/{max_rounds} (Discussion -> Consensus with {peers_txt}): "
+            f"Autopilot Round {round_num}/{round_cap_label(max_rounds)} (Discussion -> Consensus with {peers_txt}): "
             "Respond directly to peers. Use `status=done` ONLY when you agree on the concrete plan/verdict with no open blockers; "
             "use `status=discuss` if disagreement, risks, or open peer questions remain; "
             "use `status=need_human` ONLY if a human decision or missing secret/access blocks progress."
@@ -160,7 +163,7 @@ def build_autopilot_instruction(
             goal_line += " Use `status=continue` if you agree and still have implementation/testing work to execute next."
     else:
         goal_line = (
-            f"Autopilot Round {round_num}/{max_rounds} (Autonomous Execution -> Until Done with {peers_txt}): "
+            f"Autopilot Round {round_num}/{round_cap_label(max_rounds)} (Autonomous Execution -> Until Done with {peers_txt}): "
             "Execute concrete progress now instead of only proposing. "
             "Use `status=continue` if more work/verification remains for you; "
             "use `status=discuss` or `status=handoff to=@peer` if you hit a blocker, need peer review, or want to discuss a finding; "
@@ -492,7 +495,7 @@ def evaluate_autopilot_round(
     allow_partial_failure_retry: bool = False,
 ) -> Dict[str, Any]:
     """Deterministically decide whether Autopilot stops (Quorum/Andon), waits on in-flight peers, or runs the next wave."""
-    clean_mode = normalize_auto_mode(auto_mode)
+    clean_mode, cap_txt = normalize_auto_mode(auto_mode), round_cap_label(max_rounds)
     if clean_mode == "off":
         return {
             "action": "stop_done",
@@ -785,13 +788,13 @@ def evaluate_autopilot_round(
                 return _wait_inflight()
 
     # Hard safety round cap (Andon-Cord).
-    if round_num >= max_rounds:
+    if round_cap_reached(round_num, max_rounds):
         return {
             "action": "stop_andon",
             "next_targets": [],
             "next_mode": "chat",
             "reason_code": "max_rounds",
-            "reason_text": t("autopilot.stop.max_rounds", locale, max_rounds=max_rounds),
+            "reason_text": t("autopilot.stop.max_rounds", locale, max_rounds=cap_txt),
             "done_seats": updated_done,
             "no_progress_streak": no_progress_streak,
             "stance_key": prev_stance_key,
@@ -835,7 +838,7 @@ def evaluate_autopilot_round(
                 "autopilot.next.rolling",
                 locale,
                 round=round_num + 1,
-                max_rounds=max_rounds,
+                max_rounds=cap_txt,
                 seats=", ".join(f"@{h}" for h in next_targets),
                 busy=busy_str,
             )
@@ -845,13 +848,13 @@ def evaluate_autopilot_round(
                 "autopilot.next.late_sync",
                 locale,
                 round=round_num + 1,
-                max_rounds=max_rounds,
+                max_rounds=cap_txt,
                 from_seats=", ".join(f"@{h}" for h in late_list),
                 seats=", ".join(f"@{h}" for h in next_targets),
             )
         else:
             reason_code = "consensus_round"
-            reason_text = t("autopilot.next.discuss", locale, round=round_num + 1, max_rounds=max_rounds)
+            reason_text = t("autopilot.next.discuss", locale, round=round_num + 1, max_rounds=cap_txt)
         return {
             "action": "continue_discuss",
             "next_targets": next_targets,
@@ -876,13 +879,13 @@ def evaluate_autopilot_round(
                 "autopilot.next.rolling",
                 locale,
                 round=round_num + 1,
-                max_rounds=max_rounds,
+                max_rounds=cap_txt,
                 seats=", ".join(f"@{h}" for h in next_targets),
                 busy=busy_str,
             )
         else:
             reason_code = "blocker_discuss"
-            reason_text = t("autopilot.next.blocker_discuss", locale, round=round_num + 1, max_rounds=max_rounds)
+            reason_text = t("autopilot.next.blocker_discuss", locale, round=round_num + 1, max_rounds=cap_txt)
     elif idle_handoff_targets or ready_wakes:
         next_action = "continue_discuss"
         next_mode = "chat"
@@ -903,7 +906,7 @@ def evaluate_autopilot_round(
                 "autopilot.next.rolling",
                 locale,
                 round=round_num + 1,
-                max_rounds=max_rounds,
+                max_rounds=cap_txt,
                 seats=", ".join(f"@{h}" for h in next_targets),
                 busy=busy_str,
             )
@@ -913,7 +916,7 @@ def evaluate_autopilot_round(
                 "autopilot.next.handoff",
                 locale,
                 round=round_num + 1,
-                max_rounds=max_rounds,
+                max_rounds=cap_txt,
                 seats=", ".join(f"@{h}" for h in wake_now),
             )
     elif idle_sync_peers and not inflight_set:
@@ -928,7 +931,7 @@ def evaluate_autopilot_round(
             "autopilot.next.late_sync",
             locale,
             round=round_num + 1,
-            max_rounds=max_rounds,
+            max_rounds=cap_txt,
             from_seats=from_str or "@peer",
             seats=", ".join(f"@{h}" for h in next_targets),
         )
@@ -947,7 +950,7 @@ def evaluate_autopilot_round(
                 "autopilot.next.rolling",
                 locale,
                 round=round_num + 1,
-                max_rounds=max_rounds,
+                max_rounds=cap_txt,
                 seats=", ".join(f"@{h}" for h in next_targets),
                 busy=busy_str,
             )
@@ -957,7 +960,7 @@ def evaluate_autopilot_round(
                 "autopilot.next.work",
                 locale,
                 round=round_num + 1,
-                max_rounds=max_rounds,
+                max_rounds=cap_txt,
                 seats=", ".join(f"@{h}" for h in next_targets),
             )
 

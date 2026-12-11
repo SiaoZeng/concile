@@ -83,6 +83,23 @@ VALID_LAYOUTS = frozenset({"stream", "split"})
 VALID_CHAT_MODES = frozenset({"chat", "discuss", "blind", "critique", "direct"})
 VALID_MCP_PROFILES = frozenset({"lean", "full"})
 VALID_AUTO_MODES = frozenset({"off", "consensus", "complete"})
+# Autopilot round cap per session. 0 = no round cap: the stagnation, `need_human`, quorum and usage-limit stops
+# still end the session; only the hard round cap is lifted.
+DEFAULT_AUTO_MAX_ROUNDS = 12
+UNLIMITED_AUTO_MAX_ROUNDS = 0
+MIN_AUTO_MAX_ROUNDS = UNLIMITED_AUTO_MAX_ROUNDS
+MAX_AUTO_MAX_ROUNDS = 120
+
+
+def clamp_auto_max_rounds(raw: Any, default: int = DEFAULT_AUTO_MAX_ROUNDS) -> int:
+    """An `auto_max_rounds` value clamped to its range; `None` or a non-number gives `default`, `0` stays unlimited."""
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        num = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(MIN_AUTO_MAX_ROUNDS, min(MAX_AUTO_MAX_ROUNDS, num))
 
 
 def default_seat_configs() -> List[Dict[str, Any]]:

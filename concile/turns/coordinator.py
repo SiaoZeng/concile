@@ -48,6 +48,7 @@ from concile.autopilot import (
     parked_seat_note,
     parse_seat_signal,
     result_signal,
+    round_cap_label,
     usage_limit_stop_decision,
 )
 from concile.i18n import t
@@ -725,7 +726,7 @@ class AutopilotCoordinator:
         return True
 
     def _prompt_override(self, decision: Dict[str, Any], handoff_hints: Sequence[str]) -> str:
-        nxt = f"Autopilot Round {self.state.round + 1}/{self.max_rounds}"
+        nxt = f"Autopilot Round {self.state.round + 1}/{round_cap_label(self.max_rounds)}"
         if decision["reason_code"] == "late_result_sync":
             text = f"{nxt}: New background results arrived above. Integrate and verify all team findings."
         elif decision["action"] == "continue_discuss":

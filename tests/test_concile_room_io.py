@@ -303,7 +303,7 @@ def _mutations() -> List[Any]:
         ("room_io.field_value", setter(["runs", 0, "run_id"], "../../etc")),
         ("room_io.field_value", setter(["runs", 0, "status"], "exploded")),
         ("room_io.field_value", setter(["room", "layout"], "grid")),
-        ("room_io.field_value", setter(["room", "auto_max_rounds"], 99)),
+        ("room_io.field_value", setter(["room", "auto_max_rounds"], 121)),
         ("room_io.field_value", setter(["room", "serial_writers"], 1)),
         ("room_io.field_value", setter(["seats"], {"codex": {}})),
         ("room_io.field_value", setter(["seats", 0, "model"], {"nested": True})),

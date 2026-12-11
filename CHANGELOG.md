@@ -6,6 +6,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ## [Unreleased]
 
 ### Changed
+- **Autopilot round cap: ∞, 12, 30, 60 or 120 rounds:** the round selector offered 6, 12, 20 and 30 rounds, and the server clamped every cap to 1–50. It now offers **∞** (`auto_max_rounds = 0`, no round cap), 12, 30, 60 and 120, and the server accepts 0–120 (`db_schema.MIN_AUTO_MAX_ROUNDS`/`MAX_AUTO_MAX_ROUNDS`; room import, dispatch schema and room updates use the same range). Without a round cap a session still ends by quorum (`done`), `need_human`, the stagnation stop, a seat error or a usage limit; only the hard `max_rounds` stop is lifted. Round texts and the status footer show the cap as `Round n/∞`. A stored 0 is no longer mistaken for "unset" (several `value or 12` reads turned it into 12). A room with another stored cap keeps it and shows it in the selector.
 - **A provider usage limit parks only the limited seat:** until now one seat hitting its quota paused the whole Autopilot session, although the other seats could have gone on. The coordinator now parks the limited seat (no further wave, wake or handoff, not counted for the quorum; note "… is parked; the other seats continue") and wakes it once its reset time has passed. An unknown or already past reset time keeps it parked for the session, so a stale reset never wakes it into the same limit again. The session pauses with `usage_limit` (resumable) only when no other seat is left, or when the others reach the quorum while one is parked.
 
 ### Fixed

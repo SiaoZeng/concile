@@ -12,10 +12,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
 from concile.db_schema import (
+    MAX_AUTO_MAX_ROUNDS,
+    MIN_AUTO_MAX_ROUNDS,
     VALID_ACCESS_MODES,
     VALID_AUTO_MODES,
     VALID_LAYOUTS,
     VALID_MCP_PROFILES,
+    clamp_auto_max_rounds,
     default_seat_configs,
     sanitize_seat_configs,
 )
@@ -136,11 +139,7 @@ class EventLogRoomsMixin:
                 if "auto_mode" in keys and str(row["auto_mode"] or "") in VALID_AUTO_MODES
                 else "off"
             ),
-            "auto_max_rounds": (
-                max(1, min(50, int(row["auto_max_rounds"] or 12)))
-                if "auto_max_rounds" in keys
-                else 12
-            ),
+            "auto_max_rounds": clamp_auto_max_rounds(row["auto_max_rounds"] if "auto_max_rounds" in keys else None),
             "auto_compact": bool(row["auto_compact"]) if "auto_compact" in keys else True,
             "extra_dirs": extra_dirs,
             "has_running": bool(has_running),
@@ -299,7 +298,7 @@ class EventLogRoomsMixin:
             serial_writers=bool(src.get("serial_writers", False)),
             mcp_profile=str(src.get("mcp_profile") or "lean"),
             auto_mode=str(src.get("auto_mode") or "off"),
-            auto_max_rounds=int(src.get("auto_max_rounds") or 12),
+            auto_max_rounds=clamp_auto_max_rounds(src.get("auto_max_rounds")),
             auto_compact=bool(src.get("auto_compact", True)),
         )
         events = self.list_events(src["room_id"], limit=500)
@@ -490,7 +489,7 @@ class EventLogRoomsMixin:
         clean_auto_rounds: Optional[int] = None
         if auto_max_rounds is not None:
             try:
-                clean_auto_rounds = max(1, min(50, int(auto_max_rounds)))
+                clean_auto_rounds = max(MIN_AUTO_MAX_ROUNDS, min(MAX_AUTO_MAX_ROUNDS, int(auto_max_rounds)))
             except (TypeError, ValueError):
                 clean_auto_rounds = None
         clean_cfgs = sanitize_seat_configs(seat_configs) if seat_configs is not None else None
@@ -606,7 +605,7 @@ class EventLogRoomsMixin:
                 new_serial = bool(serial_writers) if serial_writers is not None else bool(room.get("serial_writers", False))
                 new_mcp = clean_mcp or str(room.get("mcp_profile") or "lean")
                 new_auto_mode = clean_auto_mode or str(room.get("auto_mode") or "off")
-                new_auto_rounds = clean_auto_rounds if clean_auto_rounds is not None else int(room.get("auto_max_rounds") or 12)
+                new_auto_rounds = clean_auto_rounds if clean_auto_rounds is not None else clamp_auto_max_rounds(room.get("auto_max_rounds"))
                 new_auto_compact = bool(auto_compact) if auto_compact is not None else bool(room.get("auto_compact", True))
                 conn.execute(
                     """
