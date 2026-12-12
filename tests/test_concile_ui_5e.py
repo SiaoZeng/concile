@@ -658,3 +658,46 @@ assert.equal(ui.isSearchShortcut(key({ metaKey: true }), false), false);
 assert.equal(ui.isSearchShortcut(key({ key: 'K', metaKey: true }), true), true);
 assert.equal(ui.isSearchShortcut(key({ metaKey: true, shiftKey: true }), true), false);
 """)
+
+
+def test_room_stop_cancels_only_unsent_work_in_that_room():
+    _run("export { dispatch } from './src/actions.ts'; export { S, store } from './src/state.ts';",
+         _BROWSER_FAKE + r"""
+const sent = [];
+let release;
+const saving = new Promise(resolve => { release = resolve; });
+globalThis.fetch = async (_url, init) => {
+  const { action, room_id, prompt } = JSON.parse(init.body).arguments;
+  sent.push([action, room_id, prompt]);
+  if (action === 'update_seats') await saving;
+  return {ok: true, status: 200, json: async () => ({structuredContent: {ok: true}})};
+};
+ui.S.transportMode = 'http';
+ui.store.set({currentRoom: {room_id: 'A', seat_configs: []}});
+const send = (room_id, prompt) => ui.dispatch({action: 'send', room_id, prompt});
+const edit = ui.dispatch({action: 'update_seats', room_id: 'A', seat_configs: []});
+const first = send('A', 'cancel me');
+const discuss = ui.dispatch({action: 'discuss', room_id: 'A'});
+const other = send('B', 'other room');
+await ui.dispatch({action: 'stop_run', room_id: 'A', run_id: 'old', seat_handle: 's'});
+const cancelled = Promise.all([assert.rejects(first), assert.rejects(discuss)]);
+await ui.dispatch({action: 'stop_run', room_id: 'A'});
+release();
+await Promise.all([edit, other, cancelled]);
+await send('A', 'fresh');
+assert.deepEqual(sent.filter(([a]) => ['send', 'discuss'].includes(a)), [
+  ['send', 'B', 'other room'], ['send', 'A', 'fresh'],
+]);
+const again = send('A', 'after seat stop');
+await ui.dispatch({action: 'stop_run', room_id: 'A', run_id: 'old', seat_handle: 's'});
+await again;
+assert.ok(sent.some(([, , prompt]) => prompt === 'after seat stop'));
+const superseded = assert.rejects(send('A', 'before slash stop'));
+await send('A', '/stop');
+await superseded;
+assert.equal(sent.at(-1)[2], '/stop');
+const preserved = send('A', 'before targeted stop');
+await send('A', '/stop @s');
+await preserved;
+assert.ok(sent.some(([, , prompt]) => prompt === 'before targeted stop'));
+""")

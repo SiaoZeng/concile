@@ -268,6 +268,7 @@ const EN = {
   'toast.archived': 'Archived',
   'toast.deleted': 'Chat deleted',
   'toast.stopped': 'Run stopped',
+  'composer.cancelledBeforeSend': 'Stopped before sending.',
 
   // Banners
   'banner.notice': 'Notice:',
@@ -701,6 +702,7 @@ const ZH_TW: Record<UiKey, string> = {
   'toast.archived': '已封存',
   'toast.deleted': '已刪除對話',
   'toast.stopped': '已停止執行',
+  'composer.cancelledBeforeSend': '已在傳送前停止。',
 
   // Banners
   'banner.notice': '提示：',
@@ -1131,6 +1133,7 @@ const DE: Record<UiKey, string> = {
   'toast.archived': 'Archiviert',
   'toast.deleted': 'Chat gelöscht',
   'toast.stopped': 'Lauf gestoppt',
+  'composer.cancelledBeforeSend': 'Vor dem Senden gestoppt.',
 
   // Banners
   'banner.notice': 'Hinweis:',

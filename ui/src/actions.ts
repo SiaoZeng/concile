@@ -549,7 +549,7 @@ async function readOnlyDispatch(args: Record<string, any>): Promise<any> {
 
 // Both operations replace the seat list. Keep their persistence order identical to the
 // user's edits, including blur commits. A rejected predecessor invalidates dependent edits.
-type SeatWrite = { patch: Pick<Room, 'seat_configs' | 'default_access_mode'>; done: Promise<any> };
+type SeatWrite = { patch: Pick<Room, 'seat_configs' | 'default_access_mode'>; done: Promise<any>; stale?: boolean };
 const seatWrites = new Map<string, SeatWrite>();
 
 export async function dispatch(args: Record<string, any>): Promise<any> {
@@ -569,12 +569,43 @@ export async function dispatch(args: Record<string, any>): Promise<any> {
   return dispatchMutation(args);
 }
 
+// A room Stop must also reach work that is still waiting for a seat edit or its request digest.
+// Once transport starts, cancellation belongs to the server and the request journal.
+const unsent = new Set<{ room: string; cancel: () => void }>();
+
 async function dispatchMutation(args: Record<string, any>, patch?: SeatWrite['patch']): Promise<any> {
   const epoch = S.roomEpoch;
   const draft = S.drafts.get(args.room_id);
-  const pending = seatWrites.get(args.room_id);
-  if (pending && ['send', 'discuss'].includes(args.action)) await pending.done;
-  const key = 'concile.pending.' + (await safeDigestHex(JSON.stringify(args)));
+  const roomStop = args.action === 'stop_run' && !args.seat_handle && !args.targets && !args.run_id;
+  const slashStop = args.action === 'send' && /^\/stop(?:\s|$)/i.test(String(args.prompt || '').trim());
+  if (roomStop || (slashStop && !args.targets && !args.prompt.includes('@'))) {
+    const write = seatWrites.get(args.room_id);
+    if (write) write.stale = true;
+    for (const item of unsent) {
+      if (item.room !== args.room_id) continue;
+      unsent.delete(item);
+      item.cancel();
+    }
+  }
+  const digest = safeDigestHex(JSON.stringify(args));
+  let hash: string;
+  if (!slashStop && (args.action === 'send' || args.action === 'discuss')) {
+    let cancel!: () => void;
+    const stopped = new Promise<void>(resolve => { cancel = resolve; });
+    const item = { room: args.room_id, cancel };
+    unsent.add(item);
+    try {
+      const ready = Promise.all([digest, seatWrites.get(args.room_id)?.done]);
+      const result = await Promise.race([ready, stopped]);
+      if (!result || !unsent.has(item)) throw new Error(t('composer.cancelledBeforeSend'));
+      hash = result[0];
+    } finally {
+      unsent.delete(item);
+    }
+  } else {
+    hash = await digest;
+  }
+  const key = 'concile.pending.' + hash;
   let requestId = reusableRequestId(S.pendingDispatchIds.get(key));
   try { requestId ??= reusableRequestId(sessionStorage.getItem(key)); } catch { /* Embedded storage may be disabled. */ }
   requestId ??= safeRandomUuid();
@@ -618,7 +649,16 @@ async function dispatchMutation(args: Record<string, any>, patch?: SeatWrite['pa
   }
   forget();
   // Let the final authoritative response replace its optimistic patch.
-  if (patch && seatWrites.get(args.room_id)?.patch === patch) seatWrites.delete(args.room_id);
+  if (patch) {
+    const write = seatWrites.get(args.room_id);
+    if (write?.patch !== patch) return sc;
+    seatWrites.delete(args.room_id);
+    if (write.stale) {
+      // A pre-Stop snapshot can still list the cancelled run as active.
+      if (S.desiredRoomId === args.room_id) void fetchState(args.room_id, true);
+      return sc;
+    }
+  }
   const actName = String(args.action || '');
   // A late composer reply (including a fork) settles its original draft only. Poll the current
   // view for fresh state rather than replaying an old snapshot after A -> B -> A.
@@ -644,7 +684,7 @@ async function dispatchMutation(args: Record<string, any>, patch?: SeatWrite['pa
         (args.room_id && args.room_id !== activeTargetRoom),
     );
   if (!isBgRoomAction && (!sc?.room || sc.room.room_id === ST.currentRoom?.room_id)) clearStatusError('action');
-  if (actName === 'stop_run' && !args.seat_handle && !args.targets && !args.run_id) {
+  if (roomStop) {
     const stopRid = String(sc?.room?.room_id || args.room_id || '');
     const ids: string[] = Array.isArray(sc?.stopped_run_ids)
       ? sc.stopped_run_ids

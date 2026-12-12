@@ -9,7 +9,7 @@
 [![授權: MIT](https://img.shields.io/badge/授權-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20純標準函式庫-3776AB)](#)
 [![協定](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
-[![UI 封裝](https://img.shields.io/badge/UI%20單檔-474.9%20KiB%20CSP%20安全-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc--26-acyclic-typescript-modules)
+[![UI 封裝](https://img.shields.io/badge/UI%20單檔-475.6%20KiB%20CSP%20安全-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc--26-acyclic-typescript-modules)
 [![CI](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml)
 
 <p>
@@ -135,7 +135,7 @@ Concile 採用 **Fail-Closed（預設封閉）** 權限模型：全新建立的�
 
 | 指標項目（1.3.0 基準測試基線） | 數值 |
 |---|---:|
-| 單檔 UI 封裝大小（`ui/dist/concile.html`） | **`474.9 KiB`**（預算 `512 KiB`） |
+| 單檔 UI 封裝大小（`ui/dist/concile.html`） | **`475.6 KiB`**（預算 `512 KiB`） |
 | 雙席次平行回合開銷（Mock Provider） | **`4.0 ms`** / `25` 次寫入交易 |
 | 四席次平行回合開銷（Mock Provider） | **`7.8 ms`** / `46` 次寫入交易 |
 | Autopilot，2 席次 × 2 輪 | **`10.0 ms`** / `52` 次寫入交易 |
