@@ -127,3 +127,54 @@ def test_pure_autopilot_continuation_may_observe_but_new_question_must_send(tmp_
     finally:
         orch.close()
         log.close()
+
+
+def test_reopen_after_lost_compact_ack_checks_busy_thread_before_reprojecting(tmp_path, monkeypatch):
+    from concile.codex_adapter import CodexAdapter
+
+    for reopened in (False, True):
+        log = EventLog(tmp_path / "restart.db")
+        adapter = CodexAdapter(codex_bin="/bin/false")
+        orch = ConcileOrchestrator(log, codex=adapter)
+        calls = []
+        try:
+            if not reopened:
+                seat = {"handle": "astra", "provider": "codex", "label": "Astra", "model": "gpt-6.3-astra",
+                        "access_mode": "full-access", "effort": "medium", "enabled": True}
+                rid = log.create_room(title="Recovery", workspace_path=str(tmp_path), seat_configs=[seat],
+                                      default_access_mode="full-access", auto_compact=True)["room_id"]
+                log.upsert_seat_session(rid, "astra", external_thread_id="t1", transport="codex_app_server_stdio")
+                log.update_seat_session_meta(rid, "astra", last_usage={
+                    "last": {"totalTokens": 212940}, "modelContextWindow": 258400})
+            client = adapter._client
+            monkeypatch.setattr(client, "connect", lambda: "codex_app_server_stdio")
+
+            def rpc(method, params, timeout):
+                calls.append(method)
+                if method in ("thread/resume", "thread/read"):
+                    busy = reopened and method == "thread/resume"
+                    turn = {"id": "compact", "status": "inProgress" if busy else "completed",
+                            "items": [{"type": "contextCompaction"}]}
+                    return {"thread": {"id": "t1", "status": {"type": "active" if busy else "idle"},
+                                       "turns": [turn] if reopened else []}}
+                if method == "thread/goal/get":
+                    return {"goal": None}
+                if method == "thread/compact/start":
+                    raise TimeoutError("lost compact acknowledgement")
+                assert method == "turn/start" and reopened and "thread/read" in calls
+                text = params["input"][0]["text"]
+                assert "original-request" in text and "resume-request" in text
+                turn = {"id": "reply", "status": "completed", "items": [{"type": "agentMessage", "text": "finished"}]}
+                client._handle_notification("turn/started", {"threadId": "t1", "turn": {"id": "reply"}})
+                client._handle_notification("turn/completed", {"threadId": "t1", "turn": turn})
+                return {"turn": turn}
+
+            monkeypatch.setattr(client, "_request", rpc)
+            prompt = "resume-request" if reopened else "original-request"
+            out = orch.send_message(SendRequest(room_id=rid, prompt=prompt, wait_seconds=8))
+            assert calls.count("turn/start") == int(reopened)
+            assert calls.count("thread/compact/start") == int(not reopened)
+            assert out["run"]["status"] == ("completed" if reopened else "error")
+        finally:
+            orch.close()
+            log.close()

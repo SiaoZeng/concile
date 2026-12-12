@@ -145,7 +145,7 @@ for raw in sys.stdin:
     elif method == "thread/resume":
         state["approval_policy"] = params.get("approvalPolicy", "")
         state["sandbox"] = params.get("sandbox", "")
-        emit({{"id": mid, "result": {{"thread": {{"id": params.get("threadId", "thr_c1_1")}}, "model": params.get("model") or "gpt-6.2-sol",
+        emit({{"id": mid, "result": {{"thread": {{"id": params.get("threadId", "thr_c1_1"), "status": {{"type": "idle"}}, "turns": []}}, "model": params.get("model") or "gpt-6.2-sol",
               "collaborationMode": None if MODE == "interview_no_prior" else state.get("collaboration", {{"mode": "default", "settings": {{"model": "gpt-6.2-sol",
                                                          "reasoning_effort": "medium", "developer_instructions": "Existing settings"}}}})}}}})
     elif method == "turn/start":
