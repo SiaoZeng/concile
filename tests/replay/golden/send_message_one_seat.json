@@ -63,6 +63,7 @@
         "duration_ms": "<time>",
         "effective_access_mode": "full-access",
         "effort": "medium",
+        "instance": "codex",
         "label": "Codex",
         "model": "gpt-6.2-sol",
         "provider": "codex",

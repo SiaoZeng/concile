@@ -575,6 +575,8 @@ class RoomControlService:
                     },
                 )
                 stopped.append(h)
+        for info in targets.values():
+            info.cancel_waiters()
         done = set()
         for key, info in active.items():
             if self.adapter_cancel(key, info):

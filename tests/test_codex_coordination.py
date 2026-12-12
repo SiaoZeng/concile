@@ -3,8 +3,9 @@
 import pytest
 
 from concile import codex_adapter as adapter
-from concile.codex_adapter import CodexAppServerClient, CodexRpcRejectedError
-from concile.redaction import TurnExecutionError, TurnTimeoutError
+from concile.codex_adapter import CodexAdapter, CodexAppServerClient, CodexRpcRejectedError
+from concile.providers.transport import RpcConnectionClosed, RpcRemoteError, RpcTimeout
+from concile.redaction import SessionResumeError, TurnExecutionError, TurnTimeoutError
 
 
 def snapshot(turn=None, *, active=False):
@@ -218,3 +219,50 @@ def test_busy_wait_cancellation_never_starts_another_turn(client, monkeypatch):
     with pytest.raises(adapter.TurnCancelledError):
         client.run_turn("hello", **KW, cancellation_requested=lambda: bool(cancelled))
     assert calls == ["thread/resume"]
+
+
+@pytest.mark.parametrize("options", [
+    {"compaction_strategy": "hybrid"}, {"compaction_strategy": "provider_managed"},
+    {"compaction_strategy": "concile_managed"}, {"observe_continuation": True},
+])
+@pytest.mark.parametrize("prefer_app_server", [True, False])
+def test_exec_cannot_resume_an_unverified_thread_or_observe_a_goal(monkeypatch, options, prefer_app_server):
+    driver = CodexAdapter(codex_bin="/bin/false", prefer_app_server=prefer_app_server)
+    calls = []
+
+    class Disconnected:
+        def request(self, method, *args, **kwargs):
+            calls.append(method)
+            raise RpcConnectionClosed("fixture", "end of stream")
+
+    monkeypatch.setattr(driver._client, "connect", lambda: "fixture")
+    monkeypatch.setattr(driver._client, "_live_connection", Disconnected)
+    monkeypatch.setattr(adapter, "run_codex_exec_fallback", lambda *a, **kw: pytest.fail("unverified exec"))
+    with pytest.raises(TurnExecutionError) as err:
+        driver.run_turn("continue", **KW, **options, on_mutating_send=calls.append,
+                        on_session_bound=lambda *args: calls.append("bound"),
+                        on_context_delivered=lambda: calls.append("delivered"))
+    assert err.value.outcome_unknown and err.value.thread_id == "th"
+    assert calls == (["thread/resume"] if prefer_app_server else [])
+
+
+@pytest.mark.parametrize("failure, expected", [
+    (RpcTimeout("fixture", "thread/resume", 25), TimeoutError),
+    (RpcRemoteError("thread/resume", -32603, "resume refused"), CodexRpcRejectedError),
+    (RpcRemoteError("thread/resume", -32603, "thread th not found"), SessionResumeError),
+    # Historical stderr in a closed transport is not proof that the bound thread is gone.
+    (RpcConnectionClosed("fixture", "end of stream", stderr_tail="thread th not found"), TurnExecutionError),
+])
+def test_managed_resume_preserves_specific_rpc_errors(monkeypatch, failure, expected):
+    driver = CodexAdapter(codex_bin="/bin/false")
+
+    class Refusing:
+        def request(self, method, *args, **kwargs):
+            assert method == "thread/resume"
+            raise failure
+
+    monkeypatch.setattr(driver._client, "connect", lambda: "fixture")
+    monkeypatch.setattr(driver._client, "_live_connection", Refusing)
+    monkeypatch.setattr(adapter, "run_codex_exec_fallback", lambda *a, **kw: pytest.fail("unexpected exec"))
+    with pytest.raises(expected):
+        driver.run_turn("next", **KW, compaction_strategy="hybrid")

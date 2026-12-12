@@ -148,6 +148,70 @@ def elicitation_form_content(
     return {key: _elicitation_field_value(props[key], value) for key, value in answers.items()}
 
 
+def _provider_response(
+    inter: Dict[str, Any], decision: str, *, answers: Optional[Dict[str, Any]], text: Optional[str],
+) -> Dict[str, Any]:
+    """Normalize the provider's decision vocabulary and validate any submitted answers before committing."""
+    kind = inter["kind"]
+    choice = str(decision or "").strip().lower()
+    if kind == "approval":
+        if choice in ("approve", "allow", "accept"):
+            choice = "approve"
+        elif choice in ("deny", "reject"):
+            choice = "deny"
+        elif choice != "cancel":
+            raise ValueError(f"Unsupported approval decision: {decision!r}")
+    elif kind == "user_input":
+        if choice in ("submit", "approve"):
+            choice = "submit"
+        elif choice not in ("cancel", "deny", "decline"):
+            raise ValueError(f"Unsupported user_input decision: {decision!r}")
+    else:
+        raise ValueError(kind)
+    scope = inter.get("scope") or {}
+    allowed = [str(x).strip().lower() for x in (scope.get("allowed_decisions") or [])]
+    if kind == "user_input" and choice in ("deny", "decline"):
+        # ACP elicitation distinguishes an explicit refusal from cancellation.
+        choice = "decline" if "decline" in allowed else "deny"
+    resp_payload: Dict[str, Any] = {
+        "decision": choice,
+        "resolved_at": time.time(),
+    }
+    if choice == "submit" and (inter.get("payload") or {}).get("method") == "item/tool/requestUserInput":
+        questions = ((inter["payload"].get("params") or {}).get("questions") or [])
+        ids = [q["id"] for q in questions if isinstance(q, dict) and q.get("id")]
+        if not ids or len(ids) != len(set(ids)) or any(q.get("isSecret") for q in questions):
+            raise ValueError("Unsupported question schema")
+        if text is not None and answers is None and len(ids) == 1:
+            answers = {ids[0]: text}
+        if not isinstance(answers, dict) or set(answers) != set(ids):
+            raise ValueError("Answers must match the requested question IDs")
+        normalized = {}
+        for q in questions:
+            value = answers[q["id"]]
+            values = [value] if isinstance(value, str) else value.get("answers") if isinstance(value, dict) else None
+            if not isinstance(values, list) or not values or any(not isinstance(v, str) or not v.strip() for v in values):
+                raise ValueError("Expected a nonempty string answer for each question")
+            choices = [opt.get("label") for opt in q.get("options") or []]
+            if choices and not q.get("isOther") and any(v not in choices for v in values):
+                raise ValueError("Answer is outside the requested options")
+            normalized[q["id"]] = {"answers": values}
+        answers = normalized
+    inter_method = str((inter.get("payload") or {}).get("method") or "")
+    if choice == "submit" and inter_method in ELICITATION_FORM_MODES:
+        answers = elicitation_form_content(
+            inter_method, inter["payload"].get("params") or {}, answers,
+            text=redact_text(str(text)) if text is not None else None,
+        )
+    if isinstance(answers, dict):
+        resp_payload["answers"] = dict(answers)
+    if text is not None:
+        resp_payload["text"] = redact_text(str(text))
+        if "answers" not in resp_payload:
+            resp_payload["answers"] = {"text": redact_text(str(text))}
+    return resp_payload
+
+
 class InteractionService:
     """Interactive approval/user-input bridge, provider continuations, rewind and handover resolution."""
 
@@ -419,114 +483,12 @@ class InteractionService:
         clean_decision = str(decision or "").strip().lower()
         if resume_now and (kind != "reconcile_confirm" or clean_decision != "resume_from_checkpoint"):
             raise ValueError("Only a confirmed checkpoint can start a recovery run.")
-        scope = inter.get("scope") or {}
-        run_locale = effective_locale(self.log)
-
-        # P1-C1: Interactive approvals and structured user input requests
         if kind in ("approval", "user_input"):
-            if not self._instances.approvals_enabled:
-                self.ledger.cancel_interactive_interactions(room_id=room_id)
-                raise RuntimeError("Interactive approval/input bridge is disabled (fail-closed).")
-            bound_policy_hash = str(scope.get("policy_hash") or "")
-            live_policy_hash = self._scopes.compute_seat_policy_hash(room_id, str(inter.get("seat_handle") or ""))
-            if not bound_policy_hash or live_policy_hash != bound_policy_hash:
-                # Policy changed after pause/resume or room edit -> fail-closed cancel & force re-check!
-                with self._waiters_lock:
-                    waiter = self._waiters.get(interaction_id)
-                    if waiter is not None:
-                        waiter[1]["response"] = {"decision": "deny", "policy_drift": True}
-                        waiter[0].set()
-                self.ledger.cancel_pending_interactions(interaction_id=interaction_id)
-                raise StaleInteractionError(
-                    "Seat permissions changed since this approval/input request was created; re-check required."
-                )
-            if kind == "approval" and clean_decision not in ("approve", "allow", "accept", "deny", "reject", "cancel"):
-                raise ValueError(f"Unsupported approval decision: {decision!r}")
-            if kind == "user_input" and clean_decision not in ("submit", "approve", "cancel", "deny", "decline"):
-                raise ValueError(f"Unsupported user_input decision: {decision!r}")
-            norm_dec = (
-                "approve"
-                if (kind == "approval" and clean_decision in ("approve", "allow", "accept"))
-                else (
-                    "deny"
-                    if (kind == "approval" and clean_decision in ("deny", "reject"))
-                    else ("submit" if (kind == "user_input" and clean_decision in ("submit", "approve")) else clean_decision)
-                )
+            return self._resolve_provider_interaction(
+                room_id=room_id, interaction_id=interaction_id, inter=inter, decision=decision,
+                answers=answers, text=text, seat_handle=seat_handle, expected_policy_hash=expected_policy_hash,
+                expected_provider_request_id=expected_provider_request_id,
             )
-            allowed_scope = [str(x).strip().lower() for x in (scope.get("allowed_decisions") or [])]
-            if kind == "user_input" and clean_decision in ("deny", "decline"):
-                # Requests that distinguish an explicit refusal (ACP elicitation) scope it as `decline`.
-                norm_dec = "decline" if "decline" in allowed_scope else "deny"
-            resp_payload: Dict[str, Any] = {
-                "decision": norm_dec,
-                "resolved_at": time.time(),
-            }
-            if norm_dec == "submit" and (inter.get("payload") or {}).get("method") == "item/tool/requestUserInput":
-                questions = ((inter["payload"].get("params") or {}).get("questions") or [])
-                ids = [q["id"] for q in questions if isinstance(q, dict) and q.get("id")]
-                if not ids or len(ids) != len(set(ids)) or any(q.get("isSecret") for q in questions):
-                    raise ValueError("Unsupported question schema")
-                if text is not None and answers is None and len(ids) == 1:
-                    answers = {ids[0]: text}
-                if not isinstance(answers, dict) or set(answers) != set(ids):
-                    raise ValueError("Answers must match the requested question IDs")
-                normalized = {}
-                for q in questions:
-                    value = answers[q["id"]]
-                    values = [value] if isinstance(value, str) else value.get("answers") if isinstance(value, dict) else None
-                    if not isinstance(values, list) or not values or any(not isinstance(v, str) or not v.strip() for v in values):
-                        raise ValueError("Expected a nonempty string answer for each question")
-                    choices = [opt.get("label") for opt in q.get("options") or []]
-                    if choices and not q.get("isOther") and any(v not in choices for v in values):
-                        raise ValueError("Answer is outside the requested options")
-                    normalized[q["id"]] = {"answers": values}
-                answers = normalized
-            inter_method = str((inter.get("payload") or {}).get("method") or "")
-            if norm_dec == "submit" and inter_method in ELICITATION_FORM_MODES:
-                answers = elicitation_form_content(
-                    inter_method, inter["payload"].get("params") or {}, answers,
-                    text=redact_text(str(text)) if text is not None else None,
-                )
-            if isinstance(answers, dict):
-                resp_payload["answers"] = dict(answers)
-            if text is not None:
-                resp_payload["text"] = redact_text(str(text))
-                if "answers" not in resp_payload:
-                    resp_payload["answers"] = {"text": redact_text(str(text))}
-            with self._waiters_lock:
-                waiter = self._waiters.get(interaction_id)
-                if waiter is None:
-                    self.ledger.cancel_pending_interactions(interaction_id=interaction_id)
-                    raise StaleInteractionError("Provider request is no longer connected")
-                resolved_inter = self.ledger.resolve_interaction(
-                    interaction_id,
-                    room_id=room_id,
-                    response=resp_payload,
-                    expected_seat_handle=seat_handle,
-                    expected_policy_hash=expected_policy_hash or bound_policy_hash or None,
-                    expected_provider_request_id=expected_provider_request_id,
-                )
-                waiter[1]["response"] = resp_payload
-                waiter[0].set()
-            ev = self.log.append_event(
-                room_id,
-                author_seat="user",
-                kind="system_note",
-                content=t(
-                    "interaction.resolved_note",
-                    run_locale,
-                    kind=kind,
-                    seat=f"@{inter['seat_handle']}",
-                    decision=norm_dec,
-                ),
-                target_seats=[str(inter["seat_handle"])],
-                metadata={
-                    "interaction_id": interaction_id,
-                    "interaction_kind": kind,
-                    "decision": norm_dec,
-                },
-            )
-            return {"interaction": resolved_inter, "event": ev}
 
         if kind == "rewind_confirm":
             return self._resolve_rewind_interaction(
@@ -552,6 +514,81 @@ class InteractionService:
         if clean_decision not in ("resume_from_checkpoint", "discard_goal"):
             raise ValueError(f"Unsupported recovery decision: {decision!r} (expected 'resume_from_checkpoint' or 'discard_goal').")
 
+        return self._resolve_reconcile_interaction(
+            room_id=room_id, interaction_id=interaction_id, inter=inter, decision=clean_decision,
+            resume_now=resume_now, expected_goal_revision=expected_goal_revision,
+            expected_attempt_id=expected_attempt_id, expected_workspace_anchor_hash=expected_workspace_anchor_hash,
+        )
+
+    def _resolve_provider_interaction(
+        self, *, room_id: str, interaction_id: str, inter: Dict[str, Any], decision: str,
+        answers: Optional[Dict[str, Any]], text: Optional[str], seat_handle: Optional[str],
+        expected_policy_hash: Optional[str], expected_provider_request_id: Optional[str],
+    ) -> Dict[str, Any]:
+        """Check the live policy, commit the bound reply, then wake the connected provider."""
+        run_locale = effective_locale(self.log)
+        scope = inter.get("scope") or {}
+        kind = inter["kind"]
+        if not self._instances.approvals_enabled:
+            self.ledger.cancel_interactive_interactions(room_id=room_id)
+            raise RuntimeError("Interactive approval/input bridge is disabled (fail-closed).")
+        bound_policy_hash = str(scope.get("policy_hash") or "")
+        live_policy_hash = self._scopes.compute_seat_policy_hash(room_id, str(inter.get("seat_handle") or ""))
+        if not bound_policy_hash or live_policy_hash != bound_policy_hash:
+            # Policy changed after pause/resume or room edit -> fail-closed cancel & force re-check!
+            with self._waiters_lock:
+                waiter = self._waiters.get(interaction_id)
+                if waiter is not None:
+                    waiter[1]["response"] = {"decision": "deny", "policy_drift": True}
+                    waiter[0].set()
+            self.ledger.cancel_pending_interactions(interaction_id=interaction_id)
+            raise StaleInteractionError(
+                "Seat permissions changed since this approval/input request was created; re-check required."
+            )
+        resp_payload = _provider_response(inter, decision, answers=answers, text=text)
+        norm_dec = resp_payload["decision"]
+        with self._waiters_lock:
+            waiter = self._waiters.get(interaction_id)
+            if waiter is None:
+                self.ledger.cancel_pending_interactions(interaction_id=interaction_id)
+                raise StaleInteractionError("Provider request is no longer connected")
+            resolved_inter = self.ledger.resolve_interaction(
+                interaction_id,
+                room_id=room_id,
+                response=resp_payload,
+                expected_seat_handle=seat_handle,
+                expected_policy_hash=expected_policy_hash or bound_policy_hash or None,
+                expected_provider_request_id=expected_provider_request_id,
+            )
+            waiter[1]["response"] = resp_payload
+            waiter[0].set()
+        ev = self.log.append_event(
+            room_id,
+            author_seat="user",
+            kind="system_note",
+            content=t(
+                "interaction.resolved_note",
+                run_locale,
+                kind=kind,
+                seat=f"@{inter['seat_handle']}",
+                decision=norm_dec,
+            ),
+            target_seats=[str(inter["seat_handle"])],
+            metadata={
+                "interaction_id": interaction_id,
+                "interaction_kind": kind,
+                "decision": norm_dec,
+            },
+        )
+        return {"interaction": resolved_inter, "event": ev}
+
+    def _resolve_reconcile_interaction(
+        self, *, room_id: str, interaction_id: str, inter: Dict[str, Any], decision: str, resume_now: bool,
+        expected_goal_revision: Optional[int], expected_attempt_id: Optional[str],
+        expected_workspace_anchor_hash: Optional[str],
+    ) -> Dict[str, Any]:
+        """Revalidate the preview and consume the confirmation and recovery barrier in one transaction."""
+        run_locale = effective_locale(self.log)
         gid = str(inter.get("goal_id") or (inter.get("scope") or {}).get("goal_id") or "")
         goal = self.ledger.get_goal(gid) if gid else None
         if goal is None:
@@ -567,7 +604,7 @@ class InteractionService:
                 f"Stale goal_revision: expected {goal['revision']}, caller sent {expected_goal_revision}."
             )
 
-        # Verify live workspace anchor has NOT drifted since the preview was generated!
+        # Revalidate the workspace before committing either recovery decision.
         room = self.log.get_room(room_id)
         workspace = str((room or {}).get("workspace_path") or "")
         att_id = str(scope.get("attempt_id") or "")
@@ -596,7 +633,7 @@ class InteractionService:
         provider_stopped = not tid and not (att or {}).get("external_effects", {}).get("mutating_sent")
         if tid and (goal_api := self._goals.thread_goal_api(goal["provider"])) is not None:
             provider_stopped = self._goals.prior_turn_stopped(self._goals.probe_codex_readonly(tid, att, goal_api=goal_api), att)
-        if clean_decision == "resume_from_checkpoint" and not provider_stopped:
+        if decision == "resume_from_checkpoint" and not provider_stopped:
             raise LeaseConflictError(t("goal.prior_turn_unconfirmed", run_locale))
         effective_resume_now = bool(resume_now and self._goals.goal_resumes_natively(str(goal.get("provider") or "")))
         resume_request_id = "recovery/" + interaction_id if effective_resume_now else ""
@@ -608,13 +645,13 @@ class InteractionService:
             interaction_id,
             room_id=room_id,
             response={
-                "decision": clean_decision, "resume_now": effective_resume_now,
+                "decision": decision, "resume_now": effective_resume_now,
                 "goal_revision": goal["revision"],
                 "workspace_anchor_hash": live_hash,
                 "resolved_at": time.time(),
             },
             apply_in_transaction=lambda conn: self.ledger.apply_recovery_decision(
-                conn, goal=goal, attempt_id=att_id, decision=clean_decision, anchor_hash=live_hash,
+                conn, goal=goal, attempt_id=att_id, decision=decision, anchor_hash=live_hash,
                 resume_request_id=resume_request_id,
             ),
             expected_goal_revision=expected_goal_revision if expected_goal_revision is not None else goal["revision"],
@@ -623,7 +660,7 @@ class InteractionService:
         )
 
         run_locale = effective_locale(self.log)
-        if clean_decision == "resume_from_checkpoint":
+        if decision == "resume_from_checkpoint":
             updated_goal = self.ledger.get_goal(gid)
             ev = self.log.append_event(
                 room_id,
@@ -632,7 +669,7 @@ class InteractionService:
                 content=t("goal.reconcile_continue_note" if effective_resume_now else "goal.reconcile_resumed_note",
                           run_locale, seat=f"@{goal['seat_handle']}", goal_id=gid),
                 target_seats=[goal["seat_handle"]],
-                metadata={"goal_id": gid, "reconcile_decision": clean_decision, "interaction_id": interaction_id},
+                metadata={"goal_id": gid, "reconcile_decision": decision, "interaction_id": interaction_id},
             )
             reply = {"interaction": resolved_inter, "goal": updated_goal, "event": ev}
             if effective_resume_now:
@@ -643,8 +680,17 @@ class InteractionService:
                 reply.update(dispatch=dispatched, run_id=dispatched["run_id"])
             return reply
 
-        # `discard_goal`: NEVER modify or delete workspace files, and NEVER mark `cancelled` without confirmed
-        # provider clear + stopped execution (I10)!
+        return self._discard_reconciled_goal(
+            room_id=room_id, room=room, goal=goal, interaction_id=interaction_id, resolved_inter=resolved_inter,
+            att_id=att_id, live_hash=live_hash, provider_stopped=provider_stopped, run_locale=run_locale,
+        )
+
+    def _discard_reconciled_goal(
+        self, *, room_id: str, room: Dict[str, Any], goal: Dict[str, Any], interaction_id: str,
+        resolved_inter: Dict[str, Any], att_id: str, live_hash: str, provider_stopped: bool, run_locale: str,
+    ) -> Dict[str, Any]:
+        """After the clear intent commits, require a stopped provider and confirmed clear before cancellation."""
+        gid = goal["goal_id"]
         tid = str(goal.get("external_thread_id") or "")
         handle = str(goal["seat_handle"])
         self._rooms.stop_room_run(room_id, seat_handles=[handle])
@@ -665,14 +711,14 @@ class InteractionService:
                 kind="system_note",
                 content=t("goal.cleared_note", run_locale, seat=f"@{handle}", goal_id=gid, status="clear_requested"),
                 target_seats=[handle],
-                metadata={"goal_id": gid, "reconcile_decision": clean_decision, "interaction_id": interaction_id, "provider_clear_confirmed": False},
+                metadata={"goal_id": gid, "reconcile_decision": "discard_goal", "interaction_id": interaction_id, "provider_clear_confirmed": False},
             )
             return {"interaction": resolved_inter, "goal": req_goal, "event": ev}
 
         clear_confirmed = True
         clear_err = ""
         if (clear_api := self._goals.thread_goal_api(str(goal.get("provider") or ""))) is not None and tid:
-            # Record clear intent atomically before calling provider RPC.
+            # The ledger already recorded clear_requested in the confirmation transaction.
             clear_goal_fn = getattr(clear_api, "clear_goal", None)
             if not callable(clear_goal_fn):
                 clear_confirmed = False
@@ -713,7 +759,7 @@ class InteractionService:
                 kind="system_note",
                 content=t("goal.cleared_note", run_locale, seat=f"@{handle}", goal_id=gid, status="clear_requested"),
                 target_seats=[handle],
-                metadata={"goal_id": gid, "reconcile_decision": clean_decision, "interaction_id": interaction_id, "provider_clear_confirmed": False, "error": clear_err},
+                metadata={"goal_id": gid, "reconcile_decision": "discard_goal", "interaction_id": interaction_id, "provider_clear_confirmed": False, "error": clear_err},
             )
             return {"interaction": resolved_inter, "goal": pending_goal, "event": ev}
 
@@ -735,7 +781,7 @@ class InteractionService:
             kind="system_note",
             content=t("goal.reconcile_discarded_note", run_locale, seat=f"@{handle}", goal_id=gid),
             target_seats=[handle],
-            metadata={"goal_id": gid, "reconcile_decision": clean_decision, "interaction_id": interaction_id, "provider_clear_confirmed": True},
+            metadata={"goal_id": gid, "reconcile_decision": "discard_goal", "interaction_id": interaction_id, "provider_clear_confirmed": True},
         )
         return {"interaction": resolved_inter, "goal": updated_goal, "event": ev}
 

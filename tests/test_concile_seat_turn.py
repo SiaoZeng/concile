@@ -28,6 +28,7 @@ from concile.providers.failure import classify_failure
 from concile.providers.registry import Instance, Unavailable
 from concile.providers.timeouts import TurnTimeoutError
 from concile.redaction import TurnCancelledError, TurnExecutionError
+from concile.services.instances import InstanceService
 from concile.slash_commands import parse_slash_command
 from concile.turns.seat_turn import (
     SeatLeases,
@@ -103,7 +104,7 @@ def _turn(*, provider: str = NATIVE_PROVIDER, slash: str = "", instance: Any = N
           prev_usage: Optional[Dict[str, Any]] = None, stop_directives: Optional[List[Dict[str, Any]]] = None,
           cancelled: bool = False) -> Tuple[SeatTurn, SimpleNamespace]:
     log = _Log(stop_directives)
-    host = SimpleNamespace(log=log, ledger=_Calls(), _owner_id="owner-1")
+    host = SimpleNamespace(log=log, ledger=_Calls(), _owner_id="owner-1", instances=InstanceService)
     w = SimpleNamespace(
         room_id="room_1", run_id="run_1", round_id="rnd_1", mode="chat", run_locale="en", autopilot_active=False,
         all_enabled_handles=["seat"], ap_round=0, ap_max_rounds=0, active_workflow_id="",
@@ -588,3 +589,12 @@ def test_fail_reports_an_uncertain_usage_limit_as_outcome_unknown_for_the_autopi
     turn.fail(exc)
     assert turn.st.result["outcome_unknown"] is True
     assert (turn.st.result["failure_class"], turn.st.result["reset_at"]) == ("outcome_unknown", None)
+
+
+def test_reply_records_instance_at_dispatch_even_after_reconfiguration() -> None:
+    turn, host = _turn(instance=_instance(NATIVE_PROVIDER))
+    turn.cfg["instance"] = "personal"
+    turn.finalize({"response": "ok", "thread_id": "thr_1"})
+    turn.cfg["instance"] = "work"
+    [(_, reply)] = host.log.named("append_event")
+    assert reply["metadata"]["instance"] == "personal"

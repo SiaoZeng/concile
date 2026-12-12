@@ -131,3 +131,36 @@ def test_parking_wakes_after_the_reset_and_ignores_stale_reset_times() -> None:
     kept, newly = park(co, [{"handle": "b", "ok": True, "text": "back"}])
     assert co.state.parked == {}  # a parked seat that answers again is no longer parked
     assert [r["handle"] for r in kept] == ["b"]
+
+
+@pytest.mark.parametrize("signal", ["handoff", "done"])
+def test_only_handoff_target_is_limited(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signal: str) -> None:
+    """A pre-parsed handoff to a newly parked seat must leave the resumable UI event, just like done."""
+    log = EventLog(tmp_path / "concile.db")
+    orch = ConcileOrchestrator(log)
+    try:
+        rid = _room(log, tmp_path)
+
+        def agy(prompt: str, **kw: Any) -> Dict[str, Any]:
+            return {"response": f'[CONCILE_STATUS status={signal} to=@codex reason="peer review"]',
+                    "thread_id": "tid-agy", "transport": "mock", "model": "mock"}
+
+        def codex(prompt: str, **kw: Any) -> Dict[str, Any]:
+            raise RuntimeError(LIMIT_ERROR)
+
+        monkeypatch.setattr(orch.agy, "run_warm_turn", agy)
+        monkeypatch.setattr(orch.agy, "run_turn", agy)
+        monkeypatch.setattr(orch.codex, "run_turn", codex)
+        res = orch.send_message(SendRequest(room_id=rid, prompt="Review it", wait_seconds=15))
+        assert res["autopilot"]["stop_reason"] == "usage_limit"
+        assert res["autopilot"]["rounds"] == 1
+        (pause,) = _notes(log, rid, "stop_andon")
+        assert pause["metadata"]["reason_code"] == "usage_limit"
+        assert pause["metadata"]["resumable"] is True
+        assert "@codex" in pause["content"]
+        with log._read() as conn:
+            effect = conn.execute("SELECT status FROM effects WHERE kind='room.autopilot' AND room_id=?", (rid,)).fetchone()
+            assert effect["status"] == "failed"
+    finally:
+        orch.close()
+        log.close()

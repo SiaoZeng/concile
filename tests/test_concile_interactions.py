@@ -338,6 +338,79 @@ print(json.dumps({{
 # --------------------------------------------------------------------------- 1. Single-use, wrong, foreign, expired
 
 
+@pytest.mark.parametrize(("kind", "decision", "allowed", "expected"), [
+    ("approval", " Allow ", ["approve", "deny"], "approve"),
+    ("approval", "reject", ["approve", "deny"], "deny"),
+    ("user_input", "approve", ["submit", "deny"], "submit"),
+    ("user_input", "deny", ["submit", "decline"], "decline"),
+    ("user_input", "decline", ["submit", "deny"], "deny"),
+])
+def test_provider_decision_wakes_waiter_only_after_bound_resolution(tmp_path, kind, decision, allowed, expected):
+    log = EventLog(tmp_path / "interactions.db")
+    orch = ConcileOrchestrator(event_log=log, interactive_approvals_enabled=True)
+    try:
+        rid = log.create_room(title="Approval", workspace_path=str(tmp_path))["room_id"]
+        inter = orch.ledger.create_interaction(
+            room_id=rid, seat_handle="codex", kind=kind, payload={}, provider_request_id="bound",
+            scope={"policy_hash": orch.scopes.compute_seat_policy_hash(rid, "codex"), "allowed_decisions": allowed},
+        )
+        iid = inter["interaction_id"]
+        wake, box = threading.Event(), {}
+        orch.interactions._waiters[iid] = (wake, box)
+        with pytest.raises(StaleInteractionError):
+            orch.resolve_interaction(rid, iid, decision=decision, expected_provider_request_id="stale")
+        assert not wake.is_set() and not box
+        assert orch.ledger.get_interaction(iid)["status"] == "pending"
+
+        result = orch.resolve_interaction(rid, iid, decision=decision, expected_provider_request_id="bound")
+        assert wake.is_set() and box["response"] == result["interaction"]["response"]
+        assert box["response"]["decision"] == result["event"]["metadata"]["decision"] == expected
+    finally:
+        orch.close()
+        log.close()
+
+
+@pytest.mark.parametrize("decision", ["resume_from_checkpoint", "discard_goal"])
+def test_recovery_rolls_back_confirmation_and_goal_together(tmp_path, monkeypatch, decision):
+    """Even a failure after applying the recovery change must leave the confirmation usable."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    log = EventLog(tmp_path / "recovery.db")
+    orch = ConcileOrchestrator(event_log=log)
+    try:
+        ledger = orch.ledger
+        rid = log.create_room(title="Recovery", workspace_path=str(workspace))["room_id"]
+        goal = ledger.create_goal(room_id=rid, seat_handle="codex", provider="codex", objective="Review",
+                                  status="needs_reconcile")
+        gid = goal["goal_id"]
+        inter = ledger.create_interaction(
+            room_id=rid, seat_handle="codex", kind="reconcile_confirm", goal_id=gid, payload={},
+            scope={"goal_revision": goal["revision"], "allowed_decisions": [decision]},
+        )
+        iid = inter["interaction_id"]
+        before = log.list_events(rid)
+        apply = ledger.apply_recovery_decision
+
+        def fail_after_update(conn, **kwargs):
+            apply(conn, **kwargs)
+            raise RuntimeError("injected rollback")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ledger, "apply_recovery_decision", fail_after_update)
+            with pytest.raises(RuntimeError, match="injected rollback"):
+                orch.resolve_interaction(rid, iid, decision=decision)
+        assert ledger.get_interaction(iid)["status"] == "pending"
+        assert ledger.get_goal(gid) == goal
+        assert log.list_events(rid) == before
+
+        result = orch.resolve_interaction(rid, iid, decision=decision)
+        assert result["interaction"]["status"] == "resolved"
+        assert result["goal"]["status"] == ("paused" if decision == "resume_from_checkpoint" else "cancelled")
+    finally:
+        orch.close()
+        log.close()
+
+
 def test_interaction_single_use_wrong_decision_foreign_scope_and_expiry(tmp_path):
     """P1-C1: Reject double-resolve, out-of-scope decisions, foreign room/seat, and expired interactions."""
     log = EventLog(db_path=tmp_path / "concile.db")

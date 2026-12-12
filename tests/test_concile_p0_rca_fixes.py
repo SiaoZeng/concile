@@ -972,7 +972,6 @@ def test_i11_recheck_codex_read_only_blocked_on_resume_exec_fallback_and_recover
     3. `reconcile_goals` MUST NOT take Stage 3 clean path from configured room mode or from attempts
        lacking persisted strict read-only proof (`blocks_file_writes/blocks_shell/blocks_mcp_mutations`).
     """
-    import subprocess
     from concile.codex_adapter import run_codex_exec_fallback
     from concile.workspace_evidence import capture_workspace_anchor
 
@@ -982,9 +981,18 @@ def test_i11_recheck_codex_read_only_blocked_on_resume_exec_fallback_and_recover
 
     # 1. CodexAdapter blocks read-only BEFORE spawn/connect on BOTH new and existing resumed sessions
     spawn_calls = []
-    adapter = CodexAdapter(codex_bin="/usr/bin/codex", prefer_app_server=True)
+    binary = tmp_path / "codex-exec"
+    binary.write_text(f"#!{sys.executable}\n" + """
+import json, sys
+from pathlib import Path
+Path("args.json").write_text(json.dumps(sys.argv), encoding="utf-8")
+sys.stdin.read()
+Path(sys.argv[sys.argv.index("-o") + 1]).write_text("Resumed with sandbox", encoding="utf-8")
+""", encoding="utf-8")
+    binary.chmod(0o755)
+    marker = ws / "args.json"
+    adapter = CodexAdapter(codex_bin=str(binary), prefer_app_server=True)
     monkeypatch.setattr(adapter._client, "run_turn", lambda *a, **k: spawn_calls.append("app_server"))
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: spawn_calls.append("exec"))
     with pytest.raises(PermissionError):
         adapter.run_turn("new session ro", workspace_path=str(ws), access_mode="read-only")
     with pytest.raises(PermissionError):
@@ -993,18 +1001,10 @@ def test_i11_recheck_codex_read_only_blocked_on_resume_exec_fallback_and_recover
 
     # 2. `codex exec resume` passes `-c sandbox_mode="danger-full-access"` and blocks `sandbox="read-only"`
     with pytest.raises(PermissionError):
-        run_codex_exec_fallback("ro resume", workspace_path=str(ws), thread_id="thr_existing_1", sandbox="read-only", codex_bin="/usr/bin/codex")
+        run_codex_exec_fallback("ro resume", workspace_path=str(ws), thread_id="thr_existing_1", sandbox="read-only", codex_bin=str(binary))
     assert spawn_calls == []
 
-    seen_cmds = []
-
-    def _fake_exec_resume(cmd, **kw):
-        seen_cmds.append(list(cmd))
-        out_idx = cmd.index("-o") + 1
-        Path(cmd[out_idx]).write_text("Resumed with sandbox", encoding="utf-8")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", _fake_exec_resume)
+    assert not marker.exists()
     res_resume = run_codex_exec_fallback(
         "continue",
         workspace_path=str(ws),
@@ -1012,11 +1012,13 @@ def test_i11_recheck_codex_read_only_blocked_on_resume_exec_fallback_and_recover
         model="gpt-6.2-sol",
         effort="high",
         sandbox="danger-full-access",
-        codex_bin="/usr/bin/codex",
+        codex_bin=str(binary),
     )
     assert res_resume["transport"] == "codex_exec_resume"
-    assert seen_cmds and 'sandbox_mode="danger-full-access"' in seen_cmds[0]
-    assert "-c" in seen_cmds[0] and "thr_existing_1" in seen_cmds[0]
+    cmd = json.loads(marker.read_text(encoding="utf-8"))
+    assert cmd[1:3] == ["exec", "resume"]
+    assert 'sandbox_mode="danger-full-access"' in cmd
+    assert "-c" in cmd and "thr_existing_1" in cmd
 
     # 3. Recovery MUST refuse Stage 3 clean path when attempt has no strict enforcement proof or partial sandbox!
     log = EventLog(db_path=tmp_path / "i11_recheck_rec.db")

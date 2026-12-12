@@ -103,7 +103,8 @@ class LifecycleService:
         """Set every run/seat/Autopilot cancel event, wake coordinators, interrupt each live turn once."""
         wakers: List[Callable[[], Any]] = []
         with self._runs.lock:
-            for info in self._runs.inflight_runs.values():
+            pending = list(self._runs.inflight_runs.values())
+            for info in pending:
                 for ev in [info.cancel_ev, *info.seat_cancel_evs.values()]:
                     ev.set()
             for entry in self._autopilot.all_sessions_locked():
@@ -111,6 +112,8 @@ class LifecycleService:
                 if entry.wakeup_cb is not None:
                     wakers.append(entry.wakeup_cb)
             active = [(key, info) for key, info in self._runs.active_seats.items() if id(info) not in interrupted]
+        for info in pending:
+            self._shutdown_step("Withdraw queued turns", info.cancel_waiters)
         for cb in wakers:
             self._shutdown_step("Autopilot coordinator wakeup", cb)
         for key, info in active:
