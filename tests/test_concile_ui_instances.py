@@ -61,6 +61,15 @@ ui.setLocale('en', false);
 const DRIVERS = __DRIVERS__;
 const form = (driver) => ui.driverForm(driver, DRIVERS);
 
+// Invalid values must never remove a safety cap through JavaScript coercion.
+assert.deepEqual(ui.AUTO_ROUND_CHOICES, [0, 12, 30, 60, 120]);
+for (const x of [null, undefined, true, false, '', ' ', ' 0', '0 ', '0.0', '0x0', '0e0', '0_0', [], [0], {}, 0.1, -0.9, NaN, Infinity]) {
+  assert.equal(ui.clampMaxRounds(x), 12, String(x));
+}
+for (const [x, expected] of [[0, 0], ['0', 0], [-5, 1], ['-1', 1], ['+30', 30], [6, 6], [20, 20], [121, 120]]) {
+  assert.equal(ui.clampMaxRounds(x), expected, String(x));
+}
+
 // Secret-like names mirror concile/providers/env.py SECRET_NAME_RE.
 for (const n of ['API_KEY', 'OPENAI_API_KEY', 'GH_TOKEN', 'client_secret', 'DB_PASSWORD', 'PASSWD', 'AWS_CREDENTIALS']) {
   assert.ok(ui.isSecretName(n), n);
@@ -455,6 +464,32 @@ const legacySecret = process.argv[6];
     assert.equal(leaked, false);
   }
 
+  // The room selector keeps an older saved cap until it changes, and sends numeric zero unchanged.
+  const rounds = page.getByRole('combobox', { name: /next Autopilot run/ });
+  assert.equal(await rounds.inputValue(), '20');
+  const choices = () => rounds.locator('option').evaluateAll((os) => os.map((o) => o.value));
+  assert.deepEqual(await choices(), ['0', '12', '20', '30', '60', '120']);
+  const updateRoom = async (field, expected, change) => {
+    const updated = page.waitForResponse((r) => {
+      if (!r.url().endsWith('/api/tool')) return false;
+      const args = r.request().postDataJSON()?.arguments;
+      return args?.action === 'update_room' && args[field] === expected;
+    }, { timeout: 5000 });
+    await change();
+    assert.equal((await updated).ok(), true);
+  };
+  const setRounds = (n) => updateRoom('auto_max_rounds', n, () => rounds.selectOption(String(n)));
+  await setRounds(12);
+  assert.deepEqual(await choices(), ['0', '12', '30', '60', '120']);
+  await setRounds(0);
+  await updateRoom('auto_compact', false, () => page.locator('.room-runtime-bar button.auto-active').click());
+  await page.reload();
+  assert.equal(await rounds.inputValue(), '0');
+  assert.match(await rounds.locator('option:checked').textContent(), /∞/);
+  await setRounds(120);
+  await page.reload();
+  assert.equal(await rounds.inputValue(), '120');
+
   assert.equal(pageErrors.length, 0, `page errors: ${pageErrors.join('; ')}`);
   assert.equal(consoleErrors.length, 0, `console errors: ${consoleErrors.join('; ')}`);
   await browser.close();
@@ -492,7 +527,7 @@ def test_browser_instance_ui_list_secret_refs_and_seat_choice(tmp_path: Path, mo
                  time.time(), time.time()))
         orch.instances.reload_provider_instances()
         room = log.create_room(
-            title="Instance UI Room",
+            title="Instance UI Room", auto_max_rounds=20,
             workspace_path=str(tmp_path / "workspace"),
             seat_configs=[
                 {"handle": "neon", "label": "Neon", "provider": "antigravity", "model": "gemini-4-neon",
@@ -521,6 +556,7 @@ def test_browser_instance_ui_list_secret_refs_and_seat_choice(tmp_path: Path, mo
                 break
             time.sleep(0.05)
         assert seat.get("instance") == "pi-work", seat
+        assert log.get_room(room["room_id"])["auto_max_rounds"] == 120
         by_id = {i["instance_id"]: i for i in orch.list_provider_instances()}
         assert by_id["codex"]["config"] == {"compaction_strategy": "provider_managed"}
         assert "pi-new" not in by_id  # created, then deleted through the UI

@@ -34,7 +34,7 @@ import typing
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Type, TypeVar, Union
 
-from concile.db_schema import VALID_ACCESS_MODES
+from concile.db_schema import MAX_AUTO_MAX_ROUNDS, MIN_AUTO_MAX_ROUNDS, VALID_ACCESS_MODES
 from concile.i18n import normalize_locale, t
 from concile.log import get_logger
 from concile.providers.drivers import DRIVER_SPECS, ROOM_STEER_DISPATCH_ACTION, is_valid_instance_id
@@ -80,7 +80,8 @@ _LAYOUT = {"enum": ["stream", "split"]}
 _ACCESS_MODE = {"enum": ["read-only", "workspace-edit", "full-access", "turbo"]}
 _MCP_PROFILE = {"enum": ["lean", "full"]}
 _AUTO_MODE = {"enum": ["off", "consensus", "complete"]}
-_AUTO_MAX_ROUNDS = {"minimum": 1, "maximum": 50}
+_AUTO_MAX_ROUNDS = {"minimum": MIN_AUTO_MAX_ROUNDS, "maximum": MAX_AUTO_MAX_ROUNDS,
+                    "description": "Autopilot round cap; 0 = no round cap (the stagnation stop still applies)."}
 _COPY_MODE = {"enum": ["markdown", "last_round", "room_id", "workspace"]}
 _ENV_ITEMS = {
     "maxItems": 64,

@@ -29,8 +29,8 @@
 - **真正的平行多席次（Parallel Multi-Seat）共識協作：** 發送一次訊息或 Slash 指令，所有已啟用的席次**預設平行執行**（各聊天室可按需切換為 `Serial` 序列模式），共享完整上下文，支援 `@seat` 指定模型與 `/discuss` 同儕討論回合及分歧偵測。
 - **單層防遞迴與精簡 MCP 模式（Lean / Full MCPs）：** `concile` MCP 僅存在於宿主層（`CONCILE_CHILD_SEAT=1` 阻止子席次遞迴啟動 Concile 伺服器），聊天室預設啟用 `Lean MCPs`（可一鍵切換為 `Full MCPs`），並內建聊天室一鍵 Effort 切換與 `/compact` 上下文使用率徽章。
 - **跨宿主即時同步：** 所有桌面宿主共用一份本機 SQLite WAL 資料庫（`~/.concile/concile.db`，首次啟動時自動建立全新空白資料庫），並透過單一擁有者、使用者私有的 Worker（`~/.concile/run/worker.sock`，權限 `0700`/`0600`）連線。
-- **零外部 Python 執行期相依套件：** 後端完全以 **Python 3.9+ 標準函式庫** 運作，並內附預先編譯完成的單檔零連線 UI（`ui/dist/concile.html`，`472.6 KiB`，完全符合 `default-src 'none'` CSP）。
-- **Concile Autopilot 與原生 Auto-Compact：** 提供可選的自主共識／收斂迴圈（`concile/autopilot.py`）與長對話自動壓縮機制。 Codex 預設採用[混合式壓縮](docs/compaction-strategies.md)。Concile 會在傳送待處理訊息前確認對話串狀態，並追蹤執行中的原生目標。
+- **零外部 Python 執行期相依套件：** 後端完全以 **Python 3.9+ 標準函式庫** 運作，並內附預先編譯完成的單檔零連線 UI（`ui/dist/concile.html`，`473.1 KiB`，完全符合 `default-src 'none'` CSP）。
+- **Concile Autopilot 與原生 Auto-Compact：** 提供可選的自主共識／收斂迴圈（`concile/autopilot.py`）與長對話自動壓縮機制。 Codex 預設採用[混合式壓縮](docs/compaction-strategies.md)。Concile 會在傳送待處理訊息前確認對話串狀態，並追蹤執行中的原生目標。 下次自動駕駛可選擇 ∞、12、30、60 或 120 輪。∞ 只取消輪數上限，仍可手動停止，也會偵測進度停滯。
 - **內建即時多語系切換（`EN` / `DE` / `zh-TW`）：** 可在標頭列即時切換（`🌐 EN` / `🌐 繁中` / `🌐 DE`），或透過網址參數 `?lang=zh-TW`、Hermes 指令 `/concile lang zh-TW` 與環境變數 `CONCILE_LANG=zh-TW` 設定。
 
 ---

@@ -141,6 +141,15 @@ def test_export_is_versioned_stable_and_complete(log, tmp_path):
     assert text == json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+@pytest.mark.parametrize("cap", [0, 6, 20, 120])
+def test_round_limit_survives_export_import(log, tmp_path, cap):
+    rid = _populate(log, tmp_path)
+    log.ensure_room(room_id=rid, auto_max_rounds=cap)
+    text, _ = export_room(log, rid)
+    restored = import_room(log, text)["room_id"]
+    assert log.get_room(restored)["auto_max_rounds"] == cap
+
+
 def test_export_import_round_trip_is_equal_modulo_ids(log, tmp_path):
     rid = _populate(log, tmp_path)
     text, _ = export_room(log, rid)
@@ -303,7 +312,8 @@ def _mutations() -> List[Any]:
         ("room_io.field_value", setter(["runs", 0, "run_id"], "../../etc")),
         ("room_io.field_value", setter(["runs", 0, "status"], "exploded")),
         ("room_io.field_value", setter(["room", "layout"], "grid")),
-        ("room_io.field_value", setter(["room", "auto_max_rounds"], 99)),
+        ("room_io.field_value", setter(["room", "auto_max_rounds"], -1)),
+        ("room_io.field_value", setter(["room", "auto_max_rounds"], 121)),
         ("room_io.field_value", setter(["room", "serial_writers"], 1)),
         ("room_io.field_value", setter(["seats"], {"codex": {}})),
         ("room_io.field_value", setter(["seats", 0, "model"], {"nested": True})),

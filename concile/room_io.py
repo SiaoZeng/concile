@@ -42,7 +42,9 @@ from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequ
 
 from concile import __version__
 from concile.db_schema import (
+    MAX_AUTO_MAX_ROUNDS,
     MAX_EVENT_CHARS,
+    MIN_AUTO_MAX_ROUNDS,
     VALID_ACCESS_MODES,
     VALID_AUTO_MODES,
     VALID_LAYOUTS,
@@ -395,7 +397,7 @@ def _check_room_settings(room: Mapping[str, Any]) -> None:
     for key, values in allowed.items():
         if room[key] not in values:
             raise _fail("room_io.field_value", path=f"room.{key}")
-    if not 1 <= room["auto_max_rounds"] <= 50:
+    if not MIN_AUTO_MAX_ROUNDS <= room["auto_max_rounds"] <= MAX_AUTO_MAX_ROUNDS:
         raise _fail("room_io.field_value", path="room.auto_max_rounds")
     if len(room["title"]) > MAX_TITLE_CHARS or not all(isinstance(d, str) for d in room["extra_dirs"]):
         raise _fail("room_io.field_value", path="room.title" if len(room["title"]) > MAX_TITLE_CHARS

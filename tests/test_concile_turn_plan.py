@@ -210,7 +210,8 @@ def test_plan_round_native_single_step_table(prompt, seats, expect):
     ("@codex /btw why?", {}, {"auto": "complete"}, {"active": False, "session": "none"}),
     ("@codex go", {"scheduled": True}, {"auto": "complete"}, {"active": False}),
     ("@codex go", {}, {"auto": "complete", "goal": True}, {"active": False}),
-    ("@codex go", {}, {"auto": "complete", "max_rounds": 999}, {"max_rounds": 50}),
+    ("@codex go", {}, {"auto": "complete", "max_rounds": 999}, {"max_rounds": 120}),
+    ("@codex go", {}, {"auto": "complete", "max_rounds": 0}, {"max_rounds": 0}),
     ("@codex go", {}, {"auto": "complete", "max_rounds": "x"}, {"max_rounds": 12}),
 ])
 def test_plan_round_autopilot_table(prompt, kw, room, expect):

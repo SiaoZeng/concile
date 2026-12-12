@@ -595,6 +595,34 @@ def test_autopilot_max_rounds_sync_recursion(harness_factory):
     compare_golden("send_message_autopilot_max_rounds", _autopilot_snapshot(h, [out]))
 
 
+def test_autopilot_unlimited_rounds_runs_until_done(harness_factory):
+    """`auto_max_rounds=0`: no round cap; the session runs until the seat reports `done`, and every round's
+    prompt shows the cap as `∞`."""
+    h = harness_factory(auto_mode="complete", auto_max_rounds=0)
+    codex = h.providers["codex"]
+    codex.script("reply", text=_reply("Tokenizer.", "continue", "implement the tokenizer stage now"))
+    codex.script("reply", text=_reply("Parser.", "continue", "implement the parser stage after that"))
+    codex.script("reply", text=_reply("Printer and tests.", "done", "compiler verified end to end"))
+    out = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@codex Build the compiler", wait_seconds=SEND_WAIT))
+    assert out["autopilot"]["stop_reason"] == "quorum_done"
+    assert len(codex.calls) == 3
+    assert "Autopilot Round 2/\u221e" in codex.calls[1]["prompt"]
+
+
+@pytest.mark.parametrize("mode", ["consensus", "complete"])
+def test_unlimited_autopilot_alternating_signals_stagnate(harness_factory, mode):
+    """Changing the phase or stance without progress cannot bypass the unlimited-run stop."""
+    h = harness_factory(auto_mode=mode, auto_max_rounds=0)
+    codex = h.providers["codex"]
+    for _ in range(5):
+        codex.script("reply", text=_reply("Discuss.", "discuss", "need another look at the parser contract"))
+        codex.script("reply", text=_reply("Work.", "continue", "checking the same contract once more"))
+    codex.default_text = _reply("Safety exit.", "need_human", "test exhausted")
+    out = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@codex Check contract", wait_seconds=SEND_WAIT))
+    assert out["autopilot"]["stop_reason"] == "stagnation"
+    assert len(codex.calls) <= 5
+
+
 def test_autopilot_stagnation(harness_factory):
     """One seat repeats the same non-substantive `continue`: the second round trips `stagnation`."""
     h = harness_factory(auto_mode="complete", auto_max_rounds=5)
