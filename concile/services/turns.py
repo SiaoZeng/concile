@@ -15,6 +15,7 @@ import json
 import os
 import re
 import threading
+import time
 import uuid
 from operator import attrgetter
 from typing import Any, Callable, Dict, List, NoReturn, Optional, Sequence, Tuple
@@ -160,6 +161,9 @@ class TurnService:
         inst = self.instances.seat_instance(cfg)
         if not isinstance(inst, Instance) or not inst.capabilities.native_compact:
             return
+        strategy = inst.compaction_strategy
+        if strategy == "provider_managed":
+            return
         handle = str(cfg.get("handle") or "")
         room_id = str(room.get("room_id") or "")
         prev_usage = sess.get("last_usage") if isinstance(sess.get("last_usage"), dict) else {}
@@ -168,7 +172,15 @@ class TurnService:
         if not needs_compact:
             return
 
-        compact_timeout = max(30, min(int(timeout_s or 180), 180))
+        # Native thread APIs can probe long operations. Other drivers keep their existing cap.
+        compact_timeout = (max(1, int(timeout_s or 1800)) if inst.capabilities.native_goal == "thread_api"
+                           else max(30, min(int(timeout_s or 180), 180)))
+        started = time.monotonic()
+
+        def metrics() -> Dict[str, Any]:
+            return {"provider": inst.spec.driver, "compact_strategy": strategy,
+                    "duration_ms": int((time.monotonic() - started) * 1000)}
+
         self.log.coalescer.update_seat(run_id, handle, {"activity": t("status.auto_compacting", run_locale, reason=reason)})
         compact_slash = parse_slash_command("/compact")
         compact_slash_dict = compact_slash.to_dict() if compact_slash else {"name": "compact", "action": "run", "subcommand": "", "arg": ""}
@@ -187,6 +199,8 @@ class TurnService:
                              cancellation_requested=cancellation_requested)
             comp_out = inst.open_session(SeatRef(room_id, handle)).compact(
                 turn, TurnCallbacks(on_status=on_status), before_send=_on_compact_send, slash_payload=compact_slash_dict)
+            if comp_out.get("compact_skipped"):
+                return
             new_usage = comp_out.get("usage") if isinstance(comp_out, dict) and isinstance(comp_out.get("usage"), dict) else None
             compacted_usage = with_compact_baseline(prev_usage, new_usage, seq=last_seq)
             self.log.update_seat_session_meta(room_id, handle, last_usage=compacted_usage, guard=guard)
@@ -197,12 +211,12 @@ class TurnService:
                 kind="system_note",
                 content=t("compact.auto_done", run_locale, seat=handle, reason=reason),
                 target_seats=[handle],
-                metadata={"auto_compact": True, "seat_handle": handle, "reason": reason},
+                metadata={**metrics(), "auto_compact": True, "seat_handle": handle, "reason": reason},
             )
         except (TurnCancelledError, LeaseError, StaleLeaseOwnerError):
             raise
         except Exception as exc:
-            # Fail-open: record ONLY a retry cooldown timestamp without faking compaction success.
+            # A cooldown throttles further compact requests. It never establishes thread readiness.
             logger.debug("auto-compact failed; recording a retry cooldown", exc_info=True)
             cooldown_usage = with_compact_failure_cooldown(prev_usage)
             try:
@@ -219,10 +233,13 @@ class TurnService:
                     kind="system_note",
                     content=t("compact.auto_failed", run_locale, seat=handle, error=redact_text(str(exc))[:200]),
                     target_seats=[handle],
-                    metadata={"auto_compact": False, "seat_handle": handle, "error": redact_text(str(exc))[:200]},
+                    metadata={**metrics(), "auto_compact": False, "seat_handle": handle, "error": redact_text(str(exc))[:200]},
                 )
             except Exception:
                 logger.debug("auto-compact: could not record the failure note", exc_info=True)
+            if getattr(exc, "outcome_unknown", isinstance(exc, TimeoutError)):
+                # Leave the projected input unacknowledged for recovery on the next seat admission.
+                raise
         finally:
             try:
                 self.log.coalescer.update_seat(run_id, handle, {"activity": ""})

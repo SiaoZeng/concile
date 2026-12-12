@@ -56,10 +56,6 @@ function findActiveModelEntry(cfg: SeatConfig, models: ModelEntry[]): ModelEntry
   return undefined;
 }
 
-// ------------------------------------------------------------ provider instances (plan A.1 / A.2, tasks 3I / 3K)
-
-/** Mirrors `concile/providers/env.py` (`SECRET_NAME_RE`, `ENV_NAME_RE`, `parse_ref`); the server stays authoritative. */
-export const SECRET_NAME_RE = /(key|token|secret|password|passwd|credential)/i;
 // Autopilot round cap: 0 = no round cap (the server's stagnation stop still ends a session); the range
 // mirrors `db_schema.MIN_AUTO_MAX_ROUNDS`/`MAX_AUTO_MAX_ROUNDS`.
 const DEFAULT_AUTO_MAX_ROUNDS = 12;
@@ -67,14 +63,18 @@ const MAX_AUTO_MAX_ROUNDS = 120;
 export const AUTO_ROUND_CHOICES: readonly number[] = [0, 12, 30, 60, 120];
 
 export function clampMaxRounds(raw: unknown): number {
-  if (raw === undefined || raw === null || raw === '') return DEFAULT_AUTO_MAX_ROUNDS;
-  const n = Math.trunc(Number(raw));
-  if (!Number.isFinite(n)) return DEFAULT_AUTO_MAX_ROUNDS;
-  return Math.max(0, Math.min(MAX_AUTO_MAX_ROUNDS, n));
+  // Avoid implicit conversions such as Number(false) and truncating 0.5 to an unlimited cap.
+  const n = typeof raw === 'string' && /^[+-]?\d+$/.test(raw) ? Number(raw) : raw;
+  if (typeof n !== 'number' || !Number.isInteger(n)) return DEFAULT_AUTO_MAX_ROUNDS;
+  return n === 0 ? 0 : Math.max(1, Math.min(MAX_AUTO_MAX_ROUNDS, n));
 }
 
 const roomMaxRounds = (room: { auto_max_rounds?: number }): number => clampMaxRounds(room.auto_max_rounds);
 
+// ------------------------------------------------------------ provider instances (plan A.1 / A.2, tasks 3I / 3K)
+
+/** Mirrors `concile/providers/env.py` (`SECRET_NAME_RE`, `ENV_NAME_RE`, `parse_ref`); the server stays authoritative. */
+export const SECRET_NAME_RE = /(key|token|secret|password|passwd|credential)/i;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SECRET_REF_RE = /^(?:env:[A-Za-z_][A-Za-z0-9_]*|keychain:[^\x00-\x1f:]{1,255}:[^\x00-\x1f:]{1,255})$/;
 /** Mirrors `concile/providers/openai_http/config.py` `_SECRET_HEADER_RE` (server stays authoritative). */
@@ -104,6 +104,16 @@ const serverText = (key: string | undefined, fallback: string): string =>
   key && isSharedKey(key) ? t(key) : fallback;
 
 export const fieldLabel = (f: DriverConfigField): string => serverText(f.label_key, f.name);
+
+function optionLabel(field: DriverConfigField, value: string): string {
+  if (field.name !== 'compaction_strategy') return value;
+  switch (value) {
+    case 'hybrid': return t('instance.compactHybrid');
+    case 'provider_managed': return t('instance.compactProvider');
+    case 'concile_managed': return t('instance.compactConcile');
+    default: return value;
+  }
+}
 
 /** Localized text of a server reason code (`instance.reason.<code>`), else the server's English detail. */
 export const reasonText = (code: string | undefined, detail: string | undefined): string =>
@@ -161,7 +171,9 @@ export function newInstanceDraft(form: DriverDescriptor, prev?: InstanceDraft): 
 export function draftFromInstance(inst: ProviderInstance, form: DriverDescriptor): InstanceDraft {
   const base: Record<string, any> = { ...(inst.config || {}) };
   const fields: Record<string, string> = {};
-  for (const f of form.fields) fields[f.name] = fieldText(f, base[f.name]);
+  // Built-in instances only allow local compaction policy changes. Keep adapter and environment locked.
+  if (inst.default) form = { ...form, fields: form.fields.filter((f) => f.name === 'compaction_strategy'), env_overlay: false };
+  for (const f of form.fields) fields[f.name] = fieldText(f, base[f.name] ?? (f.kind === 'select' ? f.default : undefined));
   return {
     isNew: false,
     isDefault: inst.default,
@@ -201,8 +213,8 @@ export function buildInstanceSave(d: InstanceDraft, existingIds: readonly string
     label: d.label.trim().slice(0, 60),
     enabled: d.enabled,
   };
-  if (d.isDefault) return { args }; // default instances: label / enabled only (built-in config, no env)
-  const config: Record<string, any> = { ...d.base };
+  if (d.isDefault && !d.form.fields.length) return { args };
+  const config: Record<string, any> = d.isDefault ? {} : { ...d.base };
   for (const f of d.form.fields) {
     const raw = (d.fields[f.name] || '').trim();
     const focus = `f:${f.name}`;
@@ -519,7 +531,7 @@ function buildInstanceEditor(d: InstanceDraft, errEl: HTMLElement): HTMLFormElem
   label.maxLength = 60;
   field(t('instance.field.label'), label, 'label', !d.isNew);
   form.appendChild(grid);
-  if (d.isDefault) {
+  if (d.isDefault && !d.form.fields.length) {
     form.appendChild(mk('div', 'seat-policy-note', t('instance.defaultLocked')));
   } else {
     // One control per schema field (`providerDrivers[].fields`, declared in concile/providers/drivers.py).
@@ -530,7 +542,7 @@ function buildInstanceEditor(d: InstanceDraft, errEl: HTMLElement): HTMLFormElem
       if (f.kind === 'select') {
         const sel = mk('select', 'cfg-select');
         for (const o of f.enum || []) {
-          const opt = mk('option', '', o);
+          const opt = mk('option', '', optionLabel(f, o));
           opt.value = o;
           opt.selected = o === val;
           sel.appendChild(opt);
@@ -563,7 +575,7 @@ function buildInstanceEditor(d: InstanceDraft, errEl: HTMLElement): HTMLFormElem
         ctl = inp;
       }
       const help = serverText(f.help_key, '');
-      field(fieldLabel(f), ctl, `f:${f.name}`, f.kind === 'lines' || f.kind === 'headers', help);
+      field(fieldLabel(f), ctl, `f:${f.name}`, f.kind === 'lines' || f.kind === 'headers' || f.name === 'compaction_strategy', help);
     }
     if (d.form.env_overlay) form.appendChild(buildEnvEditor(d));
   }
@@ -785,6 +797,8 @@ export function updateProviderPanel(): void {
     return staticBlocked ? full : m;
   };
 
+  // A catalog refresh after saving a strategy can otherwise drop keyboard focus from the reopened editor.
+  instFocus ||= D.elProviderSlot.querySelector<HTMLElement>('[data-ifocus]:focus')?.dataset.ifocus || '';
   D.elProviderSlot.innerHTML = '';
 
   const runtimeBar = document.createElement('div');
@@ -857,7 +871,7 @@ export function updateProviderPanel(): void {
     const roundChoices = [...AUTO_ROUND_CHOICES];
     if (!roundChoices.includes(curMaxRounds)) roundChoices.push(curMaxRounds);
     // Unlimited (0) first, then the caps in ascending order.
-    roundChoices.sort((a, b) => (a === 0 ? -1 : b === 0 ? 1 : a - b));
+    roundChoices.sort((a, b) => a - b);
     for (const n of roundChoices) {
       const opt = document.createElement('option');
       opt.value = String(n);

@@ -12,14 +12,14 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
 from concile.db_schema import (
-    MAX_AUTO_MAX_ROUNDS,
-    MIN_AUTO_MAX_ROUNDS,
+    DEFAULT_AUTO_MAX_ROUNDS,
     VALID_ACCESS_MODES,
     VALID_AUTO_MODES,
     VALID_LAYOUTS,
     VALID_MCP_PROFILES,
     clamp_auto_max_rounds,
     default_seat_configs,
+    parse_auto_max_rounds,
     sanitize_seat_configs,
 )
 from concile.event_log_write import clean_event_content, insert_event
@@ -486,12 +486,7 @@ class EventLogRoomsMixin:
         clean_auto_mode = str(auto_mode).strip().lower() if auto_mode is not None else None
         if clean_auto_mode not in VALID_AUTO_MODES:
             clean_auto_mode = None
-        clean_auto_rounds: Optional[int] = None
-        if auto_max_rounds is not None:
-            try:
-                clean_auto_rounds = max(MIN_AUTO_MAX_ROUNDS, min(MAX_AUTO_MAX_ROUNDS, int(auto_max_rounds)))
-            except (TypeError, ValueError):
-                clean_auto_rounds = None
+        clean_auto_rounds = parse_auto_max_rounds(auto_max_rounds)
         clean_cfgs = sanitize_seat_configs(seat_configs) if seat_configs is not None else None
 
         with self._write() as conn:
@@ -673,7 +668,7 @@ class EventLogRoomsMixin:
                     1 if bool(serial_writers) else 0,
                     clean_mcp or "lean",
                     clean_auto_mode or "off",
-                    clean_auto_rounds if clean_auto_rounds is not None else 12,
+                    clean_auto_rounds if clean_auto_rounds is not None else DEFAULT_AUTO_MAX_ROUNDS,
                     1 if (True if auto_compact is None else bool(auto_compact)) else 0,
                     now,
                     now,
@@ -693,7 +688,7 @@ class EventLogRoomsMixin:
         serial_writers: bool = False,
         mcp_profile: str = "lean",
         auto_mode: str = "off",
-        auto_max_rounds: int = 12,
+        auto_max_rounds: int = DEFAULT_AUTO_MAX_ROUNDS,
         auto_compact: bool = True,
     ) -> Dict[str, Any]:
         new_rid = f"room_{uuid.uuid4().hex[:8]}"

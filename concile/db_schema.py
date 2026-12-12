@@ -91,15 +91,24 @@ MIN_AUTO_MAX_ROUNDS = UNLIMITED_AUTO_MAX_ROUNDS
 MAX_AUTO_MAX_ROUNDS = 120
 
 
+def parse_auto_max_rounds(raw: Any) -> Optional[int]:
+    """Only explicit zero removes the cap. Preserve the old finite minimum on negative input."""
+    if isinstance(raw, str) and re.fullmatch(r"[+-]?[0-9]+", raw):
+        try:
+            raw = int(raw)
+        except ValueError:  # over the interpreter's decimal digit limit
+            return None
+    if type(raw) is not int:
+        return None
+    if raw == UNLIMITED_AUTO_MAX_ROUNDS:
+        return UNLIMITED_AUTO_MAX_ROUNDS
+    return max(1, min(MAX_AUTO_MAX_ROUNDS, raw))
+
+
 def clamp_auto_max_rounds(raw: Any, default: int = DEFAULT_AUTO_MAX_ROUNDS) -> int:
-    """An `auto_max_rounds` value clamped to its range; `None` or a non-number gives `default`, `0` stays unlimited."""
-    if raw is None or isinstance(raw, bool):
-        return default
-    try:
-        num = int(raw)
-    except (TypeError, ValueError):
-        return default
-    return max(MIN_AUTO_MAX_ROUNDS, min(MAX_AUTO_MAX_ROUNDS, num))
+    """Use the finite default for absent or malformed caps."""
+    value = parse_auto_max_rounds(raw)
+    return default if value is None else value
 
 
 def default_seat_configs() -> List[Dict[str, Any]]:

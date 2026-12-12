@@ -61,6 +61,15 @@ ui.setLocale('en', false);
 const DRIVERS = __DRIVERS__;
 const form = (driver) => ui.driverForm(driver, DRIVERS);
 
+// Invalid values must never remove a safety cap through JavaScript coercion.
+assert.deepEqual(ui.AUTO_ROUND_CHOICES, [0, 12, 30, 60, 120]);
+for (const x of [null, undefined, true, false, '', ' ', ' 0', '0 ', '0.0', '0x0', '0e0', '0_0', [], [0], {}, 0.1, -0.9, NaN, Infinity]) {
+  assert.equal(ui.clampMaxRounds(x), 12, String(x));
+}
+for (const [x, expected] of [[0, 0], ['0', 0], [-5, 1], ['-1', 1], ['+30', 30], [6, 6], [20, 20], [121, 120]]) {
+  assert.equal(ui.clampMaxRounds(x), expected, String(x));
+}
+
 // Secret-like names mirror concile/providers/env.py SECRET_NAME_RE.
 for (const n of ['API_KEY', 'OPENAI_API_KEY', 'GH_TOKEN', 'client_secret', 'DB_PASSWORD', 'PASSWD', 'AWS_CREDENTIALS']) {
   assert.ok(ui.isSecretName(n), n);
@@ -167,12 +176,24 @@ const ohStored = ui.draftFromInstance({ instance_id: 'local-llm', driver: 'opena
 assert.deepEqual(ohStored.fields, { base_url: 'http://127.0.0.1:8013/v1', api_key_ref: KEY_REF, default_model: '',
   headers: 'X-Org: a', allow_insecure_http: 'false', connect_timeout_s: '10', retry: '' });
 
-// Default instances: label / enabled only (built-in config, no env).
+// The default instance accepts only the compaction strategy besides its label and enabled flag.
 const codex = { instance_id: 'codex', driver: 'codex', label: 'ChatGPT / Codex', enabled: true, default: true, available: true, config: {}, env: [] };
 const dd = ui.draftFromInstance(codex, form('codex'));
 dd.label = 'Codex (work)';
 args = ok(ui.buildInstanceSave(dd, ['codex']));
-assert.deepEqual(Object.keys(args).sort(), ['driver', 'enabled', 'instance_id', 'label', 'subaction']);
+assert.deepEqual(args.config, { compaction_strategy: 'hybrid' });
+dd.fields.compaction_strategy = 'provider_managed';
+dd.fields.retry = 'max_attempts=4';
+dd.env = [{ name: 'PI_MODEL', ref: false, text: 'example' }];
+args = ok(ui.buildInstanceSave(dd, ['codex']));
+assert.deepEqual(args.config, { compaction_strategy: 'provider_managed' });
+assert.equal(args.env, undefined);
+const edited = ui.draftFromInstance({ ...codex, config: args.config }, form('codex'));
+assert.equal(edited.fields.compaction_strategy, 'provider_managed');
+assert.deepEqual(ok(ui.buildInstanceSave(edited, ['codex'])).config, args.config);
+const locked = ui.draftFromInstance({ ...codex, instance_id: 'pi', driver: 'pi' }, form('pi'));
+assert.deepEqual(Object.keys(ok(ui.buildInstanceSave(locked, ['pi']))).sort(),
+                 ['driver', 'enabled', 'instance_id', 'label', 'subaction']);
 // Editing a stored custom instance keeps config keys the form does not know and shows refs, never values.
 const stored = { instance_id: 'pi-work', driver: 'pi', label: 'Pi', enabled: true, default: false, available: true,
                  config: { extra: 1 }, env: [{ name: 'OPENAI_API_KEY', ref: 'env:K' }, { name: 'PI_MODEL', value: 'm' }] };
@@ -320,6 +341,17 @@ const legacySecret = process.argv[6];
   assert.equal(await status('pi-legacy'), 'unavailable');
   assert.equal(await row('pi-legacy').locator('[data-reason="secret_literal"]').count(), 1);
   assert.equal(await row('codex').getByRole('button', { name: /Delete/ }).count(), 0, 'default instances cannot be deleted');
+  await row('codex').getByRole('button', { name: 'Edit instance codex' }).click();
+  const compact = sec.getByRole('combobox', { name: 'Context compaction' });
+  assert.equal(await compact.inputValue(), 'hybrid');
+  assert.deepEqual(await compact.locator('option').allTextContents(), ['Hybrid', 'Codex only', 'Concile threshold']);
+  assert.equal(await sec.locator('[data-ifocus="f:retry"]').count(), 0);
+  await compact.selectOption('provider_managed');
+  await sec.getByRole('button', { name: 'Save' }).click();
+  await compact.waitFor({ state: 'hidden', timeout: 5000 });
+  await row('codex').getByRole('button', { name: 'Edit instance codex' }).click();
+  assert.equal(await compact.inputValue(), 'provider_managed');
+  await sec.getByRole('button', { name: 'Cancel' }).click();
   await row('pi-work').getByRole('button', { name: 'Edit instance pi-work' }).click();
   const refInput = sec.getByRole('textbox', { name: 'Value 1' });
   assert.equal(await refInput.inputValue(), 'env:UI3I_PRESENT_SECRET');
@@ -432,6 +464,32 @@ const legacySecret = process.argv[6];
     assert.equal(leaked, false);
   }
 
+  // The room selector keeps an older saved cap until it changes, and sends numeric zero unchanged.
+  const rounds = page.getByRole('combobox', { name: /next Autopilot run/ });
+  assert.equal(await rounds.inputValue(), '20');
+  const choices = () => rounds.locator('option').evaluateAll((os) => os.map((o) => o.value));
+  assert.deepEqual(await choices(), ['0', '12', '20', '30', '60', '120']);
+  const updateRoom = async (field, expected, change) => {
+    const updated = page.waitForResponse((r) => {
+      if (!r.url().endsWith('/api/tool')) return false;
+      const args = r.request().postDataJSON()?.arguments;
+      return args?.action === 'update_room' && args[field] === expected;
+    }, { timeout: 5000 });
+    await change();
+    assert.equal((await updated).ok(), true);
+  };
+  const setRounds = (n) => updateRoom('auto_max_rounds', n, () => rounds.selectOption(String(n)));
+  await setRounds(12);
+  assert.deepEqual(await choices(), ['0', '12', '30', '60', '120']);
+  await setRounds(0);
+  await updateRoom('auto_compact', false, () => page.locator('.room-runtime-bar button.auto-active').click());
+  await page.reload();
+  assert.equal(await rounds.inputValue(), '0');
+  assert.match(await rounds.locator('option:checked').textContent(), /∞/);
+  await setRounds(120);
+  await page.reload();
+  assert.equal(await rounds.inputValue(), '120');
+
   assert.equal(pageErrors.length, 0, `page errors: ${pageErrors.join('; ')}`);
   assert.equal(consoleErrors.length, 0, `console errors: ${consoleErrors.join('; ')}`);
   await browser.close();
@@ -469,7 +527,7 @@ def test_browser_instance_ui_list_secret_refs_and_seat_choice(tmp_path: Path, mo
                  time.time(), time.time()))
         orch.instances.reload_provider_instances()
         room = log.create_room(
-            title="Instance UI Room",
+            title="Instance UI Room", auto_max_rounds=20,
             workspace_path=str(tmp_path / "workspace"),
             seat_configs=[
                 {"handle": "neon", "label": "Neon", "provider": "antigravity", "model": "gemini-4-neon",
@@ -498,7 +556,9 @@ def test_browser_instance_ui_list_secret_refs_and_seat_choice(tmp_path: Path, mo
                 break
             time.sleep(0.05)
         assert seat.get("instance") == "pi-work", seat
+        assert log.get_room(room["room_id"])["auto_max_rounds"] == 120
         by_id = {i["instance_id"]: i for i in orch.list_provider_instances()}
+        assert by_id["codex"]["config"] == {"compaction_strategy": "provider_managed"}
         assert "pi-new" not in by_id  # created, then deleted through the UI
         assert by_id["pi-off"]["enabled"] is True
         assert by_id["pi-legacy"]["available"] and by_id["pi-legacy"]["env"] == [
@@ -508,11 +568,11 @@ def test_browser_instance_ui_list_secret_refs_and_seat_choice(tmp_path: Path, mo
         stored = json.dumps(orch.instances._instance_store.rows())
         assert LEGACY_SECRET not in stored and "<REDACTED>" not in stored
         assert PLAIN_SECRET not in json.dumps(log.list_rooms(limit=10))
-        # Only the five mutations were journaled; loading and re-rendering the panel journals nothing (the
+        # Only the six mutations were journaled; loading and re-rendering the panel journals nothing (the
         # instances come from the catalog, no `instance_action list`).
         with log._read() as conn:
             journaled = conn.execute("SELECT COUNT(*) FROM request_dedup WHERE action = 'instance_action'").fetchone()[0]
-        assert journaled == 5, journaled  # save pi-legacy, save pi-new, save local-llm, enable pi-off, delete pi-new
+        assert journaled == 6, journaled  # save codex, pi-legacy, pi-new and local-llm, enable pi-off, delete pi-new
     finally:
         httpd.shutdown()
         httpd.server_close()

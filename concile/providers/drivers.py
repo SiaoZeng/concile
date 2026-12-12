@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 from concile.providers.acp.flavors import GENERIC_FLAVOR, AcpFlavor, build_acp_flavors
-from concile.providers.base import AccessModeOption, Capabilities
+from concile.providers.base import AccessModeOption, Capabilities, InstanceSpec
 from concile.providers.openai_http import config as openai_http_config
 from concile.providers.retry import RETRY_CONFIG_KEY, RetryPolicy, normalize_retry_lines, parse_retry_lines
 from concile.providers.timeouts import TimeoutPolicy
@@ -303,10 +303,30 @@ class DriverSpec:
         return ""
 
 
+COMPACTION_STRATEGIES = ("hybrid", "provider_managed", "concile_managed")
+
+
+def compaction_strategy(spec: InstanceSpec) -> str:
+    """Only the Codex driver currently implements native-goal-aware preflight."""
+    return str(spec.config.get("compaction_strategy", "hybrid")) if spec.driver == "codex" else "concile_managed"
+
+
 class CodexDriver(DriverSpec):
     kind = "codex"
     label = "ChatGPT / Codex"
     credential_env = CODEX_CREDENTIAL_ENV
+    config_schema = (
+        ConfigField("compaction_strategy", "select", optional=True, enum=COMPACTION_STRATEGIES,
+                    label_key="instance.field.compactionStrategy", help_key="instance.help.compactionStrategy"),
+        RETRY_FIELD,
+    )
+
+    def default_config(self) -> Dict[str, Any]:
+        return {"compaction_strategy": "hybrid"}
+
+    def validate_driver_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
+        # Keep built-in rows and migrations byte-compatible. Saving the default also clears an override.
+        return {} if config == self.default_config() else dict(config)
 
     def capabilities(self, config: Mapping[str, Any]) -> Capabilities:
         return Capabilities(

@@ -96,15 +96,18 @@ def test_room_unlimited_auto_max_rounds_persists_and_forks(tmp_path: Path) -> No
         assert kept["auto_max_rounds"] == 0
         assert log.get_room(room["room_id"])["auto_max_rounds"] == 0
         assert log.fork_room(room["room_id"], title="ForkedUnlimited")["auto_max_rounds"] == 0
-        # Negative values clamp to unlimited, the old ceiling (50) is no longer a cap.
-        assert log.ensure_room(room_id=room["room_id"], auto_max_rounds=-3)["auto_max_rounds"] == 0
+        # Only explicit zero can remove the cap. Preserve the old minimum for negatives.
+        assert log.ensure_room(room_id=room["room_id"], auto_max_rounds=-3)["auto_max_rounds"] == 1
         assert log.ensure_room(room_id=room["room_id"], auto_max_rounds=60)["auto_max_rounds"] == 60
+        for invalid in (False, 0.3, "no limit"):
+            assert log.ensure_room(room_id=room["room_id"], auto_max_rounds=invalid)["auto_max_rounds"] == 60
     finally:
         log.close()
 
 
 @pytest.mark.parametrize("raw, expected", [
-    (None, 12), ("", 12), ("x", 12), (True, 12), (0, 0), ("0", 0), (-5, 0), (60, 60), (120, 120), (500, 120),
+    (False, 12), (" 0", 12), (0.5, 12), (-0.3, 12), ("  ", 12), ("0.3", 12), (float("inf"), 12),
+    (None, 12), ("", 12), ("x", 12), (True, 12), (0, 0), ("0", 0), (-5, 1), (60, 60), (120, 120), (500, 120),
 ])
 def test_clamp_auto_max_rounds(raw: Any, expected: int) -> None:
     assert clamp_auto_max_rounds(raw) == expected

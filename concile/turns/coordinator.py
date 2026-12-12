@@ -38,8 +38,9 @@ import itertools
 import threading
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 from concile.autopilot import (
     evaluate_autopilot_round,
@@ -170,7 +171,7 @@ class CoordinatorState:
     no_progress_streak: int = 0
     stance_key: str = ""
     progress_sig: str = ""
-    seen_progress_sigs: Set[str] = field(default_factory=set)
+    seen_progress_sigs: Deque[str] = field(default_factory=lambda: deque(maxlen=12))
     hint_emitted: bool = False
     pending_wakes: List[str] = field(default_factory=list)
     parked: Dict[str, Optional[float]] = field(default_factory=dict)  # usage-limited seats -> reset time
@@ -261,7 +262,9 @@ class AutopilotCoordinator:
         self._completed: List[SeatCompletion] = []
         self._active: Dict[str, str] = {}  # seat handle -> run id of the wave it runs in
         self._to_finalize: List[WaveRunner] = []
-        self._waves: List[WaveRunner] = []
+        # Only streaming waves need fallback finalization at shutdown. Keeping settled
+        # waves here would retain every reply and Future for an unlimited session.
+        self._waves: Dict[str, WaveRunner] = {}
         self._stepping = True  # `start` owns the coordinator until the root wave runs
         self._dirty = False
 
@@ -307,7 +310,8 @@ class AutopilotCoordinator:
             wave.on_settled = self._on_wave_settled
         # Ownership first: an ultra-fast seat or a partial submit failure must never race the registration.
         with self._lock:
-            self._waves.append(wave)
+            if wave.kind is WaveKind.STREAMING:
+                self._waves[wave.run_id] = wave
             for handle in wave.handles:
                 self._active[handle] = wave.run_id
         try:
@@ -322,6 +326,8 @@ class AutopilotCoordinator:
                     wave.remaining = max(0, wave.remaining - len(unsubmitted))
                     if exc.submitted and wave.remaining == 0 and not wave.finalized:
                         self._to_finalize.append(wave)
+                    elif wave.finalized:  # No seat submitted, so WaveRunner.start already finalized it.
+                        self._waves.pop(wave.run_id, None)
             raise
 
     def _on_seat_done(self, wave: WaveRunner, handle: str, result: Dict[str, Any]) -> None:
@@ -512,6 +518,10 @@ class AutopilotCoordinator:
         prev_streak, prev_stance = st.no_progress_streak, st.stance_key
         decision = self._decide(cur_results, cur_dissent, progress, user_stopped, inflight_now, late_arrivals_now,
                                 batch_wave_rids)
+        # Keep the successful-peer evidence until the last seat's decision. The snapshot
+        # is atomic with the batch, even if another seat finished during evaluation.
+        for run_id in batch_wave_rids.difference(inflight_turns.values()):
+            st.wave_had_ok.pop(run_id, None)
         if decision["action"] == "wait_inflight":
             st.deferred = progress
             wait_key = tuple(sorted(inflight_now))
@@ -577,11 +587,15 @@ class AutopilotCoordinator:
         st.pending_wakes = list(decision.get("pending_wakes") or ())
         st.pending_discuss = bool(decision.get("pending_discuss", False))
         next_sig = str(decision.get("progress_sig") or "")
-        if st.no_progress_streak == 0:
+        # A phase switch alone must not erase evidence of a repeating cycle on uncapped runs.
+        reset_history = st.no_progress_streak == 0
+        if self.max_rounds == 0:
+            reset_history = bool(progress.ws_changed or progress.artifact_changed or sync_sources_now)
+        if reset_history:
             st.seen_progress_sigs.clear()
         if next_sig:
             st.progress_sig = next_sig
-            st.seen_progress_sigs.add(next_sig)
+            st.seen_progress_sigs.append(next_sig)
         return decision
 
     def _park_usage_limited(self, cur_results: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
@@ -980,6 +994,7 @@ class AutopilotCoordinator:
                 if not self._to_finalize:
                     return
                 wave = self._to_finalize.pop(0)
+                self._waves.pop(wave.run_id, None)
                 if wave.finalized:
                     continue
                 wave.finalized = True
@@ -993,9 +1008,13 @@ class AutopilotCoordinator:
         self.phase = Phase.DONE
         try:
             self._finalize_ready()
-            for wave in list(self._waves):
+            with self._lock:
+                pending = list(self._waves.values())
+                self._waves.clear()
+            self.state.wave_had_ok.clear()
+            for wave in pending:
                 with self._lock:
-                    if wave.finalized or wave.kind is not WaveKind.STREAMING:
+                    if wave.finalized:
                         continue
                     wave.finalized = True
                 try:

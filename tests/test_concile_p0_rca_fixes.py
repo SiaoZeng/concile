@@ -637,7 +637,7 @@ for raw in sys.stdin:
     elif m == "thread/start":
         print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"thread": {{"id": "thr_rev_i7"}}, "model": "gpt-6"}}}}), flush=True)
     elif m == "thread/resume":
-        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"thread": {{"id": p.get("threadId", "thr_rev_i7")}}, "model": "gpt-6"}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"thread": {{"id": p.get("threadId", "thr_rev_i7"), "status": {{"type": "idle"}}, "turns": []}}, "model": "gpt-6"}}}}), flush=True)
     elif m == "review/start":
         print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"turn": {{"id": "trn_rev_1"}}}}}}), flush=True)
         print(json.dumps({{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {{"threadId": "thr_rev_i7", "turnId": "trn_rev_1", "delta": "REVIEW_DONE"}}}}), flush=True)

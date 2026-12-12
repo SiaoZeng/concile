@@ -56,6 +56,7 @@ from concile.providers.codex.cli import (
     Msg,
     find_codex_bin,
 )
+from concile.providers.codex.coordination import find_turn, has_item, occupancy, working_turn
 from concile.providers.codex.policy import map_access_to_sandbox, resolve_codex_access_policy
 from concile.providers.codex.protocol import USAGE_LIMIT_ERROR_INFOS, check_inbound, check_request
 from concile.providers.transport import (
@@ -807,19 +808,26 @@ class CodexAppServerClient:
         gobj = params.get("goal") if isinstance(params.get("goal"), dict) else {}
         if not gobj:
             return
+        if gobj.get("threadId") not in (None, tracker.thread_id):
+            return
         tracker.goal_state = dict(gobj)
         used_tok = gobj.get("tokensUsed")
         if isinstance(used_tok, int) and used_tok > tracker.total_tokens:
             tracker.total_tokens = used_tok
         tracker.emit_goal_event("thread/goal/updated", dict(gobj))
         gstat = str(gobj.get("status") or "").strip().lower()
+        if gstat == "active" and gobj.get("threadId") == tracker.thread_id:
+            # A model can start its own goal inside an ordinary chat. Keep all existing leases
+            # through the gap between its final message and the next native child turn.
+            tracker.goal_mode = True
+            tracker.goal_cleared = False
         if tracker.goal_mode and gstat in _HALTED_CODEX_GOAL_STATUSES and not tracker.turn_in_flight:
             tracker.done.set()
 
     def _on_goal_cleared(self, tracker: _TurnTracker, *_args: Any) -> None:
         tracker.goal_cleared = True
         tracker.emit_goal_event("thread/goal/cleared", {"thread_id": tracker.thread_id})
-        if tracker.goal_mode:
+        if tracker.goal_mode and not tracker.turn_in_flight:
             tracker.done.set()
 
     def _on_thread_status(self, tracker: _TurnTracker, params: Dict[str, Any], *_ids: str) -> None:
@@ -1138,6 +1146,9 @@ class CodexAppServerClient:
         output_schema: Optional[Dict[str, Any]] = None,
         slash_command: Optional[Dict[str, Any]] = None,
         goal_mode: bool = False,
+        automatic_compact: bool = False,
+        compaction_strategy: Optional[str] = None,
+        observe_continuation: bool = False,
         budget_tokens: Optional[int] = None,
         on_delta: Optional[DeltaCallback] = None,
         on_thinking: Optional[DeltaCallback] = None,
@@ -1156,6 +1167,8 @@ class CodexAppServerClient:
             workspace_path=workspace_path, thread_id=thread_id, model=model, effort=effort, sandbox=sandbox,
             timeout=timeout, idle_timeout=idle_timeout, max_timeout=max_timeout, attachment_inputs=attachment_inputs,
             output_schema=output_schema, slash_command=slash_command, goal_mode=goal_mode,
+            automatic_compact=automatic_compact, compaction_strategy=compaction_strategy,
+            observe_continuation=observe_continuation,
             budget_tokens=budget_tokens, on_delta=on_delta, on_thinking=on_thinking, on_status=on_status,
             on_turn_started=on_turn_started, on_session_bound=on_session_bound, on_mutating_send=on_mutating_send,
             on_goal_event=on_goal_event, on_context_delivered=on_context_delivered,
@@ -1294,7 +1307,7 @@ class _TurnRun:
             early = self._goal_slash()
         elif self.slash_name == "compact":
             early = self._compact()
-        return early if early is not None else self._run_tracked_turn()
+        return early if early is not None else self._coordinate_turn()
 
     def _thread_params(self) -> Dict[str, Any]:
         p: Dict[str, Any] = {"sandbox": self.kw["sandbox"], "approvalPolicy": "on-request" if self.use_on_request else "never"}
@@ -1312,8 +1325,8 @@ class _TurnRun:
                 self.thread_res = res
                 self.resolved_model = str(res.get("model") or self.resolved_model)
                 self.thread_obj = res.get("thread")
-                if isinstance(self.thread_obj, dict) and self.thread_obj.get("id"):
-                    self.tid = str(self.thread_obj["id"])
+                if isinstance(self.thread_obj, dict) and self.thread_obj.get("id") not in (None, self.tid):
+                    raise self._unverified()
             except Exception as exc:
                 if is_session_not_found_error(str(exc), expected_session_id=self.tid):
                     raise SessionResumeError(t("error.session_not_found", self.locale, provider=LABEL, id=self.tid,
@@ -1422,8 +1435,74 @@ class _TurnRun:
             self._status(t(Msg.GOAL_ACTIVE, self.locale), "goal")
         return None
 
+    def _unverified(self) -> TurnExecutionError:
+        return TurnExecutionError(t("error.thread_unverified", self.locale), thread_id=self.tid, outcome_unknown=True)
+
+    def _read_snapshot(self) -> Dict[str, Any]:
+        self._status(t("status.thread_check", self.locale), "thread")
+        try:
+            thread = self.client.read_thread(self.tid).get("thread")
+            if isinstance(thread, dict) and thread.get("id") == self.tid:
+                return thread
+        except Exception:
+            logger.debug("Could not verify the current thread", exc_info=True)
+        return {}
+
+    def _native_goal(self) -> Optional[bool]:
+        try:
+            res = self.client.get_goal(self.tid)
+            if "goal" in res and res["goal"] is None:
+                return False
+            goal = res.get("goal")
+            if isinstance(goal, dict) and goal.get("threadId") == self.tid:
+                if goal.get("status") == "active":
+                    return True
+                if str(goal.get("status")).lower() in _HALTED_CODEX_GOAL_STATUSES:
+                    return False
+        except Exception:
+            logger.debug("Could not verify the native goal", exc_info=True)
+        return None
+
+    def _skip_auto_compact(self) -> bool:
+        strategy = self.kw["compaction_strategy"] or "hybrid"
+        if strategy == "provider_managed" or occupancy(self.thread_obj, self.tid) != "idle":
+            return True
+        return strategy == "hybrid" and self._native_goal() is not False
+
+    def _recover_compaction(self, comp: _CompactionTracker) -> None:
+        # A terminal receipt for this turn plus the compact item is equivalent to the two live
+        # events. An idle snapshot, a different turn, or just the RPC ACK proves neither.
+        thread = self._read_snapshot()
+        if comp.done.is_set():
+            return
+        turn = find_turn(thread, comp.turn_id)
+        if not turn and not comp.turn_id and isinstance(self.thread_obj, dict) and isinstance(self.thread_obj.get("turns"), list):
+            # Without turn/started only a single new, unambiguous compact receipt is usable.
+            turns = thread.get("turns")
+            new = [tr for tr in (turns if isinstance(turns, list) else [])
+                   if isinstance(tr, dict) and tr.get("id") not in comp.previous_turns]
+            if (len(new) == 1 and isinstance(new[0].get("id"), str) and new[0]["id"]
+                    and has_item(new[0], "contextCompaction") and not comp.turn_id):
+                comp.turn_id = new[0]["id"]
+                turn = new[0]
+        if turn and turn.get("status") in ("completed", "interrupted", "failed"):
+            status = turn["status"]
+            if status != "completed" or turn.get("error"):
+                comp.error = str(status)
+            elif has_item(turn, "contextCompaction") or comp.compaction_item_completed:
+                comp.compaction_item_completed = True
+            else:
+                return
+            comp.terminal_status = status
+            comp.turn_completed = True
+            comp.done.set()
+        elif turn and turn.get("status") == "inProgress":
+            self._status(t("status.compact_wait", self.locale), "compact")
+
     def _compact(self) -> Optional[Dict[str, Any]]:
         client, tid = self.client, self.tid
+        if self.kw["automatic_compact"] and self._skip_auto_compact():
+            return {"thread_id": tid, "prompt_delivered": False, "compact_skipped": True}
         # `thread/resume` may return no (or a malformed) `thread` object (F08).
         thread_obj = self.thread_obj if isinstance(self.thread_obj, dict) else {}
         raw_turns = thread_obj.get("turns")
@@ -1432,7 +1511,7 @@ class _TurnRun:
         comp = _CompactionTracker(tid, previous_turns, self.kw["on_turn_started"])
         client._register(comp, client._compactions_by_thread)
         try:
-            self._status("Codex: /compact (thread/compact/start)", "compact")
+            self._status(t("status.compact_wait", self.locale), "compact")
             self._mutating_request("thread/compact/start", {"threadId": tid}, 30.0, lost="ACK lost / transport error")
             self._await_compaction(comp)
             note = t(Msg.COMPACT_DONE, self.locale)
@@ -1440,8 +1519,12 @@ class _TurnRun:
             with client._state_lock:
                 if client._compactions_by_thread.get(tid) is comp:
                     client._compactions_by_thread.pop(tid, None)
-        if not self.slash_arg or comp.stop_requested_turn:
+        if not self.slash_arg or comp.stop_requested_turn or self._cancel_requested():
             return self._note(note, comp.turn_id)
+        if isinstance(self.thread_obj, dict) and "status" in self.thread_obj:
+            self.thread_obj = self._read_snapshot()
+            if not self.thread_obj:
+                raise self._unverified()
         self.slash_notes.append(note)
         return None
 
@@ -1454,7 +1537,9 @@ class _TurnRun:
         timeout, idle_timeout = int(self.kw["timeout"]), int(self.kw["idle_timeout"])
         compact_idle = idle_timeout if idle_timeout > 0 else timeout
         compact_wait = float(max(1, min(timeout, compact_idle, 120)))
-        comp_deadline = time.monotonic() + compact_wait
+        start = time.monotonic()
+        next_probe = start + compact_wait
+        comp_deadline = start + max(1, timeout)
         comp_stop_started: Optional[float] = None
         comp_last_int = 0.0
         while not comp.done.wait(timeout=0.5):
@@ -1469,12 +1554,16 @@ class _TurnRun:
                 if now_c - comp_stop_started >= client._stop_grace_seconds:
                     raise TurnCancelledError("Codex compaction cancelled", thread_id=tid, turn_id=comp.turn_id,
                                              outcome_unknown=True)
-            if now_c > comp_deadline:
-                raise TurnTimeoutError(t(Msg.TIMEOUT_IDLE, self.locale, idle=int(compact_wait)), thread_id=tid,
-                                       outcome_unknown=True)
+                continue
+            if now_c >= comp_deadline:
+                raise TurnTimeoutError(t("error.thread_unverified", self.locale), thread_id=tid,
+                                       turn_id=comp.turn_id, outcome_unknown=True)
+            if now_c >= next_probe:
+                self._recover_compaction(comp)
+                next_probe = time.monotonic() + 30.0
         if ((comp.stop_requested_turn == comp.turn_id or self._cancel_requested())
                 and comp.turn_completed and comp.terminal_status in _STOPPED_STATUSES):
-            raise TurnCancelledError("Codex compaction cancelled", thread_id=tid, turn_id=comp.turn_id)
+            raise TurnCancelledError(t(Msg.CANCELLED, self.locale), thread_id=tid, turn_id=comp.turn_id)
         if comp.error or comp.terminal_status in ("failed", "interrupted"):
             term = "interrupted" if comp.terminal_status == "interrupted" else "error"
             raise TurnExecutionError(
@@ -1486,17 +1575,110 @@ class _TurnRun:
             raise TurnExecutionError("Codex compaction completed without `contextCompaction` item confirmation.",
                                      thread_id=tid, turn_id=comp.turn_id, terminal_status="error", outcome_unknown=True)
 
-    def _run_tracked_turn(self) -> Dict[str, Any]:
+    def _check_stop(self) -> None:
+        if self._cancel_requested():
+            raise TurnCancelledError(t(Msg.CANCELLED, self.locale), thread_id=self.tid)
+
+    def _admit_turn(self, thread: Any) -> str:
+        """Wait outside the reader, with the existing seat, session and writer fences still held.
+
+        Only an identified working turn with an active native goal can be adopted. In particular,
+        a turn with no items could be a just-started compaction. Never steer it speculatively.
+        """
+        deadline = time.monotonic() + max(1, self.kw["timeout"])
+        failures, delay = 0, 1
+        while True:
+            self._check_stop()
+            if time.monotonic() >= deadline:
+                raise self._unverified()
+            state = occupancy(thread, self.tid)
+            activity = "status.thread_check"
+            if state == "idle":
+                # A continuation can race the tiny idle gap before an autonomous goal child.
+                goal = self._native_goal() if self.kw["observe_continuation"] else False
+                if goal is False:
+                    return ""
+                if goal is None:
+                    state = "unknown"
+                else:
+                    activity = "status.goal_observing"
+            elif state == "active":
+                active = working_turn(thread)
+                if (active and not self.slash and not self.kw["output_schema"] and not self.kw["attachment_inputs"]
+                        and self._native_goal() is True):
+                    return active
+                compact = any(has_item(tr, "contextCompaction") for tr in thread["turns"]
+                              if isinstance(tr, dict) and tr.get("status") == "inProgress")
+                activity = "status.compact_wait" if compact else "status.queued_waiting"
+            failures = failures + 1 if state == "unknown" else 0
+            if failures >= 3:
+                raise self._unverified()
+            self._status(t(activity, self.locale), "waiting")
+            for _ in range(delay * 2):
+                self._check_stop()
+                if time.monotonic() >= deadline:
+                    raise self._unverified()
+                time.sleep(0.5)
+            delay = min(30, delay * 2)
+            thread = self._read_snapshot()
+
+    def _coordinate_turn(self) -> Dict[str, Any]:
+        active = ""
+        thread = self.thread_obj if isinstance(self.thread_obj, dict) else {}
+        # All managed chat sends require a verified runtime state, including the first send
+        # after a worker restart. Standalone slash RPCs can run on older servers without status.
+        managed = self.kw["compaction_strategy"] is not None and not self.slash
+        turns = thread.get("turns", [])
+        busy_hint = not isinstance(turns, list) or any(
+            isinstance(tr, dict) and tr.get("status") == "inProgress" for tr in turns)
+        if self.resumed and (managed or "status" in thread or self.kw["observe_continuation"] or busy_hint):
+            active = self._admit_turn(thread)
+        try:
+            return self._run_tracked_turn(active)
+        except TurnExecutionError as exc:
+            cause = exc.__cause__
+            if (exc.outcome_unknown or self.slash or not isinstance(cause, CodexRpcRejectedError)
+                    or cause.method not in ("turn/start", "turn/steer")
+                    or not re.search(r"ActiveTurnNotSteerable\s*\{\s*turn_kind:\s*Compact\s*\}", cause.rpc_message)):
+                raise
+        # Explicit negative ACK only. Discard the old tracker before probing to isolate unrelated
+        # events. Re-admit once, including the lease/cancellation hook, without replaying a slash RPC.
+        return self._run_tracked_turn(self._admit_turn(self._read_snapshot()))
+
+    def _join_goal(self, tracker: _TurnTracker, active: str) -> Dict[str, Any]:
+        # Close the snapshot/subscription gap before binding to an autonomous turn.
+        thread = self._read_snapshot()
+        if (occupancy(thread, self.tid) != "active" or working_turn(thread) != active
+                or tracker.done.is_set() or (tracker.turn_id and tracker.turn_id != active)):
+            raise self._unverified()
+        self._check_stop()
+        self._status(t("status.goal_observing", self.locale), "goal")
+        if not self.kw["observe_continuation"]:
+            result = self._mutating_request("turn/steer", {
+                "threadId": self.tid, "expectedTurnId": active,
+                "input": [{"type": "text", "text": redact_text(self.prompt)}],
+            }, 15.0, lost="ACK lost / transport error")
+            if result.get("turnId") != active:
+                raise self._unverified()
+        return {"turnId": active}
+
+    def _run_tracked_turn(self, active: str = "") -> Dict[str, Any]:
         client, kw, tid = self.client, self.kw, self.tid
         tracker = _TurnTracker(
             tid, on_delta=kw["on_delta"], on_thinking=kw["on_thinking"], on_status=kw["on_status"],
-            goal_mode=bool(kw["goal_mode"]), budget_tokens=kw["budget_tokens"], on_goal_event=kw["on_goal_event"],
+            goal_mode=bool(active or kw["goal_mode"]), budget_tokens=kw["budget_tokens"], on_goal_event=kw["on_goal_event"],
             on_turn_started=kw["on_turn_started"], on_server_request=kw["on_server_request"], interview=self.interview,
         )
         primary_exc: Optional[BaseException] = None
+        if active:
+            tracker.turn_id = active
         client._register(tracker, client._turns_by_thread)
         try:
-            turn_res, used_native_review = self._send_turn()
+            observing = bool(active and kw["observe_continuation"])
+            if active:
+                turn_res, used_native_review = self._join_goal(tracker, active), False
+            else:
+                turn_res, used_native_review = self._send_turn()
             turn_obj = turn_res.get("turn") if isinstance(turn_res.get("turn"), dict) else {}
             turn_id = str(turn_obj.get("id") or turn_res.get("turnId") or "")
             with client._state_lock:
@@ -1509,10 +1691,9 @@ class _TurnRun:
                     client._turns_by_id[turn_id] = tracker
                     if turn_id not in tracker.turn_ids:
                         tracker.turn_ids.append(turn_id)
-            # I7: Acknowledge room-history projection ONLY when `turn/start` actually sent it!
-            # Native `review/start` carries ONLY its review target (NOT the room history block),
-            # so a `review/start` ACK MUST NOT acknowledge room history!
-            if (not used_native_review) and kw["on_context_delivered"] is not None:
+            # I7: only a confirmed start or steer carried the projection. Passive observation
+            # and native review carry no room history.
+            if not (observing or used_native_review) and kw["on_context_delivered"] is not None:
                 kw["on_context_delivered"]()
             if kw["on_turn_started"] is not None and not superseded:
                 kw["on_turn_started"](tid, turn_id)
@@ -1522,7 +1703,10 @@ class _TurnRun:
                 self.restore_needed = False
                 self._set_prior_mode(restore_turn=turn_id)
             self._await_terminal(tracker, turn_id)
-            return self._result(tracker, turn_id, used_native_review)
+            result = self._result(tracker, turn_id, used_native_review)
+            if observing:
+                result["prompt_delivered"] = False
+            return result
         except BaseException as turn_exc:
             primary_exc = turn_exc
             raise
@@ -2147,6 +2331,9 @@ class CodexAdapter:
         output_schema: Optional[Dict[str, Any]] = None,
         slash_command: Optional[Dict[str, Any]] = None,
         goal_mode: bool = False,
+        automatic_compact: bool = False,
+        compaction_strategy: Optional[str] = None,
+        observe_continuation: bool = False,
         budget_tokens: Optional[int] = None,
         on_delta: Optional[DeltaCallback] = None,
         on_thinking: Optional[DeltaCallback] = None,
@@ -2281,14 +2468,10 @@ class CodexAdapter:
             try:
                 return active_client.run_turn(
                     prompt,
-                    workspace_path=workspace_path,
-                    thread_id=thread_id,
-                    model=model,
-                    effort=effort,
-                    sandbox=effective_sandbox,
-                    timeout=timeout,
-                    idle_timeout=idle_timeout,
-                    max_timeout=max_timeout,
+                    workspace_path=workspace_path, thread_id=thread_id, model=model, effort=effort,
+                    sandbox=effective_sandbox, timeout=timeout, idle_timeout=idle_timeout, max_timeout=max_timeout,
+                    automatic_compact=automatic_compact, compaction_strategy=compaction_strategy,
+                    observe_continuation=observe_continuation,
                     **({"output_schema": output_schema} if output_schema else {}),
                     **({"attachment_inputs": attachment_inputs} if attachment_inputs else {}),
                     slash_command=slash_command,

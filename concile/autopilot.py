@@ -14,10 +14,10 @@ import re
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
-from concile.db_schema import (  # noqa: F401 (`clamp_auto_max_rounds` is re-exported for Autopilot callers)
+from concile.db_schema import (
     UNLIMITED_AUTO_MAX_ROUNDS,
     VALID_AUTO_MODES,
-    clamp_auto_max_rounds,
+    clamp_auto_max_rounds as clamp_auto_max_rounds,
 )
 from concile.i18n import t
 from concile.orchestrator_common import _MENTION_RE
@@ -124,12 +124,12 @@ def normalize_auto_mode(raw: Any, default: str = "off") -> str:
 
 def round_cap_reached(round_num: int, max_rounds: int) -> bool:
     """True once `round_num` hits the hard round cap; never for an unlimited (0) cap."""
-    return max_rounds > UNLIMITED_AUTO_MAX_ROUNDS and round_num >= max_rounds
+    return max_rounds != UNLIMITED_AUTO_MAX_ROUNDS and round_num >= max_rounds
 
 
 def round_cap_label(max_rounds: int) -> str:
     """The round cap as shown in `Round n/<cap>` texts: the number, or `∞` for an unlimited cap."""
-    return str(max_rounds) if max_rounds > UNLIMITED_AUTO_MAX_ROUNDS else "\u221e"
+    return "\u221e" if max_rounds == UNLIMITED_AUTO_MAX_ROUNDS else str(max_rounds)
 
 
 def format_reset_time(reset_at: float) -> str:
@@ -810,13 +810,11 @@ def evaluate_autopilot_round(
 
     if clean_mode == "consensus":
         late_sync_consensus = bool((late_list or sync_peers_all) and not inflight_set)
+        signature = _build_progress_signature(signals, results)[0] if max_rounds == 0 else ""
+        repeated = stance_key == prev_stance_key or bool(signature and signature in (seen_progress_sigs or ()))
+        next_streak = no_progress_streak + 1 if round_num >= 2 and repeated and not late_sync_consensus else 0
         if late_sync_consensus:
-            next_streak = 0
             updated_done.clear()
-        elif round_num >= 2 and stance_key == prev_stance_key:
-            next_streak = no_progress_streak + 1
-        else:
-            next_streak = 0
         if next_streak >= 2:
             if inflight_set:
                 return _wait_inflight(streak=next_streak, s_key=stance_key)
@@ -865,6 +863,7 @@ def evaluate_autopilot_round(
             "no_progress_streak": next_streak,
             "stance_key": stance_key,
             "pending_wakes": deferred_wakes,
+            "progress_sig": signature,
         }
 
     # `complete` mode: decide whether next round is a blocker/dissent discussion, handoff, late-sync, or continued work.
@@ -972,7 +971,7 @@ def evaluate_autopilot_round(
     hard_progress = bool(
         workspace_changed
         or artifact_changed
-        or newly_done
+        or (newly_done and (max_rounds != 0 or not is_repeated_sig))
         or has_late_progress
         or ((phase != next_mode) and not is_repeated_sig)
     )

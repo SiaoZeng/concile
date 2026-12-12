@@ -609,6 +609,20 @@ def test_autopilot_unlimited_rounds_runs_until_done(harness_factory):
     assert "Autopilot Round 2/\u221e" in codex.calls[1]["prompt"]
 
 
+@pytest.mark.parametrize("mode", ["consensus", "complete"])
+def test_unlimited_autopilot_alternating_signals_stagnate(harness_factory, mode):
+    """Changing the phase or stance without progress cannot bypass the unlimited-run stop."""
+    h = harness_factory(auto_mode=mode, auto_max_rounds=0)
+    codex = h.providers["codex"]
+    for _ in range(5):
+        codex.script("reply", text=_reply("Discuss.", "discuss", "need another look at the parser contract"))
+        codex.script("reply", text=_reply("Work.", "continue", "checking the same contract once more"))
+    codex.default_text = _reply("Safety exit.", "need_human", "test exhausted")
+    out = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@codex Check contract", wait_seconds=SEND_WAIT))
+    assert out["autopilot"]["stop_reason"] == "stagnation"
+    assert len(codex.calls) <= 5
+
+
 def test_autopilot_stagnation(harness_factory):
     """One seat repeats the same non-substantive `continue`: the second round trips `stagnation`."""
     h = harness_factory(auto_mode="complete", auto_max_rounds=5)
