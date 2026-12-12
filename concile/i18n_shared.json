@@ -49,6 +49,16 @@
     "de": "Verbindungs-Timeout (Sekunden)",
     "zh-TW": "連線逾時（秒）"
   },
+  "instance.field.compactionStrategy": {
+    "en": "Context compaction",
+    "de": "Kontextkomprimierung",
+    "zh-TW": "上下文壓縮"
+  },
+  "instance.help.compactionStrategy": {
+    "en": "When Auto-Compact is on, Concile uses the room threshold. Hybrid skips it during an active goal or when the status is unclear. Codex handles compaction on its own in Codex mode.",
+    "de": "Bei aktiver Auto-Komprimierung nutzt Concile den Grenzwert des Raums. Hybrid setzt bei laufendem Ziel oder unklarem Status aus. Im Codex-Modus entscheidet Codex selbst.",
+    "zh-TW": "開啟自動壓縮後，Concile 會依聊天室門檻壓縮。混合模式會在目標執行中或狀態不明時略過。Codex 模式由 Codex 自行決定。"
+  },
   "instance.field.retry": {
     "en": "Retry policy (key=value per line)",
     "de": "Wiederholungsrichtlinie (key=value pro Zeile)",

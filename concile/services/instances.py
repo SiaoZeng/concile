@@ -397,7 +397,7 @@ class InstanceService:
     def save_provider_instance(self, *, instance_id: str, driver: str, label: str = "",
                                config: Optional[Mapping[str, Any]] = None, env: Optional[List[Any]] = None,
                                enabled: bool = True) -> Dict[str, Any]:
-        """Create or update an instance (validated before any write; default instances: label/enabled only)."""
+        """Validate before writing. Built-in instances keep their adapter settings and environment."""
         spec = validate_instance(instance_id=instance_id, driver=driver, label=label, config=config, env=env,
                                  enabled=enabled)
         if spec.instance_id in DEFAULT_INSTANCE_BY_ID and not is_builtin_default(spec):

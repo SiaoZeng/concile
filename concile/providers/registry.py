@@ -39,6 +39,7 @@ from concile.providers.drivers import (
     PICKER_UNENFORCED,
     AcpDriver,
     DriverSpec,
+    compaction_strategy,
     resolve_instance_id,
 )
 from concile.providers.env import KeychainRunner, SecretRefError, instance_env, resolve_overlay
@@ -103,6 +104,10 @@ class Instance:
     @property
     def instance_id(self) -> str:
         return self.spec.instance_id
+
+    @property
+    def compaction_strategy(self) -> str:
+        return compaction_strategy(self.spec)
 
     def open_session(self, seat: SeatRef) -> SeatSession:
         """The native driver's `SeatSession` for `seat`."""

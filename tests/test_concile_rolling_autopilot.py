@@ -3218,6 +3218,24 @@ pushEvs([
 assert.equal(pauseNode.classList.contains('superseded'), false, 'Late superseded Wave 2 (origin seq 11 < pause seq 14) must NOT hide active pause CTA');
 assert.equal(pauseNode.querySelector('.autopilot-pause-btn').style.display, '');
 
+// Keep the same live card while compaction, reconciliation and autonomous work replace the generic placeholder.
+const setActivity = (activity) => {
+  store.set({ activeRuns: [{ run_id: 'run_4', room_id: 'room_1', status: 'running',
+    seat_states: { codex: { status: 'running', provider: 'codex', activity } } }] });
+  reconcileLiveZone(room);
+  return S.liveCards.get('run_4:codex');
+};
+const card = setActivity('');
+for (const status of ['Compacting…', 'Checking thread…', 'Observing goal…']) {
+  assert.equal(setActivity(status), card);
+  assert.equal(card.activityEl.textContent, '⚙ ' + status);
+  assert.equal(card.activityEl.style.display, 'block');
+  assert.equal(card.placeholderEl.style.display, 'none');
+  assert.equal(card.seatStopBtn.disabled, false);
+}
+setActivity('');
+assert.equal(card.activityEl.style.display, 'none');
+assert.equal(card.placeholderEl.style.display, 'block');
 console.log('UI_ROLLING_OK');
 """
     proc = subprocess.run(
