@@ -1,5 +1,5 @@
 import { getLocale, t } from './i18n';
-import { canAttachComposerQueuedNote, D, getBusySeats, H, pruneStoppingRoom, S, ST } from './state';
+import { canAttachComposerQueuedNote, D, editDraft, getBusySeats, H, pruneStoppingRoom, reportDraftError, roomDraft, S, ST } from './state';
 import {
   decodeHtmlEntities,
   detectActiveSlash,
@@ -21,6 +21,7 @@ export async function handleAttachmentFileSelected(file: File): Promise<void> {
     return;
   }
   const roomId = ST.currentRoom.room_id;
+  const draft = roomDraft(roomId);
   try {
     const base64Data = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
@@ -40,15 +41,17 @@ export async function handleAttachmentFileSelected(file: File): Promise<void> {
       base64_data: base64Data,
     });
     const uploadedId = uploaded?.attachment?.attachment_id || uploaded?.attachment_id;
+    if (S.drafts.get(roomId) !== draft) return;
     if (uploadedId) {
-      const selected = S.draftAttachments.get(roomId) || new Set<string>();
-      selected.add(uploadedId);
-      S.draftAttachments.set(roomId, selected);
-      updateAttachmentBar();
+      draft.attachments.add(uploadedId);
+      draft.revision++;
     }
+    if (ST.currentRoom?.room_id !== roomId) return;
+    updateAttachmentBar();
+    updateRoutePreview();
     showToast(t('attachment.uploadedToast', { name: file.name || uploaded?.attachment?.filename || t('attachment.defaultName') }));
   } catch (err: any) {
-    H.handleActionError(err);
+    reportDraftError(roomId, err);
   }
 }
 
@@ -58,7 +61,7 @@ export function updateAttachmentBar(): void {
   const key = JSON.stringify({
     loc: getLocale(),
     roomId,
-    selected: Array.from(S.draftAttachments.get(roomId) || []),
+    selected: Array.from(S.drafts.get(roomId)?.attachments || []),
     items: ST.roomAttachments.map((a) => [a.attachment_id, a.filename, a.size_bytes, (a.preview || '').length]),
   });
   if (key === S.lastAttachmentKey) return;
@@ -86,14 +89,16 @@ export function updateAttachmentBar(): void {
 
     const include = document.createElement('input');
     include.type = 'checkbox';
-    include.checked = S.draftAttachments.get(roomId)?.has(att.attachment_id) || false;
+    include.checked = roomDraft(roomId).attachments.has(att.attachment_id);
     include.title = t('attachment.include', { name: att.filename });
     include.setAttribute('aria-label', include.title);
     include.onchange = () => {
-      const selected = S.draftAttachments.get(roomId) || new Set<string>();
-      if (include.checked) selected.add(att.attachment_id);
-      else selected.delete(att.attachment_id);
-      S.draftAttachments.set(roomId, selected);
+      const draft = roomDraft(roomId);
+      if (include.checked) draft.attachments.add(att.attachment_id);
+      else draft.attachments.delete(att.attachment_id);
+      draft.revision++;
+      S.lastAttachmentKey = ''; // The browser toggled the DOM outside updateAttachmentBar.
+      updateRoutePreview();
     };
     chip.append(include, nameEl, sizeEl);
 
@@ -120,12 +125,13 @@ export function updateAttachmentBar(): void {
         attachment_id: att.attachment_id,
       })
         .then(() => {
-          S.draftAttachments.get(roomId)?.delete(att.attachment_id);
+          S.drafts.get(roomId)?.attachments.delete(att.attachment_id);
+          if (ST.currentRoom?.room_id !== roomId) return;
           showToast(t('attachment.deletedToast'));
         })
         .catch((err) => {
           delBtn.disabled = false;
-          H.handleActionError(err);
+          reportDraftError(roomId, err);
         });
     };
     chip.appendChild(delBtn);
@@ -204,7 +210,7 @@ export function updateRoutePreview(): void {
   const isSerialGoalWarn =
     isGoal && !isGoalControl && !ST.currentRoom.worktree_enabled && effectiveGoalWriters > 1;
   const goalSerialHint = isSerialGoalWarn ? t('composer.routeGoalSerialWarn') : '';
-  const draftIds = S.draftAttachments.get(ST.currentRoom.room_id);
+  const draftIds = S.drafts.get(ST.currentRoom.room_id)?.attachments;
   const hasDraftAttachments = Boolean(
     draftIds && draftIds.size > 0 && ST.roomAttachments.some((a) => draftIds.has(a.attachment_id)),
   );
@@ -311,9 +317,9 @@ export function updateMentionBar(): void {
       : undefined;
     if (matchedSlash?.requires_single_seat) {
       const stripped = cur.replace(/^(@[A-Za-z0-9\u4e00-\u9fff._-]+\s+)+/, '');
-      D.elComposerTa.value = `${token} ${stripped}`;
+      editDraft(`${token} ${stripped}`);
     } else if (!cur.trimStart().toLowerCase().startsWith(`${token.toLowerCase()} `)) {
-      D.elComposerTa.value = `${token} ${cur}`;
+      editDraft(`${token} ${cur}`);
     }
     D.elComposerTa.focus();
     updateRoutePreview();
@@ -334,7 +340,7 @@ export function updateMentionBar(): void {
           cur.match(/^((?:@[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,63}\s+)*)/)?.[1] || '';
         const rest = cur.slice(prefix.length);
         if (!rest.startsWith('/')) {
-          D.elComposerTa.value = rest.trim() ? `${prefix}/ ${rest}` : `${prefix}/`;
+          editDraft(rest.trim() ? `${prefix}/ ${rest}` : `${prefix}/`);
         }
       }
       D.elComposerTa.focus();
@@ -356,7 +362,7 @@ export function updateMentionBar(): void {
   allChip.className = 'mention-chip';
   allChip.textContent = t('composer.allChip');
   allChip.onclick = () => {
-    D.elComposerTa.value = D.elComposerTa.value.replace(/^(@[A-Za-z0-9\u4e00-\u9fff._-]+\s+)+/, '');
+    editDraft(D.elComposerTa.value.replace(/^(@[A-Za-z0-9\u4e00-\u9fff._-]+\s+)+/, ''));
     D.elComposerTa.focus();
     updateRoutePreview();
   };

@@ -276,11 +276,13 @@ function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
         });
         if (!confirmed) return;
         store.set({ allRooms: ST.allRooms.filter((x) => x.room_id !== room.room_id) });
-        S.draftAttachments.delete(room.room_id);
         S.lastSidebarKey = '';
         updateSidebar();
         void H.dispatch({ action: 'delete_room', room_id: room.room_id })
-          .then(() => showToast(t('toast.deleted')))
+          .then(() => {
+            S.drafts.delete(room.room_id);
+            showToast(t('toast.deleted'));
+          })
           .catch(H.handleActionError);
       },
     }),

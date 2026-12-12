@@ -1,7 +1,7 @@
 import { getLocale, normalizeLocale, readStoredLocale, setLocale, t } from './i18n';
 import { escapeHtml } from './markdown';
 import { ScrollController } from './scroll';
-import { app, CONCILE_VERSION, D, H, jumpToBottom, S, ST } from './state';
+import { app, CONCILE_VERSION, D, editDraft, H, jumpToBottom, S, ST } from './state';
 import { pickImportFile } from './room_io_ui';
 import { openSearch } from './search';
 import { copyTextToClipboard, mk } from './utils';
@@ -260,6 +260,7 @@ export function mountShell(): void {
   D.elComposerTa.setAttribute('aria-autocomplete', 'list');
   D.elComposerTa.setAttribute('aria-expanded', 'false');
   D.elComposerTa.oninput = () => {
+    editDraft(D.elComposerTa.value);
     H.updateSlashPopup();
     H.updateRoutePreview();
   };

@@ -7,9 +7,12 @@ import {
   hasRunningRun,
   jumpToBottom,
   pruneStoppingRoom,
+  reportDraftError,
+  roomDraft,
   S,
   scrollToEndIfFollowing,
   setStatusError,
+  startDraft,
   ST,
   store,
   updateEmptyState,
@@ -268,13 +271,15 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
   }
 
   if (roomChanged) {
+    S.roomEpoch++;
+    D.elComposerTa.value = roomDraft(room.room_id).text;
     S.editingSeatHandle = null;
     S.customWsEditing = false;
     S.customWsDraft = '';
     H.closeSlashPopup();
   }
   if (Array.isArray(snap.attachments)) {
-    const draftSet = S.draftAttachments.get(room.room_id);
+    const draftSet = S.drafts.get(room.room_id)?.attachments;
     if (draftSet && draftSet.size > 0) {
       const liveIds = new Set(snap.attachments.map((a) => a.attachment_id));
       for (const id of Array.from(draftSet)) {
@@ -283,7 +288,12 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
     }
   }
   // One store write: subscribers (banners, notifications) render once per snapshot.
-  store.set(snapshotPatch(snap, roomChanged));
+  const patch = snapshotPatch(snap, roomChanged);
+  if (roomChanged) {
+    patch.statusError = roomDraft(room.room_id).error;
+    patch.statusErrorSource = patch.statusError ? 'action' : '';
+  }
+  store.set(patch);
 
   if (roomChanged) {
     S.lastRenderedRoomId = room.room_id;
@@ -535,6 +545,8 @@ async function readOnlyDispatch(args: Record<string, any>): Promise<any> {
 
 export async function dispatch(args: Record<string, any>): Promise<any> {
   if (READ_ONLY_ACTIONS.has(String(args.action))) return readOnlyDispatch(args);
+  const epoch = S.roomEpoch;
+  const draft = S.drafts.get(args.room_id);
   const key = 'concile.pending.' + (await safeDigestHex(JSON.stringify(args)));
   let requestId = reusableRequestId(S.pendingDispatchIds.get(key));
   try { requestId ??= reusableRequestId(sessionStorage.getItem(key)); } catch { /* Embedded storage may be disabled. */ }
@@ -578,8 +590,15 @@ export async function dispatch(args: Record<string, any>): Promise<any> {
     throw new Error(String(sc.error));
   }
   forget();
-  clearStatusError('action');
   const actName = String(args.action || '');
+  // A late composer reply (including a fork) settles its original draft only. Poll the current
+  // view for fresh state rather than replaying an old snapshot after A -> B -> A.
+  if (['send', 'discuss', 'steer_seat', 'upload_attachment', 'delete_attachment'].includes(actName)
+      && (epoch !== S.roomEpoch || draft !== S.drafts.get(args.room_id)
+          || (S.desiredRoomId && S.desiredRoomId !== args.room_id))) {
+    if (S.desiredRoomId === args.room_id) void fetchState(args.room_id, true);
+    return sc;
+  }
   const navSwitchAction =
     actName === 'create_room' ||
     actName === 'fork_room' ||
@@ -595,6 +614,7 @@ export async function dispatch(args: Record<string, any>): Promise<any> {
       (sc?.room?.room_id && sc.room.room_id !== activeTargetRoom) ||
         (args.room_id && args.room_id !== activeTargetRoom),
     );
+  if (!isBgRoomAction && (!sc?.room || sc.room.room_id === ST.currentRoom?.room_id)) clearStatusError('action');
   if (actName === 'stop_run' && !args.seat_handle && !args.targets && !args.run_id) {
     const stopRid = String(sc?.room?.room_id || args.room_id || '');
     const ids: string[] = Array.isArray(sc?.stopped_run_ids)
@@ -660,6 +680,7 @@ export async function sendPrompt(
   const text = rawText.trim();
   if (!text) return false;
   const selected = opts?.attachmentIds || [];
+  const original = D.elComposerTa.value;
 
   S.dispatching = true;
   S.scrollCtrl?.setFollowing(true);
@@ -667,8 +688,11 @@ export async function sendPrompt(
   H.closeSlashPopup();
   const isMeta = /^\/(?:stop)\b/i.test(text);
   const pendingEl = isMeta ? null : H.addPendingUserBubble(text);
-  if (opts?.restoreDraftOnError) {
+  // Rotate identity even with no selected files. An upload still in flight belongs to the old draft.
+  const draft = opts?.restoreDraftOnError ? startDraft(roomId) : undefined;
+  if (draft) {
     D.elComposerTa.value = '';
+    if (selected.length) H.updateAttachmentBar();
     H.updateRoutePreview();
   }
   if (S.showConfigPanel) {
@@ -688,15 +712,21 @@ export async function sendPrompt(
       prompt: text,
       ...(selected.length ? { attachment_ids: selected } : {}),
     });
-    for (const id of selected) S.draftAttachments.get(roomId)?.delete(id);
-    if (selected.length) H.updateAttachmentBar();
     ok = true;
   } catch (err: any) {
-    if (opts?.restoreDraftOnError && !D.elComposerTa.value.trim()) {
-      D.elComposerTa.value = text;
-      H.updateRoutePreview();
+    if (draft && draft.revision === 0 && S.drafts.get(roomId) === draft) {
+      draft.text = original;
+      const visible = ST.currentRoom?.room_id === roomId;
+      for (const id of selected) {
+        if (!visible || ST.roomAttachments.some(a => a.attachment_id === id)) draft.attachments.add(id);
+      }
+      if (visible) {
+        D.elComposerTa.value = original;
+        H.updateAttachmentBar();
+        H.updateRoutePreview();
+      }
     }
-    setStatusError(String(err?.message || err), 'action');
+    reportDraftError(roomId, err);
   } finally {
     if (pendingEl && pendingEl.isConnected) H.removePendingUserBubble(pendingEl);
     updateEmptyState();
@@ -712,7 +742,7 @@ export async function sendPrompt(
 export async function handleSend(): Promise<void> {
   if (!ST.currentRoom || S.dispatching) return;
   const roomId = ST.currentRoom.room_id;
-  const selected = ST.roomAttachments.map(a => a.attachment_id).filter(id => S.draftAttachments.get(roomId)?.has(id));
+  const selected = ST.roomAttachments.map(a => a.attachment_id).filter(id => roomDraft(roomId).attachments.has(id));
   const text = D.elComposerTa.value.trim();
   if (!text) return;
   const activeSlash = detectActiveSlash(text);
@@ -735,6 +765,8 @@ export async function handleSend(): Promise<void> {
 
 export async function handleDiscuss(): Promise<void> {
   if (!ST.currentRoom || S.dispatching) return;
+  const roomId = ST.currentRoom.room_id;
+  if (S.desiredRoomId && S.desiredRoomId !== roomId) return;
   S.dispatching = true;
   S.scrollCtrl?.setFollowing(true);
   clearStatusError();
@@ -742,11 +774,11 @@ export async function handleDiscuss(): Promise<void> {
   try {
     await dispatch({
       action: 'discuss',
-      room_id: ST.currentRoom.room_id,
+      room_id: roomId,
     });
-    jumpToBottom();
+    if (ST.currentRoom?.room_id === roomId) jumpToBottom();
   } catch (err: any) {
-    setStatusError(String(err?.message || err), 'action');
+    reportDraftError(roomId, err);
   } finally {
     S.dispatching = false;
     H.updateComposerActions();

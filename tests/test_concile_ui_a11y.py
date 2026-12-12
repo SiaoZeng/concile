@@ -163,6 +163,9 @@ const downloadPath = process.argv[4];
   await page.keyboard.press('ArrowRight');
   ts = await tabState();
   assert.deepEqual([ts.selected, ts.tabbable, ts.labelled, ts.focusIsTab, ts.rows], [1, 1, true, true, 2], JSON.stringify(ts));
+  assert.deepEqual(await page.locator('dialog.costs-dialog tbody th').allTextContents(), ['historical-a', 'Unknown instance']);
+  assert.match(await page.locator('.costs-scope').innerText(), /3 loaded messages/);
+  assert.match(await page.locator('.costs-note').innerText(), /1 replies without a reported cost/);
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('dialog.costs-dialog'));
   assert.equal(await page.evaluate(() => document.activeElement?.id), 'concile-costs-btn');
@@ -188,7 +191,7 @@ def test_a11y_roles_and_keyboard_paths_in_the_built_ui(tmp_path: Path, monkeypat
         for rid in (other["room_id"], room["room_id"]):
             log.append_event(rid, author_seat="user", kind="question", content="find the needle in this chat")
             log.append_event(rid, author_seat="codex", kind="proposal", content="A reply with a needle, too.",
-                             metadata={"run_id": "5e-run", "provider": "codex", "cost_reported": True, "cost_usd": 0.02,
+                             metadata={"run_id": "5e-run", "provider": "codex", "instance": "historical-a", "cost_reported": True, "cost_usd": 0.02,
                                        "usage": {"input_tokens": 50, "output_tokens": 7, "total_tokens": 57}})
             log.append_event(rid, author_seat="claude", kind="critique", content="Second seat.",
                              metadata={"run_id": "5e-run", "provider": "claude", "cost_reported": False,

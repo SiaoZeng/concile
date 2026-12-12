@@ -211,29 +211,28 @@ const reply = (seq, seat, provider, usage, cost, extra = {}) => ({
   metadata: { run_id: 'run', provider, ...(usage ? { usage } : {}), cost_reported: cost !== null,
               ...(cost !== null ? { cost_usd: cost } : {}), ...extra },
 });
-const seats = [
-  { handle: 'opus', provider: 'claude', instance: 'claude-work' },
-  { handle: 'astra', provider: 'codex' },
-];
 const events = [
   { seq: 1, author_seat: 'user', kind: 'question', metadata: {}, content: '' },
-  reply(2, 'opus', 'claude', { input_tokens: 100, output_tokens: 20, total_tokens: 120 }, 0.5),
-  reply(3, 'opus', 'claude', { input_tokens: 10, output_tokens: 5 }, 0.25),          // total derived
-  reply(4, 'astra', 'codex', { input_tokens: 1000, output_tokens: 200, total_tokens: 1200 }, null),  // unpriced
-  reply(5, 'gone', 'pi', { total_tokens: 7 }, 0.01),                                 // removed seat
+  reply(2, 'opus', 'claude', { input_tokens: 100, output_tokens: 20, total_tokens: 120 }, 0.5, { instance: 'claude-work' }),
+  reply(3, 'opus', 'claude', { input_tokens: 10, output_tokens: 5 }, 0.25, { instance: 'claude-home' }),          // total derived
+  reply(4, 'astra', 'codex', { input_tokens: 1000, output_tokens: 200, total_tokens: 1200 }, null, { instance: 'codex' }),  // unpriced
+  reply(5, 'gone', 'pi', { total_tokens: 7 }, 0.01, { instance: 'pi-removed' }),                                 // removed seat
   { ...reply(6, 'opus', 'claude', { total_tokens: 99 }, 9), metadata: { usage: { total_tokens: 99 } } },  // no run
   { ...reply(7, 'opus', 'claude', null, 1), kind: 'system_note' },
-  reply(8, 'astra', 'codex', { input_tokens: -5, output_tokens: 'NaN' }, -3, {}),     // garbage clamps to 0
+  reply(8, 'astra', 'codex', { input_tokens: -5, output_tokens: 'NaN' }, -3, {}),     // legacy, garbage clamps to 0
 ];
-const s = ui.aggregateUsage(events, seats);
+const s = ui.aggregateUsage(events);
 const row = (rows, key) => rows.find((r) => r.key === key);
 assert.deepEqual(row(s.bySeat, 'opus'),
   { key: 'opus', turns: 2, inputTokens: 110, outputTokens: 25, totalTokens: 135, costUsd: 0.75, unpricedTurns: 0 });
 assert.deepEqual(row(s.bySeat, 'astra'),
   { key: 'astra', turns: 2, inputTokens: 1000, outputTokens: 200, totalTokens: 1200, costUsd: 0, unpricedTurns: 1 });
 assert.equal(row(s.bySeat, 'gone').costUsd, 0.01);
-assert.deepEqual(s.byInstance.map((r) => r.key), ['claude-work', 'pi', 'codex']);   // by cost, then tokens
-assert.equal(row(s.byInstance, 'codex').turns, 2);
+assert.deepEqual(s.byInstance.map((r) => r.key), ['claude-work', 'claude-home', 'pi-removed', 'codex', '']);
+assert.equal(row(s.byInstance, 'codex').turns, 1);
+assert.equal(row(s.byInstance, '').turns, 1); // no guessing from the provider or current seat
+assert.equal(row(s.byInstance, 'claude-work').costUsd, 0.5);
+assert.equal(row(s.byInstance, 'claude-home').costUsd, 0.25);
 assert.equal(s.total.turns, 5);
 assert.equal(s.total.totalTokens, 135 + 1200 + 7);
 assert.equal(Math.round(s.total.costUsd * 100), 76);
@@ -502,6 +501,7 @@ globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ st
 ui.S.transportMode = 'http';
 const live = new El('div');
 ui.D.elLiveRegion = live;
+ui.D.elComposerTa = new El('textarea');
 for (const k of ['elCanvas', 'elProviderSlot', 'elHeader', 'elEmptyZone']) ui.D[k] = new El('div');
 for (const k of ['mountShell', 'updateShellLocale', 'relayoutHistory', 'closeSlashPopup', 'resetHistoryDOM',
                  'appendCommittedEvents', 'updateSidebar', 'updateHeader', 'updateProviderPanel', 'updateMentionBar',

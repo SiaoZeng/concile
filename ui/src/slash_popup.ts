@@ -1,5 +1,5 @@
 import { localizedExecutionKind, t } from './i18n';
-import { D, H, S, setStatusError, ST } from './state';
+import { D, editDraft, H, S, setStatusError, ST } from './state';
 import type { SlashCommandSpec } from './types';
 import {
   parseLeadingSlashQuery,
@@ -121,7 +121,7 @@ export function applySlashChoice(entry: SlashCommandSpec): void {
     }
   }
   const rest = parsed ? '' : val.slice(parsed ? 0 : (val.match(/^((?:@[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,63}\s+)*)/)?.[1] || '').length).replace(/^\/\S*\s*/, '');
-  D.elComposerTa.value = `${prefix}${entry.insert}${rest}`;
+  editDraft(`${prefix}${entry.insert}${rest}`);
   closeSlashPopup();
   D.elComposerTa.focus();
   H.updateRoutePreview();
