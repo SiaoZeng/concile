@@ -361,6 +361,11 @@ def test_agy_acp_compact_baseline_resets_precompact_used_and_enforces_strict_res
 
     orch = ConcileOrchestrator(log, agy=_AcpCompactStub())
     try:
+        # Replay the original 200k policy. The current default leaves this 26% window alone.
+        assert not should_auto_compact("antigravity", prev)[0]
+        orch.save_provider_instance(instance_id="antigravity", driver="antigravity", config={
+            "context_profiles": {"*": {"active_tokens": 200_000}},
+        })
         room = log.create_room(title="CompactStrict", workspace_path=str(tmp_path), seat_configs=_two_seats()[:1])
         rid = room["room_id"]
         run = log.create_run(room_id=rid, round_id="rnd_c1", mode="chat", prompt_preview="hi", seat_configs=_two_seats()[:1])
