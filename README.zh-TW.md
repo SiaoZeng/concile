@@ -5,7 +5,7 @@
 **獨立多模型 AI 群組協作聊天室與共識工作區**  
 支援 **Google Antigravity**、**ChatGPT / Codex Desktop**、**Claude Desktop** 與 **Hermes Desktop / CLI**
 
-[![版本](https://img.shields.io/badge/版本-1.3.0-1A73E8)](#)
+[![版本](https://img.shields.io/badge/版本-1.3.1-1A73E8)](#)
 [![授權: MIT](https://img.shields.io/badge/授權-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20純標準函式庫-3776AB)](#)
 [![協定](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
@@ -31,6 +31,7 @@
 - **跨宿主即時同步：** 所有桌面宿主共用一份本機 SQLite WAL 資料庫（`~/.concile/concile.db`，首次啟動時自動建立全新空白資料庫），並透過單一擁有者、使用者私有的 Worker（`~/.concile/run/worker.sock`，權限 `0700`/`0600`）連線。
 - **零外部 Python 執行期相依套件：** 後端完全以 **Python 3.9+ 標準函式庫** 運作，並內附預先編譯完成的單檔零連線 UI（`ui/dist/concile.html`，`473.1 KiB`，完全符合 `default-src 'none'` CSP）。
 - **Concile Autopilot 與原生 Auto-Compact：** 提供可選的自主共識／收斂迴圈（`concile/autopilot.py`）與長對話自動壓縮機制。 Codex 預設採用[混合式壓縮](docs/compaction-strategies.md)。Concile 會在傳送待處理訊息前確認對話串狀態，並追蹤執行中的原生目標。 下次自動駕駛可選擇 ∞、12、30、60 或 120 輪。∞ 只取消輪數上限，仍可手動停止，也會偵測進度停滯。
+- 互動式 ACP 自動駕駛回合若五分鐘沒有進展就會顯示提示，十五分鐘後暫停。工具執行中或等待核准時不受此限制。設定 `CONCILE_IDLE_TIMEOUT=0` 可允許長時間沒有輸出。
 - **內建即時多語系切換（`EN` / `DE` / `zh-TW`）：** 可在標頭列即時切換（`🌐 EN` / `🌐 繁中` / `🌐 DE`），或透過網址參數 `?lang=zh-TW`、Hermes 指令 `/concile lang zh-TW` 與環境變數 `CONCILE_LANG=zh-TW` 設定。
 
 ---

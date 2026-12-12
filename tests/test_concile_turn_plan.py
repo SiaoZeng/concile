@@ -317,3 +317,21 @@ def test_plan_timeouts_table(env, kw, expect):
     args.update(kw)
     got = P.plan_timeouts(env, **args)
     assert (got.timeout, got.idle, got.auto_max) == expect
+
+
+@pytest.mark.parametrize("env, change, guarded", [
+    ({}, {}, True),
+    ({"CONCILE_IDLE_TIMEOUT": "0"}, {}, False),
+    ({"CONCILE_IDLE_TIMEOUT": "600"}, {}, False),
+    ({}, {"interactive_autopilot": False}, False),
+    ({}, {"timeout": 3600}, False),
+    ({}, {"scheduled_limits": {"usd": 1}}, False),
+    ({}, {"long_horizon": True}, False),
+    ({}, {"workflow_active": True}, False),
+    ({}, {"goal_budget": (120, 45)}, False),
+])
+def test_only_interactive_autopilot_guards_quiet_prompts(env, change, guarded):
+    args = dict(timeout=None, long_horizon=False, scheduled_limits=None, workflow_active=False,
+                goal_budget=None, interactive_autopilot=True)
+    args.update(change)
+    assert P.plan_timeouts(env, **args).guard_quiet_prompt is guarded

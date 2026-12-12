@@ -1938,3 +1938,36 @@ def test_explicit_stop_reports_shutdown_distinct_from_user_stop(locale: str) -> 
     assert user["reason_text"] == t("autopilot.stop.user", locale)
     assert explicit_stop_decision(shutting_down=True, locale=locale) == {
         "action": "stop_andon", "reason_code": "shutdown", "reason_text": shut["reason_text"]}
+
+
+@pytest.mark.parametrize("timed_out", [True, False])
+def test_unconfirmed_prompt_blocks_new_wave_even_after_peer_success(tmp_path, monkeypatch, timed_out):
+    from concile.redaction import TurnExecutionError, TurnTimeoutError
+
+    monkeypatch.delenv("CONCILE_IDLE_TIMEOUT", raising=False)
+    log = EventLog(tmp_path / "concile.db")
+    orch = ConcileOrchestrator(log)
+    calls = []
+    try:
+        room = log.create_room(title="Guard", workspace_path=str(tmp_path), seat_configs=_two_seat_configs(),
+                               default_access_mode="full-access", auto_mode="complete", auto_max_rounds=3)
+
+        def unconfirmed(prompt, **kw):
+            calls.append(kw.get("guard_quiet_prompt"))
+            kind = TurnTimeoutError if timed_out else TurnExecutionError
+            error = kind("unconfirmed", outcome_unknown=True, partial_text="partial")
+            error.pause_autopilot = True
+            raise error
+
+        def peer(prompt, **kw):
+            return {"response": 'Ok.\n[CONCILE_STATUS status=continue reason="work remains"]',
+                    "thread_id": "peer", "transport": "codex_mock"}
+
+        monkeypatch.setattr(orch.agy, "run_acp_turn", unconfirmed)
+        monkeypatch.setattr(orch.codex, "run_turn", peer)
+        result = orch.send_message(SendRequest(room_id=room["room_id"], prompt="run", wait_seconds=15))
+        assert calls == [True]
+        assert result["autopilot"]["stop_reason"] == ("seat_timeout" if timed_out else "seat_error")
+    finally:
+        orch.close()
+        log.close()

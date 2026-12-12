@@ -319,6 +319,9 @@ CloseCallback = Callable[[RpcConnectionClosed], None]
 KeyFn = Callable[[str, Any], Optional[Hashable]]
 
 
+_TRACE_IDS = itertools.count(1)
+
+
 class PendingRequest:
     """A client→server request; settles exactly once (result, remote error, timeout, cancel, close)."""
 
@@ -326,6 +329,8 @@ class PendingRequest:
                  on_response: Optional[ResponseHook]) -> None:
         self._conn = conn
         self.id = req_id
+        self.trace_id = next(_TRACE_IDS)  # process-local, independent of provider and session identifiers
+        self.response_received = False  # reader boundary, before the keyed delivery lane
         self.method = method
         self.key = key
         self._hook = on_response
@@ -799,6 +804,7 @@ class JsonRpcConnection:
             if _LOG_LIMIT.allow(f"{self.name}:stray-response"):
                 logger.debug("%s: dropped a response for an unknown, cancelled or timed-out id %r", self.name, inbound.id)
             return
+        pending.response_received = True
         error = None
         if inbound.error is not None:
             error = RpcRemoteError(pending.method, inbound.error.get("code", jsonrpc.INTERNAL_ERROR),

@@ -29,6 +29,8 @@ FAILED_STOP_REASONS = frozenset({"error", "failed"})
 # stopped before finishing its answer (a completed turn whose answer is incomplete).
 REFUSAL_STOP_REASONS = frozenset({"refusal"})
 INCOMPLETE_STOP_REASONS = frozenset({"max_tokens", "max_turn_requests"})
+STOP_REASONS = ({"end_turn"} | CANCELLED_STOP_REASONS | FAILED_STOP_REASONS
+                | REFUSAL_STOP_REASONS | INCOMPLETE_STOP_REASONS)
 # `data` fields of an agent error object that carry the real cause behind a generic message (the ACP SDKs answer
 # `Internal error` with e.g. `data.details`), and how much of each a failure text keeps.
 ERROR_DATA_FIELDS = ("details", "message")
@@ -53,6 +55,17 @@ def either(mapping: Any, camel: str, snake: str, kind: type) -> Any:
         if isinstance(value, kind):
             return value
     return kind()
+
+
+def prompt_stop_reason(result: Any) -> str:
+    """Accept either spelling, but never infer success from missing or contradictory data."""
+    if not isinstance(result, dict):
+        return ""
+    values = [result[key] for key in ("stopReason", "stop_reason") if key in result]
+    if not values or not all(isinstance(value, str) for value in values):
+        return ""
+    reason = values[0].strip().lower()
+    return reason if reason in STOP_REASONS and all(v.strip().lower() == reason for v in values) else ""
 
 
 def session_id_of(params: Any) -> str:

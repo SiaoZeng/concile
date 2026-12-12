@@ -32,6 +32,7 @@ from concile.ledger_common import (
     rejected_transition,
     transition,
 )
+from concile.process_state import is_zombie
 from concile.redaction import (
     normalize_seat_handle,
     redact_nested,
@@ -65,7 +66,7 @@ class EventLogRunsMixin:
             return False
         try:
             os.kill(pid, 0)
-            return True
+            return pid == os.getpid() or not is_zombie(pid)
         except ProcessLookupError:
             return False
         except PermissionError:

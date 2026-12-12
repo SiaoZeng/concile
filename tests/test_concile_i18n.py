@@ -264,7 +264,6 @@ def test_hermes_plugin_i18n_commands(tmp_path: Path, monkeypatch: pytest.MonkeyP
     orch = ConcileOrchestrator(event_log=log)
     worker = WorkerServer(tmp_path, ConcileServer(orch))
     worker.start_background()
-    monkeypatch.setattr(mod, "_health", lambda: {"ok": True})
     # A test must never launch a detached process on handshake or compatibility failure.
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected subprocess"))
     try:

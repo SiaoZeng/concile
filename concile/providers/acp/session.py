@@ -217,6 +217,8 @@ class AcpSeatSession:
             **self._callbacks(),
             **dict(inp.extras),
         }
+        if inp.guard_quiet_prompt:
+            kwargs["guard_quiet_prompt"] = True
         if inp.max_timeout_s is not None and self.caps.timeout_policy.progress_deadline:
             kwargs["max_timeout"] = inp.max_timeout_s
         return kwargs

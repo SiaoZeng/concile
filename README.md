@@ -5,7 +5,7 @@
 **Standalone Multi-Provider AI Group Chat & Consensus Workspace**  
 for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and **Hermes Desktop / CLI**
 
-[![Version](https://img.shields.io/badge/version-1.3.0-1A73E8)](#)
+[![Version](https://img.shields.io/badge/version-1.3.1-1A73E8)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-3776AB)](#)
 [![Protocol](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
@@ -31,6 +31,7 @@ for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and
 - **Shared Cross-Host State:** All desktop hosts share one local SQLite WAL database (`~/.concile/concile.db`, created empty on first launch) through a user-private single-owner worker (`~/.concile/run/worker.sock`, `0700`/`0600`).
 - **Zero External Python Runtime Dependencies:** Runs cleanly on pure **Python 3.9+ stdlib** and ships a pre-built, single-file, zero-network UI (`ui/dist/concile.html`, `473.1 KiB`, strict CSP `default-src 'none'`).
 - **Concile Autopilot & Native Auto-Compact:** Optional autonomous consensus/completion loops (`concile/autopilot.py`) and native context auto-compaction for long multi-seat sessions. Codex defaults to [hybrid compaction](docs/compaction-strategies.md). Concile checks the thread before sending waiting input and follows active native goals. Choose ∞, 12, 30, 60 or 120 rounds for the next Autopilot run. Only ∞ removes the round limit. Stop and stagnation checks remain active.
+- Interactive ACP Autopilot turns warn after five quiet minutes and pause after fifteen without progress. Active tools and pending approvals are exempt. Set `CONCILE_IDLE_TIMEOUT=0` to allow extended silence.
 - **Built-in Live Multilingual UI (`EN` / `DE` / `zh-TW`):** Instant language switching in the header (`🌐 EN` / `🌐 DE` / `🌐 繁中`), via `?lang=en|de|zh-TW`, Hermes `/concile lang <locale>`, or `CONCILE_LANG`.
 
 ---

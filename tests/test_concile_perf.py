@@ -556,9 +556,11 @@ def test_hermes_plugin_detects_foreign_port_and_ignores_proxies(monkeypatch, tmp
             return
 
         def do_GET(self):
-            self.send_response(404)
-            self.send_header("Content-Length", "0")
+            data = b'{"ok":true,"server":"concile","version":"impostor"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
             self.end_headers()
+            self.wfile.write(data)
 
     port = _free_port()
     foreign = http.server.HTTPServer(("127.0.0.1", port), _Foreign)
@@ -568,6 +570,8 @@ def test_hermes_plugin_detects_foreign_port_and_ignores_proxies(monkeypatch, tmp
         monkeypatch.setenv("CONCILE_DATA_DIR", str(tmp_path))
         plugin = _load_hermes_plugin(monkeypatch, port)
         assert plugin.CONCILE_PORT == port
+        assert "impostor" not in plugin._handle_concile_command("status")
+        assert not (tmp_path / "run" / "worker.log").exists()
         t0 = time.monotonic()
         ok, msg = plugin._ensure_http_server()
         assert ok is False and any(tok in msg for tok in ("already used", "belegt", "已被其他服務佔用"))
@@ -1623,3 +1627,23 @@ def test_control_plane_service_coupling():
         source = inspect.getsource(impl)
         for attr in {a for klass in port.__mro__ for a in vars(klass).get("__annotations__", {})}:
             assert re.search(rf"self\.{attr}\b\s*(:[^=]*)?=", source), f"{impl.__name__} lacks {port.__name__}.{attr}"
+
+def test_hermes_status_uses_worker_port_and_start_errors_stay_private(monkeypatch, tmp_path):
+    from concile import worker
+
+    monkeypatch.setenv("CONCILE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("CONCILE_LANG", "en")
+    plugin = _load_hermes_plugin(monkeypatch, 8787)
+    actual = "http://127.0.0.1:12345/"
+    def handshake(client, *, expected_data_dir, timeout):
+        assert expected_data_dir == tmp_path
+        return {"server_version": "test", "http_url": actual}
+    def fail_start(path, **kwargs):
+        assert path == tmp_path and kwargs["http_port"] == 8787
+        raise worker.WorkerError("private log tail")
+    monkeypatch.setattr(worker.WorkerClient, "handshake", handshake)
+    monkeypatch.setattr(worker, "ensure_worker_running", fail_start)
+    status = plugin._handle_concile_command("status")
+    assert actual in status and "active vtest" in status and plugin.CONCILE_URL not in status
+    ok, message = plugin._ensure_http_server()
+    assert not ok and "private log tail" not in message and "worker.log" in message

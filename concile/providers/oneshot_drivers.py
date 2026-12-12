@@ -449,6 +449,8 @@ class AntigravitySeatSession(OneShotSeatSession):
         warm = bool(extras.pop("warm", False))
         if self.caps.transport == "acp" and not agent:
             # Same precedence as the turn engine: native ACP first, `warm` only applies to stream-json.
+            if inp.guard_quiet_prompt:
+                kwargs["guard_quiet_prompt"] = True
             return adapter.run_acp_turn(inp.prompt, conversation_id=sid, effort=inp.effort,
                                         on_permission_request=self._request_bridge(inp), **kwargs, **extras)
         extras.pop("fork_session", None)

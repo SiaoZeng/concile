@@ -974,6 +974,7 @@ class AgyAdapter:
         access_mode: str = "read-only",
         timeout: int = 1800,
         idle_timeout: int = 0,
+        guard_quiet_prompt: bool = False,
         max_timeout: Optional[int] = None,
         mcp_profile: str = "lean",
         allow_slash_commands: bool = False,
@@ -1084,6 +1085,7 @@ class AgyAdapter:
                 on_thinking=on_thinking,
                 on_status=on_status,
                 on_session_bound=_bound,
+                guard_quiet_prompt=guard_quiet_prompt,
                 on_context_delivered=on_context_delivered,
                 on_permission_request=on_permission_request,
             )

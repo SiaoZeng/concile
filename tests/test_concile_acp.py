@@ -1260,3 +1260,56 @@ def test_pool_ttl_never_closes_a_seat_client_while_its_continuation_streams(tmp_
         assert pool.metrics()["evictions"]["ttl"] == 1 and adapter._seat_clients.peek("room:hermes") is None
     finally:
         pool.close_all()
+
+
+@pytest.mark.parametrize("result", [{}, None, [], {"stopReason": "bogus"}, {"stopReason": 1},
+                                     {"stopReason": "end_turn", "stop_reason": "cancelled"}])
+def test_invalid_prompt_reply_preserves_output_without_continuation(tmp_path, result):
+    script = _LATE_OUTPUT_AGENT.replace('{"stopReason": "end_turn"}', repr(result))
+    fake = _write_fake_acp_server(tmp_path, "invalid_reply", script)
+    late = []
+    client = AcpClient(provider_id="my-hermes", command=[str(fake)], flavor="hermes", on_continuation=late.append)
+    try:
+        with pytest.raises(TurnExecutionError) as error:
+            client.run_turn("index", workspace_path=str(tmp_path), access_mode="full-access", timeout=5)
+        assert error.value.outcome_unknown and error.value.thread_id == "ses_late"
+        assert error.value.pause_autopilot
+        assert error.value.partial_text == "Started." and error.value.i18n_key == "provider.invalid_stop"
+    finally:
+        client.close()
+    assert not late
+
+
+def test_usage_does_not_confirm_delivery_of_malformed_reply(tmp_path):
+    script = _LATE_OUTPUT_AGENT.replace('{"stopReason": "end_turn"}', '{}').replace(
+        '{"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Started."}}',
+        '{"sessionUpdate": "usage_update", "used": 1, "size": 1000}')
+    fake = _write_fake_acp_server(tmp_path, "empty_reply", script)
+    delivered = []
+    adapter = AcpAdapter("agy_acp", command=[str(fake)])
+    try:
+        with pytest.raises(TurnExecutionError) as error:
+            adapter.run_turn("empty", access_mode="full-access", workspace_path=str(tmp_path), timeout=5,
+                             on_context_delivered=lambda: delivered.append(True))
+        assert error.value.outcome_unknown and not delivered
+    finally:
+        adapter.close()
+
+
+def test_ongoing_tool_exempts_quiet_autopilot_prompt(tmp_path, monkeypatch):
+    from concile.providers.acp import adapter as acp
+
+    monkeypatch.setattr(acp, "_QUIET_PROMPT_LIMIT_S", 0.25)
+    script = _LATE_OUTPUT_AGENT.replace('        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})', '''
+        update({"sessionUpdate": "tool_call", "toolCallId": "test", "status": "in_progress"})
+        __import__("time").sleep(0.65)
+        update({"sessionUpdate": "tool_call_update", "toolCallId": "test", "status": "completed"})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stop_reason": "end_turn"}})''')
+    fake = _write_fake_acp_server(tmp_path, "silent_tool", script)
+    adapter = AcpAdapter("agy_acp", command=[str(fake)])
+    try:
+        out = adapter.run_turn("index", access_mode="full-access", workspace_path=str(tmp_path), timeout=5,
+                               idle_timeout=0, guard_quiet_prompt=True)
+        assert out["stop_reason"] == "end_turn" and out["tool_calls"][0]["status"] == "completed"
+    finally:
+        adapter.close()

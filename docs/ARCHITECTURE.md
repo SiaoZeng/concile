@@ -1,8 +1,8 @@
-# Architecture — Concile 1.3.0
+# Architecture — Concile 1.3.1
 
 > 🌐 Languages: [English README](../README.md) · [Deutsch](../README.de.md) · [繁體中文（台灣）](../README.zh-TW.md)
 
-Concile is a **single-owner local worker** backed by **SQLite WAL**, serving a **single-file SEP-1865 MCP Apps UI** to every desktop host, with zero external Python runtime dependencies (Python 3.9+ stdlib). This document describes the code as of 1.3.0; module paths are links into the repository. Security details live in [SECURITY.md](../SECURITY.md), provider and slash-command behavior in [PROVIDERS_AND_SLASH.md](PROVIDERS_AND_SLASH.md), installation, backups and maintenance in [INSTALLATION.md](INSTALLATION.md).
+Concile is a **single-owner local worker** backed by **SQLite WAL**, serving a **single-file SEP-1865 MCP Apps UI** to every desktop host, with zero external Python runtime dependencies (Python 3.9+ stdlib). This document describes the code as of 1.3.1; module paths are links into the repository. Security details live in [SECURITY.md](../SECURITY.md), provider and slash-command behavior in [PROVIDERS_AND_SLASH.md](PROVIDERS_AND_SLASH.md), installation, backups and maintenance in [INSTALLATION.md](INSTALLATION.md).
 
 ---
 
@@ -41,6 +41,16 @@ flowchart LR
 ```
 
 The default `<data_dir>` is `~/.concile` (`CONCILE_DATA_DIR`, `--data-dir`). Exactly one process owns a data directory (the worker, or a standalone/HTTP server); MCP hosts reach it through the stdio proxy over the user-private Unix socket.
+
+The proxy and Hermes use the same launcher. A daemon thread waits on each child started here, even after the startup handshake completes. Closing the proxy leaves a running worker independent. On macOS and Linux, recovery checks for zombie state after a successful signal-zero probe. Only the spawning process collects the exit status. Hermes reads bridge status and the actual URL from the data directory's handshake, without starting a worker for a status query.
+
+### When an ACP prompt stays open
+
+Concile expects a [terminal prompt response](https://agentclientprotocol.com/protocol/v1/prompt-turn). Only `end_turn` permits a post-settlement continuation. Invalid replies preserve partial output and require human review before Autopilot can continue. A peer's successful answer cannot authorize a new wave in that case.
+
+A pending prompt reports five minutes without output once per quiet period. In interactive Autopilot, fifteen minutes without progress interrupt the prompt, request cancellation and retire the connection. Progress includes text, reasoning, plan and tool events. Usage counters and command lists alone cannot extend the wait. Active tools and pending approvals are exempt from this extra guard. Ordinary chat, goals, workflows, schedules and explicit deadlines keep their configured limits. An explicit `CONCILE_IDLE_TIMEOUT` takes precedence, including zero to permit silent work.
+
+For diagnosis, correlate the queued, quiet, cancelled, timed-out and settled log entries by the process-local `trace` number. The `received` flag records whether the reader matched the response before delivery on the session lane. A false value alone cannot establish whether the provider sent a reply. No prompt content or native session identifier is needed for this trace.
 
 ---
 

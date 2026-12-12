@@ -202,6 +202,7 @@ class WaveContext:
     ap_max_rounds: int
     ap_session: Optional[AutopilotSession]
     all_enabled_handles: List[str]
+    guard_quiet_prompt: bool = False
     ap_in_flight: Tuple[str, ...] = ()
     ap_late_results: Tuple[str, ...] = ()
     ap_prompt_override: str = ""

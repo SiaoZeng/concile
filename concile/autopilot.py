@@ -564,6 +564,14 @@ def _check_signals(r: _Round, failed: List[str], timeouts: List[str], allow_part
     if limited:
         return usage_limit_stop_decision(limited, done_seats=r.done - r.inflight,
                                          no_progress_streak=r.streak, stance_key=r.stance, locale=r.locale)
+    # A missing prompt acknowledgement can leave a mutation in doubt. A successful
+    # peer cannot make a new wave safe. The coordinator drains any peers still running.
+    blocked = [str(item["handle"]) for item in r.results if item.get("pause_autopilot")]
+    if blocked:
+        timeout = any(h in timeouts for h in blocked)
+        return _stop(r, reason_code="seat_timeout" if timeout else "seat_error",
+                     text=t("autopilot.stop.timeout" if timeout else "autopilot.stop.error", r.locale,
+                            seats=_seats(blocked)), done=r.done - r.inflight - set(blocked))
     if failed and len(failed) == len(r.results):
         if r.inflight:
             return {

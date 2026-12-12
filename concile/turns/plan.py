@@ -182,6 +182,7 @@ class TurnTimeouts:
     timeout: int  # total turn timeout (seconds)
     idle: int  # idle freeze guard (0: off)
     auto_max: Optional[int]  # progress-extended ceiling (0: unlimited, None: no auto-extension)
+    guard_quiet_prompt: bool = False
 
 
 # --------------------------------------------------------------------------- step 1: route the command
@@ -434,7 +435,7 @@ def coalescing_reply(required_seqs: Sequence[int],
 
 def plan_timeouts(env: Mapping[str, str], *, timeout: Optional[int], long_horizon: bool,
                   scheduled_limits: Optional[Mapping[str, Any]], workflow_active: bool,
-                  goal_budget: Optional[Tuple[int, int]]) -> TurnTimeouts:
+                  goal_budget: Optional[Tuple[int, int]], interactive_autopilot: bool = False) -> TurnTimeouts:
     """Turn timeouts from the environment (`CONCILE_*_TIMEOUT`), the request and a goal's remaining budget.
 
     `goal_budget` is `(budget_seconds, used_seconds)` of the run's goal when it has a seconds budget.
@@ -484,7 +485,10 @@ def plan_timeouts(env: Mapping[str, str], *, timeout: Optional[int], long_horizo
         total = min(total, max(1, int(scheduled_limits["seconds"])))
         idle = total if idle <= 0 else min(idle, total)
         auto_max = None
-    return TurnTimeouts(timeout=total, idle=idle, auto_max=auto_max)
+    # An explicit idle policy (including 0) wins. A silent job may be intentional outside a chat wave.
+    guard = (interactive_autopilot and auto_extend and not long_horizon and goal_budget is None
+             and scheduled_limits is None and not str(env.get("CONCILE_IDLE_TIMEOUT") or "").strip())
+    return TurnTimeouts(timeout=total, idle=idle, auto_max=auto_max, guard_quiet_prompt=guard)
 
 
 def _turn_max_timeout(raw: str, turn_default: int) -> int:

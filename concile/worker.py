@@ -1018,6 +1018,15 @@ def _replace_stale_worker(
     return False
 
 
+def _reap_worker(proc: subprocess.Popen) -> None:
+    """The proxy may outlive many workers. Wait only for the exact child that we started."""
+    try:
+        code = proc.wait()
+        logger.info("Concile worker pid=%d exited code=%d", proc.pid, code)
+    except OSError:
+        logger.warning("could not collect worker pid=%d", proc.pid, exc_info=True)
+
+
 def ensure_worker_running(
     data_dir: Union[str, Path],
     *,
@@ -1106,6 +1115,9 @@ def ensure_worker_running(
                 close_fds=True,
             )
 
+        # start_new_session isolates signals but leaves this process responsible for wait().
+        # Popen serializes wait/poll. A daemon waiter also lets the host exit before the worker.
+        threading.Thread(target=_reap_worker, args=(proc,), name="concile-worker-wait", daemon=True).start()
         deadline = time.monotonic() + max(1.0, float(start_timeout))
         delay = 0.04
         while time.monotonic() < deadline:

@@ -34,6 +34,8 @@ class TimeoutPolicy:
 class TurnTimeoutError(TimeoutError):
     """TimeoutError carrying any partial output and thread identity observed before expiry."""
 
+    pause_autopilot: bool = False  # do not launch a follow-up wave until a human resumes
+
     def __init__(
         self,
         message: str,

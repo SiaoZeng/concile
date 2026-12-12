@@ -18,8 +18,6 @@ import sqlite3
 import subprocess
 import sys
 import threading
-import time
-import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any, Optional, Tuple
@@ -56,8 +54,6 @@ CONCILE_PORT = _parse_port(os.environ.get("CONCILE_HTTP_PORT"))
 CONCILE_URL = f"http://{CONCILE_HOST}:{CONCILE_PORT}/"
 _START_TIMEOUT_S = 12.0
 
-# Loopback health checks must never be routed through HTTP(S)_PROXY environment settings.
-_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _START_LOCK = threading.Lock()
 
 
@@ -132,19 +128,14 @@ def _t(key: str, locale: Optional[str] = None, **kwargs: Any) -> str:
         return key
 
 
-def _health() -> Optional[dict]:
+def _worker_status() -> dict:
+    """Passive, data-directory scoped status. A loopback HTTP responder proves no ownership."""
     try:
-        with _NO_PROXY_OPENER.open(f"{CONCILE_URL}health", timeout=1.2) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return data if isinstance(data, dict) else None
-    except Exception:
-        logger.debug("Concile HTTP health check failed", exc_info=True)
-        return None
-
-
-def _is_running() -> bool:
-    data = _health()
-    return bool(data and data.get("ok") and data.get("server", "concile") == "concile")
+        return _load_worker_mod().WorkerClient(CONCILE_DATA_DIR).handshake(
+            expected_data_dir=CONCILE_DATA_DIR, timeout=1.5)
+    except (ImportError, OSError, RuntimeError, ValueError):
+        logger.debug("Concile worker handshake unavailable", exc_info=True)
+        return {}
 
 
 def _port_in_use() -> bool:
@@ -212,64 +203,21 @@ def _open_reported_url(info: Optional[str]) -> bool:
 def _ensure_http_server(locale: Optional[str] = None) -> Tuple[bool, str]:
     loc = locale or _active_locale()
     with _START_LOCK:  # concurrent /concile invocations must not race two servers onto one port
-        # Prefer the canonical UDS worker for CONCILE_DATA_DIR so we never confuse a foreign data_dir on the same port.
-        try:
-            worker_mod = _load_worker_mod()
-            client = worker_mod.WorkerClient(CONCILE_DATA_DIR)
-            client.handshake(expected_data_dir=CONCILE_DATA_DIR, timeout=1.5)
-            ensured = client.call("worker/ensure_http", {"host": CONCILE_HOST, "port": CONCILE_PORT}, timeout=5.0)
-            active_url = str((ensured or {}).get("http_url") or CONCILE_URL)
-            if active_url:
-                return True, active_url
-        except Exception:
-            logger.debug("Concile worker could not ensure the HTTP bridge; probing the port instead", exc_info=True)
-        if _is_running():
-            return True, CONCILE_URL
-        if _port_in_use():
+        if _port_in_use() and not _worker_status().get("http_url"):
             return False, _t("hermes_plugin.port_busy", loc, port=CONCILE_PORT)
         server_script = CONCILE_REPO / "concile_server.py"
         if not server_script.is_file():
             return False, _t("hermes_plugin.server_missing", loc, path=server_script)
-        log_dir = CONCILE_DATA_DIR
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = log_dir / "concile-http.log"
-        env = dict(os.environ)
-        env.setdefault("PYTHONUNBUFFERED", "1")
-        with os.fdopen(os.open(log_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "ab") as log_fh:
-            proc = subprocess.Popen(
-                [
-                    _python_bin(),
-                    str(server_script),
-                    "--worker",
-                    "--http",
-                    "--host",
-                    CONCILE_HOST,
-                    "--port",
-                    str(CONCILE_PORT),
-                    "--data-dir",
-                    str(CONCILE_DATA_DIR),
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=log_fh,
-                stderr=log_fh,
-                cwd=str(CONCILE_REPO),
-                env=env,
-                start_new_session=True,
-            )
-        deadline = time.monotonic() + _START_TIMEOUT_S
-        delay = 0.05
-        while time.monotonic() < deadline:
-            if _is_running():
-                return True, CONCILE_URL
-            code = proc.poll()
-            if code is not None:
-                # Fail fast with the real reason instead of waiting for the full timeout.
-                if _is_running():  # another instance won the race for the port
-                    return True, CONCILE_URL
-                return False, _t("hermes_plugin.exited", loc, code=code, log=log_path)
-            time.sleep(delay)
-            delay = min(0.3, delay * 1.5)
-        return False, _t("hermes_plugin.start_timeout", loc, log=log_path)
+        try:
+            status = _load_worker_mod().ensure_worker_running(
+                CONCILE_DATA_DIR, python_bin=_python_bin(), start_timeout=_START_TIMEOUT_S,
+                http_host=CONCILE_HOST, http_port=CONCILE_PORT)
+            if status.get("http_url"):
+                return True, str(status["http_url"])
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            # WorkerError can include a log tail. Keep it out of the chat and host logs.
+            logger.warning("Concile bridge unavailable (%s)", type(exc).__name__)
+        return False, _t("hermes_plugin.unavailable", loc, log=CONCILE_DATA_DIR / "run" / "worker.log")
 
 
 def _handle_concile_command(raw_args: str) -> str:
@@ -291,16 +239,16 @@ def _handle_concile_command(raw_args: str) -> str:
             return _t("hermes_plugin.lang_failed", loc)
 
     if cmd == "status":
-        data = _health()
-        running = bool(data and data.get("ok"))
-        version = f" v{data.get('version')}" if running and data and data.get("version") else ""
+        data = _worker_status()
+        running = bool(data.get("http_url"))
+        version = f" v{data.get('server_version')}" if running and data.get("server_version") else ""
         state = _t("hermes_plugin.status_active" if running else "hermes_plugin.status_stopped", loc)
         return _t(
             "hermes_plugin.status_line",
             loc,
             state=state,
             version=version,
-            url=CONCILE_URL,
+            url=data.get("http_url") or CONCILE_URL,
             db=_db_path(),
             lang=loc,
         )
