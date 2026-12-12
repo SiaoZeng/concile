@@ -28,7 +28,8 @@ def _default_html_path() -> Path:
     override = (os.environ.get("CONCILE_APP_HTML") or "").strip()
     if override:
         return Path(override).expanduser()
-    return _REPO_ROOT / "ui" / "dist" / "concile.html"
+    packaged = Path(__file__).with_name("concile.html")
+    return packaged if packaged.is_file() else _REPO_ROOT / "ui" / "dist" / "concile.html"
 
 
 def _missing_bundle_html() -> str:

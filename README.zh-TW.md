@@ -9,8 +9,8 @@
 [![授權: MIT](https://img.shields.io/badge/授權-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20純標準函式庫-3776AB)](#)
 [![協定](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
-[![UI 封裝](https://img.shields.io/badge/UI%20單檔-471.2%20KiB%20CSP%20安全-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc--26-acyclic-typescript-modules)
-[![測試](https://img.shields.io/badge/測試-1990%20項通過-brightgreen)](#測試與開發)
+[![UI 封裝](https://img.shields.io/badge/UI%20單檔-474.3%20KiB%20CSP%20安全-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc--26-acyclic-typescript-modules)
+[![CI](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml)
 
 <p>
   <a href="README.md">English</a> ·
@@ -34,6 +34,8 @@
 - **內建即時多語系切換（`EN` / `DE` / `zh-TW`）：** 可在標頭列即時切換（`🌐 EN` / `🌐 繁中` / `🌐 DE`），或透過網址參數 `?lang=zh-TW`、Hermes 指令 `/concile lang zh-TW` 與環境變數 `CONCILE_LANG=zh-TW` 設定。
 
 ---
+
+**開發中** · 切換聊天室時，系統會保留草稿與已選取的附件，直到關閉介面。若最後一次交接因用量限制而暫停，可稍後繼續。 [更新紀錄](CHANGELOG.md#unreleased)
 
 ## 1.3.0 新功能
 
@@ -150,11 +152,13 @@ Concile 採用 **Fail-Closed（預設封閉）** 權限模型：全新建立的�
 # 驗證 Python 3.9+ 語法與位元組碼相容性
 /usr/bin/python3 -m compileall -q concile concile_server.py
 
-# 執行完整回歸測試套件（1990 項測試 — CI 驗證 Python 3.9 via uv、3.12 與 3.13）
+npm --prefix ui ci
+ui/node_modules/.bin/playwright install chromium
+
+# 執行完整回歸測試套件（CI 驗證 Python 3.9 via uv、3.12 與 3.13）
 uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
 
 # 修改 ui/src/* 後重新建置單檔 UI（型別檢查 + 建置 + 大小預算）
-npm --prefix ui ci
 npm --prefix ui run check
 
 # 發佈版本：單一來源（concile/__init__.py）；會更新所有副本，--check 可回報不一致
