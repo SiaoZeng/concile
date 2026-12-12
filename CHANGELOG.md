@@ -6,9 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ## [Unreleased]
 
 ### Added
+- Codex and Antigravity instances support [per-model context settings](docs/compaction-strategies.md). The composer shows the last window reported by the provider, including after compaction.
 - Codex instances support [hybrid, provider-managed and Concile-managed context compaction](docs/compaction-strategies.md). The [read-only report](docs/compaction-report.md) compares attempt frequency and duration. The live seat shows compaction, state checks and native goal activity.
 
 ### Changed
+- Antigravity ACP uses the same 75% default window threshold as Codex. The previous 200,000-token cap is now opt-in. A reported occupancy of zero clears the previous sample.
 - Autopilot offers ∞, 12, 30, 60 and 120 rounds for the next run. Existing limits stay selectable. Only zero removes the round cap. Negative values retain the old minimum of one round. Uncapped runs still honor Stop, human intervention and stagnation checks, including repeated cycles between work and discussion. Completed waves release their results from the coordinator while the room keeps its history.
 - **A provider usage limit parks only the limited seat:** until now one seat hitting its quota paused the whole Autopilot session, although the other seats could have gone on. The coordinator now parks the limited seat (no further wave, wake or handoff, not counted for the quorum; note "… is parked; the other seats continue") and wakes it once its reset time has passed. An unknown or already past reset time keeps it parked for the session, so a stale reset never wakes it into the same limit again. The session pauses with `usage_limit` (resumable) only when no other seat is left, or when the others reach the quorum while one is parked.
 

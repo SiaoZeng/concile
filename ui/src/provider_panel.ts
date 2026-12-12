@@ -1,4 +1,5 @@
 import { instanceAction } from './actions';
+import { contextEditor, contextRows, type ContextRow, saveContextRows } from './context_profiles';
 import { getLocale, isSharedKey, localizedAccessModeOption, localizedProviderLabel, t } from './i18n';
 import { escapeHtml } from './markdown';
 import { D, H, S, ST, store } from './state';
@@ -121,6 +122,7 @@ export const reasonText = (code: string | undefined, detail: string | undefined)
 
 /** Editable text of a stored config value for the field's control. */
 function fieldText(f: DriverConfigField, v: any): string {
+  if (f.kind === 'context') return '';
   if (f.kind === 'bool') return v === true ? 'true' : 'false';
   if (f.kind === 'lines') return Array.isArray(v) ? v.join('\n') : '';
   if (f.kind === 'headers') {
@@ -148,6 +150,7 @@ export interface InstanceDraft {
   /** Stored config; keys the form does not edit are saved unchanged. */
   base: Record<string, any>;
   fields: Record<string, string>;
+  context: ContextRow[];
   env: EnvRow[];
 }
 
@@ -164,6 +167,7 @@ export function newInstanceDraft(form: DriverDescriptor, prev?: InstanceDraft): 
     enabled: true,
     base: {},
     fields,
+    context: contextRows(undefined),
     env: [],
   };
 }
@@ -172,7 +176,12 @@ export function draftFromInstance(inst: ProviderInstance, form: DriverDescriptor
   const base: Record<string, any> = { ...(inst.config || {}) };
   const fields: Record<string, string> = {};
   // Built-in instances only allow local compaction policy changes. Keep adapter and environment locked.
-  if (inst.default) form = { ...form, fields: form.fields.filter((f) => f.name === 'compaction_strategy'), env_overlay: false };
+  if (inst.default) form = {
+    ...form,
+    fields: form.fields.filter((f) => (f.name === 'compaction_strategy' && f.kind === 'select') ||
+      (f.name === 'context_profiles' && f.kind === 'context')),
+    env_overlay: false,
+  };
   for (const f of form.fields) fields[f.name] = fieldText(f, base[f.name] ?? (f.kind === 'select' ? f.default : undefined));
   return {
     isNew: false,
@@ -184,6 +193,7 @@ export function draftFromInstance(inst: ProviderInstance, form: DriverDescriptor
     enabled: inst.enabled,
     base,
     fields,
+    context: contextRows(base.context_profiles),
     env: (inst.env || []).map((e) =>
       e.redacted
         ? { name: e.name, ref: true, text: '', redacted: true }
@@ -220,6 +230,12 @@ export function buildInstanceSave(d: InstanceDraft, existingIds: readonly string
     const focus = `f:${f.name}`;
     const label = fieldLabel(f);
     delete config[f.name];
+    if (f.kind === 'context') {
+      const result = saveContextRows(d.context);
+      if (!result.profiles) return fail(result.error, result.focus);
+      if (Object.keys(result.profiles).length) config[f.name] = result.profiles;
+      continue;
+    }
     if (f.kind === 'bool') {
       config[f.name] = raw === 'true';
       continue;
@@ -536,6 +552,16 @@ function buildInstanceEditor(d: InstanceDraft, errEl: HTMLElement): HTMLFormElem
   } else {
     // One control per schema field (`providerDrivers[].fields`, declared in concile/providers/drivers.py).
     for (const f of d.form.fields) {
+      if (f.kind === 'context') {
+        const models = ST.catalog?.providers?.[d.driver as ProviderId]?.models || [];
+        grid.append(contextEditor(d.context, d.driver === 'codex', models.map((m) => m.id),
+          fieldLabel(f), serverText(f.help_key, ''), instError ? instErrorField : '', (focus) => {
+            instError = '';
+            instFocus = focus;
+            rerenderInstances();
+          }));
+        continue;
+      }
       const val = d.fields[f.name] || '';
       const set = (v: string) => { d.fields[f.name] = v; };
       let ctl: HTMLElement;

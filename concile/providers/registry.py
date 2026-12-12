@@ -31,6 +31,7 @@ from concile.log import get_logger
 from concile.providers.acp.session import AcpProviderDriver, create_acp_adapter
 from concile.providers.base import Capabilities, InstanceSpec, ProbeResult, SeatRef, SeatSession, resolve_negotiable
 from concile.providers.compat import CompatTable
+from concile.providers.context_policy import context_profile
 from concile.providers.drivers import (
     AGY_TRANSPORT_ENV,
     DEFAULT_INSTANCE_BY_ID,
@@ -446,9 +447,10 @@ def can_fork_session(inst: Instance) -> bool:
     return inst.capabilities.room_fork == "immediate" and inst.driver.can_fork_session(inst.adapter)
 
 
-def fork_session(inst: Instance, native_session_id: str) -> str:
+def fork_session(inst: Instance, native_session_id: str, *, model: Optional[str] = None) -> str:
     """Fork a native session immediately; returns the new session id (raises on failure)."""
-    return inst.driver.fork_session(inst.adapter, native_session_id)
+    profile = context_profile(inst.spec.config, model)
+    return inst.driver.fork_session(inst.adapter, native_session_id, window_tokens=profile.window_tokens)
 
 
 def schedule_instance_for(inst: Instance) -> str:

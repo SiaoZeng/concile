@@ -55,9 +55,9 @@
     "zh-TW": "上下文壓縮"
   },
   "instance.help.compactionStrategy": {
-    "en": "When Auto-Compact is on, Concile uses the room threshold. Hybrid skips it during an active goal or when the status is unclear. Codex handles compaction on its own in Codex mode.",
-    "de": "Bei aktiver Auto-Komprimierung nutzt Concile den Grenzwert des Raums. Hybrid setzt bei laufendem Ziel oder unklarem Status aus. Im Codex-Modus entscheidet Codex selbst.",
-    "zh-TW": "開啟自動壓縮後，Concile 會依聊天室門檻壓縮。混合模式會在目標執行中或狀態不明時略過。Codex 模式由 Codex 自行決定。"
+    "en": "With Auto-Compact on, Concile checks the thresholds before each turn. Hybrid skips active or uncertain goals. Provider mode leaves automatic compaction to the provider.",
+    "de": "Bei aktiver Auto-Komprimierung prüft Concile die Schwellen vor jedem Turn. Hybrid pausiert bei laufendem oder unklarem Ziel. Im Provider-Modus entscheidet allein der Anbieter.",
+    "zh-TW": "開啟自動壓縮後，Concile 會在每回合前檢查門檻。混合模式會在目標進行中或狀態不明時略過。供應商模式由供應商自行決定。"
   },
   "instance.field.retry": {
     "en": "Retry policy (key=value per line)",
@@ -163,5 +163,15 @@
     "en": "an env entry would inject code into the provider (e.g. DYLD_*, LD_PRELOAD, NODE_OPTIONS, GIT_CONFIG_*); remove it",
     "de": "ein Env-Eintrag würde Code in den Provider einschleusen (z. B. DYLD_*, LD_PRELOAD, NODE_OPTIONS, GIT_CONFIG_*); entferne ihn",
     "zh-TW": "某個環境變數項目會將程式碼注入供應商程序（例如 DYLD_*、LD_PRELOAD、NODE_OPTIONS、GIT_CONFIG_*）；請將其移除"
+  },
+  "instance.field.contextProfiles": {
+    "en": "Context per model",
+    "de": "Kontext je Modell",
+    "zh-TW": "各模型的上下文"
+  },
+  "instance.help.contextProfiles": {
+    "en": "Blank fields inherit the instance defaults. Zero disables the extra token cap. Providers may compact earlier.",
+    "de": "Leere Felder übernehmen die Instanzvorgaben. Null deaktiviert die zusätzliche Token-Grenze. Anbieter können früher komprimieren.",
+    "zh-TW": "留空會沿用執行個體的預設值。設為零可停用額外的詞元上限。供應商可能會提前壓縮。"
   }
 }

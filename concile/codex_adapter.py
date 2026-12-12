@@ -460,6 +460,11 @@ def _error_message(error: Any) -> str:
     return str(error.get("message") if isinstance(error, dict) else error or "")
 
 
+def _window_override(value: Optional[int]) -> Optional[int]:
+    """Only positive token counts can override native defaults, on either transport."""
+    return value if type(value) is int and value > 0 else None
+
+
 def _note_result(transport: str, tid: str, turn_id: str, model: str, effort: str, note: str) -> Dict[str, Any]:
     """Result of a native slash RPC that answered without a model turn (no prompt delivered)."""
     return {"transport": transport, "thread_id": tid, "turn_id": turn_id, "model": model or MODEL_FALLBACK,
@@ -1105,10 +1110,14 @@ class CodexAppServerClient:
             params["cursor"] = cursor
         return self._request("thread/turns/list", params, timeout=15.0)
 
-    def fork_thread(self, thread_id: str) -> Dict[str, Any]:
+    def fork_thread(self, thread_id: str, *, model_context_window: Optional[int] = None) -> Dict[str, Any]:
         """Native `thread/fork` for `/fork` session lineage (P1-C3)."""
         self.connect()
-        return self._request("thread/fork", {"threadId": str(thread_id)}, timeout=20.0)
+        params: Dict[str, Any] = {"threadId": str(thread_id)}
+        window = _window_override(model_context_window)
+        if window is not None:
+            params["config"] = {"model_context_window": window}
+        return self._request("thread/fork", params, timeout=20.0)
 
     def list_skills(self, workspace_path: str = "") -> List[Dict[str, Any]]:
         """Discover Codex skills via `skills/list` (P1-C2)."""
@@ -1148,6 +1157,7 @@ class CodexAppServerClient:
         goal_mode: bool = False,
         automatic_compact: bool = False,
         compaction_strategy: Optional[str] = None,
+        model_context_window: Optional[int] = None,
         observe_continuation: bool = False,
         budget_tokens: Optional[int] = None,
         on_delta: Optional[DeltaCallback] = None,
@@ -1168,7 +1178,7 @@ class CodexAppServerClient:
             timeout=timeout, idle_timeout=idle_timeout, max_timeout=max_timeout, attachment_inputs=attachment_inputs,
             output_schema=output_schema, slash_command=slash_command, goal_mode=goal_mode,
             automatic_compact=automatic_compact, compaction_strategy=compaction_strategy,
-            observe_continuation=observe_continuation,
+            model_context_window=model_context_window, observe_continuation=observe_continuation,
             budget_tokens=budget_tokens, on_delta=on_delta, on_thinking=on_thinking, on_status=on_status,
             on_turn_started=on_turn_started, on_session_bound=on_session_bound, on_mutating_send=on_mutating_send,
             on_goal_event=on_goal_event, on_context_delivered=on_context_delivered,
@@ -1315,6 +1325,11 @@ class _TurnRun:
             p["cwd"] = self.kw["workspace_path"]
         if self.resolved_model:
             p["model"] = self.resolved_model
+        # Loaded threads can retain their previous setting. Only tokenUsage reports the
+        # effective window. Never recycle a shared connection to force another thread to reload.
+        window = _window_override(self.kw["model_context_window"])
+        if window is not None:
+            p["config"] = {"model_context_window": window}
         return p
 
     def _bind_thread(self) -> None:
@@ -2046,6 +2061,7 @@ def run_codex_exec_fallback(
     on_proc_started: Optional[Callable[[subprocess.Popen], None]] = None,
     on_proc_finished: Optional[Callable[[subprocess.Popen], None]] = None,
     mcp_profile: str = "lean",
+    model_context_window: Optional[int] = None,
 ) -> Dict[str, Any]:
     binary = codex_bin or find_codex_bin()
     if not binary:
@@ -2072,24 +2088,23 @@ def run_codex_exec_fallback(
                 "-o",
                 str(out_file),
             ]
-            if model:
-                cmd.extend(["-m", model])
-            if effort and effort.lower() in _VALID_EFFORTS:
-                cmd.extend(["-c", f'model_reasoning_effort="{effort.lower()}"'])
-            cmd.extend(build_codex_mcp_override_args(mcp_profile))
-            cmd.extend([thread_id, "-"])
             transport = TRANSPORT_EXEC_RESUME
         else:
             cmd = [binary, "exec", "--skip-git-repo-check", "--sandbox", sandbox, "-o", str(out_file)]
             if cwd:
                 cmd.extend(["-C", cwd])
-            if model:
-                cmd.extend(["-m", model])
-            if effort and effort.lower() in _VALID_EFFORTS:
-                cmd.extend(["-c", f'model_reasoning_effort="{effort.lower()}"'])
-            cmd.extend(build_codex_mcp_override_args(mcp_profile))
-            cmd.append("-")
             transport = TRANSPORT_EXEC
+        if model:
+            cmd.extend(["-m", model])
+        if effort and effort.lower() in _VALID_EFFORTS:
+            cmd.extend(["-c", f'model_reasoning_effort="{effort.lower()}"'])
+        window = _window_override(model_context_window)
+        if window is not None:
+            cmd.extend(["-c", f"model_context_window={window}"])
+        cmd.extend(build_codex_mcp_override_args(mcp_profile))
+        if thread_id:
+            cmd.append(thread_id)
+        cmd.append("-")
 
         returncode, raw_stdout, raw_stderr = _run_exec_process(
             cmd, cwd, clean_prompt, timeout, thread_id, cancellation_requested, on_proc_started, on_proc_finished,
@@ -2142,6 +2157,7 @@ class _AdapterTurn:
     sandbox: str
     timeout: int
     mcp_profile: str
+    model_context_window: Optional[int]
     room_id: str
     seat: str
     run_id: str
@@ -2249,7 +2265,7 @@ class _AdapterTurn:
                 model=self.model, effort=self.effort, sandbox=self.sandbox, timeout=self.timeout,
                 codex_bin=self.adapter._codex_bin, cancellation_requested=self.exec_cancelled,
                 on_proc_started=self.register_exec, on_proc_finished=self.unregister_exec,
-                mcp_profile=self.mcp_profile,
+                mcp_profile=self.mcp_profile, model_context_window=self.model_context_window,
             )
             if self.on_context_delivered is not None:
                 self.on_context_delivered()
@@ -2431,8 +2447,8 @@ class CodexAdapter:
     def list_turns(self, thread_id: str, *, cursor: Optional[str] = None) -> Dict[str, Any]:
         return self._client_for_thread(thread_id).list_turns(thread_id, cursor=cursor)
 
-    def fork_thread(self, thread_id: str) -> Dict[str, Any]:
-        return self._client_for_thread(thread_id).fork_thread(thread_id)
+    def fork_thread(self, thread_id: str, *, model_context_window: Optional[int] = None) -> Dict[str, Any]:
+        return self._client_for_thread(thread_id).fork_thread(thread_id, model_context_window=model_context_window)
 
     def list_skills(self, workspace_path: str = "") -> List[Dict[str, Any]]:
         try:
@@ -2464,6 +2480,7 @@ class CodexAdapter:
         goal_mode: bool = False,
         automatic_compact: bool = False,
         compaction_strategy: Optional[str] = None,
+        model_context_window: Optional[int] = None,
         observe_continuation: bool = False,
         budget_tokens: Optional[int] = None,
         on_delta: Optional[DeltaCallback] = None,
@@ -2500,6 +2517,7 @@ class CodexAdapter:
             adapter=self, client=active_client, prompt=prompt, workspace_path=workspace_path, model=model, effort=effort,
             sandbox=effective_sandbox, timeout=timeout, mcp_profile=norm_mcp, room_id=eff_room, seat=eff_seat,
             run_id=eff_run, bound_thread_id=thread_id, on_session_bound=on_session_bound,
+            model_context_window=model_context_window,
             on_mutating_send=on_mutating_send, on_turn_started=on_turn_started,
             on_context_delivered=on_context_delivered, cancellation_requested=cancellation_requested,
             # An ID supplied by the caller can have prior work in flight. A newly created thread
@@ -2523,7 +2541,7 @@ class CodexAdapter:
                 prompt, workspace_path=workspace_path, thread_id=thread_id, model=model, effort=effort,
                 sandbox=effective_sandbox, timeout=timeout, idle_timeout=idle_timeout, max_timeout=max_timeout,
                 automatic_compact=automatic_compact, compaction_strategy=compaction_strategy,
-                observe_continuation=observe_continuation,
+                model_context_window=model_context_window, observe_continuation=observe_continuation,
                 **({"output_schema": output_schema} if output_schema else {}),
                 **({"attachment_inputs": attachment_inputs} if attachment_inputs else {}),
                 slash_command=slash_command, goal_mode=goal_mode, budget_tokens=budget_tokens,

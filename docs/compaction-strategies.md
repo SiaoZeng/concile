@@ -1,14 +1,41 @@
-# Codex compaction strategies
+# Context windows and compaction strategies
 
-In the provider instance editor, edit the built-in Codex instance and choose a compaction strategy. This setting applies across rooms using that instance. Save while the instance is idle. The existing adapter and its thread bindings stay in place. Retry settings and environment overrides remain locked.
+Edit a Codex or Antigravity provider instance while it is idle. Its settings apply to all rooms using that instance. Built-in instances keep their existing transport, retry and environment restrictions. The room's Auto-Compact switch gates all proactive requests from Concile. Manual `/compact` remains available on supported transports. Native compaction can happen independently.
 
-Room Auto-Compact controls whether Concile considers proactive compaction. When enabled, Concile first checks its existing usage threshold and cooldown. The strategy only affects eligible automatic requests. A manual `/compact` remains available in every mode. Codex can still compact internally.
+## Model profiles
 
-| Instance setting | When Concile requests compaction |
+Set instance defaults in the first row and override individual fields by exact model ID. Clear a field to inherit it. The settings are stored in the existing instance configuration under `context_profiles`. The key `*` denotes instance defaults. The editor accepts up to 64 profiles, including that row.
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `window_tokens` | Provider default | Positive token count. Codex receives a window request. Antigravity ACP uses it solely as a local budget. |
+| `compact_percent` | 75 | Integer from 1 to 100. A pre-turn check compares occupancy to this percentage of the smaller of the reported window and configured budget. |
+| `active_tokens` | 0 | Additional absolute threshold. Zero disables it, including an inherited cap. Set 200000 to restore the previous Antigravity cap. |
+
+For example, an instance can override the window for one model while retaining the percentage from the first row.
+
+```json
+{
+  "context_profiles": {
+    "*": {"compact_percent": 75},
+    "gpt-6.3-astra": {"window_tokens": 872000, "active_tokens": 0}
+  }
+}
+```
+
+Use a window supported by your model and account. Codex receives `model_context_window` on thread start, resume, fork and exec. No global CLI settings change. Codex 0.177.3 in a controlled test reported 828,400 usable tokens for a request of 872,000. A loaded thread kept the previous window on warm resume. To apply a change to an existing thread, restart its Concile worker while idle and resume the thread. A historical sample may appear first. Verify the window in the indicator tooltip after a new turn.
+
+For example, 75% of a reported 828,400 is 621,300 tokens. For an Antigravity ACP window of 1,048,576 it is 786,432. These are pre-turn triggers, subject to cooldown and strategy. The indicator always uses the last reported window. With no reported window, the legacy per-turn estimate can trigger an explicit budget or cap. The existing cumulative token and cache delta checks remain independent. Antigravity stream-json lacks native compaction.
+
+## Strategies
+
+Antigravity defaults to `concile_managed` and can delegate to the provider with `provider_managed`. Codex additionally supports a hybrid strategy that checks native goals.
+
+| Codex instance setting | When Concile requests compaction |
 | --- | --- |
 | `hybrid` (default) | The thread is confirmed idle and a native goal check confirms there is no active goal. |
 | `provider_managed` | Concile skips proactive compaction. Codex manages its own context. |
-| `concile_managed` | The thread is confirmed idle. The room's usage policy applies even between turns of an active native goal. |
+| `concile_managed` | The thread is confirmed idle. The instance usage policy applies even between turns of an active native goal. |
 
 An active thread, a missing status or an inconsistent history prevents automatic compaction in all modes. A skipped attempt leaves the usage baseline and retry cooldown untouched. Input delivery has its own readiness checks.
 
@@ -41,7 +68,7 @@ The add response identifies a queued submission. The start response identifies t
 
 ## Rollback
 
-Select `hybrid` and save while idle before downgrading to a version that lacks the setting. This clears the override and restores the original empty Codex configuration. Existing databases need no migration. Older versions reject unknown configuration keys.
+Before downgrading, clear the model profiles and instance defaults while idle. Restore `hybrid` for Codex and `concile_managed` for Antigravity. Save each instance and verify that its overrides are gone. Restart the idle worker to discard loaded Codex settings. Existing databases need no migration. Older versions reject unknown configuration keys.
 
 ## Delivery and recovery
 

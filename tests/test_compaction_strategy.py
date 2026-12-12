@@ -15,14 +15,14 @@ from concile.providers.registry import Instance, build_instance
 from concile.services.runtime import InstanceBusyError
 
 
-def test_strategy_is_scoped_to_codex_and_leaves_old_rows_unchanged():
+def test_strategy_is_scoped_to_supported_drivers_and_leaves_old_rows_unchanged():
     field = next(f for f in DRIVER_SPECS["codex"].describe()["fields"] if f["name"] == "compaction_strategy")
     assert field["enum"] == ["hybrid", "provider_managed", "concile_managed"]
     assert field["default"] == "hybrid"
     assert default_instance_spec("codex").config == {}
     assert build_instance(default_instance_spec("codex")).compaction_strategy == "hybrid"
     assert build_instance(default_instance_spec("antigravity")).compaction_strategy == "concile_managed"
-    for provider, value in [("claude", "hybrid"), ("codex", "bogus"), ("codex", False)]:
+    for provider, value in [("antigravity", "hybrid"), ("claude", "hybrid"), ("codex", "bogus"), ("codex", False)]:
         with pytest.raises(ValueError, match="compaction_strategy"):
             validate_instance(instance_id=provider, driver=provider, config={"compaction_strategy": value})
 

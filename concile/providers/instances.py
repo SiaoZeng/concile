@@ -34,7 +34,6 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Protocol, Seque
 from concile.log import get_logger
 from concile.providers.base import EnvEntry, InstanceSpec
 from concile.providers.drivers import (
-    COMPACTION_STRATEGIES,
     DEFAULT_INSTANCE_BY_ID,
     DEFAULT_INSTANCES,
     DRIVER_SPECS,
@@ -218,8 +217,13 @@ def is_builtin_default(spec: InstanceSpec) -> bool:
     if default is None or spec.driver != default.driver or spec.env:
         return False
     config = dict(spec.config)
-    if spec.driver == "codex" and config.get("compaction_strategy") in COMPACTION_STRATEGIES:
-        del config["compaction_strategy"]
+    if spec.driver in ("codex", "antigravity"):
+        try:
+            config = DRIVER_SPECS[spec.driver].validate_config(config)
+        except ValueError:
+            return False
+        config.pop("compaction_strategy", None)
+        config.pop("context_profiles", None)
     return config == DRIVER_SPECS[default.driver].validate_config(default.config)
 
 

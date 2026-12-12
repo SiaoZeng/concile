@@ -840,6 +840,9 @@ def test_orchestrator_non_blocking_fast_btw_sidecar_and_idle_fork_and_auto_compa
     fake_agy = _FakeAcpAgy()
     orch = ConcileOrchestrator(event_log=log, agy=fake_agy)
     try:
+        orch.save_provider_instance(instance_id="antigravity", driver="antigravity", config={
+            "context_profiles": {"gemini-4-neon": {"active_tokens": 200_000}},
+        })
         room = log.create_room(
             title="AGY Fast BTW",
             workspace_path=str(tmp_path),
@@ -914,6 +917,17 @@ def test_orchestrator_non_blocking_fast_btw_sidecar_and_idle_fork_and_auto_compa
         compact_calls = [c for c in fake_agy.acp_calls if c["prompt"].strip() == "/compact"]
         assert len(compact_calls) == 1
         assert compact_calls[0]["conversation_id"] == "conv_main_1"
+
+        # Provider-managed mode suppresses preflight even with an explicit, exceeded cap.
+        orch.save_provider_instance(instance_id="antigravity", driver="antigravity", config={
+            "compaction_strategy": "provider_managed", "context_profiles": {"*": {"active_tokens": 1}},
+        })
+        log.update_seat_session_meta(rid, "neon", last_usage={
+            "modelContextWindow": 1_048_576, "last": {"totalTokens": 800_000},
+        })
+        managed = orch.send_message(SendRequest(room_id=rid, prompt="@neon Continue again", wait_seconds=5))
+        assert managed["run"]["status"] == "completed"
+        assert [c for c in fake_agy.acp_calls if c["prompt"].strip() == "/compact"] == compact_calls
     finally:
         release_main.set()
         if "t_main" in locals() and t_main is not None:
@@ -923,8 +937,8 @@ def test_orchestrator_non_blocking_fast_btw_sidecar_and_idle_fork_and_auto_compa
 
 
 def test_should_auto_compact_agy_200k_active_context_cap():
-    """Point 6: AGY compacts at 200k active context tokens (ACP 1M window & legacy per-turn delta)."""
-    assert DEFAULT_COMPACT_ACTIVE_TOKENS == 200_000
+    """Point 6: AGY optionally compacts at 200k active context tokens (ACP 1M window & legacy per-turn delta)."""
+    assert DEFAULT_COMPACT_ACTIVE_TOKENS == 0
 
     # ACP `usage_update` (1M context window): 150k -> False, 210k -> True
     u_under = {"modelContextWindow": 1_048_576, "last": {"totalTokens": 150_000}, "total_tokens": 150_000}
@@ -932,7 +946,8 @@ def test_should_auto_compact_agy_200k_active_context_cap():
     assert ok_u is False
 
     u_over = {"modelContextWindow": 1_048_576, "last": {"totalTokens": 210_000}, "total_tokens": 210_000}
-    ok_o, reason_o = should_auto_compact(provider="antigravity", last_usage=u_over, last_projected_seq=10)
+    assert not should_auto_compact("antigravity", u_over)[0]
+    ok_o, reason_o = should_auto_compact("antigravity", u_over, active_tokens_threshold=200_000)
     assert ok_o is True and "210k" in reason_o
 
     # Codex on 1M window at 210k (20%) still obeys 75% rule -> False!
@@ -941,7 +956,8 @@ def test_should_auto_compact_agy_200k_active_context_cap():
 
     # Per-turn delta without a context window: `last_turn_input_tokens >= 200k` -> True; cleared by `with_compact_baseline`
     u_legacy = {"input_tokens": 900_000, "last_turn_input_tokens": 230_000, "total_tokens": 910_000}
-    ok_leg, reason_leg = should_auto_compact(provider="antigravity", last_usage=u_legacy, last_projected_seq=10)
+    assert not should_auto_compact("antigravity", u_legacy)[0]
+    ok_leg, reason_leg = should_auto_compact("antigravity", u_legacy, active_tokens_threshold=200_000)
     assert ok_leg is True and "230k" in reason_leg
     reset_u = with_compact_baseline(u_legacy, None, seq=11)
     assert "last_turn_input_tokens" not in reset_u

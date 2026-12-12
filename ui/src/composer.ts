@@ -260,13 +260,13 @@ function formatCompactTokens(n: number): string {
   return String(Math.round(n));
 }
 
-function summarizeSeatContext(usage: Record<string, any> | undefined): { label: string; level: 'ok' | 'warn' | 'danger' } | null {
+function summarizeSeatContext(usage: Record<string, any> | undefined, ctxWin: number): { label: string; level: 'ok' | 'warn' | 'danger' } | null {
   if (!usage || typeof usage !== 'object') return null;
   const lastObj = usage.last && typeof usage.last === 'object' ? usage.last : null;
-  const ctxWin = Number(usage.modelContextWindow ?? usage.context_window ?? 0);
   const lastTok = Number(lastObj?.totalTokens ?? lastObj?.inputTokens ?? 0);
-  if (ctxWin > 0 && lastObj?.compacted && lastTok <= 0) {
-    return { label: t('composer.ctxCompacted'), level: 'ok' };
+  if (ctxWin > 0 && lastTok <= 0) {
+    const prefix = lastObj?.compacted ? t('composer.ctxCompacted') : '–';
+    return { label: `${prefix} / ${formatCompactTokens(ctxWin)}`, level: 'ok' };
   }
   if (ctxWin > 0 && lastTok > 0) {
     const pct = Math.min(999, Math.round((lastTok / ctxWin) * 100));
@@ -460,7 +460,8 @@ export function updateMentionBar(): void {
   const enabledSet = new Set(enabledSeats.map((c) => c.handle));
   for (const ss of ST.seatSessions) {
     if (!enabledSet.has(ss.seat_handle) || !ss.external_thread_id) continue;
-    const summary = summarizeSeatContext(ss.last_usage);
+    const ctxWin = Number(ss.last_usage?.modelContextWindow ?? ss.last_usage?.context_window ?? 0);
+    const summary = summarizeSeatContext(ss.last_usage, ctxWin);
     if (!summary) continue;
     const seatHandle = ss.seat_handle;
     const ctxBtn = document.createElement('button');
@@ -468,6 +469,10 @@ export function updateMentionBar(): void {
     ctxBtn.className = `ctx-chip${summary.level !== 'ok' ? ` ${summary.level}` : ''}`;
     ctxBtn.textContent = `${seatHandle}: ${summary.label}`;
     ctxBtn.title = t('composer.compactTooltip', { seat: seatHandle });
+    if (ctxWin > 0) {
+      ctxBtn.title = t('composer.ctxReported', { tokens: ctxWin }) + '\n' + ctxBtn.title;
+      ctxBtn.setAttribute('aria-description', ctxBtn.title);
+    }
     ctxBtn.onclick = () => {
       const curRoom = ST.currentRoom;
       if (!curRoom) return;

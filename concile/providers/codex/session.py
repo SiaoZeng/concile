@@ -50,6 +50,7 @@ from concile.providers.base import (
     run_turn,
 )
 from concile.providers.codex.protocol import USAGE_LIMIT_ERROR_INFOS
+from concile.providers.context_policy import context_profile
 from concile.providers.drivers import compaction_strategy
 from concile.providers.failure import classify_failure, failure_message
 from concile.providers.timeouts import TurnTimeoutError
@@ -196,6 +197,9 @@ class CodexSeatSession:
             "compaction_strategy": compaction_strategy(self._inst),
             "on_mutating_send": self._guard_mutating_send(extras.get("on_mutating_send")),
         }
+        window = context_profile(self._inst.config, inp.model).window_tokens
+        if window is not None:
+            kwargs["model_context_window"] = window
         if inp.max_timeout_s is not None and self.caps.timeout_policy.progress_deadline:
             kwargs["max_timeout"] = inp.max_timeout_s
         if self.caps.mcp_profile and inp.mcp_profile == "full":

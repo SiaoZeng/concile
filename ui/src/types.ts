@@ -63,7 +63,7 @@ export interface ProviderInstance {
 }
 
 /** One field of a driver's config schema (`concile/providers/drivers.py` `ConfigField`). */
-export type DriverFieldKind = 'text' | 'url' | 'ref' | 'select' | 'lines' | 'headers' | 'bool' | 'int';
+export type DriverFieldKind = 'text' | 'url' | 'ref' | 'select' | 'lines' | 'headers' | 'bool' | 'int' | 'context';
 export interface DriverConfigField {
   name: string;
   kind: DriverFieldKind;

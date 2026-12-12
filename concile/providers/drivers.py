@@ -24,6 +24,7 @@ from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 from concile.providers.acp.flavors import GENERIC_FLAVOR, AcpFlavor, build_acp_flavors
 from concile.providers.base import AccessModeOption, Capabilities, InstanceSpec
+from concile.providers.context_policy import validate_context_profiles
 from concile.providers.openai_http import config as openai_http_config
 from concile.providers.retry import RETRY_CONFIG_KEY, RetryPolicy, normalize_retry_lines, parse_retry_lines
 from concile.providers.timeouts import TimeoutPolicy
@@ -152,7 +153,7 @@ def _reject_unknown_keys(kind: str, config: Mapping[str, Any], allowed: Tuple[st
 # --------------------------------------------------------------------------- config schemas (3K)
 
 # Field kinds of a driver config schema; the UI renders one control per kind (`ui/src/provider_panel.ts`).
-CONFIG_FIELD_KINDS = ("text", "url", "ref", "select", "lines", "headers", "bool", "int")
+CONFIG_FIELD_KINDS = ("text", "url", "ref", "select", "lines", "headers", "bool", "int", "context")
 _KIND_CHECKS: Mapping[str, Any] = {
     "text": lambda v: isinstance(v, str),
     "url": lambda v: isinstance(v, str),
@@ -160,6 +161,7 @@ _KIND_CHECKS: Mapping[str, Any] = {
     "select": lambda v: isinstance(v, str),
     "lines": lambda v: isinstance(v, (list, tuple)) and all(isinstance(x, str) for x in v),
     "headers": lambda v: isinstance(v, Mapping) and all(isinstance(k, str) and isinstance(x, str) for k, x in v.items()),
+    "context": lambda v: isinstance(v, Mapping),
     "bool": lambda v: isinstance(v, bool),
     "int": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
 }
@@ -226,6 +228,8 @@ def check_config_schema(kind: str, schema: Tuple[ConfigField, ...], config: Mapp
 
 # Generic per-instance retry override of every driver (plan 5D, `providers.retry`): `key=value` lines over the
 # driver's `retry_default`; stored only when set, so configs without an override keep their exact shape.
+CONTEXT_FIELD = ConfigField("context_profiles", "context", optional=True, label_key="instance.field.contextProfiles",
+                            help_key="instance.help.contextProfiles")
 RETRY_FIELD = ConfigField(RETRY_CONFIG_KEY, "lines", optional=True, label_key="instance.field.retry",
                           help_key="instance.help.retry")
 
@@ -308,7 +312,19 @@ COMPACTION_STRATEGIES = ("hybrid", "provider_managed", "concile_managed")
 
 def compaction_strategy(spec: InstanceSpec) -> str:
     """Only the Codex driver currently implements native-goal-aware preflight."""
-    return str(spec.config.get("compaction_strategy", "hybrid")) if spec.driver == "codex" else "concile_managed"
+    default = "hybrid" if spec.driver == "codex" else "concile_managed"
+    return str(spec.config.get("compaction_strategy", default))
+
+
+def _normalize_context_config(config: Mapping[str, Any], defaults: Mapping[str, Any]) -> Dict[str, Any]:
+    """Keep existing built-in rows byte-compatible when clearing overrides."""
+    out = {**defaults, **config}
+    profiles = validate_context_profiles(out.pop("context_profiles", {}))
+    if profiles:
+        out["context_profiles"] = profiles
+    if out["compaction_strategy"] == defaults["compaction_strategy"]:
+        del out["compaction_strategy"]
+    return out
 
 
 class CodexDriver(DriverSpec):
@@ -318,6 +334,7 @@ class CodexDriver(DriverSpec):
     config_schema = (
         ConfigField("compaction_strategy", "select", optional=True, enum=COMPACTION_STRATEGIES,
                     label_key="instance.field.compactionStrategy", help_key="instance.help.compactionStrategy"),
+        CONTEXT_FIELD,
         RETRY_FIELD,
     )
 
@@ -325,8 +342,7 @@ class CodexDriver(DriverSpec):
         return {"compaction_strategy": "hybrid"}
 
     def validate_driver_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
-        # Keep built-in rows and migrations byte-compatible. Saving the default also clears an override.
-        return {} if config == self.default_config() else dict(config)
+        return _normalize_context_config(config, self.default_config())
 
     def capabilities(self, config: Mapping[str, Any]) -> Capabilities:
         return Capabilities(
@@ -419,11 +435,20 @@ class AntigravityDriver(DriverSpec):
     kind = "antigravity"
     label = "Antigravity (Gemini / Claude)"
     credential_env = ANTIGRAVITY_CREDENTIAL_ENV
-    config_schema = (ConfigField("transport", "select", enum=AGY_TRANSPORTS, label_key="instance.field.transport",
-                                 help_key="instance.help.transport"), RETRY_FIELD)
+    config_schema = (
+        ConfigField("transport", "select", enum=AGY_TRANSPORTS, label_key="instance.field.transport",
+                    help_key="instance.help.transport"),
+        ConfigField("compaction_strategy", "select", optional=True, enum=("concile_managed", "provider_managed"),
+                    label_key="instance.field.compactionStrategy", help_key="instance.help.compactionStrategy"),
+        CONTEXT_FIELD,
+        RETRY_FIELD,
+    )
 
     def default_config(self) -> Dict[str, Any]:
-        return {"transport": "auto"}
+        return {"transport": "auto", "compaction_strategy": "concile_managed"}
+
+    def validate_driver_config(self, config: Mapping[str, Any]) -> Dict[str, Any]:
+        return _normalize_context_config(config, self.default_config())
 
     def capabilities(self, config: Mapping[str, Any]) -> Capabilities:
         acp = resolve_agy_transport(config) == "acp"

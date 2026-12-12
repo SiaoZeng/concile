@@ -24,16 +24,17 @@ from concile.i18n import t
 from concile.orchestrator_common import _MENTION_RE
 from concile.log import get_logger
 from concile.providers.base import Capabilities
+from concile.providers.context_policy import ContextProfile
 from concile.providers.drivers import default_capabilities
 
 logger = get_logger(__name__)
 
 DEFAULT_ROLLING_GRACE_S = 3.0
 
-DEFAULT_COMPACT_WINDOW_PCT = 75.0
+DEFAULT_COMPACT_WINDOW_PCT = float(ContextProfile.compact_percent)
 DEFAULT_COMPACT_EMERGENCY_PCT = 90.0
 DEFAULT_COMPACT_EMERGENCY_COOLDOWN_S = 60.0
-DEFAULT_COMPACT_ACTIVE_TOKENS = 200_000
+DEFAULT_COMPACT_ACTIVE_TOKENS = ContextProfile.active_tokens
 DEFAULT_COMPACT_TOTAL_DELTA = 3_500_000
 DEFAULT_COMPACT_CACHE_DELTA = 45_000_000
 DEFAULT_COMPACT_COOLDOWN_S = 300.0
@@ -921,6 +922,7 @@ def should_auto_compact(
     last_usage: Optional[Dict[str, Any]],
     *,
     last_projected_seq: int = 0,
+    window_tokens: Optional[int] = None,
     window_pct_threshold: float = DEFAULT_COMPACT_WINDOW_PCT,
     active_tokens_threshold: int = DEFAULT_COMPACT_ACTIVE_TOKENS,
     total_delta_threshold: int = DEFAULT_COMPACT_TOTAL_DELTA,
@@ -940,9 +942,14 @@ def should_auto_compact(
 
     last_obj = last_usage.get("last") if isinstance(last_usage.get("last"), dict) else None
     ctx_win = _safe_num(last_usage.get("modelContextWindow") or last_usage.get("context_window"))
-    last_tok = _safe_num(
-        (last_obj.get("totalTokens") or last_obj.get("inputTokens")) if last_obj else 0
-    )
+    # Some legacy ACP records copied cumulative input into last.inputTokens.
+    last_tok = _safe_num(last_obj.get("totalTokens") if last_obj else None)
+    if last_obj and "totalTokens" not in last_obj and not caps.active_context_compaction:
+        last_tok = _safe_num(last_obj.get("inputTokens"))
+
+    # A requested window can reduce the budget, but cannot enlarge a reported one.
+    if ctx_win > 0 and window_tokens and window_tokens > 0:
+        ctx_win = min(ctx_win, window_tokens)
 
     # Anti-loop cooldown after either a successful compaction or a failed compaction attempt (P0-2 & P0-3).
     last_attempt_at = max(_safe_num(baseline.get("compacted_at")) if baseline else 0.0, failed_at)
@@ -963,18 +970,19 @@ def should_auto_compact(
     if ctx_win > 0:
         if last_tok > 0:
             pct = (last_tok / ctx_win) * 100.0
-            if pct >= float(window_pct_threshold):
+            if last_tok * 100 >= float(window_pct_threshold) * ctx_win:
                 return True, f"{round(pct)}% ({round(last_tok / 1000)}k/{round(ctx_win / 1000)}k)"
-            # Large 1M+ context windows (e.g. Antigravity ACP) degrade latency well before 75%;
-            # cap active context by token count so Carbon/Neon stay fast.
-            if caps.active_context_compaction and active_tokens_threshold > 0 and last_tok >= float(active_tokens_threshold):
+            if active_tokens_threshold > 0 and last_tok >= float(active_tokens_threshold):
                 return True, f"{round(last_tok / 1000)}k ctx"
         return False, ""
 
     # 2. Cumulative session token counters (a native-compaction seat whose usage reports no context window)
-    last_turn_in = _safe_num(last_usage.get("last_turn_input_tokens"))
-    if caps.active_context_compaction and active_tokens_threshold > 0 and last_turn_in >= float(active_tokens_threshold):
-        return True, f"{round(last_turn_in / 1000)}k/turn"
+    # A per-turn estimate may trigger compaction, but never suppress the cumulative safeguards.
+    if caps.active_context_compaction:
+        last_turn_in = _safe_num(last_usage.get("last_turn_input_tokens"))
+        if (window_tokens and window_tokens > 0 and last_turn_in * 100 >= window_pct_threshold * window_tokens
+                or active_tokens_threshold > 0 and last_turn_in >= active_tokens_threshold):
+            return True, f"{round(last_turn_in / 1000)}k/turn"
     total_tok = _safe_num(last_usage.get("total_tokens") or last_usage.get("totalTokens"))
     cache_tok = _safe_num(last_usage.get("cache_read_tokens"))
     base_total = _safe_num(baseline.get("total_tokens")) if baseline else 0.0

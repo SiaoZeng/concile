@@ -739,6 +739,33 @@ html, body {
   gap: 5px;
 }
 
+.context-profiles, .context-group {
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin: 0;
+  padding: 6px;
+  font-size: 12px;
+  border: 1px solid var(--color-border-primary);
+  border-radius: 6px;
+}
+
+.context-group {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr));
+  gap: 6px;
+  margin: 8px 0;
+  align-items: end;
+}
+
+.context-group label:has(input[list]) {
+  grid-column: 1 / -2;
+}
+
+.context-group .seat-cfg-field span {
+  white-space: normal;
+  text-transform: none;
+}
+
 .seat-cfg-field {
   display: flex;
   flex-direction: column;

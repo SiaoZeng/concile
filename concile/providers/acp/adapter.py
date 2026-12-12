@@ -318,7 +318,7 @@ def _apply_usage_update(tracker: _AcpTurnTracker, update: Mapping[str, Any]) -> 
     used_val, size_val = usage_obj.get("used"), usage_obj.get("size")
     if isinstance(size_val, (int, float)) and int(size_val) > 0:
         tracker.usage["modelContextWindow"] = int(size_val)
-    if isinstance(used_val, (int, float)) and int(used_val) > 0:
+    if type(used_val) in (int, float) and used_val >= 0:
         last_box = dict(tracker.usage["last"]) if isinstance(tracker.usage.get("last"), dict) else {}
         last_box["totalTokens"] = int(used_val)
         tracker.usage["last"] = last_box
@@ -330,14 +330,7 @@ def _apply_prompt_usage(tracker: _AcpTurnTracker, raw_u: Mapping[str, Any]) -> N
     for src_k, dst_k in wire.PROMPT_USAGE_KEYS:
         if isinstance(raw_u.get(src_k), (int, float)):
             tracker.usage[dst_k] = int(raw_u[src_k])
-    if tracker.usage.get("modelContextWindow"):
-        last_box = dict(tracker.usage["last"]) if isinstance(tracker.usage.get("last"), dict) else {}
-        if "input_tokens" in tracker.usage and "inputTokens" not in last_box:
-            last_box["inputTokens"] = int(tracker.usage["input_tokens"])
-        # Never substitute cumulative multi-step `total_tokens` for the active context size `last.totalTokens`:
-        # active occupancy comes solely from `usage_update.used`.
-        if last_box:
-            tracker.usage["last"] = last_box
+    # Only usage_update.used measures active context. Prompt counters are cumulative.
 
 
 class AcpClient:
