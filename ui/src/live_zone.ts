@@ -366,7 +366,7 @@ export function reconcileLiveZone(room: Room): void {
           ? `<em>${escapeHtml(t('msg.placeholderQueued'))}</em>`
           : `<em>${escapeHtml(t('msg.placeholderWorking'))}</em>`;
     }
-    const phDisplay = !txt && !err && !(phMode === 'queued' && act) ? 'block' : 'none';
+    const phDisplay = !txt && !err && !act ? 'block' : 'none';
     if (refs.placeholderEl.style.display !== phDisplay) refs.placeholderEl.style.display = phDisplay;
     if (refs.steerRow) {
       const prevQueued = Boolean(refs.isQueued);

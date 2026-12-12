@@ -29,8 +29,8 @@ for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and
 - **True Parallel Multi-Seat Consensus:** Send a prompt or slash command once — enabled seats run **in parallel by default** (optional per-room `Serial` toggle for strict single-writer ordering), share room history, support `@seat` targeting, and run structured `/discuss` peer-review rounds with dissent detection.
 - **Single-Layer Anti-Recursion & Lean MCP Diet:** `concile` MCP lives strictly on the host layer (`CONCILE_CHILD_SEAT=1` prevents child seats from spawning recursive Concile servers), and rooms default to `Lean MCPs` (toggleable to `Full MCPs` per room) with quick room-wide Effort & `/compact` controls.
 - **Shared Cross-Host State:** All desktop hosts share one local SQLite WAL database (`~/.concile/concile.db`, created empty on first launch) through a user-private single-owner worker (`~/.concile/run/worker.sock`, `0700`/`0600`).
-- **Zero External Python Runtime Dependencies:** Runs cleanly on pure **Python 3.9+ stdlib** and ships a pre-built, single-file, zero-network UI (`ui/dist/concile.html`, `471.2 KiB`, strict CSP `default-src 'none'`).
-- **Concile Autopilot & Native Auto-Compact:** Optional autonomous consensus/completion loops (`concile/autopilot.py`) and native context auto-compaction for long multi-seat sessions.
+- **Zero External Python Runtime Dependencies:** Runs cleanly on pure **Python 3.9+ stdlib** and ships a pre-built, single-file, zero-network UI (`ui/dist/concile.html`, `472.6 KiB`, strict CSP `default-src 'none'`).
+- **Concile Autopilot & Native Auto-Compact:** Optional autonomous consensus/completion loops (`concile/autopilot.py`) and native context auto-compaction for long multi-seat sessions. Codex defaults to [hybrid compaction](docs/compaction-strategies.md). Concile checks the thread before sending waiting input and follows active native goals.
 - **Built-in Live Multilingual UI (`EN` / `DE` / `zh-TW`):** Instant language switching in the header (`🌐 EN` / `🌐 DE` / `🌐 繁中`), via `?lang=en|de|zh-TW`, Hermes `/concile lang <locale>`, or `CONCILE_LANG`.
 
 ---

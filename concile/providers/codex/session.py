@@ -50,6 +50,7 @@ from concile.providers.base import (
     run_turn,
 )
 from concile.providers.codex.protocol import USAGE_LIMIT_ERROR_INFOS
+from concile.providers.drivers import compaction_strategy
 from concile.providers.failure import classify_failure, failure_message
 from concile.providers.timeouts import TurnTimeoutError
 from concile.providers.usage import normalize_usage
@@ -59,7 +60,8 @@ logger = get_logger(__name__)
 
 # `TurnInput.extras` a Codex turn accepts (anything else is rejected before the turn starts).
 TURN_EXTRAS: FrozenSet[str] = frozenset({"slash_command", "output_schema", "goal_mode", "budget_tokens",
-                                         "on_goal_event", "on_mutating_send"})
+                                         "on_goal_event", "on_mutating_send", "automatic_compact",
+                                         "observe_continuation"})
 
 
 def turn_extras(facts: Mapping[str, Any]) -> Dict[str, Any]:
@@ -67,6 +69,8 @@ def turn_extras(facts: Mapping[str, Any]) -> Dict[str, Any]:
     out: Dict[str, Any] = {"slash_command": facts.get("slash"), "goal_mode": bool(facts.get("goal_mode")),
                            "budget_tokens": facts.get("budget_tokens"),
                            "on_mutating_send": facts.get("on_mutating_send")}
+    if facts.get("observe_continuation"):
+        out["observe_continuation"] = True
     if facts.get("output_schema"):
         out["output_schema"] = facts["output_schema"]
     if facts.get("on_goal_event") is not None:
@@ -189,6 +193,7 @@ class CodexSeatSession:
             "cancellation_requested": self._is_cancel_requested, "on_server_request": self._request_bridge(inp),
             **self._callbacks(),
             **extras,
+            "compaction_strategy": compaction_strategy(self._inst),
             "on_mutating_send": self._guard_mutating_send(extras.get("on_mutating_send")),
         }
         if inp.max_timeout_s is not None and self.caps.timeout_policy.progress_deadline:
@@ -264,7 +269,8 @@ class CodexSeatSession:
         """One native context compaction (`thread/compact/start`) in the seat's current thread (`/compact`)."""
         if not self.caps.native_compact:
             raise ValueError(f"`{self._inst.instance_id}` has no native context compaction")
-        extras = {"slash_command": dict(slash_payload or {}), "on_mutating_send": before_send}
+        extras = {"slash_command": dict(slash_payload or {}), "on_mutating_send": before_send,
+                  "automatic_compact": True}
         return run_turn(self, dataclasses.replace(inp, prompt="/compact", attachments=(), extras=extras), callbacks)
 
     def reset_warm_session(self, run_key: str) -> None:

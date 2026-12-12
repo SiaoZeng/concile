@@ -1089,6 +1089,11 @@ class SeatTurn:
             on_goal_event=self._on_goal_event if st.goal_id or (
                 w.room.get("worktree_enabled") and not w.room.get("primary_writer")) else None,
         )
+        # A pure continuation adds no user/peer input. Observe an autonomous provider turn
+        # without submitting the scheduler's continuation instruction a second time.
+        if (w.autopilot_active and w.ap_round > 1 and not w.question_ev and not st.projected_seqs
+                and not st.queued_notes and not req.parsed_slash and req.workflow_prompt is None):
+            facts["observe_continuation"] = True
         st.provider_failure = None
         st.trace = AttemptTrace(native_session_id=str(tid or ""))
         session = inst.open_session(SeatRef(w.room_id, st.handle))
@@ -1161,7 +1166,9 @@ class SeatTurn:
         now_s = time.monotonic()
         if activity == st.status_text and (now_s - st.status_ts) < 1.0:
             return
-        is_rich = activity.startswith("Step #")
+        is_rich = activity.startswith("Step #") or activity in (
+            t("status.compact_wait", self.w.run_locale), t("status.thread_check", self.w.run_locale),
+            t("status.goal_observing", self.w.run_locale))
         if not is_rich and (now_s - st.status_ts) < 0.25 and activity and st.status_text:
             return
         st.status_text = activity

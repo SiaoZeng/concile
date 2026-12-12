@@ -167,12 +167,24 @@ const ohStored = ui.draftFromInstance({ instance_id: 'local-llm', driver: 'opena
 assert.deepEqual(ohStored.fields, { base_url: 'http://127.0.0.1:8013/v1', api_key_ref: KEY_REF, default_model: '',
   headers: 'X-Org: a', allow_insecure_http: 'false', connect_timeout_s: '10', retry: '' });
 
-// Default instances: label / enabled only (built-in config, no env).
+// The default instance accepts only the compaction strategy besides its label and enabled flag.
 const codex = { instance_id: 'codex', driver: 'codex', label: 'ChatGPT / Codex', enabled: true, default: true, available: true, config: {}, env: [] };
 const dd = ui.draftFromInstance(codex, form('codex'));
 dd.label = 'Codex (work)';
 args = ok(ui.buildInstanceSave(dd, ['codex']));
-assert.deepEqual(Object.keys(args).sort(), ['driver', 'enabled', 'instance_id', 'label', 'subaction']);
+assert.deepEqual(args.config, { compaction_strategy: 'hybrid' });
+dd.fields.compaction_strategy = 'provider_managed';
+dd.fields.retry = 'max_attempts=4';
+dd.env = [{ name: 'PI_MODEL', ref: false, text: 'example' }];
+args = ok(ui.buildInstanceSave(dd, ['codex']));
+assert.deepEqual(args.config, { compaction_strategy: 'provider_managed' });
+assert.equal(args.env, undefined);
+const edited = ui.draftFromInstance({ ...codex, config: args.config }, form('codex'));
+assert.equal(edited.fields.compaction_strategy, 'provider_managed');
+assert.deepEqual(ok(ui.buildInstanceSave(edited, ['codex'])).config, args.config);
+const locked = ui.draftFromInstance({ ...codex, instance_id: 'pi', driver: 'pi' }, form('pi'));
+assert.deepEqual(Object.keys(ok(ui.buildInstanceSave(locked, ['pi']))).sort(),
+                 ['driver', 'enabled', 'instance_id', 'label', 'subaction']);
 // Editing a stored custom instance keeps config keys the form does not know and shows refs, never values.
 const stored = { instance_id: 'pi-work', driver: 'pi', label: 'Pi', enabled: true, default: false, available: true,
                  config: { extra: 1 }, env: [{ name: 'OPENAI_API_KEY', ref: 'env:K' }, { name: 'PI_MODEL', value: 'm' }] };
@@ -320,6 +332,17 @@ const legacySecret = process.argv[6];
   assert.equal(await status('pi-legacy'), 'unavailable');
   assert.equal(await row('pi-legacy').locator('[data-reason="secret_literal"]').count(), 1);
   assert.equal(await row('codex').getByRole('button', { name: /Delete/ }).count(), 0, 'default instances cannot be deleted');
+  await row('codex').getByRole('button', { name: 'Edit instance codex' }).click();
+  const compact = sec.getByRole('combobox', { name: 'Context compaction' });
+  assert.equal(await compact.inputValue(), 'hybrid');
+  assert.deepEqual(await compact.locator('option').allTextContents(), ['Hybrid', 'Codex only', 'Concile threshold']);
+  assert.equal(await sec.locator('[data-ifocus="f:retry"]').count(), 0);
+  await compact.selectOption('provider_managed');
+  await sec.getByRole('button', { name: 'Save' }).click();
+  await compact.waitFor({ state: 'hidden', timeout: 5000 });
+  await row('codex').getByRole('button', { name: 'Edit instance codex' }).click();
+  assert.equal(await compact.inputValue(), 'provider_managed');
+  await sec.getByRole('button', { name: 'Cancel' }).click();
   await row('pi-work').getByRole('button', { name: 'Edit instance pi-work' }).click();
   const refInput = sec.getByRole('textbox', { name: 'Value 1' });
   assert.equal(await refInput.inputValue(), 'env:UI3I_PRESENT_SECRET');
@@ -499,6 +522,7 @@ def test_browser_instance_ui_list_secret_refs_and_seat_choice(tmp_path: Path, mo
             time.sleep(0.05)
         assert seat.get("instance") == "pi-work", seat
         by_id = {i["instance_id"]: i for i in orch.list_provider_instances()}
+        assert by_id["codex"]["config"] == {"compaction_strategy": "provider_managed"}
         assert "pi-new" not in by_id  # created, then deleted through the UI
         assert by_id["pi-off"]["enabled"] is True
         assert by_id["pi-legacy"]["available"] and by_id["pi-legacy"]["env"] == [
@@ -508,11 +532,11 @@ def test_browser_instance_ui_list_secret_refs_and_seat_choice(tmp_path: Path, mo
         stored = json.dumps(orch.instances._instance_store.rows())
         assert LEGACY_SECRET not in stored and "<REDACTED>" not in stored
         assert PLAIN_SECRET not in json.dumps(log.list_rooms(limit=10))
-        # Only the five mutations were journaled; loading and re-rendering the panel journals nothing (the
+        # Only the six mutations were journaled; loading and re-rendering the panel journals nothing (the
         # instances come from the catalog, no `instance_action list`).
         with log._read() as conn:
             journaled = conn.execute("SELECT COUNT(*) FROM request_dedup WHERE action = 'instance_action'").fetchone()[0]
-        assert journaled == 5, journaled  # save pi-legacy, save pi-new, save local-llm, enable pi-off, delete pi-new
+        assert journaled == 6, journaled  # save codex, pi-legacy, pi-new and local-llm, enable pi-off, delete pi-new
     finally:
         httpd.shutdown()
         httpd.server_close()

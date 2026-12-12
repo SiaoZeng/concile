@@ -34,6 +34,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Protocol, Seque
 from concile.log import get_logger
 from concile.providers.base import EnvEntry, InstanceSpec
 from concile.providers.drivers import (
+    COMPACTION_STRATEGIES,
     DEFAULT_INSTANCE_BY_ID,
     DEFAULT_INSTANCES,
     DRIVER_SPECS,
@@ -212,10 +213,14 @@ def spec_from_row(row: Mapping[str, Any]) -> InstanceSpec:
 
 
 def is_builtin_default(spec: InstanceSpec) -> bool:
-    """Whether `spec` is a default instance with its built-in config and no env overlay."""
+    """Default bindings keep their adapter config and env. Only the local compaction policy can vary."""
     default = DEFAULT_INSTANCE_BY_ID.get(spec.instance_id)
-    return (default is not None and not spec.env
-            and dict(spec.config) == DRIVER_SPECS[default.driver].validate_config(default.config))
+    if default is None or spec.driver != default.driver or spec.env:
+        return False
+    config = dict(spec.config)
+    if spec.driver == "codex" and config.get("compaction_strategy") in COMPACTION_STRATEGIES:
+        del config["compaction_strategy"]
+    return config == DRIVER_SPECS[default.driver].validate_config(default.config)
 
 
 def _shown(value: Any) -> bool:

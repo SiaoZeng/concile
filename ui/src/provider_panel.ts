@@ -90,6 +90,16 @@ const serverText = (key: string | undefined, fallback: string): string =>
 
 export const fieldLabel = (f: DriverConfigField): string => serverText(f.label_key, f.name);
 
+function optionLabel(field: DriverConfigField, value: string): string {
+  if (field.name !== 'compaction_strategy') return value;
+  switch (value) {
+    case 'hybrid': return t('instance.compactHybrid');
+    case 'provider_managed': return t('instance.compactProvider');
+    case 'concile_managed': return t('instance.compactConcile');
+    default: return value;
+  }
+}
+
 /** Localized text of a server reason code (`instance.reason.<code>`), else the server's English detail. */
 export const reasonText = (code: string | undefined, detail: string | undefined): string =>
   serverText(`instance.reason.${code || ''}`, detail || '');
@@ -146,7 +156,9 @@ export function newInstanceDraft(form: DriverDescriptor, prev?: InstanceDraft): 
 export function draftFromInstance(inst: ProviderInstance, form: DriverDescriptor): InstanceDraft {
   const base: Record<string, any> = { ...(inst.config || {}) };
   const fields: Record<string, string> = {};
-  for (const f of form.fields) fields[f.name] = fieldText(f, base[f.name]);
+  // Built-in instances only allow local compaction policy changes. Keep adapter and environment locked.
+  if (inst.default) form = { ...form, fields: form.fields.filter((f) => f.name === 'compaction_strategy'), env_overlay: false };
+  for (const f of form.fields) fields[f.name] = fieldText(f, base[f.name] ?? (f.kind === 'select' ? f.default : undefined));
   return {
     isNew: false,
     isDefault: inst.default,
@@ -186,8 +198,8 @@ export function buildInstanceSave(d: InstanceDraft, existingIds: readonly string
     label: d.label.trim().slice(0, 60),
     enabled: d.enabled,
   };
-  if (d.isDefault) return { args }; // default instances: label / enabled only (built-in config, no env)
-  const config: Record<string, any> = { ...d.base };
+  if (d.isDefault && !d.form.fields.length) return { args };
+  const config: Record<string, any> = d.isDefault ? {} : { ...d.base };
   for (const f of d.form.fields) {
     const raw = (d.fields[f.name] || '').trim();
     const focus = `f:${f.name}`;
@@ -504,7 +516,7 @@ function buildInstanceEditor(d: InstanceDraft, errEl: HTMLElement): HTMLFormElem
   label.maxLength = 60;
   field(t('instance.field.label'), label, 'label', !d.isNew);
   form.appendChild(grid);
-  if (d.isDefault) {
+  if (d.isDefault && !d.form.fields.length) {
     form.appendChild(mk('div', 'seat-policy-note', t('instance.defaultLocked')));
   } else {
     // One control per schema field (`providerDrivers[].fields`, declared in concile/providers/drivers.py).
@@ -515,7 +527,7 @@ function buildInstanceEditor(d: InstanceDraft, errEl: HTMLElement): HTMLFormElem
       if (f.kind === 'select') {
         const sel = mk('select', 'cfg-select');
         for (const o of f.enum || []) {
-          const opt = mk('option', '', o);
+          const opt = mk('option', '', optionLabel(f, o));
           opt.value = o;
           opt.selected = o === val;
           sel.appendChild(opt);
@@ -548,7 +560,7 @@ function buildInstanceEditor(d: InstanceDraft, errEl: HTMLElement): HTMLFormElem
         ctl = inp;
       }
       const help = serverText(f.help_key, '');
-      field(fieldLabel(f), ctl, `f:${f.name}`, f.kind === 'lines' || f.kind === 'headers', help);
+      field(fieldLabel(f), ctl, `f:${f.name}`, f.kind === 'lines' || f.kind === 'headers' || f.name === 'compaction_strategy', help);
     }
     if (d.form.env_overlay) form.appendChild(buildEnvEditor(d));
   }
@@ -770,6 +782,8 @@ export function updateProviderPanel(): void {
     return staticBlocked ? full : m;
   };
 
+  // A catalog refresh after saving a strategy can otherwise drop keyboard focus from the reopened editor.
+  instFocus ||= D.elProviderSlot.querySelector<HTMLElement>('[data-ifocus]:focus')?.dataset.ifocus || '';
   D.elProviderSlot.innerHTML = '';
 
   const runtimeBar = document.createElement('div');
