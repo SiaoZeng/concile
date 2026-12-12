@@ -9,7 +9,7 @@ for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-3776AB)](#)
 [![Protocol](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
-[![UI Bundle](https://img.shields.io/badge/UI%20bundle-474.3%20KiB%20CSP--safe-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc--26-acyclic-typescript-modules)
+[![UI Bundle](https://img.shields.io/badge/UI%20bundle-474.9%20KiB%20CSP--safe-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc--26-acyclic-typescript-modules)
 [![CI](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml)
 
 <p>
@@ -135,7 +135,7 @@ Full provider capability matrix, provider instances, retry policy and every slas
 
 | Metric (benchmark baseline of 1.3.0) | Value |
 |---|---:|
-| Single-file UI bundle (`ui/dist/concile.html`) | **`471.2 KiB`** (budget `512 KiB`) |
+| Single-file UI bundle (`ui/dist/concile.html`) | **`474.9 KiB`** (budget `512 KiB`) |
 | 2-seat parallel turn overhead (mock providers) | **`4.0 ms`** / `25` write transactions |
 | 4-seat parallel turn overhead (mock providers) | **`7.8 ms`** / `46` write transactions |
 | Autopilot, 2 seats × 2 rounds | **`10.0 ms`** / `52` write transactions |

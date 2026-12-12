@@ -252,7 +252,11 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
     }
   }
 
-  const snap = next as Snapshot;
+  // Polls and earlier mutations may carry a seat list older than the latest local edit.
+  const pending = seatWrites.get(next.room.room_id);
+  const snap: Snapshot = pending
+    ? { ...next, room: { ...next.room, ...pending.patch } }
+    : next;
   const room = snap.room;
   const roomChanged = room.room_id !== S.lastRenderedRoomId;
   const layoutChanged = !roomChanged && room.layout !== S.lastRenderedLayout;
@@ -543,10 +547,33 @@ async function readOnlyDispatch(args: Record<string, any>): Promise<any> {
   return sc;
 }
 
+// Both operations replace the seat list. Keep their persistence order identical to the
+// user's edits, including blur commits. A rejected predecessor invalidates dependent edits.
+type SeatWrite = { patch: Pick<Room, 'seat_configs' | 'default_access_mode'>; done: Promise<any> };
+const seatWrites = new Map<string, SeatWrite>();
+
 export async function dispatch(args: Record<string, any>): Promise<any> {
   if (READ_ONLY_ACTIONS.has(String(args.action))) return readOnlyDispatch(args);
+  const room = ST.currentRoom;
+  const previous = seatWrites.get(args.room_id);
+  if (room && room.room_id === args.room_id && ['update_seats', 'set_access_all'].includes(args.action)) {
+    const patch = { seat_configs: args.seat_configs ?? room.seat_configs, default_access_mode: room.default_access_mode };
+    const done = (previous?.done ?? Promise.resolve()).then(() => dispatchMutation(args, patch));
+    seatWrites.set(args.room_id, { patch, done });
+    try {
+      return await done;
+    } finally {
+      if (seatWrites.get(args.room_id)?.done === done) seatWrites.delete(args.room_id);
+    }
+  }
+  return dispatchMutation(args);
+}
+
+async function dispatchMutation(args: Record<string, any>, patch?: SeatWrite['patch']): Promise<any> {
   const epoch = S.roomEpoch;
   const draft = S.drafts.get(args.room_id);
+  const pending = seatWrites.get(args.room_id);
+  if (pending && ['send', 'discuss'].includes(args.action)) await pending.done;
   const key = 'concile.pending.' + (await safeDigestHex(JSON.stringify(args)));
   let requestId = reusableRequestId(S.pendingDispatchIds.get(key));
   try { requestId ??= reusableRequestId(sessionStorage.getItem(key)); } catch { /* Embedded storage may be disabled. */ }
@@ -590,6 +617,8 @@ export async function dispatch(args: Record<string, any>): Promise<any> {
     throw new Error(String(sc.error));
   }
   forget();
+  // Let the final authoritative response replace its optimistic patch.
+  if (patch && seatWrites.get(args.room_id)?.patch === patch) seatWrites.delete(args.room_id);
   const actName = String(args.action || '');
   // A late composer reply (including a fork) settles its original draft only. Poll the current
   // view for fresh state rather than replaying an old snapshot after A -> B -> A.
@@ -656,16 +685,12 @@ export async function instanceAction(args: InstanceActionArgs): Promise<Provider
 
 export async function saveSeats(nextSeats: SeatConfig[]): Promise<void> {
   if (!ST.currentRoom) return;
-  optimisticRoomPatch(ST.currentRoom.room_id, { seat_configs: nextSeats });
+  const roomId = ST.currentRoom.room_id;
+  optimisticRoomPatch(roomId, { seat_configs: nextSeats });
   try {
-    await dispatch({
-      action: 'update_seats',
-      room_id: ST.currentRoom.room_id,
-      seat_configs: nextSeats,
-    });
-    clearStatusError();
+    await dispatch({ action: 'update_seats', room_id: roomId, seat_configs: nextSeats });
   } catch (err: any) {
-    handleActionError(err);
+    if (ST.currentRoom?.room_id === roomId) handleActionError(err);
   }
 }
 

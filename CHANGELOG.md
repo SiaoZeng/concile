@@ -13,6 +13,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **A provider usage limit parks only the limited seat:** until now one seat hitting its quota paused the whole Autopilot session, although the other seats could have gone on. The coordinator now parks the limited seat (no further wave, wake or handoff, not counted for the quorum; note "… is parked; the other seats continue") and wakes it once its reset time has passed. An unknown or already past reset time keeps it parked for the session, so a stale reset never wakes it into the same limit again. The session pauses with `usage_limit` (resumable) only when no other seat is left, or when the others reach the quorum while one is parked.
 
 ### Fixed
+- Rapid seat renames and model changes persist in edit order, even when earlier requests are delayed.
 - Managed Codex resumes and observation-only continuations cannot switch to exec when thread state is unknown. A successful exec exit without answer text leaves delivery unconfirmed.
 - A handoff blocked by the last available seat's usage limit now offers a resumable pause. Uncapped Autopilot runs detect longer repeating cycles with bounded history.
 - Queued chat turns no longer occupy seat workers while waiting. Stop and shutdown withdraw pending tickets. A coalesced turn points out an incomplete answer.
