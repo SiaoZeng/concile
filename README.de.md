@@ -5,7 +5,7 @@
 **Eigenständiger Multi-Provider-KI-Gruppenchat & Konsens-Arbeitsbereich**  
 für **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop** und **Hermes Desktop / CLI**
 
-[![Version](https://img.shields.io/badge/Version-1.3.0-1A73E8)](#)
+[![Version](https://img.shields.io/badge/Version-1.3.1-1A73E8)](#)
 [![Lizenz: MIT](https://img.shields.io/badge/Lizenz-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20nur%20Stdlib-3776AB)](#)
 [![Protokoll](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
@@ -31,6 +31,7 @@ Mit **Concile** arbeitest du mit **Antigravity**, **ChatGPT / Codex**, **Claude 
 - **Host-übergreifend synchronisiert:** Alle Desktop-Clients teilen sich eine lokale SQLite-WAL-Datenbank (`~/.concile/concile.db`, wird beim ersten Start sauber neu angelegt) über einen langlebigen, benutzerprivaten Worker (`~/.concile/run/worker.sock`, Rechte `0700`/`0600`).
 - **Keine externen Python-Laufzeitabhängigkeiten:** Läuft vollständig auf der **Python 3.9+ Standardbibliothek** und liefert ein vorgebautes, netzwerkfreies Single-File-UI-Bundle (`ui/dist/concile.html`, `473.1 KiB`, strikte CSP `default-src 'none'`).
 - **Concile Autopilot & natives Auto-Compact:** Optionale autonome Konsens-/Abschluss-Schleifen (`concile/autopilot.py`) sowie native automatische Kontext-Komprimierung für lange Multi-Seat-Sitzungen. Codex verwendet standardmäßig die [hybride Komprimierung](docs/compaction-strategies.md). Concile prüft den Thread vor der Zustellung und verfolgt laufende native Goals. Für den nächsten Autopilot-Lauf stehen ∞, 12, 30, 60 oder 120 Runden zur Wahl. Bei ∞ entfällt die Rundengrenze. Stopp und Stagnationserkennung bleiben aktiv.
+- Bei interaktiven ACP-Autopilot-Runden erscheint nach fünf Minuten ohne Fortschritt ein Hinweis. Nach 15 Minuten pausiert der Autopilot. Laufende Werkzeuge und offene Freigaben sind ausgenommen. Mit `CONCILE_IDLE_TIMEOUT=0` ist längere Stille erlaubt.
 - **Live-Mehrsprachigkeit (`EN` / `DE` / `zh-TW`):** Sofort umschaltbar im Header (`🌐 EN` / `🌐 DE` / `🌐 繁中`), über `?lang=de|en|zh-TW`, in Hermes per `/concile lang de` oder per Umgebungsvariable `CONCILE_LANG=de`.
 
 ---

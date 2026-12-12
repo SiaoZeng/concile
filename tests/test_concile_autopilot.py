@@ -1938,3 +1938,40 @@ def test_explicit_stop_reports_shutdown_distinct_from_user_stop(locale: str) -> 
     assert user["reason_text"] == t("autopilot.stop.user", locale)
     assert explicit_stop_decision(shutting_down=True, locale=locale) == {
         "action": "stop_andon", "reason_code": "shutdown", "reason_text": shut["reason_text"]}
+
+
+@pytest.mark.parametrize("scenario", ["CRASH_AFTER_TOOL_429", "STOP_REASON:bogus", "HANG_TIMEOUT"])
+def test_unconfirmed_prompt_blocks_new_wave_even_after_peer_success(tmp_path, monkeypatch, scenario):
+    from test_concile_acp import FAKE_ACP_SERVER_SCRIPT, _write_fake_acp_server
+    from concile.providers.acp import adapter as acp
+
+    fake = _write_fake_acp_server(tmp_path, "uncertain_acp", FAKE_ACP_SERVER_SCRIPT)
+    adapter = acp.AcpAdapter("agy_acp", command=[str(fake)])
+    monkeypatch.setattr(acp, "_QUIET_PROMPT_LIMIT_S", 0.5)
+
+    monkeypatch.delenv("CONCILE_IDLE_TIMEOUT", raising=False)
+    log = EventLog(tmp_path / "concile.db")
+    orch = ConcileOrchestrator(log)
+    calls = []
+    try:
+        room = log.create_room(title="Guard", workspace_path=str(tmp_path), seat_configs=_two_seat_configs(),
+                               default_access_mode="full-access", auto_mode="complete", auto_max_rounds=3)
+
+        def unconfirmed(prompt, **kw):
+            calls.append(kw.get("guard_quiet_prompt"))
+            return adapter.run_turn(scenario, workspace_path=str(tmp_path), access_mode="full-access",
+                                    timeout=5, idle_timeout=0, guard_quiet_prompt=kw["guard_quiet_prompt"])
+
+        def peer(prompt, **kw):
+            return {"response": 'Ok.\n[CONCILE_STATUS status=continue reason="work remains"]',
+                    "thread_id": "peer", "transport": "codex_mock"}
+
+        monkeypatch.setattr(orch.agy, "run_acp_turn", unconfirmed)
+        monkeypatch.setattr(orch.codex, "run_turn", peer)
+        result = orch.send_message(SendRequest(room_id=room["room_id"], prompt="run", wait_seconds=15))
+        assert calls == [True]
+        assert result["autopilot"]["stop_reason"] == ("seat_timeout" if scenario == "HANG_TIMEOUT" else "seat_error")
+    finally:
+        adapter.close()
+        orch.close()
+        log.close()

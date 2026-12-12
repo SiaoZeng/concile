@@ -295,6 +295,7 @@ class TurnInput:
     extras: Mapping[str, Any] = field(default_factory=dict)  # driver-specific, validated by the session
     # Stop requested by the caller (checked by adapters before mutating sends), in addition to `interrupt()`.
     cancellation_requested: Optional[Callable[[], bool]] = field(default=None, compare=False, repr=False)
+    guard_quiet_prompt: bool = False  # interactive Autopilot only, for drivers awaiting a terminal prompt reply
 
 
 @dataclass(frozen=True)

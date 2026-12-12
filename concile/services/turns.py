@@ -901,6 +901,7 @@ class TurnService:
             timeouts = plan_timeouts(
                 os.environ, timeout=spec.cmd.timeout, long_horizon=plan.long_horizon, scheduled_limits=spec.scheduled_limits,
                 workflow_active=bool(active_workflow_id),
+                interactive_autopilot=plan.autopilot.active and not active_goal_id and not spec.seat_goals,
                 goal_budget=(
                     (int(spec.active_goal["budget_seconds"]), int(spec.active_goal.get("used_seconds") or 0))
                     if spec.active_goal is not None and spec.active_goal.get("budget_seconds") is not None else None),
@@ -930,6 +931,7 @@ class TurnService:
                 parallel_shared_writers=plan.parallel_shared_writers, is_btw_slash=spec.route.is_btw,
                 is_goal_slash=spec.route.is_goal, is_workflow_run=plan.is_workflow_run,
                 effective_parallel=plan.parallel_writers, timeout_clamped=timeouts.timeout, idle_clamped=timeouts.idle,
+                guard_quiet_prompt=timeouts.guard_quiet_prompt,
                 turn_auto_max_timeout=timeouts.auto_max, autopilot_active=plan.autopilot.active,
                 effective_auto_mode=plan.autopilot.mode, ap_round=spec.cmd.autopilot_round,
                 ap_max_rounds=plan.autopilot.max_rounds, ap_session=ap_session,

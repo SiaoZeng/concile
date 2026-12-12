@@ -719,7 +719,11 @@ async function dispatchMutation(args: Record<string, any>, patch?: SeatWrite['pa
 export async function instanceAction(args: InstanceActionArgs): Promise<ProviderInstance[]> {
   const sc = await dispatch({ action: 'instance_action', ...args });
   const list: ProviderInstance[] = Array.isArray(sc?.instances) ? sc.instances : [];
+  // A catalog read started before this commit can still carry the old instance settings.
+  // Invalidate it even when the post-save state poll coalesces behind another long poll.
+  S.catalogRequest++;
   if (ST.catalog) store.set({ catalog: { ...ST.catalog, providerInstances: list } });
+  void fetchCatalog(false);
   return list;
 }
 

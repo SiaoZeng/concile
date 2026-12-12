@@ -309,6 +309,8 @@ class TurnCancelledError(RuntimeError):
 class TurnExecutionError(RuntimeError):
     """Provider failure/interruption carrying partial output separately from terminal status."""
 
+    pause_autopilot: bool = False  # do not launch a follow-up wave until a human resumes
+
     def __init__(
         self,
         message: str,

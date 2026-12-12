@@ -1041,3 +1041,35 @@ def test_live_agy_stream_json_lean_profile_keeps_mcp_calls_denied(tmp_path, monk
         terminate_tree(proc, grace=2.0, wait=True)
         if proc.stdin is not None:
             proc.stdin.close()
+
+
+def test_native_agy_autopilot_stops_on_metadata_only_and_preserves_partial(tmp_path, monkeypatch):
+    from concile.providers.acp import adapter as acp
+    from concile.providers.base import SeatRef, TurnInput
+    from concile.providers.instances import default_instance_spec
+    from concile.providers.registry import build_instance
+    from concile.redaction import TurnTimeoutError
+
+    monkeypatch.setattr(acp, "_QUIET_WARNING_S", 0.2)
+    monkeypatch.setattr(acp, "_QUIET_PROMPT_LIMIT_S", 0.65)
+    script = _AGY_STREAMING_CONTINUATION_SCRIPT.replace('        if CRASH_ONCE', '''
+        for _ in range(60):
+            update(sid, {"sessionUpdate": "usage_update", "used": 7, "size": 100})
+            update(sid, {"sessionUpdate": "available_commands_update", "availableCommands": []})
+            time.sleep(0.04)
+        if CRASH_ONCE''')
+    fake = _write_exec(tmp_path / "metadata_only", script)
+    adapter = AgyAdapter(agy_bin=fake, prefer_acp=True, data_dir=tmp_path / "data")
+    session = build_instance(default_instance_spec("antigravity"), adapter=adapter).open_session(SeatRef("r", "agy"))
+    events = []
+    try:
+        session.start_turn(TurnInput(room_id="r", seat="agy", run_id="run", run_key="r:agy", prompt="index",
+                                     workspace_path=str(tmp_path), access_mode="full-access", timeout_s=8,
+                                     guard_quiet_prompt=True, idle_timeout_s=0, max_timeout_s=0), events.append)
+        terminal = events[-1]
+        assert (terminal.status, terminal.disposition) == ("interrupted", "broken")
+        assert isinstance(terminal.error, TurnTimeoutError) and terminal.error.outcome_unknown
+        assert terminal.error.pause_autopilot and terminal.error.partial_text == "Started."
+        assert sum("Waiting for the prompt" in str(event) for event in events) == 1
+    finally:
+        adapter.close()

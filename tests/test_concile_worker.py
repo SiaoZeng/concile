@@ -719,3 +719,30 @@ def test_cli_shutdown_reports_refusal_with_exit_2_and_stays_draining(tmp_path, c
         worker.stop()
         orch.close()
         log.close()
+
+
+def test_shutdown_reaps_worker_while_parent_stays_alive(tmp_path):
+    """No further Popen or parent exit should be needed to collect the detached child."""
+    status = ensure_worker_running(tmp_path)
+    assert WorkerClient(tmp_path).call("worker/shutdown", {}, timeout=5)["stopping"]
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        try:
+            os.kill(status["pid"], 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    pytest.fail("the worker PID still exists after shutdown")
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="requires native process state")
+def test_zombie_cannot_hold_a_run_and_probe_does_not_reap_it():
+    with subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(17)"], stdout=subprocess.PIPE) as child:
+        assert child.stdout.read() == b""
+        deadline = time.monotonic() + 3
+        while EventLog._pid_alive(child.pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not EventLog._pid_alive(child.pid)
+        os.kill(child.pid, 0)  # still in the process table
+        assert child.wait(timeout=1) == 17
+    assert EventLog._pid_alive(os.getpid())

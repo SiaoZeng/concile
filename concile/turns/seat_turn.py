@@ -1198,7 +1198,7 @@ class SeatTurn:
             interactive_requests=host.instances.approvals_enabled,
             interaction_ttl_s=host.interactions.ttl_seconds,
             extras=registry.turn_extras(inst, session.caps, facts),
-            cancellation_requested=self.cancelled,
+            cancellation_requested=self.cancelled, guard_quiet_prompt=w.guard_quiet_prompt,
         )
         return run_turn(session, turn, TurnCallbacks(
             on_delta=self._on_delta, on_thinking=self._on_thinking, on_status=self._on_provider_activity,
@@ -1602,6 +1602,7 @@ class SeatTurn:
             "error": err.message,
             "text": "",
             "outcome_unknown": err.outcome_unknown,
+            **({"pause_autopilot": True} if getattr(exc, "pause_autopilot", False) else {}),
             "timed_out": is_timeout_exc,
             "user_stopped": is_user_stop_exc,
             # The driver's failure class (the Autopilot's usage-limit stop reads it, plan 5D) and reset time.

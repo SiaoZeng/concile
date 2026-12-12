@@ -158,6 +158,10 @@ def _session_key(_method: str, params: Any) -> Optional[str]:
     return wire.session_id_of(params) or None
 
 
+_QUIET_WARNING_S = 300
+_QUIET_PROMPT_LIMIT_S = 900
+
+
 class _PromptSlot:
     """One `session/prompt` of a turn. Only the turn's *active* slot settles the turn (a steering prompt
     replaces the active slot; the steered-away prompt then settles without ending the turn)."""
@@ -659,7 +663,7 @@ class AcpClient:
 
     def _handle_session_update(self, params: Dict[str, Any], conn: Optional[JsonRpcConnection] = None) -> None:
         sid = wire.session_id_of(params)
-        update = params.get("update") if isinstance(params.get("update"), dict) else params
+        update = params["update"] if isinstance(params.get("update"), dict) else params
         utype = wire.update_type(update)
         utype_norm = utype.lower()
         if utype_norm in wire.COMMANDS_UPDATES:
@@ -673,8 +677,10 @@ class AcpClient:
             return
         if sid and tracker.session_id and sid != tracker.session_id:
             return
-        tracker.touch()
-        tracker.mark_delivered()
+        if utype_norm in wire.OUTPUT_UPDATES and (
+                utype_norm not in wire.MESSAGE_CHUNK_UPDATES | wire.THOUGHT_CHUNK_UPDATES or wire.chunk_text(update)):
+            tracker.touch()
+            tracker.mark_delivered()
         self._apply_turn_update(tracker, utype_norm, update)
 
     def _commands_updated(self, sid: str, commands: List[Dict[str, Any]]) -> None:
@@ -684,7 +690,6 @@ class AcpClient:
         tracker = self._find_tracker(sid)
         callbacks = [self._on_commands_updated]
         if tracker is not None:
-            tracker.touch()
             callbacks.insert(0, tracker.on_commands_updated)
         for callback in callbacks:
             if callback is None:
@@ -1144,6 +1149,9 @@ class AcpClient:
         grace = max(0.2, float(terminate_grace))
         try:
             self._send_notification("session/cancel", {"sessionId": clean_sid})
+            slot = tracker.active_slot()
+            if slot and slot.pending:
+                logger.info("ACP cancel queued trace=%d received=%s", slot.pending.trace_id, slot.pending.response_received)
         except Exception:
             logger.debug("ACP session/cancel notification failed", exc_info=True)
             if conn is not None and conn.is_alive():
@@ -1225,6 +1233,7 @@ class AcpClient:
                 raise RuntimeError(f"ACP ({self._provider_id}) process is not running.")
             slot.pending = conn.send_request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": redact_text(text)}]},
                                              key=sid, on_response=self._prompt_settle_hook(sid, tracker, slot, conn))
+            logger.info("ACP prompt queued trace=%d", slot.pending.trace_id)
         except BaseException:
             with self._state_lock:
                 tracker.restore_slot(slot, previous)
@@ -1241,14 +1250,13 @@ class AcpClient:
         active prompt settled, further updates for `sid` are post-settle output (continuation turns).
         """
         def _settle(result: Any, error: Optional[RpcRemoteError]) -> None:
-            res = result if isinstance(result, dict) else {}
-            stop = str(res.get("stopReason") or res.get("stop_reason") or "").strip().lower()
+            stop = wire.prompt_stop_reason(result)
             with self._state_lock:
                 if tracker.active_slot() is not slot or self._turns_by_session.get(sid) is not tracker:
                     return
                 self._turns_by_session.pop(sid, None)
                 clean = (error is None and not tracker.cancelled and not tracker.error
-                         and stop not in wire.CANCELLED_STOP_REASONS | wire.FAILED_STOP_REASONS)
+                         and stop == "end_turn")
                 if self._flavor.post_settle_continuation and clean:
                     self._continuable_sessions[sid] = conn
         return _settle
@@ -1294,9 +1302,10 @@ class AcpClient:
         return conn
 
     def _await_prompt(self, tracker: _AcpTurnTracker, deadline: ProgressDeadline, *,
-                      on_timeout: Callable[[str, Any], None], on_status: Optional[StatusCallback]) -> PendingRequest:
+                      on_timeout: Callable[[str, Any], None], guard_quiet_prompt: bool, locale: str) -> PendingRequest:
         """Wait for the active prompt (following steering swaps) under the progress deadline."""
         tracker.touch()
+        warned_at = None
         while True:
             slot = tracker.active_slot()
             if slot is None:
@@ -1306,19 +1315,36 @@ class AcpClient:
                 slot.sent.wait(0.1)  # a steering prompt is being written
             elif pending.wait(0.1):
                 if tracker.active_slot() is slot:
+                    logger.info("ACP prompt settled trace=%d received=%s error=%s", pending.trace_id,
+                                pending.response_received, pending.exception() is not None)
                     return pending
                 continue  # a steering prompt replaced this one before it settled: wait on the new one
-            t_kind, t_lim, ext_info = deadline.check(time.monotonic(), tracker.last_activity, active_work=tracker.has_active_tools())
-            if ext_info is not None and on_status is not None:
-                try:
-                    on_status(ProgressDeadline.format_extension(f"ACP ({self._provider_id})", ext_info))
-                except Exception:
-                    if _LOG_LIMITER.allow("ACP deadline status callback failed"):
-                        logger.debug("ACP deadline status callback failed", exc_info=True)
+            now, last = time.monotonic(), tracker.last_activity
+            tools = tracker.has_active_tools()
+            t_kind, t_lim, ext_info = deadline.check(now, last, active_work=tools)
+            # The approval bridge refreshes activity while a human is deciding. A tool may
+            # legitimately run silently. Its completion starts a new quiet period.
+            quiet = now - last >= _QUIET_WARNING_S
+            if guard_quiet_prompt and not tools and not t_kind and now - last >= _QUIET_PROMPT_LIMIT_S:
+                t_kind, t_lim = "idle", _QUIET_PROMPT_LIMIT_S
             if t_kind:
+                if tracker.active_slot() is not slot:
+                    continue
                 if pending is not None:
-                    pending.cancel()
+                    if not pending.cancel():  # a response won the race
+                        continue
+                    logger.warning("ACP prompt timeout trace=%d received=%s kind=%s idle=%ds tools=%s",
+                                   pending.trace_id, pending.response_received, t_kind, int(now - last), tools)
                 on_timeout(t_kind, t_lim)
+            if quiet and warned_at != last and pending is not None:
+                warned_at = last
+                logger.info("ACP prompt quiet trace=%d received=%s idle=%ds tools=%s",
+                            pending.trace_id, pending.response_received, int(now - last), tools)
+                tracker.status(t("provider.quiet_tool" if tools else "provider.quiet", locale,
+                                 provider=f"ACP ({self._provider_id})",
+                                 minutes=max(1, int((now - last) / 60))))
+            elif not quiet and ext_info is not None:
+                tracker.status(ProgressDeadline.format_extension(f"ACP ({self._provider_id})", ext_info))
 
     def _abort_timed_out_turn(self, sid: str, tracker: _AcpTurnTracker, turn_conn: Optional[JsonRpcConnection]) -> None:
         tracker.cancel_event.set()
@@ -1349,13 +1375,18 @@ class AcpClient:
             # whatever its stderr says. A remote error is the agent's own report and keeps its known outcome.
             unknown = lost and (tracker.delivered_emitted or bool(tracker.tool_calls))
             detail = wire.remote_error_text(error.rpc_message, error.data) if isinstance(error, RpcRemoteError) else str(error)
-            raise TurnExecutionError(f"ACP ({self._provider_id}) turn failed: {redact_text(detail)}", partial_text=text,
-                                     partial_thinking=thinking, thread_id=sid, terminal_status="error",
-                                     exit_code=error.exit_code if lost else None, outcome_unknown=unknown)
+            failure = TurnExecutionError(f"ACP ({self._provider_id}) turn failed: {redact_text(detail)}",
+                                         partial_text=text, partial_thinking=thinking, thread_id=sid,
+                                         exit_code=error.exit_code if lost else None, outcome_unknown=unknown,
+                                         usage=tracker.usage)
+            failure.pause_autopilot = unknown
+            raise failure
         res = pending.result(0)
         res = res if isinstance(res, dict) else {}
-        tracker.mark_delivered()
-        stop_reason = str(res.get("stopReason") or res.get("stop_reason") or "").strip().lower()
+        stop_reason = wire.prompt_stop_reason(res)
+        if stop_reason:
+            tracker.mark_delivered()
+        logger.info("ACP terminal trace=%d reason=%s", pending.trace_id, stop_reason or "invalid")
         tracker.stop_reason = stop_reason
         if isinstance(res.get("usage"), dict):
             _apply_prompt_usage(tracker, res["usage"])
@@ -1365,11 +1396,18 @@ class AcpClient:
             raise TurnExecutionError(f"ACP ({self._provider_id}) turn failed: {tracker.error or stop_reason}", partial_text=text,
                                      partial_thinking=thinking, thread_id=sid, terminal_status="error")
         label = f"ACP ({self._provider_id})"
+        if not stop_reason:
+            invalid = keyed_error(TurnExecutionError, "provider.invalid_stop", provider=label)
+            invalid.partial_text, invalid.partial_thinking, invalid.thread_id = text, thinking, sid
+            invalid.outcome_unknown = True
+            invalid.pause_autopilot = True
+            invalid.usage = dict(tracker.usage)
+            raise invalid
         if stop_reason in wire.REFUSAL_STOP_REASONS:
             refused = keyed_error(TurnExecutionError, "provider.refusal", provider=label)
             refused.partial_text, refused.partial_thinking, refused.thread_id = text, thinking, sid
             raise refused
-        out: Dict[str, Any] = {"response": text, "thinking": thinking, "stop_reason": stop_reason or "end_turn"}
+        out: Dict[str, Any] = {"response": text, "thinking": thinking, "stop_reason": stop_reason}
         if stop_reason in wire.INCOMPLETE_STOP_REASONS:
             # A completed turn whose answer stopped early: the reply says so (the note is part of the stored answer,
             # in the turn's locale) and the result carries the flag for the seat's metadata.
@@ -1400,6 +1438,7 @@ class AcpClient:
         on_permission_request: Optional[PermissionCallback] = None,
         on_commands_updated: Optional[CommandsCallback] = None,
         required_command: str = "",
+        guard_quiet_prompt: bool = False,
     ) -> Dict[str, Any]:
         mode_norm = (access_mode or "read-only").strip().lower()
         turn_locale = current_locale()
@@ -1449,10 +1488,13 @@ class AcpClient:
                 text, thinking = tracker.redacted_output()
                 reason = (t("provider.timeout_total", turn_locale, provider=provider_label, timeout=limit) if kind == "total"
                           else t("provider.timeout_idle", turn_locale, provider=provider_label, idle=limit))
-                raise TurnTimeoutError(reason, partial_text=text, partial_thinking=thinking, thread_id=sid, outcome_unknown=True)
+                timeout_error = TurnTimeoutError(reason, partial_text=text, partial_thinking=thinking, thread_id=sid,
+                                                 outcome_unknown=True, usage=tracker.usage)
+                timeout_error.pause_autopilot = True
+                raise timeout_error
 
             pending = self._await_prompt(tracker, ProgressDeadline(timeout, idle_timeout, max_timeout),
-                                         on_timeout=_timed_out, on_status=on_status)
+                                         on_timeout=_timed_out, guard_quiet_prompt=guard_quiet_prompt, locale=turn_locale)
             out = self._finish_turn(pending, tracker, sid, turn_conn, cancel_msg, turn_locale)
             return {
                 "transport": transport, "provider_id": self._provider_id, "session_id": sid, "thread_id": sid,
@@ -1708,6 +1750,7 @@ class AcpAdapter:
         on_permission_request: Optional[PermissionCallback] = None,
         on_commands_updated: Optional[CommandsCallback] = None,
         required_command: str = "",
+        guard_quiet_prompt: bool = False,
     ) -> Dict[str, Any]:
         clean_key = str(run_key or "").strip()
         lease = self._lease_seat_client(clean_key) if clean_key else None
@@ -1728,6 +1771,7 @@ class AcpAdapter:
                 on_delta=on_delta, on_thinking=on_thinking, on_status=on_status, on_session_bound=_bound,
                 on_context_delivered=on_context_delivered, on_permission_request=on_permission_request,
                 on_commands_updated=on_commands_updated, required_command=required_command,
+                guard_quiet_prompt=guard_quiet_prompt,
             )
         finally:
             if lease is not None:
