@@ -1,15 +1,17 @@
 import { getLocale, localizedSeatStatus, t } from './i18n';
 import { escapeHtml, StreamingMarkdownView } from './markdown';
-import { D, H, pruneStoppingRoom, S, ST } from './state';
+import { D, editDraft, H, pruneStoppingRoom, reportDraftError, S, ST } from './state';
 import type { LiveCardRefs, Room, SeatRunState } from './types';
 import { announce, providerBadgeMeta, providerClass, seatSupportsLiveSteer, showToast, stripModelPath } from './utils';
 
-function rescueDraftToComposer(handle: string, draft: string): void {
+function rescueDraftToComposer(roomId: string, handle: string, draft: string): void {
   const clean = draft.trim();
-  if (!clean) return;
-  const cur = D.elComposerTa.value.trim();
+  const current = S.drafts.get(roomId);
+  if (!clean || !current) return;
+  const cur = current.text.trim();
   const entry = `@${handle} ${clean}`;
-  D.elComposerTa.value = cur ? `${cur}\n${entry}` : entry;
+  editDraft(cur ? `${cur}\n${entry}` : entry, roomId);
+  if (ST.currentRoom?.room_id !== roomId) return;
   H.updateRoutePreview();
   showToast(t('msg.draftMovedToComposer', { seat: handle }));
 }
@@ -185,16 +187,17 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
     if (prov === 'codex' && !wasQueued) payload.expected_turn_id = refs.lastTurnId;
     void H.dispatch(payload)
       .then((res: any) => {
+        if (ST.currentRoom?.room_id !== roomId) return;
         const queuedAck = Boolean(res?.steer?.queued || wasQueued);
         showToast(t(queuedAck ? 'msg.queuedNoteAdded' : 'msg.steerSent', { seat: handle }));
       })
       .catch((err) => {
-        if (wasQueued && !supportsLiveSteer) {
-          rescueDraftToComposer(handle, txt);
+        if ((wasQueued && !supportsLiveSteer) || !inp.isConnected) {
+          rescueDraftToComposer(roomId, handle, txt);
         } else if (!inp.value) {
           inp.value = txt;
         }
-        H.handleActionError(err);
+        reportDraftError(roomId, err);
       })
       .finally(() => {
         refs.steerBusy = false;
@@ -377,7 +380,7 @@ export function reconcileLiveZone(room: Room): void {
       if (!showSteer && prevQueued && refs.steerInput && refs.steerInput.value.trim()) {
         const draft = refs.steerInput.value;
         refs.steerInput.value = '';
-        rescueDraftToComposer(handle, draft);
+        rescueDraftToComposer(room.room_id, handle, draft);
       }
       const steerDisp = showSteer ? 'flex' : 'none';
       if (refs.steerRow.style.display !== steerDisp) refs.steerRow.style.display = steerDisp;

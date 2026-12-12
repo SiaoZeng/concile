@@ -21,6 +21,7 @@ import functools
 import itertools
 import math
 import threading
+from collections import deque
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from concile.execution_ledger import StaleLeaseOwnerError
@@ -123,8 +124,8 @@ class FifoSeatLock:
 
     A plain `threading.Lock` hands itself to whichever poller happens to retry first, so turns queued behind a
     long turn of the same seat started in random order. A waiting turn `enqueue`s once with its run's creation
-    order (`WaveContext.queue_order`) and polls `wait_turn` (so it can watch its Stop event) until it is at the
-    head of the queue and the lock is free; a turn that gives up `withdraw`s its ticket. `acquire`/`release`
+    order (`WaveContext.queue_order`). Wave seats register a nonblocking grant callback. Synchronous
+    workflow steps use `wait_turn` on the same FIFO. A Stop withdraws the ticket. `acquire`/`release`
     keep the `threading.Lock` protocol for holders outside the turn engine (they queue behind every waiter).
     """
 
@@ -133,17 +134,28 @@ class FifoSeatLock:
         self._held = threading.Lock()  # the seat itself; its `release` raises for an unheld seat
         self._queue: List[SeatTicket] = []  # sorted; the head is granted next
         self._arrivals = itertools.count()
+        self._grants: Dict[SeatTicket, Callable[[bool], None]] = {}
 
     def try_acquire(self) -> bool:
         """Take the lock only if it is free and no turn waits for it."""
         with self._cond:
             return not self._queue and self._held.acquire(blocking=False)
 
+    def admit(self, order: float, *, queue_if_busy: bool) -> Tuple[bool, Optional[SeatTicket]]:
+        """Take or reserve the seat atomically, before publishing the queued status."""
+        with self._cond:
+            if not self._queue and self._held.acquire(blocking=False):
+                return True, None
+            return False, self._enqueue_locked(order) if queue_if_busy else None
+
+    def _enqueue_locked(self, order: float) -> SeatTicket:
+        ticket = (float(order), next(self._arrivals))
+        bisect.insort(self._queue, ticket)
+        return ticket
+
     def enqueue(self, order: float) -> SeatTicket:
         with self._cond:
-            ticket = (float(order), next(self._arrivals))
-            bisect.insort(self._queue, ticket)
-            return ticket
+            return self._enqueue_locked(order)
 
     def wait_turn(self, ticket: SeatTicket, timeout: float) -> bool:
         """Take the lock once `ticket` is at the head of the queue and the lock is free; False on timeout."""
@@ -154,12 +166,58 @@ class FifoSeatLock:
             self._queue.pop(0)
             return self._held.acquire(blocking=False)
 
-    def withdraw(self, ticket: SeatTicket) -> None:
-        """Leave the queue (a Stop, a failure while waiting); a no-op for a granted or unknown ticket."""
+    def _grant_locked(self) -> Optional[Callable[[bool], None]]:
+        """Transfer ownership before waking the head. Never call back while holding the condition."""
+        if self._held.locked() or not self._queue:
+            return None
+        callback = self._grants.pop(self._queue[0], None)
+        if callback is not None:
+            self._queue.pop(0)
+            self._held.acquire()
+        else:
+            self._cond.notify_all()
+        return callback
+
+    _dispatch = threading.local()
+
+    @classmethod
+    def _deliver(cls, granted: Optional[Callable[[bool], None]]) -> None:
+        """A cancelled owner can release immediately. Drain nested grants without recursive callbacks."""
+        if granted is None:
+            return
+        pending = getattr(cls._dispatch, "pending", None)
+        if pending is not None:
+            pending.append(granted)
+            return
+        cls._dispatch.pending = pending = deque([granted])
+        try:
+            while pending:
+                pending.popleft()(True)
+        finally:
+            del cls._dispatch.pending
+
+    def when_ready(self, ticket: SeatTicket, callback: Callable[[bool], None]) -> None:
+        """Resolve once, with ownership on grant or without ownership on withdrawal."""
         with self._cond:
-            if ticket in self._queue:
-                self._queue.remove(ticket)
-                self._cond.notify_all()
+            if ticket not in self._queue:
+                raise KeyError(ticket)
+            self._grants[ticket] = callback
+            granted = self._grant_locked()
+        self._deliver(granted)
+
+    def withdraw(self, ticket: SeatTicket) -> None:
+        """A grant and a Stop race under the same condition. Only the winner resolves the ticket."""
+        with self._cond:
+            if ticket not in self._queue:
+                return
+            self._queue.remove(ticket)
+            cancelled = self._grants.pop(ticket, None)
+            granted = self._grant_locked()
+        try:
+            if cancelled is not None:
+                cancelled(False)
+        finally:
+            self._deliver(granted)
 
     def queued(self) -> int:
         with self._cond:
@@ -179,7 +237,8 @@ class FifoSeatLock:
     def release(self) -> None:
         with self._cond:
             self._held.release()
-            self._cond.notify_all()
+            granted = self._grant_locked()
+        self._deliver(granted)
 
     def locked(self) -> bool:
         return self._held.locked()

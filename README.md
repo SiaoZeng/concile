@@ -9,8 +9,8 @@ for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-3776AB)](#)
 [![Protocol](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
-[![UI Bundle](https://img.shields.io/badge/UI%20bundle-471.2%20KiB%20CSP--safe-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc--26-acyclic-typescript-modules)
-[![Tests](https://img.shields.io/badge/tests-1990%20passing-brightgreen)](#tests--development)
+[![UI Bundle](https://img.shields.io/badge/UI%20bundle-475.6%20KiB%20CSP--safe-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc--26-acyclic-typescript-modules)
+[![CI](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml)
 
 <p>
   <strong>🌐 English</strong> ·
@@ -34,6 +34,8 @@ for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and
 - **Built-in Live Multilingual UI (`EN` / `DE` / `zh-TW`):** Instant language switching in the header (`🌐 EN` / `🌐 DE` / `🌐 繁中`), via `?lang=en|de|zh-TW`, Hermes `/concile lang <locale>`, or `CONCILE_LANG`.
 
 ---
+
+**Unreleased** · Switching rooms preserves drafts and selected attachments until you close the UI. A quota-blocked final handoff offers a pause you can resume. [Changelog](CHANGELOG.md#unreleased)
 
 ## What's New in 1.3.0
 
@@ -133,7 +135,7 @@ Full provider capability matrix, provider instances, retry policy and every slas
 
 | Metric (benchmark baseline of 1.3.0) | Value |
 |---|---:|
-| Single-file UI bundle (`ui/dist/concile.html`) | **`471.2 KiB`** (budget `512 KiB`) |
+| Single-file UI bundle (`ui/dist/concile.html`) | **`475.6 KiB`** (budget `512 KiB`) |
 | 2-seat parallel turn overhead (mock providers) | **`4.0 ms`** / `25` write transactions |
 | 4-seat parallel turn overhead (mock providers) | **`7.8 ms`** / `46` write transactions |
 | Autopilot, 2 seats × 2 rounds | **`10.0 ms`** / `52` write transactions |
@@ -150,11 +152,13 @@ Measured on an Apple M5 Max with Python 3.9; `tests/test_concile_bench.py` fails
 # Python 3.9+ syntax & bytecode verification
 /usr/bin/python3 -m compileall -q concile concile_server.py
 
-# Run complete test suite (1990 tests — CI verifies Python 3.9 via uv, 3.12 & 3.13)
+npm --prefix ui ci
+ui/node_modules/.bin/playwright install chromium
+
+# Run complete test suite (CI verifies Python 3.9 via uv, 3.12 & 3.13)
 uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
 
 # Rebuild single-file UI bundle after editing ui/src/* (type check + build + budgets)
-npm --prefix ui ci
 npm --prefix ui run check
 
 # Release version: one source (concile/__init__.py); updates every copy, --check reports drift

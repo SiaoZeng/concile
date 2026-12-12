@@ -9,8 +9,8 @@ für **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop** und
 [![Lizenz: MIT](https://img.shields.io/badge/Lizenz-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20nur%20Stdlib-3776AB)](#)
 [![Protokoll](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
-[![UI-Bundle](https://img.shields.io/badge/UI--Bundle-471.2%20KiB%20CSP--sicher-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc--26-acyclic-typescript-modules)
-[![Tests](https://img.shields.io/badge/Tests-1990%20bestanden-brightgreen)](#tests--entwicklung)
+[![UI-Bundle](https://img.shields.io/badge/UI--Bundle-475.6%20KiB%20CSP--sicher-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc--26-acyclic-typescript-modules)
+[![CI](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml)
 
 <p>
   <a href="README.md">English</a> ·
@@ -34,6 +34,8 @@ Mit **Concile** arbeitest du mit **Antigravity**, **ChatGPT / Codex**, **Claude 
 - **Live-Mehrsprachigkeit (`EN` / `DE` / `zh-TW`):** Sofort umschaltbar im Header (`🌐 EN` / `🌐 DE` / `🌐 繁中`), über `?lang=de|en|zh-TW`, in Hermes per `/concile lang de` oder per Umgebungsvariable `CONCILE_LANG=de`.
 
 ---
+
+**In Entwicklung** · Beim Raumwechsel bleiben Entwürfe und ausgewählte Anhänge bis zum Schließen der Oberfläche erhalten. Blockiert ein Kontingent die letzte Übergabe, kannst du die Sitzung nach der Pause fortsetzen. [Änderungen](CHANGELOG.md#unreleased)
 
 ## Neu in 1.3.0
 
@@ -133,7 +135,7 @@ Vollständige Provider-Matrix, Provider-Instanzen, Wiederholungsrichtlinie und a
 
 | Kennzahl (Benchmark-Baseline von 1.3.0) | Wert |
 |---|---:|
-| Single-File-UI-Bundle (`ui/dist/concile.html`) | **`471.2 KiB`** (Budget `512 KiB`) |
+| Single-File-UI-Bundle (`ui/dist/concile.html`) | **`475.6 KiB`** (Budget `512 KiB`) |
 | 2-Seat-Parallel-Turn, Overhead (Mock-Provider) | **`4,0 ms`** / `25` Schreibtransaktionen |
 | 4-Seat-Parallel-Turn, Overhead (Mock-Provider) | **`7,8 ms`** / `46` Schreibtransaktionen |
 | Autopilot, 2 Seats × 2 Runden | **`10,0 ms`** / `52` Schreibtransaktionen |
@@ -150,11 +152,13 @@ Gemessen auf einem Apple M5 Max mit Python 3.9; `tests/test_concile_bench.py` sc
 # Python 3.9+ Syntax- & Bytecode-Prüfung
 /usr/bin/python3 -m compileall -q concile concile_server.py
 
-# Vollständige Testsuite ausführen (1990 Tests — CI prüft Python 3.9 via uv, 3.12 & 3.13)
+npm --prefix ui ci
+ui/node_modules/.bin/playwright install chromium
+
+# Vollständige Testsuite ausführen (CI prüft Python 3.9 via uv, 3.12 & 3.13)
 uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
 
 # Single-File-UI nach Änderungen in ui/src/* neu bauen (Typprüfung + Build + Budgets)
-npm --prefix ui ci
 npm --prefix ui run check
 
 # Release-Version: eine Quelle (concile/__init__.py); aktualisiert alle Kopien, --check meldet Abweichungen

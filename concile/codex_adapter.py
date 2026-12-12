@@ -27,6 +27,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -85,7 +86,6 @@ DeltaCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
 
 _VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
-_REAL_SUBPROCESS_RUN = subprocess.run
 logger = get_logger(__name__)
 _LOG_LIMITER = RateLimiter(30.0)
 _READER_LOG_LIMIT = RateLimiter(30.0)
@@ -1327,8 +1327,10 @@ class _TurnRun:
                 self.thread_obj = res.get("thread")
                 if isinstance(self.thread_obj, dict) and self.thread_obj.get("id") not in (None, self.tid):
                     raise self._unverified()
-            except Exception as exc:
-                if is_session_not_found_error(str(exc), expected_session_id=self.tid):
+            except CodexRpcRejectedError as exc:
+                # A transport error may include unrelated stderr. Only a response to this
+                # resume request can authorize rebuilding the room on a different thread.
+                if is_session_not_found_error(exc.rpc_message, expected_session_id=self.tid):
                     raise SessionResumeError(t("error.session_not_found", self.locale, provider=LABEL, id=self.tid,
                                                detail=redact_text(str(exc)))) from exc
                 raise
@@ -1950,6 +1952,86 @@ def _extract_item_text(item: Dict[str, Any]) -> str:
     return ""
 
 
+def _run_exec_process(
+    cmd: List[str], cwd: Optional[str], clean_prompt: str, timeout: int, thread_id: Optional[str],
+    cancellation_requested: Optional[Callable[[], bool]],
+    on_proc_started: Optional[Callable[[subprocess.Popen], None]],
+    on_proc_finished: Optional[Callable[[subprocess.Popen], None]],
+) -> Tuple[int, str, str]:
+    """Drain both pipes while the process is running, and always reap its process group."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=child_seat_env(DRIVER),
+        **popen_group_kwargs(),
+    )
+    if on_proc_started is not None:
+        on_proc_started(proc)
+    stdout_buf: List[str] = []
+    stderr_buf: List[str] = []
+    def _drain(stream: Any, dest: List[str]) -> None:
+        try:
+            if stream is not None:
+                dest.append(stream.read())
+        except Exception:
+            logger.debug("Codex exec stream drain stopped on error", exc_info=True)
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_buf), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_buf), daemon=True)
+    t_out.start()
+    t_err.start()
+    try:
+        if proc.stdin is not None:
+            try:
+                proc.stdin.write(clean_prompt)
+                proc.stdin.close()
+            except OSError:
+                logger.debug("could not write the prompt to codex exec stdin", exc_info=True)
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        cancelled = False
+        timed_out = False
+        while proc.poll() is None:
+            if cancellation_requested is not None and cancellation_requested():
+                cancelled = True
+                terminate_tree(proc, grace=1.5)
+                break
+            if time.monotonic() > deadline:
+                timed_out = True
+                terminate_tree(proc, grace=1.5)
+                break
+            time.sleep(0.15)
+        if not cancelled and cancellation_requested is not None and cancellation_requested():
+            cancelled = True
+    finally:
+        # Also reaps leftover process-group members after the leader exited (F01).
+        terminate_tree(proc, grace=1.0)
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
+        if on_proc_finished is not None:
+            on_proc_finished(proc)
+    raw_stdout = "".join(stdout_buf)
+    raw_stderr = "".join(stderr_buf)
+    if cancelled:
+        raise TurnCancelledError(
+            t(Msg.CANCELLED, current_locale()),
+            partial_text=truncate_text(redact_text(raw_stdout.strip()), 120_000) if raw_stdout.strip() else "",
+            thread_id=thread_id or "",
+        )
+    if timed_out:
+        raise TurnTimeoutError(
+            t(Msg.TIMEOUT_TOTAL, current_locale(), timeout=int(timeout)),
+            partial_text=truncate_text(redact_text(raw_stdout.strip()), 120_000) if raw_stdout.strip() else "",
+            thread_id=thread_id or "",
+            outcome_unknown=True,
+        )
+    return proc.returncode, raw_stdout, raw_stderr
+
+
 def run_codex_exec_fallback(
     prompt: str,
     *,
@@ -2009,107 +2091,15 @@ def run_codex_exec_fallback(
             cmd.append("-")
             transport = TRANSPORT_EXEC
 
-        if subprocess.run is not _REAL_SUBPROCESS_RUN:
-            # Preserve test monkeypatching of `subprocess.run` while real runs use cancellable `Popen`.
-            try:
-                completed = subprocess.run(
-                    cmd,
-                    input=clean_prompt,
-                    cwd=cwd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=max(1, int(timeout)),
-                    env=child_seat_env(DRIVER),
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise TurnTimeoutError(
-                    t(Msg.TIMEOUT_TOTAL, current_locale(), timeout=int(timeout)),
-                    thread_id=thread_id or "",
-                    outcome_unknown=True,
-                ) from exc
-            raw_stdout = completed.stdout or ""
-            raw_stderr = completed.stderr or ""
-            returncode = completed.returncode
-        else:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=cwd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=child_seat_env(DRIVER),
-                **popen_group_kwargs(),
-            )
-            if on_proc_started is not None:
-                on_proc_started(proc)
-            stdout_buf: List[str] = []
-            stderr_buf: List[str] = []
-            def _drain(stream: Any, dest: List[str]) -> None:
-                try:
-                    if stream is not None:
-                        dest.append(stream.read())
-                except Exception:
-                    logger.debug("Codex exec stream drain stopped on error", exc_info=True)
-            t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_buf), daemon=True)
-            t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_buf), daemon=True)
-            t_out.start()
-            t_err.start()
-            try:
-                if proc.stdin is not None:
-                    try:
-                        proc.stdin.write(clean_prompt)
-                        proc.stdin.close()
-                    except OSError:
-                        logger.debug("could not write the prompt to codex exec stdin", exc_info=True)
-                deadline = time.monotonic() + max(1.0, float(timeout))
-                cancelled = False
-                timed_out = False
-                while proc.poll() is None:
-                    if cancellation_requested is not None and cancellation_requested():
-                        cancelled = True
-                        terminate_tree(proc, grace=1.5)
-                        break
-                    if time.monotonic() > deadline:
-                        timed_out = True
-                        terminate_tree(proc, grace=1.5)
-                        break
-                    time.sleep(0.15)
-                if not cancelled and cancellation_requested is not None and cancellation_requested():
-                    cancelled = True
-            finally:
-                # Also reaps leftover process-group members after the leader exited (F01).
-                terminate_tree(proc, grace=1.0)
-                t_out.join(timeout=1.0)
-                t_err.join(timeout=1.0)
-                if on_proc_finished is not None:
-                    on_proc_finished(proc)
-            raw_stdout = "".join(stdout_buf)
-            raw_stderr = "".join(stderr_buf)
-            if cancelled:
-                raise TurnCancelledError(
-                    t(Msg.CANCELLED, current_locale()),
-                    partial_text=truncate_text(redact_text(raw_stdout.strip()), 120_000) if raw_stdout.strip() else "",
-                    thread_id=thread_id or "",
-                )
-            if timed_out:
-                raise TurnTimeoutError(
-                    t(Msg.TIMEOUT_TOTAL, current_locale(), timeout=int(timeout)),
-                    partial_text=truncate_text(redact_text(raw_stdout.strip()), 120_000) if raw_stdout.strip() else "",
-                    thread_id=thread_id or "",
-                    outcome_unknown=True,
-                )
-            returncode = proc.returncode
+        returncode, raw_stdout, raw_stderr = _run_exec_process(
+            cmd, cwd, clean_prompt, timeout, thread_id, cancellation_requested, on_proc_started, on_proc_finished,
+        )
         text = ""
         if out_file.is_file():
             try:
                 text = out_file.read_text(encoding="utf-8", errors="replace").strip()
             except OSError:
-                text = ""
+                logger.debug("Could not read the Codex exec last message", exc_info=True)
         if not text:
             text = raw_stdout.strip()
         if returncode != 0:
@@ -2123,6 +2113,10 @@ def run_codex_exec_fallback(
                 terminal_status="error",
                 exit_code=returncode,
             )
+        if not text:
+            # Exit zero alone is not evidence of a completed reply. The provider may have acted.
+            raise TurnExecutionError(t("error.exec_empty", current_locale()), thread_id=thread_id or "",
+                                     exit_code=returncode, outcome_unknown=True)
         return {
             "transport": transport,
             "thread_id": thread_id or "",
@@ -2133,6 +2127,143 @@ def run_codex_exec_fallback(
             "response": truncate_text(redact_text(text), 120_000),
             "prompt_delivered": True,
         }
+
+
+@dataclass
+class _AdapterTurn:
+    """One dispatch across both transports. Only new work may switch transports before a send."""
+
+    adapter: CodexAdapter
+    client: CodexAppServerClient
+    prompt: str
+    workspace_path: str
+    model: Optional[str]
+    effort: Optional[str]
+    sandbox: str
+    timeout: int
+    mcp_profile: str
+    room_id: str
+    seat: str
+    run_id: str
+    bound_thread_id: Optional[str]
+    on_session_bound: Optional[Callable[[str, str], None]]
+    on_mutating_send: Optional[Callable[[str], None]]
+    on_turn_started: Optional[Callable[[str, str], None]]
+    on_context_delivered: Optional[Callable[[], None]]
+    cancellation_requested: Optional[Callable[[], bool]]
+    needs_admission: bool
+    sent: bool = False
+    authority_failed: bool = False
+
+    def bind(self, thread_id: str, transport: str) -> None:
+        if self.on_session_bound is not None:
+            try:
+                self.on_session_bound(thread_id, transport)
+            except Exception:
+                self.authority_failed = True
+                raise
+        self.bound_thread_id = thread_id
+        if thread_id:
+            with self.adapter._profile_client_lock:
+                self.adapter._thread_profiles[thread_id] = self.mcp_profile
+
+    def before_send(self, method: str) -> None:
+        # The journal/fence hook must commit before a wire send on either transport.
+        if self.on_mutating_send is not None:
+            try:
+                self.on_mutating_send(method)
+            except Exception:
+                self.authority_failed = True
+                raise
+        self.sent = True
+
+    def started(self, thread_id: str, turn_id: str) -> None:
+        self.sent = True
+        if thread_id and turn_id:
+            self.adapter.register_active_turn(
+                room_id=self.room_id, seat_handle=self.seat or DEFAULT_SEAT, run_id=self.run_id,
+                thread_id=thread_id, turn_id=turn_id, mcp_profile=self.mcp_profile,
+            )
+            if self.cancellation_requested is not None and self.cancellation_requested():
+                # Stop may predate registration. Keep the reader free to handle the interrupt ACK.
+                threading.Thread(target=self.client.interrupt_turn, args=(thread_id, turn_id),
+                                 daemon=True, name=f"{THREAD_PREFIX}-late-stop").start()
+        if self.on_turn_started is not None:
+            self.on_turn_started(thread_id, turn_id)
+
+    def can_fallback(self, exc: Exception) -> bool:
+        """Keep authoritative failures intact. Never replay a possible or confirmed send."""
+        from concile.execution_ledger import LeaseError
+
+        if isinstance(exc, (LeaseError, TurnExecutionError, CodexRpcRejectedError, TurnTimeoutError,
+                            SessionResumeError, TurnCancelledError)):
+            return False
+        if self.sent:
+            try:
+                exc.outcome_unknown = True  # type: ignore[attr-defined]  # preserve the original exception type
+            except Exception:
+                logger.debug("Could not mark the Codex app-server error as outcome-unknown", exc_info=True)
+            return False
+        return not (self.authority_failed or isinstance(exc, TimeoutError) or getattr(exc, "outcome_unknown", False))
+
+    @property
+    def exec_key(self) -> str:
+        return f"{self.room_id}:{self.seat or DEFAULT_SEAT}" if self.room_id else self.run_id
+
+    def register_exec(self, proc: subprocess.Popen) -> None:
+        key = self.exec_key
+        if key:
+            with self.adapter._active_lock:
+                self.adapter._cancelled_exec_keys.discard(key)
+                self.adapter._active_exec_procs[key] = proc
+
+    def unregister_exec(self, proc: subprocess.Popen) -> None:
+        key = self.exec_key
+        if key:
+            with self.adapter._active_lock:
+                if self.adapter._active_exec_procs.get(key) is proc:
+                    self.adapter._active_exec_procs.pop(key, None)
+                    self.adapter._cancelled_exec_keys.discard(key)
+
+    def exec_cancelled(self) -> bool:
+        if self.cancellation_requested is not None and self.cancellation_requested():
+            return True
+        with self.adapter._active_lock:
+            return self.exec_key in self.adapter._cancelled_exec_keys
+
+    def run_exec(self) -> Dict[str, Any]:
+        # Exec has no way to verify a managed resume or passively observe a goal. Enforce
+        # this before recording a binding, a provider send, or a delivered projection.
+        if self.needs_admission:
+            raise TurnExecutionError(t("error.thread_unverified", current_locale()),
+                                     thread_id=self.bound_thread_id or "", outcome_unknown=True)
+        supervised = bool(self.room_id or self.run_id or self.on_session_bound or self.on_mutating_send)
+        if supervised:
+            if not self.bound_thread_id or not self.on_session_bound or not self.on_mutating_send:
+                raise RuntimeError(t(Msg.EXEC_SESSION_REQUIRED, current_locale()))
+            self.bind(self.bound_thread_id, TRANSPORT_EXEC_RESUME)
+        self.before_send(EXEC_SEND_METHOD)
+        try:
+            result = run_codex_exec_fallback(
+                self.prompt, workspace_path=self.workspace_path, thread_id=self.bound_thread_id,
+                model=self.model, effort=self.effort, sandbox=self.sandbox, timeout=self.timeout,
+                codex_bin=self.adapter._codex_bin, cancellation_requested=self.exec_cancelled,
+                on_proc_started=self.register_exec, on_proc_finished=self.unregister_exec,
+                mcp_profile=self.mcp_profile,
+            )
+            if self.on_context_delivered is not None:
+                self.on_context_delivered()
+            return result
+        except TurnCancelledError:
+            raise
+        except Exception as exc:
+            if supervised and not (isinstance(exc, TurnExecutionError) and exc.outcome_unknown):
+                # Even if the process exits with an error, resume may already have done work.
+                raise TurnExecutionError(
+                    str(exc), partial_text=getattr(exc, "partial_text", ""),
+                    thread_id=self.bound_thread_id or "", outcome_unknown=True,
+                ) from exc
+            raise
 
 
 class CodexAdapter:
@@ -2365,165 +2496,52 @@ class CodexAdapter:
         if not eff_room and run_key and ":" in run_key:
             eff_room = run_key.rsplit(":", 1)[0]
         eff_run = str(run_id or run_key or "").strip()
-        turn_started = [False]
-        mutating_sent = [False]
-        authority_failed = False
-        bound_thread_id = thread_id
+        attempt = _AdapterTurn(
+            adapter=self, client=active_client, prompt=prompt, workspace_path=workspace_path, model=model, effort=effort,
+            sandbox=effective_sandbox, timeout=timeout, mcp_profile=norm_mcp, room_id=eff_room, seat=eff_seat,
+            run_id=eff_run, bound_thread_id=thread_id, on_session_bound=on_session_bound,
+            on_mutating_send=on_mutating_send, on_turn_started=on_turn_started,
+            on_context_delivered=on_context_delivered, cancellation_requested=cancellation_requested,
+            # An ID supplied by the caller can have prior work in flight. A newly created thread
+            # bound by this attempt has no previous operation to race.
+            needs_admission=observe_continuation or (compaction_strategy is not None and bool(thread_id)),
+        )
         slash_name = str((slash_command or {}).get("name") or "").strip().lower()
-        forbid_exec_fallback = bool((slash_command or {}).get("skill_path") or output_schema or attachment_inputs or goal_mode or slash_name in ("goal", "compact", "review", "grill-me"))
+        native_only = bool((slash_command or {}).get("skill_path") or output_schema or attachment_inputs
+                           or goal_mode or automatic_compact or slash_name in ("goal", "compact", "review", "grill-me"))
+        if not self._prefer_app_server:
+            if attachment_inputs:
+                raise ValueError(t("attachment.target", current_locale()))
+            if slash_name == "grill-me":
+                raise ValueError(t(Msg.INTERVIEW_UNAVAILABLE, current_locale()))
+            if native_only:
+                raise RuntimeError(t("error.exec_unsupported", current_locale()))
+            return attempt.run_exec()
 
-        def _on_bound(tid: str, transport: str) -> None:
-            nonlocal authority_failed, bound_thread_id
-            if on_session_bound is not None:
-                try:
-                    on_session_bound(tid, transport)
-                except Exception:
-                    authority_failed = True
-                    raise
-            bound_thread_id = tid
-            if tid:
-                with self._profile_client_lock:
-                    self._thread_profiles[tid] = norm_mcp
-
-        def _on_mutating(method_name: str) -> None:
-            nonlocal authority_failed
-            # I6: Call pre-send journal/fence hook FIRST — if it raises, abort BEFORE any wire RPC!
-            if on_mutating_send is not None:
-                try:
-                    on_mutating_send(method_name)
-                except Exception:
-                    authority_failed = True
-                    raise
-            mutating_sent[0] = True
-
-        def _on_started(tid: str, turn_id: str) -> None:
-            turn_started[0] = True
-            mutating_sent[0] = True
-            if tid and turn_id:
-                self.register_active_turn(
-                    room_id=eff_room,
-                    seat_handle=eff_seat or DEFAULT_SEAT,
-                    run_id=eff_run,
-                    thread_id=tid,
-                    turn_id=turn_id,
-                    mcp_profile=norm_mcp,
-                )
-            if tid and turn_id and cancellation_requested is not None and cancellation_requested():
-                # The stop may predate registration. Keep the reader free to handle the interrupt ACK.
-                threading.Thread(target=active_client.interrupt_turn, args=(tid, turn_id),
-                                 daemon=True, name=f"{THREAD_PREFIX}-late-stop").start()
-            if on_turn_started is not None:
-                on_turn_started(tid, turn_id)
-
-        def _run_exec() -> Dict[str, Any]:
-            supervised = bool(eff_room or eff_run or on_session_bound or on_mutating_send)
-            if supervised:
-                if not bound_thread_id or not on_session_bound or not on_mutating_send:
-                    raise RuntimeError(t(Msg.EXEC_SESSION_REQUIRED, current_locale()))
-                _on_bound(bound_thread_id, TRANSPORT_EXEC_RESUME)
-            _on_mutating(EXEC_SEND_METHOD)
-            exec_key = f"{eff_room}:{eff_seat or DEFAULT_SEAT}" if eff_room else eff_run
-            def _reg_exec(p: subprocess.Popen) -> None:
-                if exec_key:
-                    with self._active_lock:
-                        self._cancelled_exec_keys.discard(exec_key)
-                        self._active_exec_procs[exec_key] = p
-            def _unreg_exec(p: subprocess.Popen) -> None:
-                if exec_key:
-                    with self._active_lock:
-                        if self._active_exec_procs.get(exec_key) is p:
-                            self._active_exec_procs.pop(exec_key, None)
-                        self._cancelled_exec_keys.discard(exec_key)
-            def _exec_cancelled() -> bool:
-                if cancellation_requested is not None and cancellation_requested():
-                    return True
-                if exec_key:
-                    with self._active_lock:
-                        return exec_key in self._cancelled_exec_keys
-                return False
-            try:
-                result = run_codex_exec_fallback(
-                    prompt, workspace_path=workspace_path, thread_id=bound_thread_id, model=model,
-                    effort=effort, sandbox=effective_sandbox, timeout=timeout, codex_bin=self._codex_bin,
-                    cancellation_requested=_exec_cancelled,
-                    on_proc_started=_reg_exec,
-                    on_proc_finished=_unreg_exec,
-                    mcp_profile=norm_mcp,
-                )
-                if on_context_delivered is not None:
-                    on_context_delivered()
-            except TurnCancelledError:
+        try:
+            return active_client.run_turn(
+                prompt, workspace_path=workspace_path, thread_id=thread_id, model=model, effort=effort,
+                sandbox=effective_sandbox, timeout=timeout, idle_timeout=idle_timeout, max_timeout=max_timeout,
+                automatic_compact=automatic_compact, compaction_strategy=compaction_strategy,
+                observe_continuation=observe_continuation,
+                **({"output_schema": output_schema} if output_schema else {}),
+                **({"attachment_inputs": attachment_inputs} if attachment_inputs else {}),
+                slash_command=slash_command, goal_mode=goal_mode, budget_tokens=budget_tokens,
+                on_delta=on_delta, on_thinking=on_thinking, on_status=on_status, on_turn_started=attempt.started,
+                on_session_bound=attempt.bind, on_mutating_send=attempt.before_send, on_goal_event=on_goal_event,
+                on_context_delivered=on_context_delivered,
+                on_server_request=on_server_request if self._approval_bridge_enabled else None,
+                cancellation_requested=cancellation_requested,
+            )
+        except Exception as exc:
+            if not attempt.can_fallback(exc) or native_only:
                 raise
-            except Exception as exc:
-                if supervised:
-                    # A nonzero CLI exit, timeout or missing response cannot prove that resume did no work.
-                    raise TurnExecutionError(
-                        str(exc), partial_text=getattr(exc, "partial_text", ""),
-                        thread_id=bound_thread_id or "", outcome_unknown=True,
-                    ) from exc
-                raise
+            logger.debug("Codex app-server unavailable before send, checking exec admission", exc_info=True)
+            result = attempt.run_exec()
+            result["fallback_reason"] = redact_text(str(exc))[:240]
             return result
-
-        if self._prefer_app_server:
-            try:
-                return active_client.run_turn(
-                    prompt,
-                    workspace_path=workspace_path, thread_id=thread_id, model=model, effort=effort,
-                    sandbox=effective_sandbox, timeout=timeout, idle_timeout=idle_timeout, max_timeout=max_timeout,
-                    automatic_compact=automatic_compact, compaction_strategy=compaction_strategy,
-                    observe_continuation=observe_continuation,
-                    **({"output_schema": output_schema} if output_schema else {}),
-                    **({"attachment_inputs": attachment_inputs} if attachment_inputs else {}),
-                    slash_command=slash_command,
-                    goal_mode=goal_mode,
-                    budget_tokens=budget_tokens,
-                    on_delta=on_delta,
-                    on_thinking=on_thinking,
-                    on_status=on_status,
-                    on_turn_started=_on_started,
-                    on_session_bound=_on_bound,
-                    on_mutating_send=_on_mutating,
-                    on_goal_event=on_goal_event,
-                    on_context_delivered=on_context_delivered,
-                    on_server_request=on_server_request if self._approval_bridge_enabled else None,
-                    cancellation_requested=cancellation_requested,
-                )
-            except (TimeoutError, SessionResumeError, TurnCancelledError) as ctrl_exc:
-                if isinstance(ctrl_exc, TimeoutError) and not isinstance(ctrl_exc, TurnTimeoutError) and (mutating_sent[0] or turn_started[0]):
-                    try:
-                        ctrl_exc.outcome_unknown = True
-                    except Exception:
-                        logger.debug("could not mark the Codex control error as outcome-unknown", exc_info=True)
-                raise
-            except Exception as app_exc:
-                from concile.execution_ledger import LeaseError
-
-                if (
-                    mutating_sent[0]
-                    or turn_started[0]
-                    or forbid_exec_fallback
-                    or authority_failed
-                    or isinstance(app_exc, (LeaseError, TurnExecutionError, CodexRpcRejectedError))
-                ):
-                    if mutating_sent[0] and not isinstance(app_exc, (LeaseError, CodexRpcRejectedError, TurnExecutionError)):
-                        try:
-                            app_exc.outcome_unknown = True
-                        except Exception:
-                            logger.debug("could not mark the Codex app-server error as outcome-unknown", exc_info=True)
-                    raise
-                res = _run_exec()
-                res["fallback_reason"] = redact_text(str(app_exc))[:240]
-                return res
-            finally:
-                self.unregister_active_turn(room_id=eff_room, seat_handle=eff_seat or DEFAULT_SEAT, run_id=eff_run)
-
-        if attachment_inputs:
-            raise ValueError(t("attachment.target", current_locale()))
-        if slash_name == "grill-me":
-            raise ValueError(t(Msg.INTERVIEW_UNAVAILABLE, current_locale()))
-        if forbid_exec_fallback:
-            raise RuntimeError("Native Codex `/goal` and `/compact` require `codex app-server`; `codex exec` fallback is disabled.")
-        return _run_exec()
+        finally:
+            self.unregister_active_turn(room_id=eff_room, seat_handle=eff_seat or DEFAULT_SEAT, run_id=eff_run)
 
     def steer_turn(
         self,

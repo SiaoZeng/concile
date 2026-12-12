@@ -5,7 +5,7 @@ request journal entry. `TurnService.open_wave` (`concile/services/turns.py`) pla
 the run; `WaveRunner` executes it in one of four shapes (`WaveKind`):
 
 * `PARALLEL`: every seat is its own seat-pool job; the job of the last seat to return settles the wave.
-* `SERIAL`: serial writers, one seat after the other in one seat-pool job (queued notes, Stop of a queued
+* `SERIAL`: serial writers, one seat admitted after its predecessor finishes (queued notes, Stop of a queued
   seat, no second writer after an uncertain outcome).
 * `STREAMING`: a rolling Autopilot wave; every seat is booked to its `AutopilotCoordinator` on its own and the
   coordinator finalizes the run once all of them were booked.
@@ -76,6 +76,15 @@ class InflightRun:
     native_slash_handles: Set[str] = field(default_factory=set)  # seats whose CLI expands the slash command
     serial_current_seat: str = ""  # the serial writer the queued seats wait for
     cancelled_seats: Set[str] = field(default_factory=set)  # seats a seat-targeted Stop cancelled
+    waiting: Dict[str, Callable[[], None]] = field(default_factory=dict)  # FIFO withdrawals under serial_lock
+
+    def cancel_waiters(self) -> None:
+        """Called outside the registry lock after setting the run or seat cancellation flags."""
+        with self.serial_lock:
+            callbacks = [cb for h, cb in self.waiting.items()
+                         if self.cancel_ev.is_set() or self.seat_cancel_evs[h].is_set()]
+        for cb in callbacks:
+            cb()
 
 
 @dataclass(eq=False)
@@ -267,7 +276,6 @@ class WaveRunner:
         self.remaining = len(ctx.targets)  # STREAMING: seats not booked yet (under the coordinator's lock)
         self.finalized = False
         self.booked: Set[str] = set()
-        self.futures: List["concurrent.futures.Future[Any]"] = []
         self.on_seat_done: Optional[SeatDone] = None
         self.on_settled: Optional[Settled] = None
         self._pending = len(ctx.targets)  # batch kinds: seats still running
@@ -292,26 +300,16 @@ class WaveRunner:
         if self.kind is WaveKind.WORKFLOW:
             self._run_workflow()
             return
-        if self.kind is WaveKind.SERIAL:
-            try:
-                fut = self.host.executors.seat.submit(self._serial_job)
-            except Exception as exc:
-                self._record_unsubmitted(self.ctx.targets, exc)
-                self.finalize()
-                raise WaveSubmitError(0, exc) from exc
-            fut.add_done_callback(self._serial_future_done)
-            self.futures.append(fut)
-            return
-        job = self._streaming_seat if self.kind is WaveKind.STREAMING else self._parallel_seat
-        done = self._streaming_future_done if self.kind is WaveKind.STREAMING else self._parallel_future_done
         submitted = 0
         try:
+            if self.kind is WaveKind.SERIAL:
+                self._run_serial(0, "")
+                return
+            done = self._streaming_future_done if self.kind is WaveKind.STREAMING else self._parallel_future_done
             for cfg in self.ctx.targets:
-                fut = self.host.executors.seat.submit(job, cfg)
+                turn = SeatTurn(self.host, self.ctx, cfg, self.ctx.seat_request())
+                turn.submit(functools.partial(done, cfg))
                 submitted += 1
-                # Runs whether the seat ran, raised or was dropped from the queue by `close()`.
-                fut.add_done_callback(functools.partial(done, cfg))
-                self.futures.append(fut)
         except Exception as exc:
             unsubmitted = self.ctx.targets[submitted:]
             self._record_unsubmitted(unsubmitted, exc)
@@ -322,9 +320,6 @@ class WaveRunner:
             raise WaveSubmitError(submitted, exc) from exc
 
     # ------------------------------------------------------------------ PARALLEL
-
-    def _parallel_seat(self, cfg: Dict[str, Any]) -> None:
-        SeatTurn(self.host, self.ctx, cfg, self.ctx.seat_request()).run()
 
     def _parallel_future_done(self, cfg: Dict[str, Any], fut: "concurrent.futures.Future[Any]") -> None:
         exc = concurrent.futures.CancelledError() if fut.cancelled() else fut.exception()
@@ -344,25 +339,33 @@ class WaveRunner:
 
     # ------------------------------------------------------------------ SERIAL
 
-    def _serial_future_done(self, fut: "concurrent.futures.Future[Any]") -> None:
-        if fut.cancelled():  # dropped from the seat pool by `close()` before it started
-            for cfg in self.ctx.targets:
+    def _serial_future_done(self, idx: int, uncertain_writer: str, fut: "concurrent.futures.Future[Any]") -> None:
+        ctx = self.ctx
+        handle = ctx.targets[idx]["handle"]
+        if fut.cancelled():  # dropped from the seat pool by close()
+            for cfg in ctx.targets[idx:]:
                 self._record_dropped(cfg)
             self._settle()
-
-    def _serial_job(self) -> None:
+            return
+        exc = fut.exception()
+        if exc is not None:
+            logger.warning("serial seat failed outside its provider handler", exc_info=exc)
+            self._record_seat_crash(handle, exc)
+        if handle in ctx.writers and (ctx.seat_result(handle) or {}).get("outcome_unknown"):
+            uncertain_writer = handle
         try:
-            self._run_serial()
-        except Exception:
-            logger.warning("serial wave %s failed outside its seat turns", self.ctx.run_id, exc_info=True)
-        finally:
+            self._run_serial(idx + 1, uncertain_writer)
+        except Exception as exc:
+            logger.warning("serial wave %s could not start its next seat", ctx.run_id, exc_info=True)
+            self._record_unsubmitted(ctx.targets[idx + 1:], exc)
             self._settle()
 
-    def _run_serial(self) -> None:
+    def _run_serial(self, start: int, uncertain_writer: str) -> None:
+        """Submit at most one writer. Its completion resumes here without holding a pool slot while queued."""
         ctx, log = self.ctx, self.host.log
         inflight, run_id, run_locale = ctx.inflight, ctx.run_id, ctx.run_locale
-        uncertain_writer = ""
-        for idx, cfg in enumerate(ctx.targets):
+        for idx in range(start, len(ctx.targets)):
+            cfg = ctx.targets[idx]
             handle = cfg["handle"]
             with inflight.serial_lock:
                 pre_cancelled = handle in inflight.serial_cancelled_seats
@@ -394,17 +397,10 @@ class WaveRunner:
                 continue
             if idx + 1 < len(ctx.targets):
                 self.mark_serial_peers_waiting(ctx.targets[idx + 1:], handle)
-            try:
-                SeatTurn(self.host, ctx, cfg, ctx.seat_request(seat_queued_notes)).run()
-            except Exception as exc:
-                # A seat may fail outside its provider handler during lease cleanup.
-                # Close this round without starting a second writer on an uncertain outcome.
-                logger.warning("serial seat failed outside its provider handler", exc_info=True)
-                self._record_seat_crash(handle, exc)
-            with ctx.res_lock:
-                last = ctx.results[-1] if ctx.results else None
-            if handle in ctx.writers and last is not None and last.get("outcome_unknown"):
-                uncertain_writer = handle
+            turn = SeatTurn(self.host, ctx, cfg, ctx.seat_request(seat_queued_notes))
+            turn.submit(functools.partial(self._serial_future_done, idx, uncertain_writer))
+            return
+        self._settle()
 
     def mark_serial_peers_waiting(self, waiting: Sequence[Dict[str, Any]], handle: str) -> None:
         ctx, inflight = self.ctx, self.ctx.inflight
@@ -427,25 +423,23 @@ class WaveRunner:
 
     # ------------------------------------------------------------------ STREAMING
 
-    def _streaming_seat(self, cfg: Dict[str, Any]) -> None:
+    def _streaming_future_done(self, cfg: Dict[str, Any], fut: "concurrent.futures.Future[Any]") -> None:
         handle = cfg["handle"]
-        seat_res: Optional[Dict[str, Any]] = None
-        try:
-            SeatTurn(self.host, self.ctx, cfg, self.ctx.seat_request()).run()
-            seat_res = self.ctx.seat_result(handle)
-        except Exception as exc:
-            logger.warning("rolling-wave seat crashed outside its provider handler", exc_info=True)
+        if fut.cancelled():
+            self._book(handle, self._record_dropped(cfg))
+            return
+        exc = fut.exception()
+        if exc is not None:
+            logger.warning("rolling-wave seat crashed outside its provider handler", exc_info=exc)
             seat_res = self._record_seat_crash(handle, exc)
+        else:
+            seat_res = self.ctx.seat_result(handle)
         if seat_res is None:
             seat_res = {"handle": handle, "ok": False, "status": "error",
                         "error": t("error.seat_no_result", self.ctx.run_locale), "text": "", "outcome_unknown": True}
             with self.ctx.res_lock:
                 self.ctx.results.append(seat_res)
         self._book(handle, seat_res)
-
-    def _streaming_future_done(self, cfg: Dict[str, Any], fut: "concurrent.futures.Future[Any]") -> None:
-        if fut.cancelled():
-            self._book(cfg["handle"], self._record_dropped(cfg))
 
     def _book(self, handle: str, result: Dict[str, Any]) -> None:
         if self.on_seat_done is None:

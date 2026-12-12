@@ -40,9 +40,10 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Callable, Deque, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from concile.autopilot import (
+    RoundDecision,
     evaluate_autopilot_round,
     explicit_stop_decision,
     normalize_auto_mode,
@@ -159,6 +160,36 @@ class WaveLaunch:
 
 
 @dataclass
+class ProgressHistory:
+    """Short recurrences plus a two-signature checkpoint for uncapped sessions.
+
+    At powers of two we remember the last pair until the next checkpoint. For any
+    exact period the interval eventually spans a full cycle, so two consecutive
+    repeats feed the normal stagnation rule. No round count alone ends a session.
+    """
+
+    recent: Deque[str] = field(default_factory=lambda: deque(maxlen=12))
+    checkpoint: Tuple[str, ...] = ()
+    count: int = 0
+
+    def signatures(self) -> Tuple[str, ...]:
+        return (*self.recent, *self.checkpoint)
+
+    def record(self, signature: str, *, reset: bool, uncapped: bool) -> None:
+        if reset:
+            self.recent.clear()
+            self.checkpoint = ()
+            self.count = 0
+        if not signature:
+            return
+        self.recent.append(signature)
+        if uncapped:
+            self.count += 1
+            if self.count >= 2 and self.count & (self.count - 1) == 0:
+                self.checkpoint = (self.recent[-2], self.recent[-1])
+
+
+@dataclass
 class CoordinatorState:
     """The loop variables of the session's evaluation."""
 
@@ -171,7 +202,7 @@ class CoordinatorState:
     no_progress_streak: int = 0
     stance_key: str = ""
     progress_sig: str = ""
-    seen_progress_sigs: Deque[str] = field(default_factory=lambda: deque(maxlen=12))
+    history: ProgressHistory = field(default_factory=ProgressHistory)
     hint_emitted: bool = False
     pending_wakes: List[str] = field(default_factory=list)
     parked: Dict[str, Optional[float]] = field(default_factory=dict)  # usage-limited seats -> reset time
@@ -180,7 +211,7 @@ class CoordinatorState:
     rolled_past: Set[Tuple[str, str]] = field(default_factory=set)
     pending_sync_sources: Dict[str, List[str]] = field(default_factory=dict)
     wave_had_ok: Dict[str, bool] = field(default_factory=dict)
-    pending_terminal: Optional[Dict[str, Any]] = None
+    pending_terminal: Optional[Mapping[str, Any]] = None
     pending_terminal_ws_cap: bool = False
     stopped_seats: List[str] = field(default_factory=list)  # the Stop ended their turn (E-6)
     finished_after_stop: List[str] = field(default_factory=list)  # the Stop reached them; they still answered
@@ -481,6 +512,7 @@ class AutopilotCoordinator:
         if superseded:
             self._finish("superseded")
             return
+        term: Mapping[str, Any]
         if user_stopped:
             term = explicit_stop_decision(shutting_down=self.host.shutting_down(), locale=self.locale)
             ws_cap = False
@@ -539,7 +571,7 @@ class AutopilotCoordinator:
 
     def _decide(self, cur_results: List[Dict[str, Any]], cur_dissent: Dict[str, Any], progress: Progress,
                 user_stopped: bool, inflight_now: List[str], late_arrivals_now: List[str],
-                batch_wave_rids: Set[str]) -> Dict[str, Any]:
+                batch_wave_rids: Set[str]) -> RoundDecision:
         st = self.state
         cur_results, newly_parked = self._park_usage_limited(cur_results)
         if st.parked and not user_stopped and all(h in st.parked for h in dict.fromkeys(st.participants + inflight_now)):
@@ -554,7 +586,7 @@ class AutopilotCoordinator:
             prev_stance_key=st.stance_key, phase=st.phase_mode, user_cancelled=user_stopped,
             shutting_down=self.host.shutting_down(), locale=self.locale, workspace_scan_capped=progress.scan_capped,
             artifact_changed=progress.artifact_changed, prev_progress_sig=st.progress_sig,
-            seen_progress_sigs=st.seen_progress_sigs,
+            seen_progress_sigs=st.history.signatures(),
         )
         # In-flight seats, pending wakes, late results and sync peers exist only in rolling sessions; a synchronous
         # session passes them empty, which `evaluate_autopilot_round` treats exactly like their absence.
@@ -591,11 +623,9 @@ class AutopilotCoordinator:
         reset_history = st.no_progress_streak == 0
         if self.max_rounds == 0:
             reset_history = bool(progress.ws_changed or progress.artifact_changed or sync_sources_now)
-        if reset_history:
-            st.seen_progress_sigs.clear()
+        st.history.record(next_sig, reset=reset_history, uncapped=self.max_rounds == 0)
         if next_sig:
             st.progress_sig = next_sig
-            st.seen_progress_sigs.append(next_sig)
         return decision
 
     def _park_usage_limited(self, cur_results: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
@@ -611,27 +641,30 @@ class AutopilotCoordinator:
         now = time.time()
         for res in cur_results:
             h = str(res.get("handle") or "")
-            if result_signal(res, mention_universe=st.room_enabled, phase=st.phase_mode)["status"] == "usage_limit":
-                reset_at = res.get("reset_at")
+            # Parse once against the room, before availability changes. Re-parsing a raw
+            # handoff with its recipient missing would turn it into a discussion request.
+            signal = result_signal(res, mention_universe=st.room_enabled, phase=st.phase_mode)
+            if signal["status"] == "usage_limit":
+                reset_at = signal.get("reset_at", res.get("reset_at"))
                 # A reset time already past (stale or misparsed) would wake the seat into the same limit every round.
                 st.parked[h] = float(reset_at) if reset_at is not None and float(reset_at) > now else None
                 newly.append(h)
             else:
                 st.parked.pop(h, None)
-                kept.append(res)
+                kept.append(res if signal is res.get("signal") else {**res, "signal": signal})
         for h, reset_at in list(st.parked.items()):
             if h not in newly and reset_at is not None and float(reset_at) <= now:
                 del st.parked[h]
                 self._add_wakes([h])
         return kept, newly
 
-    def _usage_limit_stop(self, done_seats: Set[str]) -> Dict[str, Any]:
+    def _usage_limit_stop(self, done_seats: Set[str]) -> RoundDecision:
         st = self.state
         return usage_limit_stop_decision(dict(st.parked), done_seats=done_seats,
                                          no_progress_streak=st.no_progress_streak, stance_key=st.stance_key,
                                          locale=self.locale)
 
-    def _advance(self, decision: Dict[str, Any], progress: Progress, prev_streak: int, prev_stance: str,
+    def _advance(self, decision: RoundDecision, progress: Progress, prev_streak: int, prev_stance: str,
                  inflight_turns: Dict[str, str]) -> bool:
         """The decision continues the session: re-check stops, then launch the next wave or wait."""
         st = self.state
@@ -679,7 +712,7 @@ class AutopilotCoordinator:
             return self._finish("no_targets")
         return self._launch_next(decision, next_targets, live_room, live_inflight, live_serial_now)
 
-    def _launch_next(self, decision: Dict[str, Any], next_targets: List[str], live_room: Dict[str, Any],
+    def _launch_next(self, decision: RoundDecision, next_targets: List[str], live_room: Dict[str, Any],
                      live_inflight: Dict[str, str], live_serial_now: bool) -> bool:
         st, pol = self.state, self.policy
         st.participants = list(dict.fromkeys(st.participants + next_targets))
@@ -739,7 +772,7 @@ class AutopilotCoordinator:
         self._hook(Transition.LAUNCH, run_id=wave.run_id, targets=list(next_targets), kind=wave.kind.value)
         return True
 
-    def _prompt_override(self, decision: Dict[str, Any], handoff_hints: Sequence[str]) -> str:
+    def _prompt_override(self, decision: RoundDecision, handoff_hints: Sequence[str]) -> str:
         nxt = f"Autopilot Round {self.state.round + 1}/{round_cap_label(self.max_rounds)}"
         if decision["reason_code"] == "late_result_sync":
             text = f"{nxt}: New background results arrived above. Integrate and verify all team findings."
@@ -837,8 +870,8 @@ class AutopilotCoordinator:
                 logger.warning("autopilot: workspace progress measurement failed", exc_info=True)
         round_refs: List[str] = []
         for res_item in batch_results:
-            ev_obj = res_item.get("event") if isinstance(res_item.get("event"), dict) else {}
-            ev_meta = ev_obj.get("metadata") if isinstance(ev_obj.get("metadata"), dict) else {}
+            ev_obj = res_item["event"] if isinstance(res_item.get("event"), dict) else {}
+            ev_meta = ev_obj["metadata"] if isinstance(ev_obj.get("metadata"), dict) else {}
             frefs = ev_meta.get("file_refs")
             if isinstance(frefs, list):
                 round_refs.extend(str(p) for p in frefs if p)
@@ -911,7 +944,7 @@ class AutopilotCoordinator:
         with self._lock:
             return bool(self._active or self._to_finalize)
 
-    def _terminal(self, decision: Dict[str, Any], ws_cap: bool) -> bool:
+    def _terminal(self, decision: Mapping[str, Any], ws_cap: bool) -> bool:
         """A stop decision: drain the running seats first (DRAINING), else end with its terminal note."""
         if self._running():
             self.state.pending_terminal = decision
@@ -939,7 +972,7 @@ class AutopilotCoordinator:
             if completion.handle not in booked:
                 booked.append(completion.handle)
 
-    def _with_stop_report(self, decision: Dict[str, Any]) -> Dict[str, Any]:
+    def _with_stop_report(self, decision: Mapping[str, Any]) -> Mapping[str, Any]:
         """A `user_stop` note names the seats that finished their answer despite the Stop apart from the
         stopped ones; without such a seat "Stopped by user." is already exact and stays as it is."""
         st = self.state
@@ -969,7 +1002,7 @@ class AutopilotCoordinator:
         self._end()
         return False
 
-    def _emit_terminal_note(self, decision: Dict[str, Any], ws_cap: bool) -> None:
+    def _emit_terminal_note(self, decision: Mapping[str, Any], ws_cap: bool) -> None:
         if not decision.get("reason_text"):
             return
         self._note(decision["reason_text"], {

@@ -18,20 +18,23 @@ Thank you for contributing to **Concile**! This guide covers our architecture in
 ## Development Setup & Verification
 
 ```bash
-# 1. Install UI build dependencies (only 6 packages: katex, marked, esbuild)
-npm --prefix ui install
+# 1. Install UI dependencies and the matching Chromium for browser tests
+npm --prefix ui ci
+ui/node_modules/.bin/playwright install chromium
 
 # 2. Rebuild the single-file UI bundle after editing ui/src/*
-npm --prefix ui run build
+npm --prefix ui run check
 
 # 3. Verify Python 3.9 syntax & bytecode compatibility
 /usr/bin/python3 -m compileall -q concile concile_server.py
 
-# 4. Run the full regression & E2E UI/UX test suite (1990 tests — CI verifies Python 3.9 via uv, 3.12 & 3.13)
+# 4. Run the full regression & E2E UI/UX test suite (CI verifies Python 3.9 via uv, 3.12 & 3.13)
 uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
 ```
 
 ---
+
+The Chromium job rejects skipped UI tests and loads the UI from a wheel built via the source distribution. The timing job needs the Git history containing the commit in `tests/bench_baseline.json`. Run it locally with `uv run --python 3.9 --no-project --with pytest pytest -W error::UserWarning tests/test_concile_bench.py::test_benchmark_timing_ab_against_baseline_commit`.
 
 ## Pull Request Checklist
 

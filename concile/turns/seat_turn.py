@@ -28,6 +28,8 @@ The module-level helpers are pure so the phases' decisions are unit-testable.
 
 from __future__ import annotations
 
+import concurrent.futures
+import functools
 import hashlib
 import math
 import os
@@ -184,6 +186,7 @@ class SeatTurnState:
     cancel_ev: threading.Event  # the seat's own Stop event (else the run's)
     # seat lock, lane and leases
     seat_lock: Any = None
+    ticket: Optional[Tuple[float, int]] = None
     lock_acquired: bool = False
     sidecar: bool = False  # `/btw` to a busy seat: stateless, read-only, no seat lease
     btw_fork: bool = False  # `/btw` to an idle seat: an ephemeral fork of its session
@@ -433,11 +436,108 @@ class SeatTurn:
         self.cfg = cfg
         self.req = request
         self.st: SeatTurnState
+        self._resolved = False  # grant or withdrawal, guarded by the run serial lock
 
     def run(self) -> Optional[Dict[str, Any]]:
+        """Synchronous workflow step. Only the workflow driver waits for its turn in-line."""
         if not self.prepare_seat():
             return self.st.result
-        self._enter()
+        if self.st.sidecar or self.st.lock_acquired:
+            return self._run_ready()
+        lock = self.st.seat_lock
+        ticket = self.st.ticket
+        try:
+            while not lock.wait_turn(ticket, 0.2):
+                if self.cancelled():
+                    self._cancel_waiter()
+                    return self.st.result
+        finally:
+            lock.withdraw(ticket)
+        self.st.lock_acquired = True
+        return self._run_ready()
+
+    def submit(self, done: Callable[[concurrent.futures.Future], None]) -> None:
+        """Admit a wave seat before submitting work. A parked seat consumes no pool thread."""
+        try:
+            ready = self.prepare_seat()
+        except Exception as exc:
+            logger.debug("seat admission failed", exc_info=True)
+            self._complete_inline(done, exc)
+            return
+        if not ready:
+            self._complete_inline(done)
+        elif self.st.sidecar or self.st.lock_acquired:
+            if self.cancelled():
+                self._unlock()
+                self._cancel_waiter()
+                self._complete_inline(done)
+            else:
+                self._submit_ready(done, queued=False)
+        else:
+            self._park(done)
+
+    def _complete_inline(self, done: Callable[[concurrent.futures.Future], None],
+                         error: Optional[BaseException] = None) -> None:
+        future: concurrent.futures.Future = concurrent.futures.Future()
+        if error is not None:
+            future.set_exception(error)
+        else:
+            future.set_result(self.st.result)
+        future.add_done_callback(done)
+
+    def _park(self, done: Callable[[concurrent.futures.Future], None]) -> None:
+        st, w = self.st, self.w
+        lock = st.seat_lock
+        ticket = st.ticket
+        withdraw = functools.partial(lock.withdraw, ticket)
+        # Publish both callbacks together. A Stop racing registration is observed by the recheck.
+        lock.when_ready(ticket, functools.partial(self._resume, done))
+        with w.serial_lock:
+            if self._resolved:
+                return
+            w.inflight.waiting[st.handle] = withdraw
+        if self.cancelled():
+            withdraw()
+
+    def _resume(self, done: Callable[[concurrent.futures.Future], None], granted: bool) -> None:
+        with self.w.serial_lock:
+            self._resolved = True
+            self.w.inflight.waiting.pop(self.st.handle, None)
+        self.st.lock_acquired = granted
+        try:
+            if granted and not self.cancelled():
+                self._submit_ready(done, queued=True)
+                return
+            self._unlock()
+            self._cancel_waiter()
+        except Exception as exc:
+            logger.debug("seat admission failed", exc_info=True)
+            self._complete_inline(done, exc)
+            return
+        self._complete_inline(done)
+
+    def _submit_ready(self, done: Callable[[concurrent.futures.Future], None], *, queued: bool) -> None:
+        try:
+            future = self.host.executors.seat.submit(self._run_ready, queued)
+        except BaseException:
+            self._unlock()
+            raise
+        future.add_done_callback(self._release_dropped)
+        future.add_done_callback(done)
+
+    def _release_dropped(self, future: concurrent.futures.Future) -> None:
+        if future.cancelled():
+            self._unlock()
+
+    def _run_ready(self, queued: bool = False) -> Optional[Dict[str, Any]]:
+        try:
+            if queued and self._coalesce_queued():
+                self._unlock()
+                return self.st.result
+            self._enter()
+        except BaseException:
+            self._unlock()
+            raise
         try:
             if self.prepare_turn():
                 self.finalize(self.execute())
@@ -522,7 +622,8 @@ class SeatTurn:
             self._record({"handle": st.handle, "ok": False, "status": "error", "error": block_msg, "text": ""})
             return False
         st.seat_lock = self.host.seat_locks.get(w.room_id, st.handle)
-        return self._acquire_seat_lock()
+        self._try_seat_lock()
+        return True
 
     def _resolve(self) -> SeatTurnState:
         w, cfg, req, host = self.w, self.cfg, self.req, self.host
@@ -564,53 +665,39 @@ class SeatTurn:
             cancel_ev=w.seat_cancel_evs.get(handle) or w.cancel_ev,
         )
 
-    def _acquire_seat_lock(self) -> bool:
+    def _try_seat_lock(self) -> None:
         # Serialize concurrent turns per seat so a running session is NEVER corrupted or raced by a second
         # `--resume` process. Exception: a `/btw` to a busy seat runs at once as a stateless read-only sidecar,
         # but only where the provider *enforces* read-only (fail closed); otherwise it queues like any writer.
         st, w = self.st, self.w
-        st.lock_acquired = st.seat_lock.try_acquire()
-        st.sidecar = btw_sidecar_allowed(
-            lock_acquired=st.lock_acquired, is_btw=w.is_btw_slash,
+        can_bypass = btw_sidecar_allowed(
+            lock_acquired=False, is_btw=w.is_btw_slash,
             read_only_enforced=bool(st.policy.get("blocks_file_writes")), has_goal=bool(st.goal_id),
             workflow_turn=self.req.workflow_prompt is not None)
+        st.lock_acquired, st.ticket = st.seat_lock.admit(w.queue_order, queue_if_busy=not can_bypass)
+        st.sidecar = can_bypass and not st.lock_acquired
         if st.sidecar:
             st.run_key = f"{w.room_id}:{st.handle}:btw:{w.run_id}"
-            return True
-        if st.lock_acquired:
-            return True
-        self.host.log.coalescer.update_seat(w.run_id, st.handle, {
-            "status": "queued", "activity": t("status.queued_waiting", w.run_locale),
-            "queued_note_mode": "" if w.is_workflow_run else "inline"})
-        # Queued turns of a seat start in the creation order of their runs (`FifoSeatLock`).
-        ticket = st.seat_lock.enqueue(w.queue_order)
-        try:
-            while not st.seat_lock.wait_turn(ticket, 0.2):
-                if self.cancelled():
-                    st.seat_lock.withdraw(ticket)
-                    with w.serial_lock:
-                        w.unstarted_seats.discard(st.handle)
-                        w.pending_guidance.pop(st.handle, None)
-                    stopped = self._stop_requested()
-                    status = "cancelled" if stopped else "interrupted"
-                    self._finish_unstarted(stopped)
-                    err_text = t("error.cancelled_queued", w.run_locale)
-                    self._end_unstarted(status, err_text, {
-                        "status": status, "error": err_text, "activity": "", "queued_note_mode": "", "duration_ms": 0})
-                    return False
-        except BaseException:
-            st.seat_lock.withdraw(ticket)
-            raise
-        st.lock_acquired = True
-        try:
-            coalesced = self._coalesce_queued()
-        except BaseException:
-            self._unlock()
-            raise
-        if coalesced:
-            self._unlock()
-            return False
-        return True
+        elif not st.lock_acquired:
+            try:
+                self.host.log.coalescer.update_seat(w.run_id, st.handle, {
+                    "status": "queued", "activity": t("status.queued_waiting", w.run_locale),
+                    "queued_note_mode": "" if w.is_workflow_run else "inline"})
+            except BaseException:
+                st.seat_lock.withdraw(st.ticket)
+                raise
+
+    def _cancel_waiter(self) -> None:
+        st, w = self.st, self.w
+        with w.serial_lock:
+            w.unstarted_seats.discard(st.handle)
+            w.pending_guidance.pop(st.handle, None)
+        stopped = self._stop_requested()
+        status = "cancelled" if stopped else "interrupted"
+        self._finish_unstarted(stopped)
+        err_text = t("error.cancelled_queued", w.run_locale)
+        self._end_unstarted(status, err_text, {
+            "status": status, "error": err_text, "activity": "", "queued_note_mode": "", "duration_ms": 0})
 
     def _unlock(self) -> None:
         if self.st.lock_acquired:
@@ -663,12 +750,15 @@ class SeatTurn:
         st, w, host = self.st, self.w, self.host
         meta = answer.get("metadata") if isinstance(answer.get("metadata"), dict) else {}
         answer_run = str(meta.get("run_id") or "")
+        incomplete = meta.get("incomplete") is True
         text = str(answer.get("content") or "")
         try:
             host.log.append_event(
                 w.room_id, author_seat="user", kind="system_note", round_id=w.round_id, target_seats=[st.handle],
-                content=t("seat.queued_coalesced", w.run_locale, seat=f"@{st.handle}", run=answer_run or "-"),
+                content=t("seat.queued_incomplete" if incomplete else "seat.queued_coalesced", w.run_locale,
+                          seat=f"@{st.handle}", run=answer_run or "-"),
                 metadata={"coalesced_turn": True, "seat_handle": st.handle, "run_id": w.run_id,
+                          **({"incomplete": True} if incomplete else {}),
                           "answered_by_run_id": answer_run, "answer_event_id": str(answer.get("event_id") or "")})
         except Exception:
             logger.warning("could not record the coalesced-turn note of @%s", st.handle, exc_info=True)
@@ -690,6 +780,7 @@ class SeatTurn:
         """Register the running seat and create its lane claim (before the turn's `try`)."""
         st, w, host = self.st, self.w, self.host
         st.started = time.monotonic()
+        st.claim = host.effects.seat_turn(w.room_id, st.handle, w.run_id, sidecar=st.sidecar, locale=w.run_locale)
         with host.runs.lock:
             host.runs.active_seats[st.run_key] = {
                 "provider": st.provider,
@@ -700,7 +791,6 @@ class SeatTurn:
                 "control_lock": st.control_lock,
                 "is_writer": bool(not st.policy.get("blocks_file_writes") and not w.is_btw_slash and not st.sidecar),
             }
-        st.claim = host.effects.seat_turn(w.room_id, st.handle, w.run_id, sidecar=st.sidecar, locale=w.run_locale)
 
     def prepare_turn(self) -> bool:
         """Claim and leases, writer fence, heartbeat, prompt projection, goal start. False: the turn ended."""
@@ -1389,6 +1479,7 @@ class SeatTurn:
             metadata={
                 "run_id": w.run_id,
                 "provider": st.provider,
+                "instance": self.host.instances.seat_instance_id(self.cfg),
                 "label": self.cfg.get("label", st.handle),
                 "model": resp_model,
                 "effort": st.effort or out.get("effort") or "",

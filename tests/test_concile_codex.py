@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from concile.dispatch_models import SendRequest
@@ -96,28 +97,31 @@ def test_codex_app_server_models_thinking_and_effort(tmp_path):
         client.close()
 
 
+def _exec_fixture(tmp_path, script):
+    binary = tmp_path / "fake-exec"
+    binary.write_text(f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n{script}\n", encoding="utf-8")
+    binary.chmod(0o755)
+    return str(binary)
+
+
 def test_codex_adapter_falls_back_to_codex_exec(tmp_path, monkeypatch):
-    adapter = CodexAdapter(codex_bin="/usr/bin/codex", prefer_app_server=True)
+    binary = _exec_fixture(tmp_path, """
+Path("args.json").write_text(json.dumps(sys.argv), encoding="utf-8")
+assert sys.stdin.read() == "Check repo"
+Path(sys.argv[sys.argv.index("-o") + 1]).write_text("Fallback Codex reply", encoding="utf-8")
+""")
+    adapter = CodexAdapter(codex_bin=binary, prefer_app_server=True)
     monkeypatch.setattr(adapter._client, "run_turn", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("daemon down")))
 
-    seen = {}
-
-    def fake_run(cmd, **kw):
-        seen["cmd"] = cmd
-        out_idx = cmd.index("-o") + 1
-        Path(cmd[out_idx]).write_text("Fallback Codex reply", encoding="utf-8")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
     res = adapter.run_turn("Check repo", sandbox="danger-full-access", workspace_path=str(tmp_path), effort="high", access_mode="full-access")
     assert res["transport"] == "codex_exec"
     assert res["response"] == "Fallback Codex reply"
-    assert "danger-full-access" in seen["cmd"]
-    assert 'model_reasoning_effort="high"' in seen["cmd"]
+    cmd = json.loads((tmp_path / "args.json").read_text(encoding="utf-8"))
+    assert "danger-full-access" in cmd
+    assert 'model_reasoning_effort="high"' in cmd
 
 
-def test_codex_partial_text_does_not_mask_failed_or_interrupted_turn_or_exec_error(tmp_path, monkeypatch):
-    import pytest
+def test_codex_partial_text_does_not_mask_failed_or_interrupted_turn_or_exec_error(tmp_path):
     from concile.codex_adapter import run_codex_exec_fallback
 
     script = r"""
@@ -173,12 +177,14 @@ for raw in sys.stdin:
         client.close()
 
     # codex exec fallback also must NOT mask non-zero exit with partial stdout
-    def fake_exec_fail(cmd, **kw):
-        return subprocess.CompletedProcess(cmd, 2, stdout="PARTIAL_EXEC_TEXT", stderr="exec failed hard")
-
-    monkeypatch.setattr(subprocess, "run", fake_exec_fail)
+    binary = _exec_fixture(tmp_path, """
+sys.stdin.read()
+print("PARTIAL_EXEC_TEXT")
+print("exec failed hard", file=sys.stderr)
+sys.exit(2)
+""")
     with pytest.raises(RuntimeError) as exc_exec:
-        run_codex_exec_fallback("hi", sandbox="danger-full-access", codex_bin="/usr/bin/codex")
+        run_codex_exec_fallback("hi", sandbox="danger-full-access", codex_bin=binary)
     assert "exited 2" in str(exc_exec.value)
     assert getattr(exc_exec.value, "partial_text", "") == "PARTIAL_EXEC_TEXT"
 
@@ -367,7 +373,8 @@ def test_codex_early_session_bind_no_exec_fallback_on_goal_or_mutating_send_and_
     # 2. CodexAdapter NEVER falls back to `codex exec` for native /goal or after ANY mutating RPC send,
     #    while preserving regular non-goal fallback BEFORE any mutating send!
     adapter = CodexAdapter(codex_bin="/usr/bin/codex", prefer_app_server=True)
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("codex exec fallback forbidden for native /goal or post-mutating-send"))
+    monkeypatch.setattr("concile.codex_adapter._run_exec_process",
+                        lambda *a, **k: pytest.fail("codex exec forbidden for native /goal or post-mutating-send"))
     monkeypatch.setattr(adapter._client, "run_turn", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("app-server unavailable")))
     with pytest.raises(RuntimeError, match="app-server unavailable"):
         adapter.run_turn("work", sandbox="danger-full-access", slash_command={"name": "goal", "action": "start", "arg": "Do X", "subcommand": ""})
@@ -537,46 +544,74 @@ def test_worktree_test_telemetry_requires_current_turn_and_observed_exit_code():
     assert events == [("commandExecution/completed", {"command": "pytest", "cwd": "/workspace", "exit_code": 2})]
 
 
-def test_supervised_exec_requires_prebound_session_and_committed_send(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reply", ["result", "", "  \n"])
+def test_supervised_exec_requires_fresh_binding_committed_send_and_reply(tmp_path, monkeypatch, reply):
     from concile.event_log import EventLog
     from concile.orchestrator import ConcileOrchestrator
 
-    log = EventLog(db_path=tmp_path / 'state.db')
-    adapter = CodexAdapter(codex_bin="/bin/true")
+    binary = _exec_fixture(tmp_path, """
+import sqlite3
+root = Path(__file__).parent
+assert sys.argv[1:3] == ["exec", "resume"] and "thread_fixture" in sys.argv
+assert "next" in sys.stdin.read()
+with (root / "launches").open("a") as out:
+    out.write("x")
+# The real child must see the committed journal entry and the session lease before the ACK.
+with sqlite3.connect(str(root / "state.db")) as conn:
+    state = json.loads(conn.execute("SELECT seat_states_json FROM runs WHERE status='running'").fetchone()[0])
+    assert state["codex"]["provider_send"] == {"method": "codex/exec", "thread_id": "thread_fixture"}
+    assert conn.execute("SELECT count(*) FROM seat_leases WHERE external_thread_id=? AND owner_id<>''",
+                        ("thread_fixture",)).fetchone()[0] >= 1
+(root / "verified").touch()
+Path(sys.argv[sys.argv.index("-o") + 1]).write_text(%r, encoding="utf-8")
+""" % reply)
+    log = EventLog(db_path=tmp_path / "state.db")
+    adapter = CodexAdapter(codex_bin=binary)
     orch = ConcileOrchestrator(event_log=log, codex=adapter)
-    room = log.create_room(title="Fallback", seat_configs=[
+    room = log.create_room(title="Fallback", workspace_path=str(tmp_path), seat_configs=[
         {"handle": "codex", "provider": "codex", "access_mode": "full-access", "enabled": True}])
     rid = room["room_id"]
     monkeypatch.setattr(adapter._client, "run_turn", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("stdio unavailable")))
-    launches = []
-
-    def run_cli(args, **kw):
-        assert args[1:3] == ["exec", "resume"]
-        assert "thread_fixture" in args
-        # Read durable state through a separate SQLite connection before the fixture returns an ACK.
-        import sqlite3
-        with sqlite3.connect(str(tmp_path / 'state.db')) as conn:
-            state = json.loads(conn.execute("SELECT seat_states_json FROM runs WHERE status='running'").fetchone()[0])
-            marker = state["codex"]["provider_send"]
-            assert marker == {"method": "codex/exec", "thread_id": "thread_fixture"}
-            assert conn.execute("SELECT count(*) FROM seat_leases WHERE external_thread_id=? AND owner_id<>''",
-                                ("thread_fixture",)).fetchone()[0] >= 1
-        launches.append(args)
-        Path(args[args.index("-o") + 1]).write_text("result", encoding="utf-8")
-        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", run_cli)
+    launches = tmp_path / "launches"
     try:
         fresh = orch.send_message(SendRequest(room_id=rid, prompt="@codex first", wait_seconds=3))
         assert log.get_run(fresh["run_id"])["status"] == "error"
-        assert not launches
-        log.upsert_seat_session(rid, "codex", external_thread_id="thread_fixture", transport="codex_app_server_stdio")
-        resumed = orch.send_message(SendRequest(room_id=rid, prompt="@codex next", wait_seconds=3))
-        assert log.get_run(resumed["run_id"])["status"] == "completed"
-        assert len(launches) == 1
+        assert not launches.exists()
+
+        def after_start(prompt, **kw):
+            # A new thread bound during this attempt has no previous turn to contend with.
+            assert not kw["thread_id"]
+            kw["on_session_bound"]("thread_fixture", "codex_app_server_stdio")
+            raise RuntimeError("stdio unavailable")
+
+        monkeypatch.setattr(adapter._client, "run_turn", after_start)
+        result = orch.send_message(SendRequest(room_id=rid, prompt="@codex next", wait_seconds=3))
+        run = log.get_run(result["run_id"])
+        assert launches.read_text() == "x"
+        assert (tmp_path / "verified").exists()
+        session = log.get_seat_session(rid, "codex")
+        if reply.strip():
+            assert run["status"] == "completed"
+            assert session["last_projected_seq"] > 0
+        else:
+            assert run["status"] == "error"
+            assert run["seat_states"]["codex"]["outcome_unknown"] is True
+            assert session["last_projected_seq"] == 0 and not session["delivered_seqs"]
     finally:
         orch.close()
         log.close()
+
+
+def test_empty_exec_success_does_not_confirm_delivery(tmp_path):
+    from concile.redaction import TurnExecutionError
+
+    binary = _exec_fixture(tmp_path, "sys.stdin.read()\nprint('  ')")
+    driver = CodexAdapter(codex_bin=binary, prefer_app_server=False)
+    delivered = []
+    with pytest.raises(TurnExecutionError) as exc:
+        driver.run_turn("work", access_mode="full-access", timeout=5, on_context_delivered=lambda: delivered.append(True))
+    assert exc.value.outcome_unknown and exc.value.exit_code == 0
+    assert not delivered
 
 
 def test_watchdog_targets_the_current_child_even_when_root_ack_arrives_late(monkeypatch):

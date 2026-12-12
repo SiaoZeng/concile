@@ -40,9 +40,9 @@ jobs:
           version: ${{ env.UV_VERSION }}
           enable-cache: false
       - name: Ruff (zero-error correctness gate)
-        run: uvx "ruff@${RUFF_VERSION}" check concile concile_server.py tests scripts plugins
+        run: uvx "ruff@${RUFF_VERSION}" check concile concile_server.py tests scripts plugins setup.py
       - name: Python 3.9 syntax & bytecode
-        run: uv run --python 3.9 --no-project python -m compileall -q concile concile_server.py plugins scripts
+        run: uv run --python 3.9 --no-project python -m compileall -q concile concile_server.py plugins scripts setup.py
 
   python-tests:
     name: python-tests (${{ matrix.os }}, ${{ matrix.python-version }})
@@ -77,7 +77,7 @@ jobs:
           uv run --python ${{ matrix.python-version }} --no-project --with pytest
           pytest tests -q -p no:cacheprovider -rs
           --junitxml "$RUNNER_TEMP/pytest.xml"
-      # Live-binary probes (provider CLIs, Playwright/Chromium) legitimately skip on the runner; UI tests must not.
+      # The dedicated browser job below requires all Chromium tests. Every runner must run Node tests.
       - name: Fail if UI tests were skipped
         run: |
           uv run --python ${{ matrix.python-version }} --no-project python - "$RUNNER_TEMP/pytest.xml" <<'PY'
@@ -95,7 +95,66 @@ jobs:
               print("UI tests were skipped:")
               print("\n".join(skipped))
               sys.exit(1)
-          print("No UI tests skipped.")
+          print("All Node-backed tests ran.")
+          PY
+
+  timing:
+    name: interleaved A/B timing
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - name: Require the baseline commit and compare timings
+        run: >-
+          uv run --python 3.9 --no-project --with pytest pytest -q -W error::UserWarning
+          tests/test_concile_bench.py::test_benchmark_timing_ab_against_baseline_commit
+
+  browser:
+    name: Chromium UI and installed wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - name: Install the locked browser driver and matching Chromium
+        run: |
+          npm --prefix ui ci
+          ui/node_modules/.bin/playwright install --with-deps chromium
+      - name: Require every UI test to run
+        run: |
+          uv run --python 3.13 --no-project --with pytest pytest -q tests/test_concile_ui_*.py --junitxml "$RUNNER_TEMP/ui.xml"
+          uv run --python 3.13 --no-project python - "$RUNNER_TEMP/ui.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          skipped = [case.get("name") for case in ET.parse(sys.argv[1]).iter("testcase") if case.find("skipped") is not None]
+          if skipped:
+              sys.exit(f"Skipped UI tests: {skipped}")
+          PY
+      - name: Build via sdist and load the installed UI outside the checkout
+        run: |
+          uv build --python 3.13
+          uv run --isolated --no-project --python 3.13 --with dist/*.whl python -I - <<'PY'
+          from pathlib import Path
+          from concile.http_transport import _default_html_path, load_app_html
+          assert _default_html_path().resolve().is_relative_to(Path.cwd()) is False
+          assert load_app_html().encode() == Path("ui/dist/concile.html").read_bytes()
           PY
 
   ui:

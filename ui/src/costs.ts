@@ -4,13 +4,12 @@
  * `metadata.cost_usd` when `metadata.cost_reported`; see `SeatTurn._measure_usage`).
  *
  * No server storage: the sums cover the events of the loaded snapshot (the latest `event_limit` events), and
- * the dialog says so. A reply event names its seat and provider but not its instance, so the instance is the
- * seat's configured one (`seat_configs[].instance`, default: the provider's default instance, whose id is the
- * provider id); replies of removed seats fall back to their provider.
+ * the dialog says so. Group strictly by the instance recorded at reply time. The empty key groups legacy
+ * replies without that evidence, even if a seat with the same handle still exists.
  */
 import { getLocale, t } from './i18n';
 import { S, ST } from './state';
-import type { ConcileEvent, SeatConfig } from './types';
+import type { ConcileEvent } from './types';
 import { mk, openModal } from './utils';
 
 export interface UsageRow {
@@ -54,8 +53,7 @@ function addTo(row: UsageRow, usage: Record<string, unknown>, cost: number | nul
 }
 
 /** Sums the replies of `events` per seat and per instance; rows are sorted by cost, then tokens. */
-export function aggregateUsage(events: readonly ConcileEvent[], seats: readonly SeatConfig[]): UsageSummary {
-  const seatInstance = new Map(seats.map((c) => [c.handle, c.instance || c.provider]));
+export function aggregateUsage(events: readonly ConcileEvent[]): UsageSummary {
   const bySeat = new Map<string, UsageRow>();
   const byInstance = new Map<string, UsageRow>();
   const total = emptyRow('');
@@ -64,7 +62,7 @@ export function aggregateUsage(events: readonly ConcileEvent[], seats: readonly 
     if (ev.author_seat === 'user' || !REPLY_KINDS.has(ev.kind) || !meta.run_id) continue;
     const usage = meta.usage && typeof meta.usage === 'object' ? (meta.usage as Record<string, unknown>) : {};
     const cost = meta.cost_reported === true && Number.isFinite(Number(meta.cost_usd)) ? Math.max(0, Number(meta.cost_usd)) : null;
-    const instance = seatInstance.get(ev.author_seat) || String(meta.provider || '?');
+    const instance = typeof meta.instance === 'string' ? meta.instance.trim() : '';
     for (const [map, key] of [[bySeat, ev.author_seat], [byInstance, instance]] as const) {
       let row = map.get(key);
       if (!row) map.set(key, (row = emptyRow(key)));
@@ -154,7 +152,7 @@ function buildTabs(container: HTMLElement, tabs: Array<{ id: string; label: stri
 export function openCostDashboard(): void {
   const room = ST.currentRoom;
   if (!room || document.querySelector('dialog.costs-dialog')) return;
-  const summary = aggregateUsage(S.allEvents, room.seat_configs || []);
+  const summary = aggregateUsage(S.allEvents);
   const seatLabel = new Map((room.seat_configs || []).map((c) => [c.handle, c.label || c.handle]));
   const instanceLabel = new Map((ST.catalog?.providerInstances || []).map((i) => [i.instance_id, i.label || i.instance_id]));
   openModal({
@@ -176,7 +174,8 @@ export function openCostDashboard(): void {
         {
           id: 'instance',
           label: t('costs.byInstance'),
-          panel: () => usageTable(summary.byInstance, summary.total, t('costs.instance'), (k) => instanceLabel.get(k) || k),
+          panel: () => usageTable(summary.byInstance, summary.total, t('costs.instance'),
+            (k) => k ? instanceLabel.get(k) || k : t('costs.unknownInstance')),
         },
       ]);
       if (summary.total.unpricedTurns) {

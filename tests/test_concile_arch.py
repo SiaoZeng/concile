@@ -58,9 +58,6 @@ PROVIDER_LITERAL_ALLOWLIST: Dict[str, int] = {
 OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
     "concile/agy_adapter.py::AgyAdapter._run_warm_slot_turn": 399,
     "concile/agy_adapter.py::_AgyBrainMonitor._poll_locked": 187,
-    "concile/autopilot.py::evaluate_autopilot_round": 556,
-    "concile/codex_adapter.py::CodexAdapter.run_turn": 215,
-    "concile/codex_adapter.py::run_codex_exec_fallback": 183,
     "concile/event_log_rooms.py::EventLogRoomsMixin.ensure_room": 229,
     "concile/event_log_runs.py::EventLogRunsMixin.build_projection": 169,
     "concile/hermes_adapter.py::_parse_hermes_config": 164,
@@ -69,7 +66,6 @@ OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
     "concile/scheduler.py::ConcileScheduler._dispatch_claim": 230,
     "concile/services/goals.py::GoalService.handle_goal_control": 185,
     "concile/services/goals.py::GoalService._reconcile_goals": 185,
-    "concile/services/interactions.py::InteractionService.resolve_interaction": 352,
     "concile/workspace_evidence.py::_capture_git_anchor": 176,
     "concile/worktree_manager.py::WorktreeManager.provision_worktree": 152,
     "concile_server.py::ConcileServer._tool_app_state": 191,

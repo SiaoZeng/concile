@@ -336,3 +336,86 @@ def test_queued_slash_and_btw_turns_never_coalesce(queue_room) -> None:
         assert "coalesced_into" not in _seat_state(log, run_id, "astra")
     assert not [e for e in log.list_events(rid, limit=100) if (e.get("metadata") or {}).get("coalesced_turn")]
     assert len(slow.prompts) == 4, slow.prompts
+
+
+def test_waiters_leave_the_executor_available_for_unrelated_rooms(queue_room, tmp_path):
+    gate, slow, fast, log, orch, rid = queue_room()
+    separate = tmp_path / "other"
+    separate.mkdir()
+    other = log.create_room(title="Independent", workspace_path=str(separate),
+                            seat_configs=[_seat("neon", "hermes")], default_access_mode="full-access")
+    runs = _queue_behind_busy_seat(log, orch, slow, rid, [f"message {i}" for i in range(23)])
+    try:
+        probe = orch.send_message(SendRequest(room_id=other["room_id"], prompt="Independent", wait_seconds=0))
+        assert fast.started.wait(3), "waiting for one seat occupied the entire shared executor"
+        assert _run_done(log, probe["run_id"])["status"] == "completed"
+        assert len(slow.prompts) == 1
+    finally:
+        gate.set()
+    for run_id in runs:
+        assert _run_done(log, run_id)["status"] == "completed"
+    assert not _open_effects(log, rid)
+
+
+def test_coalesced_incomplete_replies_keep_the_warning_and_instance(queue_room, monkeypatch):
+    gate, slow, _, log, orch, rid = queue_room()
+    real_turn = slow.run_turn
+
+    def truncated(*args, **kwargs):
+        return {**real_turn(*args, **kwargs), "incomplete": True, "stop_reason": "max_tokens"}
+
+    monkeypatch.setattr(slow, "run_turn", truncated)
+    _, oldest, last = _queue_behind_busy_seat(log, orch, slow, rid, ["second", "third"])
+    gate.set()
+    assert _run_done(log, last)["status"] == "completed"
+    events = log.list_events(rid)
+    reply = next(e for e in events if e["kind"] == "proposal" and e["metadata"]["run_id"] == oldest)
+    assert reply["metadata"]["instance"] == "claude"
+    assert reply["metadata"]["incomplete"] is True
+    note = next(e for e in events if e["metadata"].get("coalesced_turn"))
+    assert note["metadata"]["incomplete"] is True and "incomplete" in note["content"].lower()
+    assert len(slow.prompts) == 2
+
+
+def test_fifo_withdraw_and_grant_resolve_once_outside_lock() -> None:
+    lock = FifoSeatLock()
+    events = []
+    assert lock.try_acquire()
+    first, second = lock.enqueue(1), lock.enqueue(2)
+    lock.when_ready(first, lambda granted: events.append((1, granted, lock.queued())))
+    lock.when_ready(second, lambda granted: events.append((2, granted, lock.queued())))
+    lock.withdraw(first)
+    lock.release()
+    lock.withdraw(second)
+    assert events == [(1, False, 1), (2, True, 0)]
+    assert lock.locked() and not lock.try_acquire()
+    lock.release()
+
+
+def test_fifo_synchronous_release_chain_has_bounded_stack() -> None:
+    lock = FifoSeatLock()
+    assert lock.try_acquire()
+    resolved = []
+
+    def stopped(granted: bool) -> None:
+        resolved.append(granted)
+        lock.release()
+
+    for n in range(1200):
+        lock.when_ready(lock.enqueue(n), stopped)
+    lock.release()
+    assert resolved == [True] * 1200
+    assert lock.queued() == 0 and not lock.locked()
+
+
+def test_close_withdraws_queued_serial_wave_without_provider_calls(queue_room) -> None:
+    _, slow, fast, log, orch, rid = queue_room(with_peer=True)
+    with orch.seat_locks.get(rid, "astra") as lock:
+        out = orch.send_message(SendRequest(room_id=rid, prompt="write together", wait_seconds=0))
+        _wait(lambda: lock.queued() == 1, "the serial wave to park")
+        orch.close()
+        assert lock.queued() == 0 and lock.locked()
+        for handle in ("astra", "neon"):
+            assert _seat_state(log, out["run_id"], handle)["status"] == "interrupted"
+        assert not _open_effects(log, rid)
+    assert not slow.prompts and not fast.prompts

@@ -7,9 +7,12 @@ import {
   hasRunningRun,
   jumpToBottom,
   pruneStoppingRoom,
+  reportDraftError,
+  roomDraft,
   S,
   scrollToEndIfFollowing,
   setStatusError,
+  startDraft,
   ST,
   store,
   updateEmptyState,
@@ -249,7 +252,11 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
     }
   }
 
-  const snap = next as Snapshot;
+  // Polls and earlier mutations may carry a seat list older than the latest local edit.
+  const pending = seatWrites.get(next.room.room_id);
+  const snap: Snapshot = pending
+    ? { ...next, room: { ...next.room, ...pending.patch } }
+    : next;
   const room = snap.room;
   const roomChanged = room.room_id !== S.lastRenderedRoomId;
   const layoutChanged = !roomChanged && room.layout !== S.lastRenderedLayout;
@@ -268,13 +275,15 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
   }
 
   if (roomChanged) {
+    S.roomEpoch++;
+    D.elComposerTa.value = roomDraft(room.room_id).text;
     S.editingSeatHandle = null;
     S.customWsEditing = false;
     S.customWsDraft = '';
     H.closeSlashPopup();
   }
   if (Array.isArray(snap.attachments)) {
-    const draftSet = S.draftAttachments.get(room.room_id);
+    const draftSet = S.drafts.get(room.room_id)?.attachments;
     if (draftSet && draftSet.size > 0) {
       const liveIds = new Set(snap.attachments.map((a) => a.attachment_id));
       for (const id of Array.from(draftSet)) {
@@ -283,7 +292,12 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
     }
   }
   // One store write: subscribers (banners, notifications) render once per snapshot.
-  store.set(snapshotPatch(snap, roomChanged));
+  const patch = snapshotPatch(snap, roomChanged);
+  if (roomChanged) {
+    patch.statusError = roomDraft(room.room_id).error;
+    patch.statusErrorSource = patch.statusError ? 'action' : '';
+  }
+  store.set(patch);
 
   if (roomChanged) {
     S.lastRenderedRoomId = room.room_id;
@@ -533,9 +547,65 @@ async function readOnlyDispatch(args: Record<string, any>): Promise<any> {
   return sc;
 }
 
+// Both operations replace the seat list. Keep their persistence order identical to the
+// user's edits, including blur commits. A rejected predecessor invalidates dependent edits.
+type SeatWrite = { patch: Pick<Room, 'seat_configs' | 'default_access_mode'>; done: Promise<any>; stale?: boolean };
+const seatWrites = new Map<string, SeatWrite>();
+
 export async function dispatch(args: Record<string, any>): Promise<any> {
   if (READ_ONLY_ACTIONS.has(String(args.action))) return readOnlyDispatch(args);
-  const key = 'concile.pending.' + (await safeDigestHex(JSON.stringify(args)));
+  const room = ST.currentRoom;
+  const previous = seatWrites.get(args.room_id);
+  if (room && room.room_id === args.room_id && ['update_seats', 'set_access_all'].includes(args.action)) {
+    const patch = { seat_configs: args.seat_configs ?? room.seat_configs, default_access_mode: room.default_access_mode };
+    const done = (previous?.done ?? Promise.resolve()).then(() => dispatchMutation(args, patch));
+    seatWrites.set(args.room_id, { patch, done });
+    try {
+      return await done;
+    } finally {
+      if (seatWrites.get(args.room_id)?.done === done) seatWrites.delete(args.room_id);
+    }
+  }
+  return dispatchMutation(args);
+}
+
+// A room Stop must also reach work that is still waiting for a seat edit or its request digest.
+// Once transport starts, cancellation belongs to the server and the request journal.
+const unsent = new Set<{ room: string; cancel: () => void }>();
+
+async function dispatchMutation(args: Record<string, any>, patch?: SeatWrite['patch']): Promise<any> {
+  const epoch = S.roomEpoch;
+  const draft = S.drafts.get(args.room_id);
+  const roomStop = args.action === 'stop_run' && !args.seat_handle && !args.targets && !args.run_id;
+  const slashStop = args.action === 'send' && /^\/stop(?:\s|$)/i.test(String(args.prompt || '').trim());
+  if (roomStop || (slashStop && !args.targets && !args.prompt.includes('@'))) {
+    const write = seatWrites.get(args.room_id);
+    if (write) write.stale = true;
+    for (const item of unsent) {
+      if (item.room !== args.room_id) continue;
+      unsent.delete(item);
+      item.cancel();
+    }
+  }
+  const digest = safeDigestHex(JSON.stringify(args));
+  let hash: string;
+  if (!slashStop && (args.action === 'send' || args.action === 'discuss')) {
+    let cancel!: () => void;
+    const stopped = new Promise<void>(resolve => { cancel = resolve; });
+    const item = { room: args.room_id, cancel };
+    unsent.add(item);
+    try {
+      const ready = Promise.all([digest, seatWrites.get(args.room_id)?.done]);
+      const result = await Promise.race([ready, stopped]);
+      if (!result || !unsent.has(item)) throw new Error(t('composer.cancelledBeforeSend'));
+      hash = result[0];
+    } finally {
+      unsent.delete(item);
+    }
+  } else {
+    hash = await digest;
+  }
+  const key = 'concile.pending.' + hash;
   let requestId = reusableRequestId(S.pendingDispatchIds.get(key));
   try { requestId ??= reusableRequestId(sessionStorage.getItem(key)); } catch { /* Embedded storage may be disabled. */ }
   requestId ??= safeRandomUuid();
@@ -578,8 +648,26 @@ export async function dispatch(args: Record<string, any>): Promise<any> {
     throw new Error(String(sc.error));
   }
   forget();
-  clearStatusError('action');
+  // Let the final authoritative response replace its optimistic patch.
+  if (patch) {
+    const write = seatWrites.get(args.room_id);
+    if (write?.patch !== patch) return sc;
+    seatWrites.delete(args.room_id);
+    if (write.stale) {
+      // A pre-Stop snapshot can still list the cancelled run as active.
+      if (S.desiredRoomId === args.room_id) void fetchState(args.room_id, true);
+      return sc;
+    }
+  }
   const actName = String(args.action || '');
+  // A late composer reply (including a fork) settles its original draft only. Poll the current
+  // view for fresh state rather than replaying an old snapshot after A -> B -> A.
+  if (['send', 'discuss', 'steer_seat', 'upload_attachment', 'delete_attachment'].includes(actName)
+      && (epoch !== S.roomEpoch || draft !== S.drafts.get(args.room_id)
+          || (S.desiredRoomId && S.desiredRoomId !== args.room_id))) {
+    if (S.desiredRoomId === args.room_id) void fetchState(args.room_id, true);
+    return sc;
+  }
   const navSwitchAction =
     actName === 'create_room' ||
     actName === 'fork_room' ||
@@ -595,7 +683,8 @@ export async function dispatch(args: Record<string, any>): Promise<any> {
       (sc?.room?.room_id && sc.room.room_id !== activeTargetRoom) ||
         (args.room_id && args.room_id !== activeTargetRoom),
     );
-  if (actName === 'stop_run' && !args.seat_handle && !args.targets && !args.run_id) {
+  if (!isBgRoomAction && (!sc?.room || sc.room.room_id === ST.currentRoom?.room_id)) clearStatusError('action');
+  if (roomStop) {
     const stopRid = String(sc?.room?.room_id || args.room_id || '');
     const ids: string[] = Array.isArray(sc?.stopped_run_ids)
       ? sc.stopped_run_ids
@@ -636,16 +725,12 @@ export async function instanceAction(args: InstanceActionArgs): Promise<Provider
 
 export async function saveSeats(nextSeats: SeatConfig[]): Promise<void> {
   if (!ST.currentRoom) return;
-  optimisticRoomPatch(ST.currentRoom.room_id, { seat_configs: nextSeats });
+  const roomId = ST.currentRoom.room_id;
+  optimisticRoomPatch(roomId, { seat_configs: nextSeats });
   try {
-    await dispatch({
-      action: 'update_seats',
-      room_id: ST.currentRoom.room_id,
-      seat_configs: nextSeats,
-    });
-    clearStatusError();
+    await dispatch({ action: 'update_seats', room_id: roomId, seat_configs: nextSeats });
   } catch (err: any) {
-    handleActionError(err);
+    if (ST.currentRoom?.room_id === roomId) handleActionError(err);
   }
 }
 
@@ -660,6 +745,7 @@ export async function sendPrompt(
   const text = rawText.trim();
   if (!text) return false;
   const selected = opts?.attachmentIds || [];
+  const original = D.elComposerTa.value;
 
   S.dispatching = true;
   S.scrollCtrl?.setFollowing(true);
@@ -667,8 +753,11 @@ export async function sendPrompt(
   H.closeSlashPopup();
   const isMeta = /^\/(?:stop)\b/i.test(text);
   const pendingEl = isMeta ? null : H.addPendingUserBubble(text);
-  if (opts?.restoreDraftOnError) {
+  // Rotate identity even with no selected files. An upload still in flight belongs to the old draft.
+  const draft = opts?.restoreDraftOnError ? startDraft(roomId) : undefined;
+  if (draft) {
     D.elComposerTa.value = '';
+    if (selected.length) H.updateAttachmentBar();
     H.updateRoutePreview();
   }
   if (S.showConfigPanel) {
@@ -688,15 +777,21 @@ export async function sendPrompt(
       prompt: text,
       ...(selected.length ? { attachment_ids: selected } : {}),
     });
-    for (const id of selected) S.draftAttachments.get(roomId)?.delete(id);
-    if (selected.length) H.updateAttachmentBar();
     ok = true;
   } catch (err: any) {
-    if (opts?.restoreDraftOnError && !D.elComposerTa.value.trim()) {
-      D.elComposerTa.value = text;
-      H.updateRoutePreview();
+    if (draft && draft.revision === 0 && S.drafts.get(roomId) === draft) {
+      draft.text = original;
+      const visible = ST.currentRoom?.room_id === roomId;
+      for (const id of selected) {
+        if (!visible || ST.roomAttachments.some(a => a.attachment_id === id)) draft.attachments.add(id);
+      }
+      if (visible) {
+        D.elComposerTa.value = original;
+        H.updateAttachmentBar();
+        H.updateRoutePreview();
+      }
     }
-    setStatusError(String(err?.message || err), 'action');
+    reportDraftError(roomId, err);
   } finally {
     if (pendingEl && pendingEl.isConnected) H.removePendingUserBubble(pendingEl);
     updateEmptyState();
@@ -712,7 +807,7 @@ export async function sendPrompt(
 export async function handleSend(): Promise<void> {
   if (!ST.currentRoom || S.dispatching) return;
   const roomId = ST.currentRoom.room_id;
-  const selected = ST.roomAttachments.map(a => a.attachment_id).filter(id => S.draftAttachments.get(roomId)?.has(id));
+  const selected = ST.roomAttachments.map(a => a.attachment_id).filter(id => roomDraft(roomId).attachments.has(id));
   const text = D.elComposerTa.value.trim();
   if (!text) return;
   const activeSlash = detectActiveSlash(text);
@@ -735,6 +830,8 @@ export async function handleSend(): Promise<void> {
 
 export async function handleDiscuss(): Promise<void> {
   if (!ST.currentRoom || S.dispatching) return;
+  const roomId = ST.currentRoom.room_id;
+  if (S.desiredRoomId && S.desiredRoomId !== roomId) return;
   S.dispatching = true;
   S.scrollCtrl?.setFollowing(true);
   clearStatusError();
@@ -742,11 +839,11 @@ export async function handleDiscuss(): Promise<void> {
   try {
     await dispatch({
       action: 'discuss',
-      room_id: ST.currentRoom.room_id,
+      room_id: roomId,
     });
-    jumpToBottom();
+    if (ST.currentRoom?.room_id === roomId) jumpToBottom();
   } catch (err: any) {
-    setStatusError(String(err?.message || err), 'action');
+    reportDraftError(roomId, err);
   } finally {
     S.dispatching = false;
     H.updateComposerActions();

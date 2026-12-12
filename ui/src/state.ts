@@ -91,7 +91,42 @@ export function setStatusError(message: string, source: 'poll' | 'action'): void
 export function clearStatusError(source?: 'poll' | 'action'): void {
   if (!ST.statusError && !ST.statusErrorSource) return;
   if (source && ST.statusErrorSource !== source) return;
+  if (ST.currentRoom && ST.statusErrorSource === 'action') roomDraft(ST.currentRoom.room_id).error = '';
   store.set({ statusError: '', statusErrorSource: '' });
+}
+
+/** In-memory only. Every edit, including clearing the field or re-selecting a file, supersedes an in-flight draft. */
+interface RoomDraft {
+  text: string;
+  attachments: Set<string>;
+  revision: number;
+  error: string;
+}
+
+export function startDraft(roomId: string): RoomDraft {
+  const draft = { text: '', attachments: new Set<string>(), revision: 0, error: '' };
+  S.drafts.set(roomId, draft);
+  return draft;
+}
+
+export function roomDraft(roomId: string): RoomDraft {
+  return S.drafts.get(roomId) ?? startDraft(roomId);
+}
+
+/** Textarea input and programmatic edits (mentions, slash palette and rescued inline notes) share one revision. */
+export function editDraft(text: string, roomId = ST.currentRoom?.room_id): void {
+  if (!roomId) return;
+  const draft = roomDraft(roomId);
+  draft.text = text;
+  draft.revision++;
+  if (ST.currentRoom?.room_id === roomId && D.elComposerTa.value !== text) D.elComposerTa.value = text;
+}
+
+export function reportDraftError(roomId: string, err: unknown): void {
+  const draft = S.drafts.get(roomId);
+  if (!draft) return; // Room was deleted while awaiting the reply.
+  draft.error = err instanceof Error ? err.message : String(err);
+  if (ST.currentRoom?.room_id === roomId) setStatusError(draft.error, 'action');
 }
 
 // ------------------------------------------------------------------ selectors (pure over the store state)
@@ -131,7 +166,8 @@ export const S = {
 
   allEvents: [] as ConcileEvent[],
   editingSeatHandle: null as string | null,
-  draftAttachments: new Map<string, Set<string>>(),
+  drafts: new Map<string, RoomDraft>(),
+  roomEpoch: 0,
   lastCatalogScopeKey: '',
   lastCatalogRevision: '',
   lastRenderedRoomId: '',

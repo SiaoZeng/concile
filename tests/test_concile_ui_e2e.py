@@ -668,6 +668,25 @@ function signalAndWait(triggerName, ackName, timeoutMs = 8000) {
   assert.equal(pageErrors.length, 0, `Page errors on boot: ${pageErrors.join('; ')}`);
 
   // 2. Provider/Model auto-sync & inline @handle rename + clear-to-auto-follow
+  // Hold the custom rename while the user clears it and switches models. Each save
+  // replaces the complete seat list, so a later edit must never overtake it.
+  let holdRename;
+  const renameGate = new Promise(resolve => { holdRename = resolve; });
+  const renamePending = page.waitForRequest(r => r.url().includes('/api/tool') &&
+    r.postDataJSON()?.arguments?.seat_configs?.[0]?.handle === 'planner', { timeout: 8000 });
+  const saved = [];
+  const saveSeats = async route => {
+    const args = route.request().postDataJSON()?.arguments;
+    if (args?.action !== 'update_seats') return route.continue();
+    if (args.seat_configs[0].handle === 'planner') {
+      await renameGate;
+    }
+    const response = await route.fetch();
+    const reply = (await response.json()).structuredContent;
+    saved.push(reply?.room?.seat_configs?.[0]?.handle || reply?.error || 'missing seat');
+    await route.fulfill({ response });
+  };
+  await page.route('**/api/tool', saveSeats);
   const firstModelSel = page.locator('.seat-cfg-card').nth(0).locator('.seat-cfg-field').nth(1).locator('select');
   await firstModelSel.selectOption('gemini-4-carbon');
   await page.waitForFunction(
@@ -682,6 +701,7 @@ function signalAndWait(triggerName, ackName, timeoutMs = 8000) {
     () => document.querySelectorAll('.seat-handle-btn')[0]?.textContent?.trim() === '@planner',
     { timeout: 5000 },
   );
+  await renamePending;
   // Restore auto-derived handle by clearing & switching back to gemini-4-neon -> @neon
   await page.locator('.seat-handle-btn').nth(0).click();
   await page.locator('.seat-handle-input').fill('');
@@ -696,6 +716,12 @@ function signalAndWait(triggerName, ackName, timeoutMs = 8000) {
     { timeout: 5000 },
   );
 
+  const neonSaved = page.waitForResponse(r => r.url().includes('/api/tool') &&
+    r.request().postDataJSON()?.arguments?.seat_configs?.[0]?.handle === 'neon', { timeout: 8000 });
+  holdRename();
+  await neonSaved;
+  assert.deepEqual(saved, ['carbon', 'planner', 'carbon', 'neon']);
+  await page.unroute('**/api/tool', saveSeats);
   // 3. Composer route previews: /goal serial warning + /btw leading-mention scoping & auto_mode context
   const composer = page.locator('#concile-composer');
   const routePreview = page.locator('.route-preview');

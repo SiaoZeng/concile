@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from concile.dispatch_models import SendRequest
@@ -129,10 +131,14 @@ def test_pure_autopilot_continuation_may_observe_but_new_question_must_send(tmp_
         log.close()
 
 
-def test_reopen_after_lost_compact_ack_checks_busy_thread_before_reprojecting(tmp_path, monkeypatch):
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_reopen_after_lost_compact_ack_checks_busy_thread_before_reprojecting(tmp_path, monkeypatch, disconnect):
     from concile.codex_adapter import CodexAdapter
+    from concile.providers.transport import RpcConnectionClosed
 
-    for reopened in (False, True):
+    sends = []
+    for phase in (["first", "offline", "recovered"] if disconnect else ["first", "recovered"]):
+        reopened = phase != "first"
         log = EventLog(tmp_path / "restart.db")
         adapter = CodexAdapter(codex_bin="/bin/false")
         orch = ConcileOrchestrator(log, codex=adapter)
@@ -149,8 +155,10 @@ def test_reopen_after_lost_compact_ack_checks_busy_thread_before_reprojecting(tm
             client = adapter._client
             monkeypatch.setattr(client, "connect", lambda: "codex_app_server_stdio")
 
-            def rpc(method, params, timeout):
+            def rpc(method, params, timeout, on_response=None):
                 calls.append(method)
+                if phase == "offline":
+                    raise RpcConnectionClosed("fixture", "end of stream")
                 if method in ("thread/resume", "thread/read"):
                     busy = reopened and method == "thread/resume"
                     turn = {"id": "compact", "status": "inProgress" if busy else "completed",
@@ -163,18 +171,33 @@ def test_reopen_after_lost_compact_ack_checks_busy_thread_before_reprojecting(tm
                     raise TimeoutError("lost compact acknowledgement")
                 assert method == "turn/start" and reopened and "thread/read" in calls
                 text = params["input"][0]["text"]
-                assert "original-request" in text and "resume-request" in text
+                sends.append(text)
                 turn = {"id": "reply", "status": "completed", "items": [{"type": "agentMessage", "text": "finished"}]}
                 client._handle_notification("turn/started", {"threadId": "t1", "turn": {"id": "reply"}})
                 client._handle_notification("turn/completed", {"threadId": "t1", "turn": turn})
                 return {"turn": turn}
 
-            monkeypatch.setattr(client, "_request", rpc)
-            prompt = "resume-request" if reopened else "original-request"
+            # Exercise _request's actual transport error mapping and both adapter layers.
+            def unexpected_exec(*args, **kwargs):
+                calls.append("exec")
+                return {"thread_id": "t1", "transport": "codex_exec_resume", "response": "duplicate"}
+
+            monkeypatch.setattr(client, "_live_connection", lambda: SimpleNamespace(request=rpc))
+            monkeypatch.setattr("concile.codex_adapter.run_codex_exec_fallback", unexpected_exec)
+            prompt = {"first": "original-request", "offline": "held-request", "recovered": "resume-request"}[phase]
             out = orch.send_message(SendRequest(room_id=rid, prompt=prompt, wait_seconds=8))
-            assert calls.count("turn/start") == int(reopened)
+            assert "exec" not in calls
+            assert calls.count("turn/start") == int(phase == "recovered")
             assert calls.count("thread/compact/start") == int(not reopened)
-            assert out["run"]["status"] == ("completed" if reopened else "error")
+            assert out["run"]["status"] == ("completed" if phase == "recovered" else "error")
+            if phase != "recovered":
+                assert out["run"]["seat_states"]["astra"]["outcome_unknown"]
+                assert log.get_seat_session(rid, "astra")["last_projected_seq"] == 0
+            if phase == "offline":
+                assert calls == ["thread/resume"]
         finally:
             orch.close()
             log.close()
+    assert len(sends) == 1
+    assert sends[0].count("original-request") == 1 and sends[0].count("resume-request") == 1
+    assert sends[0].count("held-request") == int(disconnect)
