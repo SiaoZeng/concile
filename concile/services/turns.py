@@ -40,6 +40,7 @@ from concile.ledger_common import check_goal_budget_exhausted
 from concile.orchestrator_common import strip_leading_target_mentions
 from concile.providers import registry
 from concile.providers.base import SeatRef, TurnCallbacks, TurnInput
+from concile.providers.context_policy import context_profile
 from concile.providers.registry import Instance
 from concile.redaction import TurnCancelledError, redact_text
 from concile.services.ports import (
@@ -168,7 +169,11 @@ class TurnService:
         room_id = str(room.get("room_id") or "")
         prev_usage = sess.get("last_usage") if isinstance(sess.get("last_usage"), dict) else {}
         last_seq = int(sess.get("last_projected_seq") or 0)
-        needs_compact, reason = should_auto_compact(inst.capabilities, prev_usage, last_projected_seq=last_seq)
+        profile = context_profile(inst.spec.config, cfg.get("model"))
+        needs_compact, reason = should_auto_compact(
+            inst.capabilities, prev_usage, last_projected_seq=last_seq, window_tokens=profile.window_tokens,
+            window_pct_threshold=profile.compact_percent, active_tokens_threshold=profile.active_tokens,
+        )
         if not needs_compact:
             return
 

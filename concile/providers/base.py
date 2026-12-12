@@ -147,7 +147,7 @@ class Capabilities:
     durable_goal: bool  # `/goal` runs with the durable goal ledger
     native_goal: str  # one of GOAL_MODES
     native_compact: bool  # verified native context compaction (Auto-Compact)
-    active_context_compaction: bool  # auto-compacts on the absolute active-context size (1M+ windows, cumulative usage)
+    active_context_compaction: bool  # can use last_turn_input_tokens when a native window is unavailable
     mcp_profile: bool  # honours the room's lean/full MCP profile
     attachments: bool  # accepts file attachments as native inputs
     usd_budget: bool  # enforces a USD budget per turn

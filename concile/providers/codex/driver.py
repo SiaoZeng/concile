@@ -44,9 +44,10 @@ class CodexProviderDriver(DriverBase):
     def can_fork_session(self, adapter: Any) -> bool:
         return callable(getattr(adapter, "fork_thread", None))
 
-    def fork_session(self, adapter: Any, native_session_id: str) -> str:
+    def fork_session(self, adapter: Any, native_session_id: str, *, window_tokens: Optional[int] = None) -> str:
         """Native `thread/fork` (`room_fork == "immediate"`); returns the new thread id."""
-        result = adapter.fork_thread(native_session_id)
+        overrides = {"model_context_window": window_tokens} if window_tokens is not None else {}
+        result = adapter.fork_thread(native_session_id, **overrides)
         thread = result.get("thread") or result
         new_tid = str(thread.get("id") or result.get("thread_id") or "").strip()
         if not new_tid or new_tid == native_session_id:

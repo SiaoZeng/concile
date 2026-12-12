@@ -176,7 +176,7 @@ const ohStored = ui.draftFromInstance({ instance_id: 'local-llm', driver: 'opena
 assert.deepEqual(ohStored.fields, { base_url: 'http://127.0.0.1:8013/v1', api_key_ref: KEY_REF, default_model: '',
   headers: 'X-Org: a', allow_insecure_http: 'false', connect_timeout_s: '10', retry: '' });
 
-// The default instance accepts only the compaction strategy besides its label and enabled flag.
+// Built-in instances expose only the context policy besides label and enabled.
 const codex = { instance_id: 'codex', driver: 'codex', label: 'ChatGPT / Codex', enabled: true, default: true, available: true, config: {}, env: [] };
 const dd = ui.draftFromInstance(codex, form('codex'));
 dd.label = 'Codex (work)';
@@ -191,6 +191,29 @@ assert.equal(args.env, undefined);
 const edited = ui.draftFromInstance({ ...codex, config: args.config }, form('codex'));
 assert.equal(edited.fields.compaction_strategy, 'provider_managed');
 assert.deepEqual(ok(ui.buildInstanceSave(edited, ['codex'])).config, args.config);
+const profiles = { '*': { window_tokens: 1000000, compact_percent: 80, active_tokens: 300000 },
+  'model-a': { active_tokens: 0 }, 'model-b': { window_tokens: 272000, compact_percent: 100 } };
+const withProfiles = ui.draftFromInstance({ ...codex, config: { context_profiles: profiles, retry: 'test' } }, form('codex'));
+assert.deepEqual(ok(ui.buildInstanceSave(withProfiles, [])).config,
+                 { compaction_strategy: 'hybrid', context_profiles: profiles });
+const agy = ui.draftFromInstance({ ...codex, driver: 'antigravity', instance_id: 'antigravity',
+  config: { context_profiles: profiles } }, form('antigravity'));
+assert.deepEqual(ok(ui.buildInstanceSave(agy, [])).config,
+                 { compaction_strategy: 'concile_managed', context_profiles: profiles });
+for (const [key, value] of [['active_tokens', '-1'], ['window_tokens', '0'], ['window_tokens', '2147483648'],
+                           ['compact_percent', '0'], ['compact_percent', '101'], ['compact_percent', '0.5'],
+                           ['active_tokens', '1e5']]) {
+  edited.context = [{ model: '*', [key]: value }];
+  err(ui.buildInstanceSave(edited, []), 'ctx:0:' + key);
+}
+for (const model of ['', '*', '__proto__', 'prototype', 'constructor', 'two words', 'a'.repeat(257), 'same']) {
+  edited.context = [{ model: '*' }, { model: 'same', compact_percent: '10' }, { model, window_tokens: '99' }];
+  err(ui.buildInstanceSave(edited, []), 'ctx:2:model');
+}
+edited.context = Array.from({ length: 65 }, (_, i) => ({ model: String(i), compact_percent: '1' }));
+err(ui.buildInstanceSave(edited, []), 'ctx:64:model');
+withProfiles.context = [{ model: '*', window_tokens: '' }, { model: 'model-a' }];
+assert.deepEqual(ok(ui.buildInstanceSave(withProfiles, [])).config, { compaction_strategy: 'hybrid' });
 const locked = ui.draftFromInstance({ ...codex, instance_id: 'pi', driver: 'pi' }, form('pi'));
 assert.deepEqual(Object.keys(ok(ui.buildInstanceSave(locked, ['pi']))).sort(),
                  ['driver', 'enabled', 'instance_id', 'label', 'subaction']);
@@ -341,11 +364,40 @@ const legacySecret = process.argv[6];
   assert.equal(await status('pi-legacy'), 'unavailable');
   assert.equal(await row('pi-legacy').locator('[data-reason="secret_literal"]').count(), 1);
   assert.equal(await row('codex').getByRole('button', { name: /Delete/ }).count(), 0, 'default instances cannot be deleted');
-  await row('codex').getByRole('button', { name: 'Edit instance codex' }).click();
+  const chip = page.locator('.ctx-chip').filter({ hasText: 'neon:' });
+  assert.match(await chip.innerText({ timeout: 5000 }), /Compacted ✓ \/ 1.0M/);
+  assert.match(await chip.getAttribute('title'), /Last reported context window: 1048576 tokens/);
+  await row('antigravity').getByRole('button', { name: 'Edit instance antigravity' }).click();
   const compact = sec.getByRole('combobox', { name: 'Context compaction' });
+  assert.equal(await compact.inputValue(), 'concile_managed');
+  assert.deepEqual(await compact.locator('option').allTextContents(), ['Concile threshold', 'Provider only']);
+  assert.equal(await sec.getByLabel('Local limit (tokens)').count(), 1);
+  assert.equal(await sec.getByLabel('Requested window (tokens)').count(), 0);
+  assert.equal(await sec.locator('[data-ifocus="f:transport"]').count(), 0);
+  await sec.getByLabel('Local limit (tokens)').fill('500000');
+  await sec.getByRole('button', { name: 'Save' }).click();
+  await compact.waitFor({ state: 'hidden', timeout: 5000 });
+  await row('antigravity').getByRole('button', { name: 'Edit instance antigravity' }).click();
+  assert.equal(await sec.getByLabel('Local limit (tokens)').inputValue(), '500000');
+  assert.match(await chip.getAttribute('title'), /Last reported context window: 1048576 tokens/);
+  await sec.getByRole('button', { name: 'Cancel' }).click();
+  await row('codex').getByRole('button', { name: 'Edit instance codex' }).click();
   assert.equal(await compact.inputValue(), 'hybrid');
-  assert.deepEqual(await compact.locator('option').allTextContents(), ['Hybrid', 'Codex only', 'Concile threshold']);
+  assert.deepEqual(await compact.locator('option').allTextContents(), ['Hybrid', 'Provider only', 'Concile threshold']);
   assert.equal(await sec.locator('[data-ifocus="f:retry"]').count(), 0);
+  const defaults = sec.getByRole('group', { name: 'Provider default' });
+  await defaults.getByLabel('Requested window (tokens)').fill('1000000');
+  await sec.getByRole('button', { name: 'Add model override' }).click();
+  const override = sec.getByRole('group', { name: 'Model override 1' });
+  await override.getByLabel('Exact model ID').fill('model-a');
+  assert.equal(await override.getByLabel('Requested window (tokens)').getAttribute('placeholder'), '1000000');
+  await defaults.getByLabel('Compact at (%)').fill('80');
+  assert.equal(await override.getByLabel('Compact at (%)').getAttribute('placeholder'), '80');
+  await override.getByLabel('Active tokens').fill('0');
+  await override.getByLabel('Compact at (%)').fill('101');
+  await sec.getByRole('button', { name: 'Save' }).click();
+  assert.equal(await override.getByLabel('Compact at (%)').getAttribute('aria-invalid'), 'true');
+  await override.getByLabel('Compact at (%)').fill('');
   // Hold a real pre-save catalog reply until the editor has closed.
   let resumeCatalog, catalogReady, catalogSent;
   const hold = new Promise(resolve => { resumeCatalog = resolve; });
@@ -371,6 +423,10 @@ const legacySecret = process.argv[6];
   await page.unroute('**/api/tool', delayCatalog);
   await row('codex').getByRole('button', { name: 'Edit instance codex' }).click();
   assert.equal(await compact.inputValue(), 'provider_managed');
+  assert.equal(await defaults.getByLabel('Requested window (tokens)').inputValue(), '1000000');
+  assert.equal(await override.getByLabel('Active tokens').inputValue(), '0');
+  await override.getByRole('button', { name: 'Remove override' }).click();
+  assert.equal(await override.count(), 0);
   await sec.getByRole('button', { name: 'Cancel' }).click();
   await row('pi-work').getByRole('button', { name: 'Edit instance pi-work' }).click();
   const refInput = sec.getByRole('textbox', { name: 'Value 1' });
@@ -556,6 +612,9 @@ def test_browser_instance_ui_list_secret_refs_and_seat_choice(tmp_path: Path, mo
                  "access_mode": "full-access", "enabled": True},
             ],
         )
+        log.upsert_seat_session(room["room_id"], "neon", external_thread_id="test-thread")
+        log.update_seat_session_meta(room["room_id"], "neon",
+                                     last_usage={"modelContextWindow": 1048576, "last": {"compacted": True}})
         cap = srv.session_manager.mint_capability()["capability"]
         driver_path = tmp_path / "instance_ui_driver_3i.cjs"
         driver_path.write_text(_BROWSER_DRIVER, encoding="utf-8")
@@ -578,7 +637,13 @@ def test_browser_instance_ui_list_secret_refs_and_seat_choice(tmp_path: Path, mo
         assert seat.get("instance") == "pi-work", seat
         assert log.get_room(room["room_id"])["auto_max_rounds"] == 120
         by_id = {i["instance_id"]: i for i in orch.list_provider_instances()}
-        assert by_id["codex"]["config"] == {"compaction_strategy": "provider_managed"}
+        assert by_id["antigravity"]["config"] == {
+            "transport": "auto", "context_profiles": {"*": {"window_tokens": 500000}},
+        }
+        assert by_id["codex"]["config"] == {
+            "compaction_strategy": "provider_managed",
+            "context_profiles": {"*": {"window_tokens": 1000000, "compact_percent": 80}, "model-a": {"active_tokens": 0}},
+        }
         assert "pi-new" not in by_id  # created, then deleted through the UI
         assert by_id["pi-off"]["enabled"] is True
         assert by_id["pi-legacy"]["available"] and by_id["pi-legacy"]["env"] == [
@@ -588,11 +653,11 @@ def test_browser_instance_ui_list_secret_refs_and_seat_choice(tmp_path: Path, mo
         stored = json.dumps(orch.instances._instance_store.rows())
         assert LEGACY_SECRET not in stored and "<REDACTED>" not in stored
         assert PLAIN_SECRET not in json.dumps(log.list_rooms(limit=10))
-        # Only the six mutations were journaled; loading and re-rendering the panel journals nothing (the
+        # Only the seven mutations were journaled; loading and re-rendering the panel journals nothing (the
         # instances come from the catalog, no `instance_action list`).
         with log._read() as conn:
             journaled = conn.execute("SELECT COUNT(*) FROM request_dedup WHERE action = 'instance_action'").fetchone()[0]
-        assert journaled == 6, journaled  # save codex, pi-legacy, pi-new and local-llm, enable pi-off, delete pi-new
+        assert journaled == 7, journaled  # save agy, codex, pi-legacy, pi-new and local-llm, enable pi-off, delete pi-new
     finally:
         httpd.shutdown()
         httpd.server_close()

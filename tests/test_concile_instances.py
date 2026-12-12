@@ -514,11 +514,11 @@ def test_loader_and_interpreter_injection_variables_are_refused_and_legacy_rows_
 
 
 # Sample values per kind: a valid one and one of the wrong type.
-_GOOD = {"text": "x", "url": "http://127.0.0.1:8013/v1", "ref": "env:SOME_REF", "lines": ["a"],
+_GOOD = {"context": {"*": {"compact_percent": 75}}, "text": "x", "url": "http://127.0.0.1:8013/v1", "ref": "env:SOME_REF", "lines": ["a"],
          "headers": {"X-Org": "acme"}, "bool": True, "int": 5}
 # Fields whose valid values are narrower than their kind (the generic `retry` override: `key=value` lines).
 _GOOD_FIELD = {"retry": ["max_attempts=2"]}
-_WRONG = {"text": 1, "url": 1, "ref": 1, "select": 1, "lines": "a", "headers": ["a"], "bool": "yes", "int": "5"}
+_WRONG = {"context": [], "text": 1, "url": 1, "ref": 1, "select": 1, "lines": "a", "headers": ["a"], "bool": "yes", "int": "5"}
 # A minimal valid config per driver (conditional rules such as the generic ACP flavor's command).
 _MINIMAL = {"acp": {"flavor": "generic", "command": "/usr/local/bin/agent"},
             "openai_http": {"base_url": "http://127.0.0.1:8013/v1"}}

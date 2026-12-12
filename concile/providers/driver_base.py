@@ -105,7 +105,7 @@ class DriverBase:
     def can_fork_session(self, adapter: Any) -> bool:
         return False  # only drivers with `room_fork == "immediate"` fork a native session right away
 
-    def fork_session(self, adapter: Any, native_session_id: str) -> str:
+    def fork_session(self, adapter: Any, native_session_id: str, *, window_tokens: Optional[int] = None) -> str:
         raise ValueError(f"driver `{self.kind}` cannot fork a session immediately")
 
     # ------------------------------------------------------------------ instances
