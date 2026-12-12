@@ -1068,13 +1068,14 @@ def test_agent_death_after_tool_call_is_outcome_unknown_whatever_its_stderr_says
         with pytest.raises(TurnExecutionError) as after_tool:
             adapter.run_turn("CRASH_AFTER_TOOL_429", **opts)
         assert after_tool.value.outcome_unknown is True and after_tool.value.exit_code == 1
+        assert after_tool.value.pause_autopilot
         assert "429 Too Many Requests" in str(after_tool.value)  # the stderr tail stays in the message
         failure = classify_failure(after_tool.value)
         assert failure.cls == "outcome_unknown" and failure.retryable is False
 
         with pytest.raises(TurnExecutionError) as before_output:
             adapter.run_turn("CRASH_BEFORE_OUTPUT_429", **opts)
-        assert before_output.value.outcome_unknown is False
+        assert before_output.value.outcome_unknown is False and not before_output.value.pause_autopilot
         assert classify_failure(before_output.value).cls == "usage_limit"
     finally:
         adapter.close()
@@ -1300,6 +1301,8 @@ def test_ongoing_tool_exempts_quiet_autopilot_prompt(tmp_path, monkeypatch):
     from concile.providers.acp import adapter as acp
 
     monkeypatch.setattr(acp, "_QUIET_PROMPT_LIMIT_S", 0.25)
+    monkeypatch.setattr(acp, "_QUIET_WARNING_S", 0.15)
+    statuses = []
     script = _LATE_OUTPUT_AGENT.replace('        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})', '''
         update({"sessionUpdate": "tool_call", "toolCallId": "test", "status": "in_progress"})
         __import__("time").sleep(0.65)
@@ -1309,7 +1312,8 @@ def test_ongoing_tool_exempts_quiet_autopilot_prompt(tmp_path, monkeypatch):
     adapter = AcpAdapter("agy_acp", command=[str(fake)])
     try:
         out = adapter.run_turn("index", access_mode="full-access", workspace_path=str(tmp_path), timeout=5,
-                               idle_timeout=0, guard_quiet_prompt=True)
+                               idle_timeout=0, guard_quiet_prompt=True, on_status=statuses.append)
+        assert sum("active tool" in status for status in statuses) == 1
         assert out["stop_reason"] == "end_turn" and out["tool_calls"][0]["status"] == "completed"
     finally:
         adapter.close()

@@ -1324,7 +1324,7 @@ class AcpClient:
             t_kind, t_lim, ext_info = deadline.check(now, last, active_work=tools)
             # The approval bridge refreshes activity while a human is deciding. A tool may
             # legitimately run silently. Its completion starts a new quiet period.
-            quiet = not tools and now - last >= _QUIET_WARNING_S
+            quiet = now - last >= _QUIET_WARNING_S
             if guard_quiet_prompt and not tools and not t_kind and now - last >= _QUIET_PROMPT_LIMIT_S:
                 t_kind, t_lim = "idle", _QUIET_PROMPT_LIMIT_S
             if t_kind:
@@ -1338,9 +1338,10 @@ class AcpClient:
                 on_timeout(t_kind, t_lim)
             if quiet and warned_at != last and pending is not None:
                 warned_at = last
-                logger.info("ACP prompt quiet trace=%d received=%s idle=%ds",
-                            pending.trace_id, pending.response_received, int(now - last))
-                tracker.status(t("provider.quiet", locale, provider=f"ACP ({self._provider_id})",
+                logger.info("ACP prompt quiet trace=%d received=%s idle=%ds tools=%s",
+                            pending.trace_id, pending.response_received, int(now - last), tools)
+                tracker.status(t("provider.quiet_tool" if tools else "provider.quiet", locale,
+                                 provider=f"ACP ({self._provider_id})",
                                  minutes=max(1, int((now - last) / 60))))
             elif not quiet and ext_info is not None:
                 tracker.status(ProgressDeadline.format_extension(f"ACP ({self._provider_id})", ext_info))
@@ -1374,9 +1375,12 @@ class AcpClient:
             # whatever its stderr says. A remote error is the agent's own report and keeps its known outcome.
             unknown = lost and (tracker.delivered_emitted or bool(tracker.tool_calls))
             detail = wire.remote_error_text(error.rpc_message, error.data) if isinstance(error, RpcRemoteError) else str(error)
-            raise TurnExecutionError(f"ACP ({self._provider_id}) turn failed: {redact_text(detail)}", partial_text=text,
-                                     partial_thinking=thinking, thread_id=sid, terminal_status="error",
-                                     exit_code=error.exit_code if lost else None, outcome_unknown=unknown)
+            failure = TurnExecutionError(f"ACP ({self._provider_id}) turn failed: {redact_text(detail)}",
+                                         partial_text=text, partial_thinking=thinking, thread_id=sid,
+                                         exit_code=error.exit_code if lost else None, outcome_unknown=unknown,
+                                         usage=tracker.usage)
+            failure.pause_autopilot = unknown
+            raise failure
         res = pending.result(0)
         res = res if isinstance(res, dict) else {}
         stop_reason = wire.prompt_stop_reason(res)

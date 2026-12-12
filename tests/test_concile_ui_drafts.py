@@ -29,29 +29,39 @@ const [, , , url, roomA, roomB] = process.argv;
     };
     const a = () => openRoom(roomA, 'Room A');
     const b = () => openRoom(roomB, 'Room B');
-    const delay = async (action, submit) => {
-      let ready, release, done;
-      const received = new Promise(resolve => { ready = resolve; });
-      const gate = new Promise(resolve => { release = resolve; });
-      const served = new Promise(resolve => { done = resolve; });
-      const intercept = async route => {
-        const args = route.request().postDataJSON().arguments;
-        if (args?.action !== action) return route.continue();
-        const response = await route.fetch();
-        ready({ args, reply: await response.json() });
-        await gate;
-        await route.fulfill({ response });
-        done();
+    // Delay delivery after the real HTTP response arrives. Keep one stable fetch wrapper:
+    // enabling/disabling Chromium request interception mid-flight can disturb unrelated polls.
+    await page.addInitScript(() => {
+      const original = window.fetch;
+      const gates = new Map();
+      window.holdAction = action => {
+        let ready, release;
+        const received = new Promise(resolve => { ready = resolve; });
+        const wait = new Promise(resolve => { release = resolve; });
+        gates.set(action, { ready, received, release, wait });
       };
-      await page.route('**/api/tool', intercept);
+      window.waitForAction = action => gates.get(action).received;
+      window.releaseAction = action => {
+        gates.get(action).release();
+        gates.delete(action);
+      };
+      window.fetch = async (url, options) => {
+        const args = url === '/api/tool' ? JSON.parse(options.body).arguments : {};
+        const gate = gates.get(args.action);
+        const response = await original(url, options);
+        if (gate) {
+          gate.ready({ args, reply: await response.clone().json() });
+          await gate.wait;
+        }
+        return response;
+      };
+    });
+    const delay = async (action, submit) => {
+      await page.evaluate(a => window.holdAction(a), action);
       await submit();
-      const {args, reply} = await received;
+      const {args, reply} = await page.evaluate(a => window.waitForAction(a), action);
       assert.equal(args.room_id, roomA);
-      return {args, reply, release: async () => {
-        release();
-        await served;
-        await page.unroute('**/api/tool', intercept);
-      }};
+      return {args, reply, release: () => page.evaluate(a => window.releaseAction(a), action)};
     };
     const delayedSend = async (prompt, failed) => {
       const request = await delay('send', async () => {
