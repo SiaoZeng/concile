@@ -11,6 +11,7 @@ import weakref
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
+from concile.context_coverage import merge_receipts, remap_receipts, reserve_gap, rewind_coverage
 from concile.db_schema import (
     DEFAULT_AUTO_MAX_ROUNDS,
     VALID_ACCESS_MODES,
@@ -325,8 +326,9 @@ class EventLogRoomsMixin:
             )
             # Copies go through the one event writer: a legacy row stored before a redaction rule existed is
             # copied redacted (and indexed redacted), the source row stays as it is.
+            copied: Dict[int, int] = {}
             for ev in events:
-                insert_event(
+                copied[ev["seq"]], _ = insert_event(
                     conn,
                     room_id=forked["room_id"],
                     round_id=ev["round_id"],
@@ -334,7 +336,7 @@ class EventLogRoomsMixin:
                     kind=ev["kind"],
                     target_seats=ev["target_seats"],
                     content=ev["content"],
-                    metadata=ev["metadata"],
+                    metadata={**ev["metadata"], **remap_receipts(ev["metadata"], copied)},
                     created_at=ev["created_at"],
                 )
         return self.get_room(forked["room_id"]) or forked
@@ -394,13 +396,13 @@ class EventLogRoomsMixin:
                 raise ValueError(f"Unknown room_id: {rid}")
             if bool(old[0]) != enabled or old[1] != primary_writer:
                 conn.execute("UPDATE seat_sessions SET external_thread_id='', last_projected_seq=0, "
-                             "delivered_seqs_json='[]' WHERE room_id=?", (rid,))
+                             "delivered_seqs_json='[]', context_gaps_json='[]' WHERE room_id=?", (rid,))
             for handle, path in (bindings or {}).items():
                 conn.execute("INSERT OR REPLACE INTO room_worktree_bindings VALUES (?, ?, ?)", (rid, handle, path))
                 conn.execute(
                     "INSERT INTO seat_sessions (room_id, seat_handle, worktree_path, updated_at) VALUES (?, ?, ?, ?) "
                     "ON CONFLICT(room_id, seat_handle) DO UPDATE SET worktree_path=excluded.worktree_path, "
-                    "external_thread_id='', last_projected_seq=0, delivered_seqs_json='[]' "
+                    "external_thread_id='', last_projected_seq=0, delivered_seqs_json='[]', context_gaps_json='[]' "
                     "WHERE seat_sessions.worktree_path<>excluded.worktree_path", (rid, handle, path, now))
             conn.execute(
                 "UPDATE rooms SET worktree_enabled=?, primary_writer=?, updated_at=? WHERE room_id=?",
@@ -432,8 +434,7 @@ class EventLogRoomsMixin:
         cur = conn.execute("DELETE FROM events WHERE room_id=? AND seq>?", (room_id, target_seq))
         removed = cur.rowcount
         now = time.time()
-        conn.execute("UPDATE seat_sessions SET last_projected_seq=MIN(last_projected_seq, ?), "
-                     "delivered_seqs_json='[]', updated_at=? WHERE room_id=?", (target_seq, now, room_id))
+        rewind_coverage(conn, room_id, target_seq, now)
         conn.execute("UPDATE rooms SET updated_at=? WHERE room_id=?", (now, room_id))
         return {"room_id": room_id, "target_seq": target_seq, "removed_events": removed}
 
@@ -544,7 +545,7 @@ class EventLogRoomsMixin:
                                 and oh != nh
                                 and oh not in new_by_handle
                                 and nh not in old_by_handle
-                                and old_c.get("provider") == new_c.get("provider")
+                                and old_c.get("provider") == new_c.get("provider") and old_c.get("instance") == new_c.get("instance")
                                 and (
                                     new_c.get("provider") != "hermes"
                                     or (
@@ -570,7 +571,7 @@ class EventLogRoomsMixin:
                             stale_handles.append(old_h)
                             continue
                         if (
-                            old_c.get("provider") != new_c.get("provider")
+                            old_c.get("provider") != new_c.get("provider") or old_c.get("instance") != new_c.get("instance")
                             or (
                                 new_c.get("provider") == "hermes"
                                 and (
@@ -584,7 +585,7 @@ class EventLogRoomsMixin:
                         if room.get("worktree_enabled") and sh in new_by_handle:
                             conn.execute(
                                 "UPDATE seat_sessions SET external_thread_id='', transport='', "
-                                "parent_thread_id='', last_projected_seq=0, delivered_seqs_json='[]', "
+                                "parent_thread_id='', last_projected_seq=0, delivered_seqs_json='[]', context_gaps_json='[]', "
                                 "last_usage_json='{}', updated_at=? WHERE room_id = ? AND seat_handle = ?",
                                 (now, room["room_id"], sh),
                             )
@@ -596,7 +597,7 @@ class EventLogRoomsMixin:
                             )
                             conn.execute(
                                 "UPDATE seat_sessions SET external_thread_id='', transport='', "
-                                "parent_thread_id='', last_projected_seq=0, delivered_seqs_json='[]', "
+                                "parent_thread_id='', last_projected_seq=0, delivered_seqs_json='[]', context_gaps_json='[]', "
                                 "last_usage_json='{}', updated_at=? WHERE room_id = ? AND seat_handle = ?",
                                 (now, room["room_id"], sh),
                             )
@@ -909,6 +910,7 @@ class EventLogRoomsMixin:
             delivered_seqs = sorted({int(x) for x in json.loads(delivered_raw or "[]") if int(x) > 0})
         except (TypeError, ValueError):
             delivered_seqs = []
+        gaps = json.loads(row["context_gaps_json"]) if "context_gaps_json" in keys else []
         usage_raw = row["last_usage_json"] if "last_usage_json" in keys else "{}"
         try:
             last_usage = json.loads(usage_raw or "{}")
@@ -923,6 +925,7 @@ class EventLogRoomsMixin:
             "transport": row["transport"],
             "last_projected_seq": row["last_projected_seq"],
             "delivered_seqs": delivered_seqs,
+            **({"context_gaps": gaps} if gaps else {}),
             "parent_thread_id": str(row["parent_thread_id"] or "") if "parent_thread_id" in keys else "",
             "worktree_path": str(row["worktree_path"] or "") if "worktree_path" in keys else "",
             "last_usage": last_usage,
@@ -1011,6 +1014,17 @@ class EventLogRoomsMixin:
             rows = conn.execute("SELECT * FROM seat_sessions WHERE room_id = ?", (rid,)).fetchall()
         return {row["seat_handle"]: self._row_to_session(row) for row in rows}
 
+    def request_context_gap(self, room_id: str, seat_handle: str, seq: int, revision: str) -> bool:
+        """Prioritize an outstanding passage for the next regular turn, once per revision."""
+        rid = validate_id(room_id, "room_id")
+        handle = normalize_seat_handle(seat_handle)
+        if not rid or not revision or seq <= 0:
+            return False
+        with self._write() as conn:
+            if self._has_running(conn, rid):
+                return False
+            return reserve_gap(conn, rid, handle, seq, revision)
+
     def upsert_seat_session(
         self,
         room_id: str,
@@ -1038,7 +1052,15 @@ class EventLogRoomsMixin:
             new_tid = cand_tid or old_tid
             cand_tr = "" if transport is None else str(transport).strip()
             new_tr = cand_tr or old_tr
+            if old_tid and old_tid != new_tid:
+                # A replacement session inherited none of the old thread's delivery history.
+                old_seq = 0
+                conn.execute("UPDATE seat_sessions SET delivered_seqs_json='[]', context_gaps_json='[]', "
+                             "last_usage_json='{}' WHERE room_id=? AND seat_handle=?", (rid, handle))
             new_seq = old_seq if last_projected_seq is None else max(old_seq, int(last_projected_seq))
+            if cur and old_tid == new_tid and new_seq > old_seq:
+                if any(g["seq"] <= new_seq for g in self._row_to_session(cur).get("context_gaps", [])):
+                    new_seq = old_seq  # Only a confirmed receipt may close a partial event.
             conn.execute(
                 """
                 INSERT INTO seat_sessions (room_id, seat_handle, external_thread_id, transport, last_projected_seq, updated_at)
@@ -1072,6 +1094,7 @@ class EventLogRoomsMixin:
         transport: Optional[str] = None,
         last_usage: Optional[Dict[str, Any]] = None,
         floor_seq: int = 0,
+        projected_ranges: Sequence[Dict[str, Any]] = (),
     ) -> Dict[str, Any]:
         """Record ONLY confirmed delivered event seqs for `seat_handle` without skipping parallel peer events (I7).
 
@@ -1096,25 +1119,21 @@ class EventLogRoomsMixin:
             ).fetchone()
             old_tid = str(cur["external_thread_id"]) if cur else ""
             old_tr = str(cur["transport"]) if cur else ""
-            old_watermark = int(cur["last_projected_seq"]) if cur else 0
-            if old_watermark == 0 and int(floor_seq or 0) > 0:
+            new_tid = (str(external_thread_id).strip() if external_thread_id is not None else "") or old_tid
+            new_tr = (str(transport).strip() if transport is not None else "") or old_tr
+            switched = bool(old_tid and old_tid != new_tid)
+            session = self._row_to_session(cur) if cur and not switched else {}
+            old_watermark = int(session.get("last_projected_seq") or 0)
+            previous_gaps = session.get("context_gaps") or []
+            if old_watermark == 0 and not previous_gaps and int(floor_seq or 0) > 0:
                 old_watermark = int(floor_seq)
-            try:
-                old_delivered = {
-                    int(x)
-                    for x in json.loads((cur["delivered_seqs_json"] if cur and "delivered_seqs_json" in cur.keys() else "[]") or "[]")
-                    if int(x) > old_watermark
-                }
-            except (TypeError, ValueError):
-                old_delivered = set()
-
-            merged = {s for s in (old_delivered | ack_set) if s > old_watermark}
-            # Compact contiguous watermark forward ONLY across room events already confirmed delivered,
-            # decisions, or internal housekeeping system_notes that are never projected into chat prompts.
+            merged = {s for s in (set(session.get("delivered_seqs") or []) | ack_set) if s > old_watermark}
+            gaps = merge_receipts(conn, rid, previous_gaps, projected_ranges, merged, old_watermark)
+            # Scan until the first unconfirmed room event. Do not fetch the rest of a long backlog.
             rows = conn.execute(
                 "SELECT seq, kind, metadata_json FROM events WHERE room_id = ? AND seq > ? ORDER BY seq ASC",
                 (rid, old_watermark),
-            ).fetchall()
+            )
             new_watermark = old_watermark
             for erow in rows:
                 s = int(erow["seq"])
@@ -1126,48 +1145,28 @@ class EventLogRoomsMixin:
                     new_watermark = s
                 else:
                     break
-            remaining = sorted(s for s in merged if s > new_watermark)[-250:]
-
-            new_tid = (str(external_thread_id).strip() if external_thread_id is not None else "") or old_tid
-            new_tr = (str(transport).strip() if transport is not None else "") or old_tr
-            redacted_usage: Optional[Dict[str, Any]] = None
-            if last_usage is not None:
-                redacted_usage = redact_nested(last_usage)
-                usage_json = json.dumps(redacted_usage, ensure_ascii=False)
-                conn.execute(
-                    """
-                    INSERT INTO seat_sessions (
-                        room_id, seat_handle, external_thread_id, transport,
-                        last_projected_seq, delivered_seqs_json, last_usage_json, updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(room_id, seat_handle) DO UPDATE SET
-                        external_thread_id = excluded.external_thread_id,
-                        transport = excluded.transport,
-                        last_projected_seq = excluded.last_projected_seq,
-                        delivered_seqs_json = excluded.delivered_seqs_json,
-                        last_usage_json = excluded.last_usage_json,
-                        updated_at = excluded.updated_at
-                    """,
-                    (rid, handle, new_tid, new_tr, new_watermark, json.dumps(remaining), usage_json, now),
+            remaining = sorted(s for s in merged if s > new_watermark)
+            redacted_usage = redact_nested(last_usage) if last_usage is not None else None
+            usage_json = json.dumps(redacted_usage, ensure_ascii=False) if redacted_usage is not None else (
+                cur["last_usage_json"] if cur and not switched else "{}")
+            conn.execute(
+                """
+                INSERT INTO seat_sessions (
+                    room_id, seat_handle, external_thread_id, transport,
+                    last_projected_seq, delivered_seqs_json, context_gaps_json, last_usage_json, updated_at
                 )
-            else:
-                conn.execute(
-                    """
-                    INSERT INTO seat_sessions (
-                        room_id, seat_handle, external_thread_id, transport,
-                        last_projected_seq, delivered_seqs_json, updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(room_id, seat_handle) DO UPDATE SET
-                        external_thread_id = excluded.external_thread_id,
-                        transport = excluded.transport,
-                        last_projected_seq = excluded.last_projected_seq,
-                        delivered_seqs_json = excluded.delivered_seqs_json,
-                        updated_at = excluded.updated_at
-                    """,
-                    (rid, handle, new_tid, new_tr, new_watermark, json.dumps(remaining), now),
-                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(room_id, seat_handle) DO UPDATE SET
+                    external_thread_id = excluded.external_thread_id,
+                    transport = excluded.transport,
+                    last_projected_seq = excluded.last_projected_seq,
+                    delivered_seqs_json = excluded.delivered_seqs_json,
+                    context_gaps_json = excluded.context_gaps_json,
+                    last_usage_json = excluded.last_usage_json,
+                    updated_at = excluded.updated_at
+                """,
+                (rid, handle, new_tid, new_tr, new_watermark, json.dumps(remaining), json.dumps(gaps), usage_json, now),
+            )
         out: Dict[str, Any] = {
             "room_id": rid,
             "seat_handle": handle,
@@ -1175,6 +1174,7 @@ class EventLogRoomsMixin:
             "transport": new_tr,
             "last_projected_seq": new_watermark,
             "delivered_seqs": remaining,
+            **({"context_gaps": gaps} if gaps else {}),
             "updated_at": now,
         }
         if redacted_usage is not None:

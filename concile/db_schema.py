@@ -57,7 +57,7 @@ def _allocate_event_caps(
     # Water-filling over older events: short messages stay intact, only oversized ones trim evenly.
     remaining_idx = list(range(n - 1))
     while remaining_idx and rem > 0:
-        share = max(1, rem // len(remaining_idx))
+        share = rem // len(remaining_idx)
         next_idx: List[int] = []
         progressed = False
         for i in remaining_idx:
@@ -893,6 +893,11 @@ def _migration_001_baseline(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_008_context_gaps(conn: sqlite3.Connection) -> None:
+    """Keep old, whole-event receipts intact. Pre-upgrade excerpts cannot be reconstructed."""
+    conn.execute("ALTER TABLE seat_sessions ADD COLUMN context_gaps_json TEXT NOT NULL DEFAULT '[]'")
+
+
 MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "baseline v1.2", _migration_001_baseline),
     (2, "status CHECK constraints", functools.partial(migrate_002_status_checks, rebuild_table=_rebuild_table)),
@@ -901,6 +906,7 @@ MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (5, "seat items", migrate_005_seat_items),
     (6, "effects", migrate_006_effects),
     (7, "full-text search index", migrate_007_search),
+    (8, "seat context coverage", _migration_008_context_gaps),
 ]
 
 

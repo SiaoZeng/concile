@@ -67,7 +67,7 @@ def _seqs(result: dict) -> list:
 
 def test_fresh_database_has_the_index_and_its_triggers(log):
     with log._read() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db_schema.latest_schema_version()
         assert conn.execute("SELECT sql FROM sqlite_master WHERE name = 'events_fts'").fetchone()[0] == SEARCH_TABLE_DDL
         triggers = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").fetchall())
     assert triggers == dict(SEARCH_TRIGGERS)
@@ -98,7 +98,7 @@ def test_migration_007_upgrades_a_v006_database_and_backfills_redacted_text(tmp_
                   for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
     result = migrate_database(db)
-    assert (result.from_version, result.to_version, result.applied) == (6, 7, (7,))
+    assert (result.from_version, result.to_version, result.applied) == (6, 8, (7, 8))
     assert result.backup_path is not None and result.backup_path.exists()
     with closing(sqlite3.connect(db)) as conn:
         after = {table: conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
@@ -129,10 +129,10 @@ def test_without_fts5_migration_completes_search_is_unavailable_and_the_index_fo
     with monkeypatch.context() as patch:
         patch.setattr(migrations_007_search, "fts5_supported", lambda: False)
         patch.setattr(search, "fts5_supported", lambda: False)
-        assert migrate_database(db).applied == (7,)
+        assert migrate_database(db).applied == (7, 8)
         with closing(EventLog(db)) as log:
             with log._read() as conn:
-                assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+                assert conn.execute("PRAGMA user_version").fetchone()[0] == db_schema.latest_schema_version()
                 assert conn.execute("SELECT 1 FROM sqlite_master WHERE name LIKE 'events_fts%'").fetchone() is None
             with pytest.raises(SearchUnavailable, match="FTS5"):
                 search_events(log, "Migrationsprüfung")
