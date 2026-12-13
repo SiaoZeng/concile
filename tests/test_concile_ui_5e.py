@@ -548,6 +548,21 @@ ui.announce('Turn finished: Room A', 'turnEnd');
 ui.announce('New reply from @claude', 'reply');
 await tick();
 assert.deepEqual(lines(live), ['Turn finished: Room A\u00a0', 'New reply from @claude']);
+// A question can arrive with its reply or on the next poll. Keep the decision audible in either case.
+const prefix = 'x'.repeat(240);
+const pause = { ...ev(5, 'user'), kind: 'system_note', content: prefix,
+                metadata: { autopilot: true, autopilot_event: 'stop_andon', reason_code: 'need_human' } };
+apply({ incremental: true, events: [ev(4, 'codex'), { ...pause, display_content: prefix + ' Choose A or B?' }], active_runs: [] });
+await tick();
+assert.ok(lines(live)[0].includes('Choose A or B?'));
+assert.ok(lines(live).includes('New reply from @codex'));
+apply({ incremental: true, events: [{ ...pause, seq: 6, event_id: 'e6', content: prefix + ' Approve the export?' }], active_runs: [] });
+await tick();
+assert.ok(lines(live)[0].includes('Approve the export?'));
+apply({ incremental: true, events: [{ ...pause, seq: 7, event_id: 'e7', content: 'start ' + 'x'.repeat(4000) + ' Final decision?' }], active_runs: [] });
+await tick();
+assert.ok(lines(live)[0].includes('start ') && lines(live)[0].includes('Final decision?'));
+assert.ok(lines(live)[0].length < 1100);
 process.exit(0);   // the applied snapshots scheduled the next poll
 """)
 
