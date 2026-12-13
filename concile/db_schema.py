@@ -895,6 +895,11 @@ def _migration_001_baseline(conn: sqlite3.Connection) -> None:
 
 def _migration_008_context_gaps(conn: sqlite3.Connection) -> None:
     """Keep old, whole-event receipts intact. Pre-upgrade excerpts cannot be reconstructed."""
+    for _, name, kind, required, default, _ in _table_columns(conn, "seat_sessions"):
+        if name == "context_gaps_json":
+            if (kind.upper(), required, default) != ("TEXT", 1, "'[]'"):
+                raise MigrationError("Incompatible seat_sessions.context_gaps_json declaration")
+            return  # A database with a reset user_version can already carry the column and receipts.
     conn.execute("ALTER TABLE seat_sessions ADD COLUMN context_gaps_json TEXT NOT NULL DEFAULT '[]'")
 
 

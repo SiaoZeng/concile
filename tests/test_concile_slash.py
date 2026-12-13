@@ -158,7 +158,10 @@ def test_orchestrator_goal_single_owner_guard_and_control_rejection_before_mutat
         seats_w = [dict(s, access_mode=("turbo" if s["handle"] == "antigravity" else "full-access"), enabled=(s["handle"] in ("antigravity", "codex"))) for s in room["seat_configs"]]
         log.ensure_room(room_id=room["room_id"], seat_configs=seats_w)
         multi_res = orch.send_message(SendRequest(room_id=room["room_id"], prompt="/goal Verifiziere alle Tests", wait_seconds=5))
-        assert multi_res["run"]["status"] == "completed"
+        # The native adapter provided prose but no goal status. Never infer completion from a peer.
+        assert multi_res["run"]["status"] == "partial_error"
+        assert orch.ledger.get_goal(multi_res["goal_ids"]["codex"])["status"] == "needs_reconcile"
+        assert orch.ledger.get_goal(multi_res["goal_ids"]["antigravity"])["status"] == "blocked"
         assert set(multi_res["targets"]) == {"antigravity", "codex"}
         assert set((multi_res.get("goal_ids") or {}).keys()) == {"antigravity", "codex"}
         assert calls == {"agy": 1, "codex": 1}
@@ -535,7 +538,8 @@ def test_sol_review_i1_i2_i3_goal_leading_mentions_budget_bounds_and_agy_escape(
         def list_models(self, force_refresh=False): return []
         def run_turn(self, prompt, **kw):
             dispatched_seats.append((self.tag, prompt, kw.get("slash_command")))
-            return {"transport": self.tag, "thread_id": f"t_{self.tag}", "model": "m", "effort": "high", "thinking": "", "response": "ok"}
+            return {"transport": self.tag, "thread_id": f"t_{self.tag}", "model": "m", "effort": "high",
+                    "thinking": "", "response": "ok", "goal_state": {"status": "completed"}}
 
     orch = ConcileOrchestrator(event_log=log, agy=_StubAdapter("agy"), codex=_StubAdapter("codex"))
     try:

@@ -200,8 +200,12 @@ def test_v007_upgrade_preserves_sparse_receipts_and_reopens_gaps(tmp_path, monke
         partial = log.build_projection(rid, target_seat="codex", budget_chars=3000)
         assert not partial["projected_seqs"] and partial["projected_ranges"][0]["seq"] == first
         _ack(log, rid, partial)
-        assert log.get_seat_session(rid, "codex")["context_gaps"]
+        outstanding = log.get_seat_session(rid, "codex")["context_gaps"]
+        assert outstanding
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("PRAGMA user_version = 0")
     with closing(EventLog(db)) as log:
+        assert log.get_seat_session(rid, "codex")["context_gaps"] == outstanding
         _ack(log, rid, log.build_projection(rid, target_seat="codex"))
         assert log.get_seat_session(rid, "codex")["last_projected_seq"] == later[-1]
 
