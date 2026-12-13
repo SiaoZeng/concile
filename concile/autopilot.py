@@ -26,6 +26,7 @@ from concile.log import get_logger
 from concile.providers.base import Capabilities
 from concile.providers.context_policy import ContextProfile
 from concile.providers.drivers import default_capabilities
+from concile.reply_text import status_fields
 
 logger = get_logger(__name__)
 
@@ -39,19 +40,10 @@ DEFAULT_COMPACT_TOTAL_DELTA = 3_500_000
 DEFAULT_COMPACT_CACHE_DELTA = 45_000_000
 DEFAULT_COMPACT_COOLDOWN_S = 300.0
 
-_STATUS_TAG_RE = re.compile(
-    r"`?\[CONCILE_STATUS\s+([^\]]+)\]`?",
-    re.IGNORECASE,
-)
 _TRAILING_STATUS_TAG_RE = re.compile(
     r"\s*`?\[CONCILE_STATUS\s+[^\]]+\]`?\s*$",
     re.IGNORECASE,
 )
-_KV_RE = re.compile(
-    r'([a-z_]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s\]]+))',
-    re.IGNORECASE,
-)
-
 _STATUS_ALIASES = {
     "continue": "continue",
     "working": "continue",
@@ -235,6 +227,7 @@ def parse_seat_signal(
     user_stopped: bool = False,
     failure_class: str = "",
     reset_at: Optional[float] = None,
+    control_fields: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Parse structured `[CONCILE_STATUS ...]` marker or derive a deterministic fallback signal.
 
@@ -253,14 +246,8 @@ def parse_seat_signal(
         return {"status": "error", "to": [], "reason": error[:200], "explicit": False}
 
     raw_text = str(text or "")
-    matches = list(_STATUS_TAG_RE.finditer(raw_text))
-    if matches:
-        body = matches[-1].group(1)
-        fields: Dict[str, str] = {}
-        for km in _KV_RE.finditer(body):
-            key = km.group(1).lower()
-            val = km.group(2) if km.group(2) is not None else (km.group(3) if km.group(3) is not None else (km.group(4) or ""))
-            fields[key] = val.strip()
+    fields = status_fields(raw_text) if control_fields is None else control_fields
+    if fields:
         raw_status = fields.get("status", "").lower()
         norm_status = _STATUS_ALIASES.get(raw_status, "")
         if norm_status:

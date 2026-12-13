@@ -44,6 +44,7 @@ from concile.redaction import (
     truncate_text,
     validate_cli_token,
 )
+from concile.reply_text import bounded_reply
 
 logger = get_logger(__name__)
 _LOG_LIMITER = RateLimiter(30.0)
@@ -488,6 +489,7 @@ class _ClaudeStream:
         self._messages: List[str] = []
         self._thoughts: List[str] = []
         self._final = ""
+        self._results = 0
         self._error = ""
         self._started = False
         self._delivered = False
@@ -617,6 +619,7 @@ class _ClaudeStream:
         return "", None
 
     def _result(self, obj: Dict[str, Any]) -> None:
+        self._results += 1
         self._typed_refusal(obj)
         if isinstance(obj.get("usage"), dict):
             self._usage = dict(obj["usage"])
@@ -635,7 +638,8 @@ class _ClaudeStream:
         """Final flush and the turn result, or the exception of a stopped / timed-out / failed turn."""
         combined_text = self._final or "".join(self._text).strip() or "\n\n".join(self._messages).strip()
         combined_thinking = "".join(self._thoughts).strip()
-        partial = truncate_text(redact_text(combined_text), 120_000) if combined_text else ""
+        reply = bounded_reply(combined_text)
+        partial = reply["response"]
         thinking = truncate_text(redact_text(combined_thinking), 16_000) if combined_thinking else ""
         if combined_text:
             self._call(self._on_delta, "final on_delta", combined_text, "")
@@ -659,6 +663,12 @@ class _ClaudeStream:
             raise ClaudeTurnError(msg, limit_code=limit_code, reset_at=reset_at, partial_text=partial,
                                   partial_thinking=thinking, thread_id=sid, terminal_status="error",
                                   exit_code=outcome.returncode)
+        if self._results != 1:
+            invalid = TurnExecutionError(t("provider.invalid_result", locale, provider="Claude Code"),
+                                         partial_text=partial, partial_thinking=thinking, thread_id=sid,
+                                         outcome_unknown=True, usage=self._usage)
+            invalid.pause_autopilot = True
+            raise invalid
         if self._fork and (not sid or sid == session_id):
             raise TurnExecutionError("Claude did not confirm a forked session.")
         return {
@@ -668,7 +678,7 @@ class _ClaudeStream:
             "model": self.model,
             "effort": effort,
             "thinking": thinking,
-            "response": partial,
+            **reply,
             "usage": self._usage,
             "cost_usd": self._cost,
         }

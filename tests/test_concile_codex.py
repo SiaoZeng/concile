@@ -933,3 +933,78 @@ def test_codex_timeout_env_defaults_and_monotonic_terminal_status_guard(tmp_path
             orch.close()
     finally:
         log.close()
+
+
+@pytest.mark.parametrize("variant", ["review", "review_draft", "review_terminal", "review_missing", "review_conflict", "foreign",
+                                      "completed", "terminal", "overflow", "goal"])
+def test_codex_uses_correlated_final_answer(variant):
+    from concile.autopilot import parse_seat_signal
+    from concile.redaction import TurnExecutionError
+
+    client = CodexAppServerClient(codex_bin="/bin/false")
+    client.connect = lambda: "fixture"
+
+    def request(method, params, timeout):
+        if method == "thread/start":
+            return {"thread": {"id": "th"}}
+        if method in ("review/start", "turn/start"):
+            return {"turn": {"id": "t"}}
+        raise AssertionError(method)
+
+    client._request = request
+
+    def finish(thread, turn):
+        if turn == "child":
+            return
+
+        def note(method, **kw):
+            client._handle_notification(method, {"threadId": thread, "turnId": turn, **kw})
+
+        final = {"type": "agentMessage", "id": "answer", "text": "FINAL"}
+        review = {"type": "exitedReviewMode", "id": "review", "review": "FINAL"}
+        items = []
+        if variant == "foreign":
+            note("item/agentMessage/delta", turnId="old", itemId="x", delta="STALE")
+            note("item/completed", turnId="old", item=final)
+            note("item/agentMessage/delta", itemId="answer", delta="FINAL")
+        elif variant == "overflow":
+            note("item/agentMessage/delta", itemId="answer",
+                 delta="[CONCILE_STATUS status=done]" + "z" * 121000 + "\n[CONCILE_STATUS status=need_human]")
+        else:
+            if variant != "review":
+                note("item/agentMessage/delta", itemId="draft", delta="DRAFT")
+            if variant == "review_conflict":
+                note("item/completed", item=dict(review, review="CONFLICT"))
+                items = [review]
+            if variant in ("review", "review_draft"):
+                note("item/completed", item=review)
+            if variant in ("completed", "goal"):
+                note("item/completed", item=final)
+            if variant in ("terminal", "review_terminal"):
+                items = [review if variant == "review_terminal" else final]
+        note("turn/completed", turn={"id": turn, "status": "completed", "items": items})
+        if variant == "goal":
+            note("turn/started", turnId="child", turn={"id": "child"})
+            note("item/agentMessage/delta", turnId="child", itemId="c", delta="CHILD")
+            note("item/completed", item=final)  # stale parent
+            note("thread/goal/updated", turnId="child", goal={"threadId": thread, "status": "complete"})
+            note("turn/completed", turnId="child", turn={"id": "child", "status": "completed"})
+
+    def run():
+        return client.run_turn("test", sandbox="danger-full-access", timeout=3, goal_mode=variant == "goal",
+                               slash_command={"name": "review"} if variant.startswith("review") else None,
+                               on_turn_started=finish)
+
+    if variant in ("review_missing", "review_conflict"):
+        with pytest.raises(TurnExecutionError) as exc:
+            run()
+        assert exc.value.outcome_unknown and exc.value.pause_autopilot
+        assert exc.value.partial_text == ("DRAFT" if variant == "review_missing" else "FINAL")
+        return
+    out = run()
+    if variant == "overflow":
+        assert len(out["response"]) <= 120000
+        signal = parse_seat_signal(out["response"], handle="a", enabled_handles=["a"], mode="chat")
+        assert signal["explicit"] and signal["status"] == "need_human"
+    else:
+        assert out["response"] == ("FINAL\n\nCHILD" if variant == "goal" else "FINAL")

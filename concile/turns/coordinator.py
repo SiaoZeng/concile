@@ -50,7 +50,6 @@ from concile.autopilot import (
     independent_step,
     normalize_auto_mode,
     parked_seat_note,
-    parse_seat_signal,
     result_signal,
     round_cap_label,
     usage_limit_stop_decision,
@@ -911,8 +910,8 @@ class AutopilotCoordinator:
             batch_wave_rids.add(w_rid)
             if seat_res.get("ok"):
                 st.wave_had_ok[w_rid] = True
-                sig_b = parse_seat_signal(str(seat_res.get("text") or ""), handle=seat_h,
-                                          enabled_handles=st.room_enabled, mode=st.phase_mode, ok=True)
+                sig_b = result_signal({**seat_res, "handle": seat_h}, mention_universe=st.room_enabled,
+                                      phase=st.phase_mode)
                 if (sig_b.get("status") == "handoff" or (sig_b.get("status") == "done" and sig_b.get("explicit"))) \
                         and sig_b.get("reason"):
                     for tgt_h in sig_b.get("to") or ():

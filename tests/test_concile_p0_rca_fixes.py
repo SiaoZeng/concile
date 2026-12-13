@@ -640,7 +640,8 @@ for raw in sys.stdin:
         print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"thread": {{"id": p.get("threadId", "thr_rev_i7"), "status": {{"type": "idle"}}, "turns": []}}, "model": "gpt-6"}}}}), flush=True)
     elif m == "review/start":
         print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"turn": {{"id": "trn_rev_1"}}}}}}), flush=True)
-        print(json.dumps({{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {{"threadId": "thr_rev_i7", "turnId": "trn_rev_1", "delta": "REVIEW_DONE"}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {{"threadId": "thr_rev_i7", "turnId": "trn_rev_1", "delta": "DRAFT"}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": "thr_rev_i7", "turnId": "trn_rev_1", "item": {{"id": "rv", "type": "exitedReviewMode", "review": "REVIEW_DONE"}}}}}}), flush=True)
         print(json.dumps({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"threadId": "thr_rev_i7", "turn": {{"id": "trn_rev_1", "status": "completed"}}}}}}), flush=True)
     elif m == "turn/start":
         with logf.open("a", encoding="utf-8") as fh:

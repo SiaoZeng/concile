@@ -899,3 +899,18 @@ def test_manual_steer_rejects_previous_run_on_reused_session(harness_factory, mo
     assert [s["text"] for s in adapter.steers] == ["Current"]
     h.gates.release("active")
     h.finish(box)
+
+
+def test_autopilot_honors_last_status_outside_display_excerpt(harness_factory, monkeypatch):
+    from concile.reply_text import bounded_reply
+
+    h = harness_factory(auto_mode="complete", seats=[_seat("codex", "codex", "test")])
+    adapter = h.providers["codex"]
+    original = adapter.run_turn
+    clipped = bounded_reply("[CONCILE_STATUS status=done]" + "a" * 65000 +
+                            '[CONCILE_STATUS status=need_human reason="confirm scope"]' + "b" * 65000)
+    assert "need_human" not in clipped["response"]
+    monkeypatch.setattr(adapter, "run_turn", lambda *a, **kw: {**original(*a, **kw), **clipped})
+    result = h.finish(h.send_async("Check scope"))
+    assert result["autopilot"]["stop_reason"] == "need_human"
+    assert len(adapter.calls) == 1
