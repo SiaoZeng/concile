@@ -10,14 +10,19 @@ sessions through the `AutopilotSessions` port.
 
 from __future__ import annotations
 
+import math
 import os
+import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from concile.autopilot import DEFAULT_ROLLING_GRACE_S
 from concile.event_log_rooms import RoomNotFoundError
 from concile.i18n import t
 from concile.log import get_logger
-from concile.services.ports import RoomWork, SeatScopes, WaveOpener
+from concile.providers import registry
+from concile.providers.registry import Instance
+from concile.redaction import redact_text
+from concile.services.ports import Instances, RoomWork, SeatScopes, WaveOpener
 from concile.services.runtime import Executors, RunRegistry, ShutdownGate, effective_locale, settle_effect
 from concile.turns.coordinator import AutopilotCoordinator, WaveLaunch
 from concile.turns.effects import RoomDeletionRejected, autopilot_outcome
@@ -27,11 +32,31 @@ from concile.turns.waves import AutopilotSession, WaveRunner, WaveSpec
 logger = get_logger(__name__)
 
 
+def _delay_seconds(raw: Any, default: float) -> float:
+    """Keep invalid or unrepresentable durations off the shared deadline clock."""
+    if raw is None or raw == "":
+        return default
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("invalid Autopilot delay, using %s seconds", default, exc_info=True)
+        return default
+    if math.isfinite(seconds) and 0 <= seconds < threading.TIMEOUT_MAX:
+        return seconds
+    logger.warning("Autopilot delay outside supported range, using %s seconds", default)
+    return default
+
+
+def peer_wait_seconds() -> float:
+    """Zero disables escalation without disabling live steering."""
+    return _delay_seconds(os.environ.get("CONCILE_AUTOPILOT_DISCUSS_WAIT_S"), 900.0)
+
+
 class AutopilotService:
     """Autopilot session registry and the host of the event-driven Autopilot coordinators."""
 
     def __init__(self, log: Any, *, scheduler: Any, effects: Any, runs: RunRegistry, gate: ShutdownGate,
-                 executors: Executors, scopes: SeatScopes, room_work: RoomWork, waves: WaveOpener) -> None:
+                 executors: Executors, scopes: SeatScopes, room_work: RoomWork, waves: WaveOpener, instances: Instances) -> None:
         self.log = log
         self.scheduler = scheduler
         self.effects = effects
@@ -41,6 +66,7 @@ class AutopilotService:
         self._scopes = scopes
         self._room_work = room_work
         self._waves = waves
+        self._instances = instances
         self._sessions: Dict[str, List[AutopilotSession]] = {}  # under `runs.lock`
         # Grace window override in seconds (None: `CONCILE_AUTOPILOT_ROLLING_GRACE_S`, else the default).
         self.rolling_grace_s: Optional[float] = None
@@ -76,19 +102,36 @@ class AutopilotService:
 
     def resolve_rolling_grace_s(self) -> float:
         """Return coalesce grace window (seconds) before rolling idle Autopilot peers past a slow seat."""
-        override = self.rolling_grace_s
-        if override is not None:
-            try:
-                return max(0.0, float(override))
-            except (TypeError, ValueError):
-                return DEFAULT_ROLLING_GRACE_S
-        raw = str(os.environ.get("CONCILE_AUTOPILOT_ROLLING_GRACE_S") or "").strip()
-        if raw:
-            try:
-                return max(0.0, float(raw))
-            except ValueError:
-                return DEFAULT_ROLLING_GRACE_S
-        return DEFAULT_ROLLING_GRACE_S
+        raw = self.rolling_grace_s
+        if raw is None:
+            raw = os.environ.get("CONCILE_AUTOPILOT_ROLLING_GRACE_S")
+        return _delay_seconds(raw, DEFAULT_ROLLING_GRACE_S)
+
+    def steer_peer(self, room_id: str, handle: str, run_id: str, text: str, stopped: Callable[[], bool]) -> bool:
+        """Bind the send to the original turn. SeatTurn.release holds this same lock until unregister."""
+        key = f"{room_id}:{handle}"
+        with self._runs.lock:
+            active = self._runs.active_seats.get(key)
+        if not active or not run_id or active["run_id"] != run_id:
+            return False
+        with active["control_lock"]:
+            with self._runs.lock:
+                run = self._runs.inflight_runs.get(run_id)
+                if (self._runs.active_seats.get(key) is not active or not run or run.cancel_ev.is_set()
+                        or run.seat_cancel_evs[handle].is_set() or run_id in self._runs.cancelled_runs):
+                    return False
+            inst = self._instances.instance(active["instance"])
+            if (not isinstance(inst, Instance) or not registry.native_steering(inst)
+                    or not callable(getattr(inst.adapter, "steer_turn", None)) or stopped()):
+                return False
+            # The run key is scoped to this locked seat. Never fall back to a room or a cached session.
+            reply = registry.steer(inst, redact_text(text), room_id=room_id, seat=handle,
+                                   run_id=run_id, run_key=key, session_id="")
+            return reply.get("ok") is True and reply.get("steered") is not False
+
+    def submit_peer(self, send: Callable[[], None]) -> None:
+        """Provider I/O must not occupy a coordinator worker or the shared deadline clock."""
+        self._executors.seat.submit(send)
 
     def launch_autopilot_wave(self, coordinator: AutopilotCoordinator, launch: WaveLaunch) -> WaveRunner:
         """Open and start the next wave of an Autopilot session (the coordinator's decision; no user message)."""
@@ -147,7 +190,8 @@ class AutopilotService:
 
     def coordinator_for(self, wave: WaveRunner, *, timeout: Optional[int], explicit_auto_mode: bool) -> AutopilotCoordinator:
         """The coordinator of the session whose root wave `wave` is (started by the turn engine's dispatch job)."""
-        return AutopilotCoordinator(self, wave, timeout=timeout, explicit_auto_mode=explicit_auto_mode)
+        return AutopilotCoordinator(self, wave, timeout=timeout, explicit_auto_mode=explicit_auto_mode,
+                                     peer_wait_s=peer_wait_seconds())
 
     def sibling_multi_autopilot(self, room_id: str, targets: Sequence[Dict[str, Any]]) -> bool:
         """Whether a live multi-seat Autopilot session runs seats of the room outside `targets`.

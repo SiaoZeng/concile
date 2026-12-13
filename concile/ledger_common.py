@@ -203,13 +203,14 @@ class AutopilotSignal(_StatusEnum):
 
 
 class AutopilotReasonCode(_StatusEnum):
-    """`reason_code` of every `evaluate_autopilot_round` / `explicit_stop_decision` decision."""
+    """`reason_code` of each Autopilot decision, including expiry of a peer wait."""
 
     AUTO_OFF = "auto_off"
     USER_STOP = "user_stop"
     SHUTDOWN = "shutdown"
     USAGE_LIMIT = "usage_limit"
     WAITING_INFLIGHT = "waiting_inflight"
+    PEER_WAIT_EXPIRED = "peer_wait_expired"
     SEAT_TIMEOUT = "seat_timeout"
     SEAT_ERROR = "seat_error"
     NEED_HUMAN = "need_human"

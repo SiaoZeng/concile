@@ -170,7 +170,8 @@ def build_autopilot_instruction(
             "Use `status=continue` if more work/verification remains for you; "
             "use `status=discuss` or `status=handoff to=@peer` if you hit a blocker, need peer review, or want to discuss a finding; "
             "use `status=done` ONLY when your part is verified complete; "
-            "use `status=need_human` ONLY if a human decision is strictly required."
+            "use `status=need_human` ONLY if a human decision is strictly required. "
+            "End your turn after the status line. Report long-running jobs and their state instead of polling indefinitely."
         )
     notes: List[str] = []
     busy_list = [h for h in dict.fromkeys(in_flight_handles or ()) if h]
@@ -178,7 +179,9 @@ def build_autopilot_instruction(
         busy_txt = ", ".join(f"@{h}" for h in busy_list)
         notes.append(
             f"Note: {busy_txt} is still working in the background — continue independently without duplicating its work "
-            "or waiting on it; its result will be fed in automatically once finished."
+            "or waiting on it. End this turn when you need a peer. An explicit discuss or handoff to a busy peer "
+            "may reach an earlier turn through live steering. Otherwise the peer can read it in later context. "
+            "Do not assume delivery or start work that depends on an unanswered question."
         )
     late_list = [h for h in dict.fromkeys(late_result_handles or ()) if h]
     if late_list:
@@ -397,6 +400,22 @@ class RoundDecision(_DecisionExtras):
     no_progress_streak: int
     stance_key: str
     pending_wakes: List[str]
+
+
+def independent_step(*, mode: str, round_num: int, cap: int, streak: int, stance: str, done: Set[str],
+                     requester: Optional[str], queued: bool, wakes: Sequence[str],
+                     locale: Optional[str]) -> Optional[RoundDecision]:
+    """One opportunity to work independently, never a bypass of a stop, cap or pending discussion."""
+    if (not requester or mode != "complete" or not queued or requester in done or streak >= 2
+            or round_cap_reached(round_num, cap)):
+        return None
+    return {
+        "action": "continue_work", "next_targets": [requester], "next_mode": "chat",
+        "reason_code": "peer_wait_expired",
+        "reason_text": t("autopilot.peer.independent", locale, seat=requester),
+        "done_seats": set(done), "no_progress_streak": streak, "stance_key": stance,
+        "pending_wakes": list(wakes), "pending_discuss": True,
+    }
 
 
 def usage_limit_stop_decision(limited: Mapping[str, Optional[float]], *, done_seats: Set[str],
