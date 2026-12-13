@@ -26,6 +26,7 @@ from concile.providers.acp.adapter import (
 from concile.event_log import EventLog
 from concile.orchestrator import ConcileOrchestrator
 from concile.providers import registry
+from concile.providers.transport.rpc_connection import JsonRpcConnection
 from concile.providers.acp import flavors as acp_flavors
 from concile.providers.acp.session import AcpProviderDriver, AcpSeatSession
 from concile.providers.base import (
@@ -1158,6 +1159,34 @@ def test_reset_warm_session_retires_the_seat_client_and_the_next_turn_spawns_a_f
         assert fresh._proc.pid != old_pid
         session.reset_warm_session("")  # no seat key: nothing to retire
         assert adapter._seat_clients.peek("room:seat") is fresh
+    finally:
+        adapter.close()
+
+
+def test_stop_during_spawn_reaps_child_without_initializing_and_allows_next_turn(tmp_path, monkeypatch):
+    """Stop after the process exists but before the connection is visible to abort_connect()."""
+    fake = _write_fake_acp_server(tmp_path, "fake_acp_spawn", FAKE_ACP_SERVER_SCRIPT)
+    log = tmp_path / "rpc.jsonl"
+    adapter = AcpAdapter("agy_acp", command=[str(fake)], env={"FAKE_ACP_LOG": str(log)})
+    opts = dict(run_key="room:seat", access_mode="full-access", workspace_path=str(tmp_path), timeout=10)
+    init = JsonRpcConnection.__init__
+    children = []
+    cancelled = []
+
+    def stop_before_registration(self, proc, *args, **kwargs):
+        init(self, proc, *args, **kwargs)
+        children.append(proc)
+        cancelled.append(adapter.cancel("room:seat"))
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(JsonRpcConnection, "__init__", stop_before_registration)
+            with pytest.raises(TurnCancelledError):
+                adapter.run_turn("must not initialize", **opts)
+        assert cancelled == [True]
+        assert not log.exists() or not log.read_text(encoding="utf-8")
+        assert children[0].poll() is not None
+        assert adapter.run_turn("after stop", **opts)["response"] == "ECHO:sess_new_1:after stop"
     finally:
         adapter.close()
 

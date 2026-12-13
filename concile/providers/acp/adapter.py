@@ -601,6 +601,11 @@ class AcpClient:
                 self._teardown()
             conn = self._spawn(cmd, wants_sandbox=wants_sandbox, cwd=cwd)
             try:
+                # Stop can arrive while Popen is running, before abort_connect can see a connection.
+                # Once published, a later Stop tears it down and interrupts the request directly.
+                with self._state_lock:
+                    if self._startup_cancelled:
+                        raise TurnCancelledError(t("provider.cancelled", current_locale(), provider=f"ACP ({self._provider_id})"))
                 res = conn.request("initialize", self._initialize_params(), timeout=max(0.1, float(timeout)))
                 self._apply_initialize_result(res if isinstance(res, dict) else {})
                 return self.capabilities()

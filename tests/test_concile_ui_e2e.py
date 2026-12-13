@@ -832,8 +832,10 @@ function signalAndWait(triggerName, ackName, timeoutMs = 8000) {
   await composer.fill('@astra /btw Quick check while paused');
   await page.locator('.composer-actions .btn-primary').click();
   await page.waitForFunction(
-    () => document.querySelectorAll('.history-zone .msg-card.btw-reply').length >= 2,
-    { timeout: 8000 },
+    // The reply can arrive one snapshot before the run settles and releases Continue.
+    (selector) => document.querySelectorAll('.history-zone .msg-card.btw-reply').length >= 2
+      && Boolean(document.querySelector(selector + ' .autopilot-pause-btn:enabled')),
+    pauseSel, { timeout: 8000 },
   );
   assert.equal(await contBtn.isVisible(), true, 'Post-pause /btw must NOT hide Continue button');
   assert.equal(await contBtn.isDisabled(), false, 'Post-pause /btw must keep Continue enabled');
@@ -852,6 +854,10 @@ function signalAndWait(triggerName, ackName, timeoutMs = 8000) {
   signalAndWait('inject_need_human', 'need_human_injected');
   const nhSel = '.history-zone .sys-note.autopilot-paused[data-pause-reason="need_human"]';
   await page.waitForSelector(`${nhSel} .autopilot-pause-btn[data-pause-action="reply"]`, { timeout: 8000 });
+  // Offscreen history items use content-visibility: auto. Inspect the actual rendered text.
+  await page.locator(nhSel).scrollIntoViewIfNeeded();
+  await page.waitForFunction((selector) => Boolean(document.querySelector(selector + ' > span')?.innerText),
+    nhSel, { timeout: 8000 });
   assert.match(await page.locator(nhSel + ' > span').innerText(), /choose option A or B/);
   const eventsBeforeReplyClick = await page.locator('.history-zone > *').count();
   await page.locator(`${nhSel} .autopilot-pause-btn[data-pause-action="reply"]`).click();
