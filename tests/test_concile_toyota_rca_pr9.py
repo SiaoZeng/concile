@@ -354,7 +354,8 @@ def test_agy_acp_compact_baseline_resets_precompact_used_and_enforces_strict_res
 
         def run_acp_turn(self, prompt: str, **kw: Any) -> Dict[str, Any]:
             captured_kwargs.update(kw)
-            return {"thread_id": kw["conversation_id"], "usage": acp_compact_usage, "response": "Compacted"}
+            return {"thread_id": kw["conversation_id"], "usage": acp_compact_usage, "response": "",
+                    "transport": "agy_acp_stdio", "compact_confirmed": True}
 
         def close(self) -> None:
             pass

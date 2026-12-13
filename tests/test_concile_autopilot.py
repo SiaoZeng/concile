@@ -504,7 +504,8 @@ def test_auto_compact_triggers_for_codex_and_agy_and_respects_baseline_and_toggl
                 assert kw.get("allow_slash_commands") and kw.get("strict_resume")
                 assert kw.get("conversation_id") == "agy-full-1"
                 agy_compacts[0] += 1
-                return {"response": "", "thread_id": "agy-full-1", "transport": "agy_acp_stdio", "model": "gemini-4-neon"}
+                return {"response": "", "thread_id": "agy-full-1", "transport": "agy_acp_stdio",
+                        "model": "gemini-4-neon", "compact_confirmed": True}
             return {
                 "response": "AGY reply after compact.",
                 "thread_id": "agy-full-1",
@@ -741,6 +742,7 @@ def _run_manual_compact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seat: D
             seen["slash"].append(kw.get("slash_command"))
             seen["allow_slash"].append(kw.get("allow_slash_commands"))
             return {"response": "", "thread_id": "th-1", "transport": transport, "model": seat["model"],
+                    "compact_confirmed": transport == "agy_acp_stdio",
                     "usage": {"total_tokens": 9_100_000, "input_tokens": 8_050_000}}
 
         for name in ("run_turn", "run_warm_turn", "run_acp_turn"):

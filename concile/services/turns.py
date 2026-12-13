@@ -160,7 +160,7 @@ class TurnService:
         if cancellation_requested():
             return
         inst = self.instances.seat_instance(cfg)
-        if not isinstance(inst, Instance) or not inst.capabilities.native_compact:
+        if not isinstance(inst, Instance) or not registry.capabilities_for_access(inst, access_mode).native_compact:
             return
         strategy = inst.compaction_strategy
         if strategy == "provider_managed":
@@ -204,6 +204,8 @@ class TurnService:
                              cancellation_requested=cancellation_requested)
             comp_out = inst.open_session(SeatRef(room_id, handle)).compact(
                 turn, TurnCallbacks(on_status=on_status), before_send=_on_compact_send, slash_payload=compact_slash_dict)
+            if not registry.compact_confirmed(inst, comp_out):
+                raise keyed_error(RuntimeError, registry.COMPACT_UNCONFIRMED)
             if comp_out.get("compact_skipped"):
                 return
             new_usage = comp_out.get("usage") if isinstance(comp_out, dict) and isinstance(comp_out.get("usage"), dict) else None
@@ -786,6 +788,8 @@ class TurnService:
                 f"Goal `{cand['goal_id']}` has an unconfirmed control request (`{cand['status']}`); "
                 f"reconcile or finish `/goal clear` / `/goal pause` before resuming."
             ))
+        if cand["checkpoint"].get("cost_uncertain"):
+            self._reject_send(request, ValueError(t("goal.cost_uncertain", locale)))
         exhausted, detail = check_goal_budget_exhausted(cand)
         if exhausted:
             if cand["status"] != "budget_limited":
@@ -926,7 +930,7 @@ class TurnService:
                 slash_payload=slash.to_dict() if slash else None, command_entry=spec.command_entry,
                 skill_text=spec.skill_text, attachment_inputs=spec.attachment_inputs, seat_goals=spec.seat_goals,
                 seat_attempts=seat_attempts, seat_before_anchors=seat_before_anchors,
-                multi_seat_goal=bool(slash and slash.name == "goal" and len(targets) > 1), active_goal_id=active_goal_id,
+                active_goal_id=active_goal_id,
                 workflow_id=spec.cmd.workflow_id, active_workflow_id=active_workflow_id,
                 workflow_verifier=spec.cmd.workflow_verifier, workflow_verify_only=spec.workflow_verify_only,
                 confirmed_resume_revision=spec.confirmed_resume_revision, scheduled_limits=spec.scheduled_limits,

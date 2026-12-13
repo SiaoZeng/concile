@@ -38,7 +38,7 @@
         "goal_mode": false,
         "mode": "reply",
         "model": "gpt-6.2-sol",
-        "prompt": "SIDE QUESTION (`/btw`, READ-ONLY, LIVE SIDECAR): @codex is currently busy in an ongoing turn. Answer the user's side question concisely and immediately using the live room context below (and read-only workspace inspection only if needed). Do NOT modify files, run shell commands, or interrupt the active task.\n\n## Busy Seat Live Status\nLive partial output tail:\nMain review answer\n\n## Recent Room Context\n- [user]: @codex Review the module\n\n## User `/btw` Question\nWhat does parse() return?",
+        "prompt": "SIDE QUESTION (`/btw`, READ-ONLY, LIVE SIDECAR) for @codex. Answer the user's side question concisely and immediately using the live room context below (and read-only workspace inspection only if needed). Do NOT modify files, run shell commands, or interrupt the active task.\n\n## Busy Seat Live Status\nLive partial output tail:\nMain review answer\n\n## Recent Room Context\n- [user]: @codex Review the module\n\n## User `/btw` Question\nWhat does parse() return?",
         "run_key": "<room#1>:codex:btw:<run#2>",
         "slash_command": {
           "action": "run",

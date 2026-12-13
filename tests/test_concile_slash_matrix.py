@@ -525,7 +525,8 @@ def test_matrix_trailing_mentions_effort_single_seat_guards_goal_hint_and_agy_re
             # Multi-seat `/goal status` returns both seats' durable goals without error
             st_out = orch_g.send_message(SendRequest(room_id=rid_g, prompt="/goal status"))
             assert set(st_out["goals"].keys()) == {"antigravity", "codex"}
-            assert all(g["status"] == "completed" for g in st_out["goals"].values())
+            assert st_out["goals"]["antigravity"]["status"] == "blocked"
+            assert st_out["goals"]["codex"]["status"] == "completed"
         finally:
             orch_g.close()
             log_g.close()

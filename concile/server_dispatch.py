@@ -15,6 +15,8 @@ from typing import Any, Callable, Dict, FrozenSet, Optional, Tuple, Type
 from concile.dispatch_models import (
     DISPATCH_ACTIONS,
     REQUEST_TYPES,
+    ConfirmGoalRequest,
+    RequestContextGapRequest,
     CopyRoomRequest,
     CreateRoomRequest,
     DeleteAttachmentRequest,
@@ -410,6 +412,28 @@ class ServerDispatchMixin:
         return {"text": t("dispatch.app.copy"), "structured": {
             "action": request.action, "room_id": rid, "copy_mode": request.mode, "copied_text": copied}}
 
+    def _on_confirm_goal(self, request: ConfirmGoalRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
+        rid = room["room_id"]
+        goal = self.orch.ledger.get_goal(request.goal_id)
+        if (not goal or goal["room_id"] != rid or goal["revision"] != request.expected_goal_revision
+                or goal["status"] not in ("blocked", "budget_limited", "paused")
+                or not goal["checkpoint"].get("review_event_id")):
+            raise ValueError(t("goal.resume_stale"))
+        seat = next((s for s in room["seat_configs"] if s["handle"] == goal["seat_handle"]), None)
+        if not seat or seat["provider"] != goal["provider"]:
+            raise ValueError(t("goal.resume_stale"))
+        with self.orch.goals.goal_control_fences(goal, seat, goal["external_thread_id"]) as fence:
+            self.orch.ledger.transition_goal(
+                goal["goal_id"], status="completed", expected_revision=request.expected_goal_revision, fence=fence,
+                checkpoint={**goal["checkpoint"], "confirmed_by_user": True})
+        return self._snapshot_reply(t("goal.review_confirmed", seat=goal["seat_handle"]), request.action, rid)
+
+    def _on_request_context_gap(self, request: RequestContextGapRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
+        rid = room["room_id"]
+        if not self.orch.log.request_context_gap(rid, request.seat_handle, request.seq, request.revision):
+            raise ValueError(t("context.gap_changed"))
+        return self._snapshot_reply(t("context.gap_queued", seat=request.seat_handle), request.action, rid)
+
     def _on_update_seats(self, request: UpdateSeatsRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
         rid = room["room_id"]
         self.orch.log.ensure_room(room_id=rid, seat_configs=request.seat_configs, must_exist=True,
@@ -687,6 +711,8 @@ _HANDLERS: Dict[Type[DispatchRequest], Handler] = {
     SetRoomFlagsRequest: ServerDispatchMixin._on_set_room_flags,
     ForkRoomRequest: ServerDispatchMixin._on_fork_room,
     CopyRoomRequest: ServerDispatchMixin._on_copy_room,
+    ConfirmGoalRequest: ServerDispatchMixin._on_confirm_goal,
+    RequestContextGapRequest: ServerDispatchMixin._on_request_context_gap,
     UpdateSeatsRequest: ServerDispatchMixin._on_update_seats,
     SetAccessAllRequest: ServerDispatchMixin._on_set_access_all,
     RecordDecisionRequest: ServerDispatchMixin._on_record_decision,
