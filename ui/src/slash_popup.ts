@@ -41,9 +41,7 @@ export function getSlashBlockedMessage(entry: SlashCommandSpec, mode: 'insert' |
   }
   if (entry.seat_capabilities && ST.currentRoom) {
     const rawText = D.elComposerTa.value || '';
-    const isGoalEntry = entry.name === 'goal' || entry.name.startsWith('goal ');
-    const targetSource = isGoalEntry ? rawText.split('/')[0] : rawText;
-    const { targets, isMention } = resolvePreviewTargets(targetSource, ST.currentRoom.seat_configs);
+    const { targets, isMention } = resolvePreviewTargets(rawText, ST.currentRoom.seat_configs, entry.name.split(' ')[0]);
     if (mode === 'insert' && !isMention) {
       if (targets.length > 0 && targets.every((s) => entry.seat_capabilities?.[s.handle]?.available === false)) {
         const denied = targets[0];

@@ -909,3 +909,30 @@ def test_stop_run_dispatch_without_run_id_and_serial_chat_queue_cancel(tmp_path)
         cancelled.set()
         orch.close()
         log.close()
+
+
+def test_seat_replacement_requires_separate_access_change(tmp_path):
+    log = EventLog(tmp_path / "room.db")
+    orch = ConcileOrchestrator(event_log=log, agy=_FakeAgy(), codex=_FakeCodex(), claude=_FakeClaude())
+    srv = concile_server.ConcileServer(orch)
+    try:
+        room = log.create_room(workspace_path=str(tmp_path), default_access_mode="read-only",
+                               seat_configs=[{"handle": "alpha", "provider": "claude"}])
+        rid = room["room_id"]
+
+        def update(handle, access):
+            provider = log.get_room(rid)["seat_configs"][0]["provider"]
+            args = {"room_id": rid, "action": "update_seats", "client_request_id": f"{handle}-{access}-{provider}",
+                    "seat_configs": [{"handle": handle, "provider": "codex", "access_mode": access}]}
+            return srv.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "concile_app_dispatch", "arguments": args}})["result"]
+
+        for handle, access in [("alpha", "workspace-edit"), ("beta", "full-access")]:
+            assert update(handle, access).get("isError")
+            assert log.get_room(rid)["seat_configs"] == room["seat_configs"]
+        assert not update("beta", "read-only").get("isError")
+        assert not update("beta", "full-access").get("isError")  # new request id after switching
+        assert log.get_room(rid)["seat_configs"][0]["access_mode"] == "full-access"
+    finally:
+        orch.close()
+        log.close()

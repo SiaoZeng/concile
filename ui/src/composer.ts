@@ -146,9 +146,7 @@ export function updateRoutePreview(): void {
   const raw = D.elComposerTa.value;
   const activeSlash = detectActiveSlash(raw);
   const isGoal = activeSlash?.cmd === 'goal';
-  const isLeadingOnlySlash = isGoal || activeSlash?.cmd === 'btw';
-  const targetSource = isLeadingOnlySlash ? raw.split('/')[0] : raw;
-  const { targets, isMention } = resolvePreviewTargets(targetSource, ST.currentRoom.seat_configs);
+  const { targets, isMention } = resolvePreviewTargets(raw, ST.currentRoom.seat_configs, activeSlash?.cmd);
   const names = targets.map((t) => `@${t.handle}`).join(', ') || t('composer.noOneActive');
   const busy = getBusySeats();
   const busyTargets = targets.filter((t) => busy.has(t.handle)).map((t) => `@${t.handle}`);

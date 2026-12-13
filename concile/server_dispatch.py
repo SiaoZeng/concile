@@ -412,7 +412,8 @@ class ServerDispatchMixin:
 
     def _on_update_seats(self, request: UpdateSeatsRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
         rid = room["room_id"]
-        self.orch.log.ensure_room(room_id=rid, seat_configs=request.seat_configs, must_exist=True)
+        self.orch.log.ensure_room(room_id=rid, seat_configs=request.seat_configs, must_exist=True,
+                                  separate_access_changes=True)
         return self._snapshot_reply(t("dispatch.app.seats_updated", room=rid), request.action, rid)
 
     def _on_set_access_all(self, request: SetAccessAllRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:

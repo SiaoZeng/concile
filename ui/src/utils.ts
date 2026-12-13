@@ -402,7 +402,9 @@ export function accessLabel(provider: string, mode: string): string {
   return localizedAccessBadge(provider, mode);
 }
 
-export function resolvePreviewTargets(text: string, seats: SeatConfig[]): { targets: SeatConfig[]; isMention: boolean } {
+/** Match route_send for composer sends, which have no explicit API targets. */
+export function resolvePreviewTargets(raw: string, seats: SeatConfig[], command?: string): { targets: SeatConfig[]; isMention: boolean } {
+  const text = command === 'discuss' ? '' : command === 'goal' || command === 'btw' ? raw.split('/')[0] : raw;
   const enabled = seats.filter((s) => s.enabled);
   const matches = Array.from(text.matchAll(/(?<![A-Za-z0-9_])@([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,63})/g)).map((m) =>
     m[1].toLowerCase(),
