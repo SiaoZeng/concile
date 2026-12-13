@@ -379,7 +379,7 @@ class CatalogService:
                        for cfg, inst in seat_insts},
         )
         self._annotate_seat_capabilities(entries, seat_insts, locale, interview_inst, bool(found.get("interview")),
-                                         discover or probe_interview)
+                                         discover or probe_interview, policies)
         return entries
 
     def _discover_parallel(self, loads: Dict[str, Any]) -> Dict[str, Any]:
@@ -394,7 +394,7 @@ class CatalogService:
             return {name: fut.result() for name, fut in futs.items()}
         return {name: _load(spec) for name, spec in loads.items()}
 
-    def _annotate_seat_capabilities(self, entries, seat_insts, locale, interview_inst, interview_supported, probed):
+    def _annotate_seat_capabilities(self, entries, seat_insts, locale, interview_inst, interview_supported, probed, policies):
         """Per-seat availability that depends on live capabilities (interview, read-only, native steering)."""
         plan_on = next(entry for entry in entries if entry["name"] == "plan on")
         steer_entry = next((entry for entry in entries if entry["name"] == "steer"), None)
@@ -407,6 +407,15 @@ class CatalogService:
                         reason=t("slash.interview_unavailable", locale),
                     )
         for cfg, inst in seat_insts:
+            if isinstance(inst, Instance):
+                mode = "read-only" if cfg.get("plan_mode") else policies[cfg["handle"]]["effective_access_mode"]
+                caps = registry.capabilities_for_access(inst, mode)
+                if caps != inst.capabilities:
+                    for entry in entries:
+                        if ((entry["name"] == "compact" and not caps.native_compact)
+                                or (entry["name"] == "steer" and caps.mid_turn_steering == "never")):
+                            entry["seat_capabilities"][cfg["handle"]].update(
+                                available=False, execution_kind="unavailable", reason=t(registry.READ_ONLY_STREAM, locale))
             restricted = self._instances.instance_access_policy(inst, "read-only", locale)
             if restricted["blocked"]:
                 plan_on["seat_capabilities"][cfg["handle"]].update(available=False, reason=restricted["reason"])

@@ -70,6 +70,8 @@ def _fork_seat(ctx: SlashContext, child_room: str, cfg: Dict[str, Any], session:
         return "history_only"
     try:
         new_tid = registry.fork_session(instances.seat_instance(cfg), parent_tid, model=cfg.get("model"))
+        if not isinstance(new_tid, str) or not new_tid.strip() or new_tid.strip() == parent_tid:
+            raise ValueError(t("session.fork_unconfirmed", ctx.locale))
         log.upsert_seat_session(child_room, handle, external_thread_id=new_tid,
                                 transport=session.get("transport") or cfg["provider"])
         log.update_seat_session_meta(child_room, handle, parent_thread_id=parent_tid)

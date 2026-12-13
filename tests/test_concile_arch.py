@@ -36,7 +36,7 @@ PROVIDER_LITERAL_ALLOWLIST: Dict[str, int] = {
     # Adapters behind the native drivers (3D codex, 3E pi, 3F acp, 3G claude / hermes / agy). `codex_adapter.py` /
     # `codex_recovery.py` need none (3D: names live in `concile/providers/codex/`); `pi_adapter.py` takes its
     # names from `providers/pi/protocol.py` since 3E; the ACP adapter lives in `providers/acp/` since 3F.
-    "concile/agy_adapter.py": 58,
+    "concile/agy_adapter.py": 53,
     "concile/claude_adapter.py": 25,
     "concile/hermes_adapter.py": 35,
     # i18n catalog keys (`provider.<id>` labels, provider-specific notices and errors).
@@ -59,7 +59,6 @@ OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
     "concile/agy_adapter.py::AgyAdapter._run_warm_slot_turn": 399,
     "concile/agy_adapter.py::_AgyBrainMonitor._poll_locked": 187,
     "concile/event_log_rooms.py::EventLogRoomsMixin.ensure_room": 229,
-    "concile/event_log_runs.py::EventLogRunsMixin.build_projection": 153,
     "concile/hermes_adapter.py::_parse_hermes_config": 164,
     "concile/http_transport.py::make_http_server": 271,
     "concile/ledger_leases.py::LedgerLeaseMixin._acquire_lease_key": 172,

@@ -38,6 +38,7 @@ from typing import Any, Callable, Dict, FrozenSet, Mapping, Optional, Tuple, Typ
 from concile.agy_adapter import find_agy_bin, resolve_agy_access_policy
 from concile.claude_adapter import ClaudeTurnError, find_claude_bin, resolve_claude_access_policy
 from concile.hermes_adapter import find_hermes_bin, resolve_hermes_access_policy
+from concile.i18n import t
 from concile.log import get_logger
 from concile.providers.base import (
     Capabilities,
@@ -399,12 +400,12 @@ class HermesSeatSession(OneShotSeatSession):
 class AntigravitySeatSession(OneShotSeatSession):
     """Antigravity: one driver, two transports (native `agy acp` by default, stream-json as the fallback).
 
-    Extras: `sidecar` (stateless read-only `/btw` sidecar, ACP only), `fork_session` / `strict_resume` (ACP only),
+    Extras: `sidecar` (stateless read-only `/btw` sidecar), `add_dirs` (authorized room roots), `fork_session` / `strict_resume` (ACP only),
     `agent` (a named agent runs on the stream-json path), `warm` (stream-json warm follow-up process),
     `allow_slash_commands` (authorized native slash command).
     """
 
-    EXTRAS = frozenset({"agent", "allow_slash_commands", "fork_session", "strict_resume", "warm", "sidecar"})
+    EXTRAS = frozenset({"add_dirs", "agent", "allow_slash_commands", "fork_session", "strict_resume", "warm", "sidecar"})
     _broken_run_key = ""  # run key of this session's last turn when it ended `broken` (under `_lock`)
 
     @classmethod
@@ -423,6 +424,8 @@ class AntigravitySeatSession(OneShotSeatSession):
         out: Dict[str, Any] = {"allow_slash_commands": bool(facts.get("native_slash"))}
         if caps.transport == "acp":
             out["fork_session"] = bool(facts.get("btw_fork"))
+        if facts.get("add_dirs") and not facts.get("sidecar") and not facts.get("btw_fork"):
+            out["add_dirs"] = facts["add_dirs"]
         if facts.get("agent"):
             out["agent"] = facts["agent"]
         elif facts.get("warm") and caps.warm_followup and not facts.get("sidecar"):
@@ -470,14 +473,18 @@ class AntigravitySeatSession(OneShotSeatSession):
         """
         if not self.caps.native_compact:
             raise ValueError(f"`{self._inst.instance_id}` has no native context compaction")
-        turn = dataclasses.replace(inp, prompt="/compact", attachments=(),
-                                   extras={"strict_resume": True, "allow_slash_commands": True})
+        extras = {"strict_resume": True, "allow_slash_commands": True}
+        if inp.extras.get("add_dirs"):
+            extras["add_dirs"] = inp.extras["add_dirs"]
+        turn = dataclasses.replace(inp, prompt="/compact", attachments=(), extras=extras)
         before_send("agy/compact")
         out = run_turn(self, turn, callbacks)
         new_sid = str(out.get("thread_id") or "").strip()
-        if new_sid and new_sid != (inp.native_session_id or ""):
+        if not new_sid or new_sid != (inp.native_session_id or ""):
             raise SessionResumeError(
                 f"AGY auto-compact returned unexpected session {new_sid!r} != {inp.native_session_id!r}")
+        if out.get("compact_confirmed") is not True or out.get("transport") != "agy_acp_stdio":
+            raise TurnExecutionError(t("compact.native_unconfirmed", None), outcome_unknown=True, thread_id=new_sid)
         return out
 
     def start_turn(self, inp: TurnInput, emit: Callable[[ProviderEvent], None]) -> None:

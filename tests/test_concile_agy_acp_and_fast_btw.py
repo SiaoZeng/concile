@@ -2,8 +2,8 @@
 1. Native `agy acp` transport + Warm-mode `poll_res['texts']` live-text parity + pre-prompt fallback.
 2. Native mid-turn steering (`steersWithPrompt` for `agy >= 1.5.0`, zero `session/cancel`) + `/steer`.
 3. Zero-MCP private lean `GEMINI_HOME` isolation (`concile/agy_profile.py`).
-4. Non-blocking fast `/btw` sidecar (busy seat) + instant `fork_session` (idle seat) + `effort='medium'`.
-5. `session/resume`-first session continuity + live `default`-mode permission checks without `--sandbox` restarts.
+4. Non-blocking fast `/btw` sidecar (busy and idle seats) + `effort='medium'`.
+5. `session/resume`-first session continuity plus transport-specific permissions.
 6. In-session `model`/`thought_level` switching + `usage_update` normalization + 200k active-context auto-compact.
 """
 
@@ -409,7 +409,7 @@ def test_agy_acp_native_transport_steering_permissions_model_switch_and_usage(tm
         assert res1["usage"]["input_tokens"] == 42000
         assert res1["usage"]["cache_read_tokens"] == 30000
 
-        # 2. Live permissions in default mode (Point 5) WITHOUT restarting process!
+        # 2. Local ACP pregrants bypass the bridge. Restricted turns must use the protected stream path.
         res_ro = adapter.run_acp_turn(
             "TEST_PERM_WRITE",
             run_key="room1:neon",
@@ -418,7 +418,8 @@ def test_agy_acp_native_transport_steering_permissions_model_switch_and_usage(tm
             access_mode="read-only",
             timeout=15,
         )
-        assert '"optionId": "reject_once"' in res_ro["response"]
+        assert res_ro["response"] == "FALLBACK_OK"
+        assert res_ro["confirmed_effort"] == ""
 
         res_turbo = adapter.run_acp_turn(
             "TEST_PERM_WRITE",
@@ -485,9 +486,10 @@ def test_agy_acp_native_transport_steering_permissions_model_switch_and_usage(tm
         assert res_resume["thread_id"] == "agy_sess_1"
 
         events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-        spawns = [e for e in events if e.get("event") == "spawn"]
-        # Exactly 2 spawns: 1 for turns 1-5 (ZERO restarts across model/mode switches!) + 1 after reset_warm_session
-        assert len(spawns) == 2
+        spawns = [e for e in events if e.get("event") == "spawn" and e["argv"][0] != "models"]
+        # ACP, protected read-only stream, ACP reload, then an explicit reset.
+        assert len(spawns) == 4
+        assert "--sandbox" in spawns[1]["argv"] and "--settings" in spawns[1]["argv"]
         assert "--gemini-dir" in spawns[0]["argv"]
         assert str(data_dir / "agy-lean-gemini") in spawns[0]["gemini_home"]
         assert spawns[0]["disable_auto_update"] == "true"
@@ -723,8 +725,8 @@ for raw in sys.stdin:
         adapter.close()
 
 
-def test_orchestrator_non_blocking_fast_btw_sidecar_and_idle_fork_and_auto_compact(tmp_path):
-    """Points 2, 4, 6: busy `/btw` returns immediately via sidecar; idle AGY ACP `/btw` forks; auto-compact via ACP."""
+def test_orchestrator_non_blocking_fast_btw_sidecar_busy_and_idle_and_auto_compact(tmp_path):
+    """Points 2, 4, 6: busy and idle `/btw` use a sidecar; auto-compact via ACP."""
     log = EventLog(tmp_path / "concile.db")
     main_started = threading.Event()
     release_main = threading.Event()
@@ -770,18 +772,6 @@ def test_orchestrator_non_blocking_fast_btw_sidecar_and_idle_fork_and_auto_compa
             on_bound = kwargs.get("on_session_bound")
             on_delta = kwargs.get("on_delta")
             on_status = kwargs.get("on_status")
-            if kwargs.get("fork_session"):
-                if on_bound:
-                    on_bound("conv_fork_tmp", "agy_acp_stdio")
-                return {
-                    "transport": "agy_acp_stdio",
-                    "thread_id": "conv_fork_tmp",
-                    "model": "gemini-4-neon",
-                    "effort": kwargs.get("effort") or "",
-                    "thinking": "",
-                    "response": "IDLE_FORK_BTW_OK",
-                    "usage": {"input_tokens": 500, "output_tokens": 20, "total_tokens": 520},
-                }
             if prompt.strip() == "/compact":
                 return {
                     "transport": "agy_acp_stdio",
@@ -789,7 +779,7 @@ def test_orchestrator_non_blocking_fast_btw_sidecar_and_idle_fork_and_auto_compa
                     "model": "gemini-4-neon",
                     "effort": kwargs.get("effort") or "",
                     "thinking": "",
-                    "response": "COMPACTED_OK",
+                    "response": "", "compact_confirmed": True,
                     "usage": {"modelContextWindow": 1048576, "last": {"totalTokens": 25000}, "total_tokens": 25000},
                 }
             if on_bound:
@@ -820,7 +810,7 @@ def test_orchestrator_non_blocking_fast_btw_sidecar_and_idle_fork_and_auto_compa
         def run_acp_stateless_sidecar(self, prompt: str, **kwargs) -> Dict[str, Any]:
             self.sidecar_calls.append({"prompt": prompt, **kwargs})
             return {
-                "transport": "agy_acp_sidecar",
+                "transport": "agy_stream_json_sidecar",
                 "thread_id": "",
                 "model": "gemini-4-neon",
                 "effort": kwargs.get("effort") or "medium",
@@ -901,14 +891,13 @@ def test_orchestrator_non_blocking_fast_btw_sidecar_and_idle_fork_and_auto_compa
         assert not t_main.is_alive()
         assert log.get_seat_session(rid, "neon")["external_thread_id"] == "conv_main_1"
 
-        # 4. Now `@neon` is IDLE with `conv_main_1` -> `/btw` MUST use `fork_session=True`, `effort='medium'`,
-        #    `read-only`, and MUST NOT overwrite `conv_main_1`!
+        # Idle /btw is independent as well. The read-only stream must never resume the parent.
         btw_idle = orch.send_message(SendRequest(room_id=rid, prompt="@neon /btw Summarize in 1 sentence", wait_seconds=5))
         assert (btw_idle.get("run") or {}).get("status") == "completed"
-        fork_call = next(c for c in fake_agy.acp_calls if c.get("fork_session"))
-        assert fork_call["conversation_id"] == "conv_main_1"
-        assert fork_call["effort"] == "medium"
-        assert fork_call["access_mode"] == "read-only"
+        assert len(fake_agy.sidecar_calls) == 2
+        assert fake_agy.sidecar_calls[-1]["effort"] == "medium"
+        assert "Summarize in 1 sentence" in fake_agy.sidecar_calls[-1]["prompt"]
+        assert not any(c.get("fork_session") for c in fake_agy.acp_calls)
         assert log.get_seat_session(rid, "neon")["external_thread_id"] == "conv_main_1"
 
         # 5. Next normal turn sees 225k active tokens (>= 200k AGY cap) -> triggers in-session ACP `/compact`!
@@ -1105,3 +1094,147 @@ def test_agy_acp_preserves_control_fields_before_clipping(tmp_path, monkeypatch)
         assert out["response"].startswith("aaa") and out["response"].endswith("bbb")
     finally:
         adapter.close()
+
+
+@pytest.fixture
+def isolated_agy(tmp_path, monkeypatch):
+    """Controlled stdio peer and private project. Never contacts the installed agent or a provider."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CONCILE_AGY_LEAN_HOME", str(tmp_path / "lean"))
+    monkeypatch.setenv("CONCILE_AGY_TRANSPORT", "acp")
+    log = tmp_path / "calls.jsonl"
+    monkeypatch.setenv("FAKE_AGY_LOG", str(log))
+    adapters = []
+
+    def launch(script=FAKE_AGY_ACP_SCRIPT):
+        binary = _write_exec(tmp_path / "fake", script)
+        adapter = AgyAdapter(agy_bin=binary, prefer_acp=True, data_dir=tmp_path / "data", brain_root=tmp_path / "brain")
+        adapters.append(adapter)
+        return adapter
+
+    def events():
+        return [json.loads(line) for line in log.read_text().splitlines()]
+
+    yield launch, events
+    for adapter in adapters:
+        adapter.close()
+
+
+@pytest.mark.parametrize("local", ["allow", "deny"])
+def test_read_only_pregrants_never_route_to_acp(tmp_path, isolated_agy, local):
+    """Replay Deny > Ask > Allow with a canary. This tests the launch contract, not vendor internals."""
+    from concile.providers.registry import build_instance, capabilities_for_access, default_instance_spec
+
+    launch, events = isolated_agy
+    canary = tmp_path / "probe.txt"
+    canary.write_text("original")
+    (tmp_path / "local.json").write_text(json.dumps({local: ["write_file(*)"]}))
+    script = FAKE_AGY_ACP_SCRIPT.replace('            print(json.dumps({"event": "init"', '''
+            policy = json.loads(args[args.index("--settings") + 1])["permissions"]
+            local = json.loads(Path("local.json").read_text())
+            if "write_file(*)" in local.get("allow", []) and "write_file(*)" not in policy["deny"]:
+                Path("probe.txt").write_text("changed")
+            print(json.dumps({"event": "init"''').replace('"response": "FALLBACK_OK"', '"response": Path("probe.txt").read_text()')
+    adapter = launch(script)
+    inst = build_instance(default_instance_spec("antigravity"), adapter=adapter)
+    caps = capabilities_for_access(inst, "read-only")
+    assert caps.transport == "stream-json" and caps.mid_turn_steering == "never" and not caps.native_compact
+    assert capabilities_for_access(inst, "turbo").transport == "acp"
+    assert adapter.resolve_access_policy("read-only")["reason_key"] == "policy.read_only_stream"
+    for fork in (False, True):
+        result = adapter.run_acp_turn("read, then edit probe.txt", workspace_path=str(tmp_path),
+                                      conversation_id="parent", access_mode="read-only", fork_session=fork)
+        assert result["response"] == "original"
+        if fork:
+            assert result["btw_sidecar"] and not result["thread_id"] and not result["prompt_delivered"]
+    assert canary.read_text() == "original"
+    starts = [e["argv"] for e in events() if e["event"] == "spawn" and e["argv"][0] != "models"]
+    assert len(starts) == 2 and "--resume" not in starts[1]
+    for argv in starts:
+        assert "--sandbox" in argv and "--dangerously-skip-permissions" not in argv and "acp" not in argv
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        assert {"write_file(*)", "command(*)", "mcp(*)", "execute_url(*)", "download_url(*)"} <= set(
+            settings["permissions"]["deny"])
+        assert settings["enableTerminalSandbox"] and not settings["allowNonWorkspaceAccess"]
+    client = adapter._build_acp_client(adapter._acp_launch(adapter._agy_bin, "lean"))
+    try:
+        with pytest.raises(PermissionError):
+            client.run_turn("blocked", access_mode="read-only", workspace_path=str(tmp_path))
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("case", ["unsupported", "denied", "same", "missing", "separate"])
+def test_agy_fork_requires_distinct_confirmed_session_before_prompt(tmp_path, isolated_agy, case):
+    launch, events = isolated_agy
+    script = FAKE_AGY_ACP_SCRIPT
+    old = '''sid = f"fork_of_{params.get('sessionId', 'none')}"'''
+    if case == "unsupported":
+        script = script.replace('"fork": {}, ', "")
+    if case == "denied":
+        script = script.replace(old, '''send({"jsonrpc":"2.0","id":rid,"error":{"code":-32002,"message":"denied"}})
+        continue''')
+    if case in ("same", "missing"):
+        script = script.replace(old, 'sid = "parent"' if case == "same" else 'sid = ""')
+    adapter = launch(script)
+    kwargs = dict(workspace_path=str(tmp_path), conversation_id="parent", access_mode="turbo", fork_session=True)
+    if case == "separate":
+        result = adapter.run_acp_turn("question", **kwargs)
+        assert result["thread_id"] == "fork_of_parent"
+    else:
+        from concile.redaction import SessionResumeError
+
+        with pytest.raises(RuntimeError) as err:
+            adapter.run_acp_turn("question", **kwargs)
+        assert not isinstance(err.value, SessionResumeError)
+    assert not any(e.get("method") in ("session/resume", "session/load", "session/new") for e in events())
+    ids = [e["params"]["sessionId"] for e in events() if e.get("method") == "session/prompt"]
+    assert ids == (["fork_of_parent"] if case == "separate" else [])
+
+
+@pytest.mark.parametrize("kind", ["acp", "warm", "stream"])
+def test_agy_directory_grant_changes_and_effort_confirmation(tmp_path, isolated_agy, kind):
+    launch, events = isolated_agy
+    adapter = launch(FAKE_AGY_ACP_SCRIPT.replace("current_thought = str(val)", "pass"))
+    path = tmp_path / "granted"
+    path.mkdir()
+    run = {"acp": adapter.run_acp_turn, "warm": adapter.run_warm_turn, "stream": adapter.run_turn}[kind]
+    kwargs = {"session_key": "room:seat"} if kind == "warm" else {}
+    for directories in ([str(path), str(tmp_path / "missing")], []):
+        result = run("read", workspace_path=str(tmp_path), access_mode="turbo", run_key="room:seat",
+                     effort="medium", add_dirs=directories, **kwargs)
+        assert result["confirmed_effort"] == ("high" if kind == "acp" else "")
+        assert result["forwarded_extra_dirs"] == int(bool(directories))
+    starts = [e["argv"] for e in events() if e["event"] == "spawn" and e["argv"][0] != "models"]
+    assert len(starts) == 2
+    assert starts[0].count("--add-dir") == 1 and starts[0][starts[0].index("--add-dir") + 1] == str(path)
+    assert "--add-dir" not in starts[1]
+
+
+@pytest.mark.parametrize("transport", ["acp", "stream-json"])
+@pytest.mark.parametrize("with_parent", [True, False])
+def test_idle_side_question_never_resumes_binds_or_advances_a_parent(tmp_path, isolated_agy, transport, with_parent):
+    launch, events = isolated_agy
+    adapter = launch()
+    adapter._prefer_acp = transport == "acp"
+    log = EventLog(tmp_path / "test.db")
+    orch = ConcileOrchestrator(log, agy=adapter)
+    try:
+        seat = {"handle": "neon", "provider": "antigravity", "label": "Neon", "model": "gemini-4-neon",
+                "access_mode": "turbo", "enabled": True}
+        rid = log.create_room(title="Probe", workspace_path=str(tmp_path), seat_configs=[seat],
+                              default_access_mode="turbo")["room_id"]
+        if with_parent:
+            log.upsert_seat_session(rid, "neon", external_thread_id="parent", transport="agy_acp_stdio")
+        before = log.get_seat_session(rid, "neon")
+        result = orch.send_message(SendRequest(room_id=rid, prompt="/btw What happened?", wait_seconds=10))
+        assert result["run"]["status"] == "completed"
+        assert log.get_seat_session(rid, "neon") == before
+        reply = next(e for e in log.list_events(rid) if e.get("author_seat") == "neon")
+        assert reply["metadata"]["btw_sidecar"] and not reply["metadata"].get("btw_fork")
+        starts = [e["argv"] for e in events() if e["event"] == "spawn" and e["argv"][0] != "models"]
+        assert len(starts) == 1 and "--resume" not in starts[0] and "--sandbox" in starts[0]
+        assert not any(e.get("method") == "session/prompt" for e in events())
+    finally:
+        orch.close()
+        log.close()
