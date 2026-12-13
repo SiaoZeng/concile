@@ -24,6 +24,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -488,8 +489,8 @@ class _ClaudeStream:
         self._text: List[str] = []
         self._messages: List[str] = []
         self._thoughts: List[str] = []
-        self._final = ""
-        self._results = 0
+        self._results: List[str] = []
+        self._session_conflict = False
         self._error = ""
         self._started = False
         self._delivered = False
@@ -497,6 +498,7 @@ class _ClaudeStream:
         self._last_think = 0.0
         self._usage: Dict[str, Any] = {}
         self._cost: Optional[float] = None
+        self._cost_scope = ""
         # Structured usage/rate-limit evidence: the typed refusal of an `assistant`/`result` record, and the
         # last `rate_limit_event` whose window was rejected without overage cover. Only read for a failed turn.
         self._limit_code = ""
@@ -524,7 +526,12 @@ class _ClaudeStream:
         if obj.get("session_id"):
             if self._fork and str(obj["session_id"]).strip() == self._parent_sid:
                 raise TurnExecutionError("Claude returned the parent identity during a fork.")
-            self.session_id = str(obj["session_id"]).strip()
+            sid = str(obj["session_id"]).strip()
+            if self.session_id and sid != self.session_id:
+                # Never deliver a foreign permission request or charge its usage to the bound session.
+                self._session_conflict = True
+                return ""
+            self.session_id = sid
             if self.session_id and self.session_id != self._bound_sid:
                 self._bound_sid = self.session_id
                 if self._on_session_bound is not None:
@@ -619,24 +626,45 @@ class _ClaudeStream:
         return "", None
 
     def _result(self, obj: Dict[str, Any]) -> None:
-        self._results += 1
         self._typed_refusal(obj)
         if isinstance(obj.get("usage"), dict):
             self._usage = dict(obj["usage"])
-        if isinstance(obj.get("total_cost_usd"), (int, float)):
-            self._cost = float(obj["total_cost_usd"])
-        elif isinstance(obj.get("cost_usd"), (int, float)):
-            self._cost = float(obj["cost_usd"])
+        self._cost = None
+        self._cost_scope = ""
+        for field, scope in (("total_cost_usd", "session"), ("cost_usd", "turn")):
+            if field not in obj:
+                continue
+            amount = obj[field]
+            self._cost_scope = scope
+            if type(amount) in (int, float) and 0 <= amount <= sys.float_info.max:
+                self._cost = float(amount)
+            break
+        text = obj.get("result")
         if obj.get("is_error"):
-            self._error = str(obj.get("result") or obj.get("error") or "Claude Code error")
+            self._error = str(text or obj.get("error") or "Claude Code error")
         elif self._json_schema and isinstance(obj.get("structured_output"), dict):
-            self._final = json.dumps(obj["structured_output"], ensure_ascii=False)
-        elif isinstance(obj.get("result"), str) and obj["result"].strip():
-            self._final = obj["result"].strip()
+            text = json.dumps(obj["structured_output"], ensure_ascii=False)
+        self._results.append(text.strip() if isinstance(text, str) else "")
+
+    def _usage_snapshot(self) -> Dict[str, Any]:
+        # Only the envelope specifies cost and its scope. Never add independent turn costs
+        # from an ambiguous multi-result stream or trust a nested cost in the token sample.
+        usage = {k: v for k, v in self._usage.items() if k not in ("cost_scope", "cost_usd", "session_cost_usd")}
+        if len(self._results) > 1:
+            usage["result_count"] = len(self._results)
+        if self._cost_scope:
+            usage["cost_scope"] = self._cost_scope
+            if self._cost is None or (self._cost_scope == "turn" and len(self._results) > 1):
+                usage["cost_uncertain"] = True
+            else:
+                usage["cost_usd"] = self._cost
+        return usage
 
     def finish(self, outcome: OneShotOutcome, *, locale: str, session_id: Optional[str], effort: str) -> Dict[str, Any]:
         """Final flush and the turn result, or the exception of a stopped / timed-out / failed turn."""
-        combined_text = self._final or "".join(self._text).strip() or "\n\n".join(self._messages).strip()
+        usage = self._usage_snapshot()
+        final = "\n\n".join(filter(None, self._results)) if len(self._results) > 1 or not self._error else ""
+        combined_text = final or "".join(self._text).strip() or "\n\n".join(self._messages).strip()
         combined_thinking = "".join(self._thoughts).strip()
         reply = bounded_reply(combined_text)
         partial = reply["response"]
@@ -648,9 +676,17 @@ class _ClaudeStream:
         sid = self.session_id
         if outcome.status == "cancelled":
             raise TurnCancelledError(t("claude.cancelled", locale), partial_text=partial, partial_thinking=thinking,
-                                     thread_id=sid)
+                                     thread_id=sid, usage=usage)
         if outcome.status == "timeout":
-            raise TurnTimeoutError(outcome.timeout_reason, partial_text=partial, partial_thinking=thinking, thread_id=sid)
+            raise TurnTimeoutError(outcome.timeout_reason, partial_text=partial, partial_thinking=thinking,
+                                   thread_id=sid, usage=usage)
+        if (self._session_conflict or len(self._results) > 1
+                or (not self._results and not self._error and outcome.returncode == 0)):
+            invalid = TurnExecutionError(t("provider.invalid_result", locale, provider="Claude Code"),
+                                         partial_text=partial, partial_thinking=thinking, thread_id=sid,
+                                         outcome_unknown=True, usage=usage, exit_code=outcome.returncode)
+            invalid.pause_autopilot = True
+            raise invalid
         if outcome.returncode != 0 or self._error:
             err_str = redact_text((self._error or outcome.stderr_tail).strip())[:800]
             if (session_id and not self._started and not partial and not thinking
@@ -662,15 +698,10 @@ class _ClaudeStream:
             limit_code, reset_at = self.limit_evidence()
             raise ClaudeTurnError(msg, limit_code=limit_code, reset_at=reset_at, partial_text=partial,
                                   partial_thinking=thinking, thread_id=sid, terminal_status="error",
-                                  exit_code=outcome.returncode)
-        if self._results != 1:
-            invalid = TurnExecutionError(t("provider.invalid_result", locale, provider="Claude Code"),
-                                         partial_text=partial, partial_thinking=thinking, thread_id=sid,
-                                         outcome_unknown=True, usage=self._usage)
-            invalid.pause_autopilot = True
-            raise invalid
+                                  exit_code=outcome.returncode, usage=usage)
         if self._fork and (not sid or sid == session_id):
-            raise TurnExecutionError("Claude did not confirm a forked session.")
+            raise TurnExecutionError("Claude did not confirm a forked session.", partial_text=partial,
+                                     partial_thinking=thinking, usage=usage)
         return {
             "transport": "claude_stream_json",
             "thread_id": sid,
@@ -679,6 +710,6 @@ class _ClaudeStream:
             "effort": effort,
             "thinking": thinking,
             **reply,
-            "usage": self._usage,
+            "usage": usage,
             "cost_usd": self._cost,
         }

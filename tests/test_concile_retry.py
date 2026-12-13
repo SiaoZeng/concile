@@ -421,7 +421,8 @@ def test_claude_structured_usage_limit_carries_the_reset_time(tmp_path: Path) ->
 ])
 def test_claude_structured_limit_variants(tmp_path: Path, records: List[Dict[str, Any]], code: str,
                                           reset_at: Optional[float]) -> None:
-    exc = _claude_turn_error(tmp_path, [_INIT, *records, _FAILED_RESULT])
+    end = [] if records[-1]["type"] == "result" else [_FAILED_RESULT]
+    exc = _claude_turn_error(tmp_path, [_INIT, *records, *end])
     failure = claude_failure(exc)
     assert (failure.cls, failure.code, failure.reset_at, failure.retryable) == ("usage_limit", code, reset_at, True)
 

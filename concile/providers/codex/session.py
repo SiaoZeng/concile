@@ -49,7 +49,7 @@ from concile.providers.base import (
     resolve_negotiable,
     run_turn,
 )
-from concile.providers.codex.protocol import USAGE_LIMIT_ERROR_INFOS
+from concile.providers.codex.protocol import SPEND_LIMIT_ERROR_INFOS, USAGE_LIMIT_ERROR_INFOS
 from concile.providers.context_policy import context_profile
 from concile.providers.drivers import compaction_strategy
 from concile.providers.failure import classify_failure, failure_message
@@ -68,7 +68,7 @@ TURN_EXTRAS: FrozenSet[str] = frozenset({"slash_command", "output_schema", "goal
 def turn_extras(facts: Mapping[str, Any]) -> Dict[str, Any]:
     """Codex `TurnInput.extras` from the turn engine's provider-neutral facts."""
     out: Dict[str, Any] = {"slash_command": facts.get("slash"), "goal_mode": bool(facts.get("goal_mode")),
-                           "budget_tokens": facts.get("budget_tokens"),
+                           "budget_tokens": facts.get("goal_token_budget") or facts.get("budget_tokens"),
                            "on_mutating_send": facts.get("on_mutating_send")}
     if facts.get("observe_continuation"):
         out["observe_continuation"] = True
@@ -103,16 +103,19 @@ def usage_limit_reset_at(rate_limits: Mapping[str, Any]) -> Optional[float]:
 
 
 def codex_failure(exc: BaseException) -> ProviderFailure:
-    """`classify_failure` plus Codex's structured error: `usageLimitExceeded` / `rateLimitExceeded` (or a usage
-    limit message) on a failed turn become `usage_limit` with the reset time of the exhausted window."""
+    """Classify structured Codex limits. Only an exhausted quota with a known reset allows a retry."""
     failure = classify_failure(exc)
     if not isinstance(exc, CodexTurnError) or failure.cls not in ("usage_limit", "provider_error"):
         return failure
     info = _error_info_name(exc.error_info)
+    # Account rate-limit windows are unrelated to an API key, project or organization spend cap.
+    if info in SPEND_LIMIT_ERROR_INFOS:
+        return ProviderFailure("usage_limit", failure.message, code=info, retryable=False)
     if failure.cls != "usage_limit" and info not in USAGE_LIMIT_ERROR_INFOS:
         return failure
-    return ProviderFailure("usage_limit", failure.message, code=info or failure.code, retryable=True,
-                           reset_at=usage_limit_reset_at(exc.rate_limits))
+    reset_at = usage_limit_reset_at(exc.rate_limits)
+    return ProviderFailure("usage_limit", failure.message, code=info or failure.code, retryable=reset_at is not None,
+                           reset_at=reset_at)
 
 
 class _PendingRequest:

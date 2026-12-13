@@ -57,9 +57,14 @@ from concile.providers.codex.cli import (
     Msg,
     find_codex_bin,
 )
-from concile.providers.codex.coordination import find_turn, has_item, occupancy, working_turn
+from concile.providers.codex.coordination import find_turn, has_item, occupancy, paginated_snapshot, working_turn
 from concile.providers.codex.policy import map_access_to_sandbox, resolve_codex_access_policy
-from concile.providers.codex.protocol import USAGE_LIMIT_ERROR_INFOS, check_inbound, check_request
+from concile.providers.codex.protocol import (
+    SPEND_LIMIT_ERROR_INFOS,
+    USAGE_LIMIT_ERROR_INFOS,
+    check_inbound,
+    check_request,
+)
 from concile.providers.transport import (
     DEFERRED,
     JsonRpcCodec,
@@ -309,7 +314,11 @@ class _TurnTracker:
         self.goal_cleared: bool = False
         self.thread_status: str = ""
         self.token_usage: Dict[str, Any] = {}
-        self.total_tokens: int = 0
+        self.total_tokens: Optional[int] = None
+        self.goal_tokens: Optional[int] = None
+        self.rerouted_model = ""
+        self.requested_model = ""
+        self.reroute_reason = ""
         self.latest_diff: str = ""
         self.latest_plan: Any = None
         self.rate_limits: Dict[str, Any] = {}
@@ -344,9 +353,13 @@ class _TurnTracker:
         self.touch()
 
     def usage_snapshot(self) -> Dict[str, Any]:
-        if self.total_tokens or self.token_usage:
-            return {"total_tokens": self.total_tokens, **self.token_usage}
-        return {}
+        usage = dict(self.token_usage)
+        if usage:
+            usage["token_scope"] = "thread"
+            usage["total_tokens"] = self.total_tokens
+        if self.goal_tokens is not None:
+            usage["goal_tokens"] = self.goal_tokens
+        return usage
 
     def emit_goal_event(self, name: str, payload: Dict[str, Any]) -> None:
         if self.on_goal_event is not None:
@@ -719,9 +732,12 @@ class CodexAppServerClient:
         tracker = self._tracker_for(method, thread_id, turn_id)
         if tracker is None:
             return
-        tracker.touch()
         handler = _NOTIFICATION_HANDLERS.get(method)
         if handler is not None:
+            # Unrelated account traffic, thread heartbeats and unknown notifications do not
+            # represent progress on this turn. Real tool activity and approvals still count.
+            if method not in ("account/rateLimits/updated", "thread/status/changed"):
+                tracker.touch()
             handler(self, tracker, params, thread_id, turn_id)
 
     def _tracker_for(self, method: str, thread_id: str, turn_id: str) -> Optional[_TurnTracker]:
@@ -747,9 +763,9 @@ class CodexAppServerClient:
 
     def _handle_compaction(self, comp: _CompactionTracker, method: str, params: Dict[str, Any], thread_id: str,
                            turn_id: str) -> None:
-        comp.touch()
         if method == "turn/started" and not comp.turn_id:
             if turn_id and turn_id not in comp.previous_turns:
+                comp.touch()
                 comp.turn_id = turn_id
                 if comp.on_started is not None:
                     try:
@@ -761,6 +777,8 @@ class CodexAppServerClient:
             return
         if not comp.turn_id or turn_id != comp.turn_id:
             return
+        if method in ("item/completed", "turn/completed", "error"):
+            comp.touch()
         if method == "item/completed":
             item = params.get("item")
             if isinstance(item, dict) and item.get("type") == "contextCompaction":
@@ -849,8 +867,8 @@ class CodexAppServerClient:
             return
         tracker.goal_state = dict(gobj)
         used_tok = gobj.get("tokensUsed")
-        if isinstance(used_tok, int) and used_tok > tracker.total_tokens:
-            tracker.total_tokens = used_tok
+        if type(used_tok) is int and used_tok >= 0:
+            tracker.goal_tokens = used_tok
         tracker.emit_goal_event("thread/goal/updated", dict(gobj))
         gstat = str(gobj.get("status") or "").strip().lower()
         if gstat == "active" and gobj.get("threadId") == tracker.thread_id:
@@ -858,6 +876,18 @@ class CodexAppServerClient:
             # through the gap between its final message and the next native child turn.
             tracker.goal_mode = True
             tracker.goal_cleared = False
+            if (tracker.budget_tokens is not None and type(used_tok) is int
+                    and used_tok >= tracker.budget_tokens and not tracker.budget_exceeded):
+                tracker.budget_exceeded = True
+                tracker.goal_state["status"] = "budgetLimited"
+                if tracker.turn_id and tracker.turn_in_flight:
+                    # Keep the turn registered until the terminal event confirms the interrupt.
+                    threading.Thread(target=self.interrupt_turn, args=(tracker.thread_id, tracker.turn_id),
+                                     daemon=True, name=f"{THREAD_PREFIX}-budget-stop").start()
+                elif not tracker.turn_in_flight:
+                    tracker.done.set()
+            elif tracker.budget_exceeded:
+                tracker.goal_state["status"] = "budgetLimited"
         if tracker.goal_mode and gstat in _HALTED_CODEX_GOAL_STATUSES and not tracker.turn_in_flight:
             tracker.done.set()
 
@@ -879,24 +909,21 @@ class CodexAppServerClient:
         tu = params.get("tokenUsage") if isinstance(params.get("tokenUsage"), dict) else params
         tracker.token_usage = dict(tu) if isinstance(tu, dict) else {}
         total_obj = tracker.token_usage.get("total") if isinstance(tracker.token_usage.get("total"), dict) else {}
-        tot = total_obj.get("totalTokens") or tracker.token_usage.get("totalTokens") or tracker.token_usage.get("total_tokens")
-        if isinstance(tot, int) and tot >= 0:
-            tracker.total_tokens = max(tracker.total_tokens, tot)
+        tot = total_obj.get("totalTokens", tu.get("totalTokens", tu.get("total_tokens")))
+        # A reset is evidence. Do not replace it with a previous high-water mark.
+        tracker.total_tokens = tot if type(tot) is int and tot >= 0 else None
         tracker.emit_goal_event("thread/tokenUsage/updated",
                                 {"total_tokens": tracker.total_tokens, "token_usage": tracker.token_usage})
-        if (tracker.goal_mode and tracker.budget_tokens is not None
-                and tracker.total_tokens >= tracker.budget_tokens and not tracker.budget_exceeded):
-            tracker.budget_exceeded = True
-            if tracker.goal_state is None:
-                tracker.goal_state = {"threadId": tracker.thread_id, "status": "budgetLimited",
-                                      "tokensUsed": tracker.total_tokens}
-            else:
-                tracker.goal_state["status"] = "budgetLimited"
-                tracker.goal_state["tokensUsed"] = tracker.total_tokens
-            if tracker.turn_id:
-                threading.Thread(target=self.interrupt_turn, args=(tracker.thread_id, tracker.turn_id), daemon=True,
-                                 name=f"{THREAD_PREFIX}-budget-stop").start()
-            tracker.done.set()
+
+    def _on_model_rerouted(self, tracker: _TurnTracker, params: Dict[str, Any], thread_id: str, turn_id: str) -> None:
+        target, source = params.get("toModel"), params.get("fromModel")
+        if (not turn_id or tracker.turn_id != turn_id or tracker.thread_id != thread_id
+                or not tracker.turn_in_flight or not isinstance(target, str) or not target.strip()
+                or not isinstance(source, str) or not source.strip()):
+            return
+        tracker.requested_model = tracker.requested_model or redact_text(source.strip())[:204]
+        tracker.rerouted_model = redact_text(target.strip())[:204]
+        tracker.reroute_reason = redact_text(str(params.get("reason") or ""))[:128]
 
     def _on_turn_diff(self, tracker: _TurnTracker, params: Dict[str, Any], *_ids: str) -> None:
         diff_val = str(params.get("diff") or "")
@@ -1125,10 +1152,24 @@ class CodexAppServerClient:
         self.connect()
         return self._request("thread/goal/clear", {"threadId": str(thread_id), "origin": origin}, timeout=15.0)
 
-    def read_thread(self, thread_id: str, *, include_turns: bool = True) -> Dict[str, Any]:
-        """Read-only `thread/read` probe used by crash reconciliation (P0-B4)."""
+    def read_thread(self, thread_id: str, *, include_turns: bool = True, history_mode: str = "",
+                    receipt: str = "", previous: Optional[set] = None) -> Dict[str, Any]:
+        """Ask for metadata first on an unknown history contract. Legacy full reads remain available."""
         self.connect()
-        return self._request("thread/read", {"threadId": str(thread_id), "includeTurns": bool(include_turns)}, timeout=15.0)
+        legacy = include_turns and history_mode == "legacy"
+        res = self._request("thread/read", {"threadId": thread_id, "includeTurns": legacy}, timeout=15.0)
+        thread = res.get("thread")
+        if not include_turns or not isinstance(thread, dict) or thread.get("id") != thread_id:
+            return res
+        mode = thread.get("historyMode", history_mode or "legacy")
+        if mode == "paginated":
+            return {**res, "thread": paginated_snapshot(self._request, thread, thread_id,
+                                                        receipt=receipt, previous=previous)}
+        if mode != "legacy" or history_mode == "paginated":
+            raise ValueError("Unverified Codex history mode")
+        if not legacy:
+            res = self._request("thread/read", {"threadId": thread_id, "includeTurns": True}, timeout=15.0)
+        return res
 
     def list_turns(self, thread_id: str, *, cursor: Optional[str] = None) -> Dict[str, Any]:
         """Read-only `thread/turns/list` probe used by crash reconciliation (P0-B4)."""
@@ -1248,6 +1289,7 @@ class CodexAppServerClient:
 # Notification method -> `CodexAppServerClient` handler `(client, tracker, params, thread_id, turn_id)`.
 _NOTIFICATION_HANDLERS: Dict[str, Callable[..., None]] = {
     "turn/started": CodexAppServerClient._on_turn_started,
+    "model/rerouted": CodexAppServerClient._on_model_rerouted,
     "item/agentMessage/delta": CodexAppServerClient._on_agent_delta,
     "item/reasoning/summaryTextDelta": CodexAppServerClient._on_reasoning_delta,
     "item/reasoning/textDelta": CodexAppServerClient._on_reasoning_delta,
@@ -1377,6 +1419,11 @@ class _TurnRun:
                     raise SessionResumeError(t("error.session_not_found", self.locale, provider=LABEL, id=self.tid,
                                                detail=redact_text(str(exc)))) from exc
                 raise
+            if isinstance(self.thread_obj, dict) and self.thread_obj.get("historyMode", "legacy") != "legacy":
+                try:
+                    self.thread_obj = paginated_snapshot(client._request, self.thread_obj, self.tid)
+                except Exception as exc:
+                    raise self._unverified() from exc
         if not self.tid:
             res = client._request("thread/start", {**self._thread_params(), "ephemeral": False}, timeout=25.0)
             self.thread_res = res
@@ -1483,10 +1530,13 @@ class _TurnRun:
     def _unverified(self) -> TurnExecutionError:
         return TurnExecutionError(t("error.thread_unverified", self.locale), thread_id=self.tid, outcome_unknown=True)
 
-    def _read_snapshot(self) -> Dict[str, Any]:
+    def _read_snapshot(self, comp: Optional[_CompactionTracker] = None) -> Dict[str, Any]:
         self._status(t("status.thread_check", self.locale), "thread")
         try:
-            thread = self.client.read_thread(self.tid).get("thread")
+            source = self.thread_obj if isinstance(self.thread_obj, dict) else {}
+            thread = self.client.read_thread(self.tid, history_mode=source.get("historyMode", "legacy"),
+                                             receipt=comp.turn_id if comp else "",
+                                             previous=comp.previous_turns if comp else None).get("thread")
             if isinstance(thread, dict) and thread.get("id") == self.tid:
                 return thread
         except Exception:
@@ -1517,7 +1567,7 @@ class _TurnRun:
     def _recover_compaction(self, comp: _CompactionTracker) -> None:
         # A terminal receipt for this turn plus the compact item is equivalent to the two live
         # events. An idle snapshot, a different turn, or just the RPC ACK proves neither.
-        thread = self._read_snapshot()
+        thread = self._read_snapshot(comp)
         if comp.done.is_set():
             return
         turn = find_turn(thread, comp.turn_id)
@@ -1939,16 +1989,18 @@ class _TurnRun:
         )
         if stopped and stop_confirmed and not tracker.budget_exceeded:
             raise TurnCancelledError(t(Msg.CANCELLED, self.locale), partial_text=redacted_text,
-                                     partial_thinking=redacted_thinking, thread_id=tid, turn_id=final_turn)
-        limited = isinstance(tracker.error_info, str) and tracker.error_info in USAGE_LIMIT_ERROR_INFOS
+                                     partial_thinking=redacted_thinking, thread_id=tid, turn_id=final_turn,
+                                     usage=tracker.usage_snapshot())
+        limited = (isinstance(tracker.error_info, str) and tracker.error_info in USAGE_LIMIT_ERROR_INFOS
+                   and tracker.error_info not in SPEND_LIMIT_ERROR_INFOS)
         failure = {"partial_text": redacted_text, "partial_thinking": redacted_thinking, "thread_id": tid,
-                   "turn_id": final_turn, "error_info": tracker.error_info,
+                   "turn_id": final_turn, "error_info": tracker.error_info, "usage": tracker.usage_snapshot(),
                    "rate_limits": self.client._read_rate_limits() if limited else self.client.rate_limits()}
         if stopped and not tracker.budget_exceeded:
             err_msg = tracker.error or "Codex turn interrupted"
             raise CodexTurnError(f"Codex turn interrupted: {err_msg}" if "interrupt" not in err_msg.lower() else err_msg,
                                  terminal_status="interrupted", **failure)
-        if (tracker.error or tracker.terminal_status == "failed") and not tracker.budget_exceeded:
+        if tracker.terminal_status == "failed" or (tracker.error and not (stopped and tracker.budget_exceeded)):
             raise CodexTurnError(
                 f"Codex turn failed: {tracker.error or 'failed'}", terminal_status="error",
                 outcome_unknown=(tracker.terminal_status not in ("failed", "completed")
@@ -1976,7 +2028,9 @@ class _TurnRun:
             "thread_id": tid,
             "turn_id": final_turn,
             "turns_completed": tracker.turns_completed or (1 if redacted_text else 0),
-            "model": self.resolved_model or MODEL_FALLBACK,
+            "model": tracker.rerouted_model or self.resolved_model or MODEL_FALLBACK,
+            **({"requested_model": tracker.requested_model, "model_reroute_reason": tracker.reroute_reason}
+               if tracker.rerouted_model else {}),
             "effort": self.clean_effort,
             "thinking": redacted_thinking,
             **reply,

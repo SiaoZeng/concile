@@ -1,0 +1,40 @@
+{
+  "version": "codex-cli 0.177.3",
+  "required": {
+    "thread/read": [
+      "threadId"
+    ],
+    "thread/turns/list": [
+      "threadId"
+    ],
+    "turn/start": [
+      "input",
+      "threadId"
+    ],
+    "thread/goal/set": [
+      "threadId"
+    ],
+    "thread/compact/start": [
+      "threadId"
+    ],
+    "thread/items/list": [
+      "threadId"
+    ]
+  },
+  "limit_errors": [
+    "usageLimitExceeded",
+    "apiKeySpendLimitExceeded",
+    "projectSpendLimitExceeded",
+    "organizationSpendLimitExceeded",
+    "rateLimitExceeded"
+  ],
+  "notifications": {
+    "model/rerouted": [
+      "fromModel",
+      "reason",
+      "threadId",
+      "toModel",
+      "turnId"
+    ]
+  }
+}
