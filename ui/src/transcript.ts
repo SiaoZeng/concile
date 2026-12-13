@@ -152,7 +152,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
       note.dataset.pauseRoom = eventRoomId;
       note.dataset.pauseReason = reasonCode;
       const txt = document.createElement('span');
-      txt.textContent = ev.content;
+      txt.textContent = ev.display_content ?? ev.content;
       note.appendChild(txt);
       if (reasonCode === 'need_human') {
         const replyBtn = document.createElement('button');

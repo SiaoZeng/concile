@@ -32,12 +32,21 @@ def status_fields(text: str) -> Dict[str, str]:
     return fields
 
 
+def keep_ends(text: str, limit: int) -> str:
+    """Keep both the context and the final request within a display budget."""
+    if len(text) <= limit:
+        return text
+    if limit < 64:
+        return text[-limit:] if limit > 0 else ""
+    head = (limit - 48) // 2
+    marker = f"\n... [truncated {len(text) - 2 * head} chars] ...\n"
+    return text[:head] + marker + text[-head:]
+
+
 def bounded_reply(text: str) -> Dict[str, Any]:
     """Redact before slicing. Preserve the true tail for heuristic routing and human review."""
     clean = redact_text(text) if text else ""
     limit = 120_000
     if len(clean) <= limit:
         return {"response": clean}
-    head = (limit - 48) // 2
-    marker = f"\n... [truncated {len(clean) - 2 * head} chars] ...\n"
-    return {"response": clean[:head] + marker + clean[-head:], "status_fields": status_fields(clean)}
+    return {"response": keep_ends(clean, limit), "status_fields": status_fields(clean)}

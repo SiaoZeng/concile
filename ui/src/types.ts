@@ -118,6 +118,7 @@ export interface Room {
 }
 
 export interface ConcileEvent {
+  display_content?: string;
   seq: number;
   event_id: string;
   room_id: string;

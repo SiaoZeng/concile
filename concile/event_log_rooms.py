@@ -879,6 +879,16 @@ class EventLogRoomsMixin:
             row = conn.execute("SELECT * FROM events WHERE seq = ?", (seq,)).fetchone()
         return self._row_to_event(row)
 
+    def event_before(self, room_id: str, seq: int) -> Optional[Dict[str, Any]]:
+        """Return the preceding event in this room, even across a snapshot boundary."""
+        rid = validate_id(room_id, "room_id")
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT * FROM events WHERE room_id = ? AND seq < ? ORDER BY seq DESC LIMIT 1",
+                (rid, seq),
+            ).fetchone()
+        return self._row_to_event(row) if row else None
+
     def list_events(self, room_id: str, *, after_seq: int = 0, limit: int = 200) -> List[Dict[str, Any]]:
         rid = validate_id(room_id, "room_id")
         if not rid:

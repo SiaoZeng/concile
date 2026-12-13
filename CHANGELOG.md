@@ -15,6 +15,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **A provider usage limit parks only the limited seat:** until now one seat hitting its quota paused the whole Autopilot session, although the other seats could have gone on. The coordinator now parks the limited seat (no further wave, wake or handoff, not counted for the quorum; note "… is parked; the other seats continue") and wakes it once its reset time has passed. An unknown or already past reset time keeps it parked for the session, so a stale reset never wakes it into the same limit again. The session pauses with `usage_limit` (resumable) only when no other seat is left, or when the others reach the quorum while one is parked.
 
 ### Fixed
+- Autopilot pause cards keep the final question when a seat requests human input beyond 240 characters. Older cards can recover the question from a matching adjacent reply without rewriting chat history.
 - A provider change keeps the seat's access level. Increasing it requires a separate edit. The composer shows all active participants for `/discuss` and respects leading mentions for `/btw` and `/goal`.
 - Delayed manual steering with a run ID can no longer target the next turn on a reused seat session.
 - Codex uses the completed answer and the native review verdict. Missing or conflicting native verdicts and Claude Code success exits with missing or multiple result records require clarification.
