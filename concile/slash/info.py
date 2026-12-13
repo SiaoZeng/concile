@@ -266,9 +266,9 @@ MCP = SlashCommandSpec(
     parser=named_action, handler=mcp,
     is_control=True,
     help={
-        "en": {"usage": "/mcp", "description": "Inspect MCP server exposure and read-only MCP enforcement per seat.", "badges": ["Concile"]},
-        "zh-TW": {"usage": "/mcp", "description": "檢視各成員的 MCP 伺服器狀態與唯讀封鎖策略。", "badges": ["Concile"]},
-        "de": {"usage": "/mcp", "description": "Zeigt MCP-Server-Status und Read-Only-MCP-Durchsetzung pro Seat.", "badges": ["Concile"]},
+        "en": {"usage": "/mcp", "description": "Inspect per-seat MCP policy. Connected servers are not verified.", "badges": ["Concile"]},
+        "zh-TW": {"usage": "/mcp", "description": "檢視各成員的 MCP 政策，未驗證伺服器連線。", "badges": ["Concile"]},
+        "de": {"usage": "/mcp", "description": "Zeigt die MCP-Regeln je Seat. Serververbindungen sind ungeprüft.", "badges": ["Concile"]},
     },
 )
 
@@ -277,9 +277,9 @@ HOOKS = SlashCommandSpec(
     parser=named_action, handler=hooks,
     is_control=True,
     help={
-        "en": {"usage": "/hooks", "description": "Inspect active hooks and safety guards for the current workspace.", "badges": ["Concile"]},
-        "zh-TW": {"usage": "/hooks", "description": "檢視目前工作區啟用的 Hooks 與安全防護。", "badges": ["Concile"]},
-        "de": {"usage": "/hooks", "description": "Zeigt aktive Hooks und Sicherheitsregeln im aktuellen Workspace.", "badges": ["Concile"]},
+        "en": {"usage": "/hooks", "description": "Inspect hook paths and guards. Hook execution is unverified.", "badges": ["Concile"]},
+        "zh-TW": {"usage": "/hooks", "description": "檢視 Hooks 路徑與安全防護，未驗證是否執行。", "badges": ["Concile"]},
+        "de": {"usage": "/hooks", "description": "Zeigt gefundene Hook-Pfade und Schutzregeln. Ausführung ungeprüft.", "badges": ["Concile"]},
     },
 )
 

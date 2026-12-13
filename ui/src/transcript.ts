@@ -328,7 +328,28 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
   // Compact structured telemetry pills (append-only, safe textContent DOM)
   const metaObj = ev.metadata || {};
   const telemetryPills: HTMLSpanElement[] = [];
-  const usageObj = metaObj.usage && typeof metaObj.usage === 'object' ? metaObj.usage : null;
+  const pill = (label: string) => {
+    const span = document.createElement('span');
+    span.className = 'telemetry-pill';
+    span.textContent = label;
+    telemetryPills.push(span);
+  };
+  if (Array.isArray(metaObj.delivered_ranges)) {
+    for (const item of metaObj.delivered_ranges) {
+      if (!Array.isArray(item?.ranges)) continue;
+      pill(t('ctx.excerpt', { seat: ev.author_seat, seq: item.seq, count: item.chars,
+        ranges: item.ranges.map((pair: number[]) => `[${pair})`).join(', ') }));
+    }
+  }
+  if (metaObj.requested_effort && !metaObj.effort) pill(t('ctx.request', { value: metaObj.requested_effort }));
+  if (metaObj.requested_model && metaObj.requested_model !== metaObj.model) pill(`${metaObj.requested_model} → ${metaObj.model}`);
+  if (metaObj.forwarded_extra_dirs > 0) pill(t('ctx.dirs', { n: metaObj.forwarded_extra_dirs }));
+  if (metaObj.btw_sidecar) pill(t('ctx.isolated'));
+  if (metaObj.btw_fork) pill(t('ctx.fork'));
+  if (metaObj.transport) pill(String(metaObj.transport));
+  if (metaObj.usage?.cost_uncertain) pill(t('ctx.uncertain'));
+  const rawUsage = metaObj.usage && typeof metaObj.usage === 'object' ? metaObj.usage : null;
+  const usageObj = rawUsage?.token_scope === 'thread' ? {total_tokens: rawUsage.turn_tokens} : rawUsage;
   if (usageObj) {
     const inTok = Number(usageObj.input_tokens ?? usageObj.inputTokens ?? 0);
     const outTok = Number(usageObj.output_tokens ?? usageObj.outputTokens ?? 0);

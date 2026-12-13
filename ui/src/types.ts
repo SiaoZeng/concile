@@ -141,6 +141,7 @@ export interface SeatRunState {
   partial_text?: string;
   partial_thinking?: string;
   activity?: string;
+  last_progress_at?: number;
   queued_note_mode?: 'both' | 'inline' | '';
   transport?: string;
   thread_id?: string;
@@ -268,10 +269,14 @@ export interface SeatSessionRecord {
   external_thread_id?: string;
   transport?: string;
   last_projected_seq?: number;
+  context_gaps?: Array<{seq: number; chars: number; missing: number[][]; revision: string; requested: boolean}>;
   last_usage?: Record<string, any>;
 }
 
 export interface GoalSummary {
+  revision?: number;
+  objective?: string;
+  checkpoint?: { review_event_id?: string; cost_uncertain?: boolean };
   goal_id: string;
   seat_handle: string;
   status: string;
@@ -362,6 +367,9 @@ export interface LiveCardRefs {
   statusPill: HTMLSpanElement;
   seatStopBtn: HTMLButtonElement;
   activityEl: HTMLDivElement;
+  progressEl: HTMLDivElement;
+  repeatedMarker?: boolean;
+  progressTimer?: number;
   thinkingDetails: HTMLDetailsElement;
   thinkingSummary: HTMLElement;
   thinkingBody: HTMLDivElement;

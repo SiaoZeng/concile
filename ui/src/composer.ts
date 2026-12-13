@@ -1,6 +1,7 @@
 import { getLocale, t } from './i18n';
 import { canAttachComposerQueuedNote, D, editDraft, getBusySeats, H, pruneStoppingRoom, reportDraftError, roomDraft, S, ST } from './state';
 import {
+  confirmDialog,
   decodeHtmlEntities,
   detectActiveSlash,
   formatBytes,
@@ -291,13 +292,16 @@ function summarizeSeatContext(usage: Record<string, any> | undefined, ctxWin: nu
 export function updateMentionBar(): void {
   if (!ST.currentRoom) return;
   const room = ST.currentRoom;
-  const sessSummary = ST.seatSessions.map((ss) => [ss.seat_handle, ss.external_thread_id || '', ss.last_usage || null]);
+  const sessSummary = ST.seatSessions.map((ss) => [ss.seat_handle, ss.external_thread_id || '', ss.last_usage || null, ss.context_gaps]);
+  const busy = getBusySeats();
+  const compact = H.getSlashCatalog().find((c) => c.name === 'compact');
   const key = JSON.stringify({
     loc: getLocale(),
     roomId: room.room_id,
     autoMode: room.auto_mode || 'off',
     seats: room.seat_configs.map((c) => [c.handle, c.provider, c.model, c.effort, c.access_mode, Boolean(c.plan_mode), c.label, c.profile, c.hermes_provider || '', c.enabled]),
-    sessSummary,
+    sessSummary, busy: [...busy], compact: compact?.seat_capabilities,
+    goals: ST.roomGoals.map(g => [g.goal_id, g.revision, g.status]),
   });
   if (key === S.lastMentionKey) {
     updateRoutePreview();
@@ -471,6 +475,12 @@ export function updateMentionBar(): void {
       ctxBtn.title = t('composer.ctxReported', { tokens: ctxWin }) + '\n' + ctxBtn.title;
       ctxBtn.setAttribute('aria-description', ctxBtn.title);
     }
+    const cap = compact?.seat_capabilities?.[seatHandle];
+    if (cap?.available === false) {
+      ctxBtn.disabled = true;
+      ctxBtn.title = cap.reason || summary.label;
+      ctxBtn.setAttribute('aria-description', ctxBtn.title);
+    }
     ctxBtn.onclick = () => {
       const curRoom = ST.currentRoom;
       if (!curRoom) return;
@@ -483,6 +493,46 @@ export function updateMentionBar(): void {
     D.elMentionBar.appendChild(ctxBtn);
   }
 
+  const review = (seat: string, label: string, body: () => string, submit: () => Promise<unknown>, disabled = false) => {
+    const button = document.createElement('button');
+    button.className = 'ctx-chip warn';
+    button.type = 'button';
+    button.textContent = label;
+    button.disabled = disabled || busy.has(seat);
+    button.onclick = async () => {
+      button.disabled = true;
+      try {
+        if (await confirmDialog({ title: label, body: body(), confirmLabel: label })
+            && button.isConnected && room.room_id === ST.currentRoom?.room_id && !getBusySeats().has(seat)) {
+          await submit();
+        }
+      } catch (error) {
+        H.handleActionError(error);
+      } finally {
+        button.disabled = disabled || getBusySeats().has(seat);
+      }
+    };
+    D.elMentionBar.appendChild(button);
+  };
+  for (const ss of ST.seatSessions) {
+    const seat = ss.seat_handle;
+    if (!enabledSet.has(seat)) continue;
+    for (const gap of ss.context_gaps || []) {
+      const label = t(gap.requested ? 'ctx.queued' : 'ctx.fetch', { seat, seq: gap.seq });
+      review(seat, label, () => t('ctx.next', { ranges: gap.missing.map(([a,b]) => `[${a},${b})`).join(', '), count: gap.chars }),
+        () => H.dispatch({ action: 'request_context_gap', room_id: room.room_id, seat_handle: seat, seq: gap.seq, revision: gap.revision }),
+        gap.requested || busy.size > 0);
+    }
+  }
+  for (const goal of ST.roomGoals) {
+    const seat = goal.seat_handle;
+    const id = goal.checkpoint?.review_event_id;
+    if (!id || !goal.revision || !['blocked', 'paused', 'budget_limited'].includes(goal.status)) continue;
+    review(seat, t('ctx.accept', { seat }), () => [
+      goal.objective, S.allEvents.find(ev => ev.event_id === id)?.content || t('ctx.unloaded'),
+    ].join('\n\n'), () => H.dispatch({ action: 'confirm_goal', room_id: room.room_id, goal_id: goal.goal_id,
+      expected_goal_revision: goal.revision }));
+  }
   D.elMentionBar.appendChild(D.elRoutePreview);
   updateRoutePreview();
 }

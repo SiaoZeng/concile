@@ -90,6 +90,10 @@ def test_expiry_surfaces_a_blocked_peer_without_inventing_work(rolling, mode, si
     try:
         h.gates.wait_passed("note:peer_wait_expired", timeout=2)
         assert len(h.providers["pi"].calls) == 1
+        events = h.orch.log.list_events(h.room_id)
+        pending, = [ev["metadata"] for ev in events if ev["metadata"].get("autopilot_event") == "peer_request"]
+        assert pending["check_at"] and pending["signal"] == signal and pending["target_run_id"]
+        assert pending["reason_code"] == "peer_deferred" and not h.providers["codex"].steers
     finally:
         h.gates.release("busy")
     h.finish(box)

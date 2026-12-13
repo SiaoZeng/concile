@@ -100,7 +100,7 @@ HOME_SKILL_ENV = "HERMES_HOME"  # overrides the home root below
 HOME_SKILL_DIR = ".hermes"
 HOME_SKILL_ROOT: Tuple[str, ...] = ("skills",)
 # Workspace-relative hook configurations `/hooks` reports (CLI settings, shared agent hooks, git hooks).
-HOOK_LOCATIONS: Tuple[str, ...] = (".claude/settings.json", ".agents/hooks", ".git/hooks")
+HOOK_LOCATIONS: Tuple[str, ...] = (".codex/hooks.json", ".claude/settings.json", ".agents/hooks", ".git/hooks")
 
 
 def provider_modes(command: str) -> Dict[str, str]:

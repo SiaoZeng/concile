@@ -118,7 +118,9 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
   const activityEl = document.createElement('div');
   activityEl.className = 'activity-line';
   activityEl.style.display = 'none';
-  card.appendChild(activityEl);
+  const progressEl = document.createElement('div');
+  progressEl.className = 'activity-line peer-progress';
+  card.append(activityEl, progressEl);
 
   const errorEl = document.createElement('div');
   errorEl.style.color = 'var(--color-text-danger, #cf222e)';
@@ -130,7 +132,7 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
     dotEl: dot,
     statusPill,
     seatStopBtn,
-    activityEl,
+    activityEl, progressEl,
     thinkingDetails,
     thinkingSummary: sum,
     thinkingBody,
@@ -224,6 +226,37 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
   return refs;
 }
 
+function updateProgress(refs: LiveCardRefs, handle: string, runId: string, st: SeatRunState, hide: boolean): void {
+  window.clearTimeout(refs.progressTimer);
+  refs.progressEl.hidden = true;
+  if (hide) return;
+  const text = st.partial_text || '';
+  if (!refs.repeatedMarker && text !== refs.lastText && (text.match(/^\s*`?\[CONCILE_STATUS\s+[^\]\n]+\]/gm)?.length || 0) >= 2) {
+    refs.repeatedMarker = true;
+  }
+  const peer = S.allEvents.slice().reverse().find(e => e.metadata?.autopilot_event === 'peer_request'
+    && e.metadata.target_run_id === runId && e.metadata.target_seat === handle);
+  const source = peer && S.allEvents.find(e => e.event_id === peer.metadata.source_event_id);
+  function tick() {
+    if (!refs.progressEl.isConnected) return;
+    const now = Date.now() / 1000;
+    const age = (at: number) => Math.max(0, Math.floor(now - at));
+    const facts: string[] = [];
+    if (refs.repeatedMarker) facts.push(t('ctx.repeat'));
+    if (peer) {
+      const m = peer.metadata;
+      facts.push(t('ctx.wait', { source: m.source_seat, seat: handle, age: age(source?.created_at || peer.created_at) }),
+        runId.slice(-8), m.signal, peer.content);
+      if (m.check_at) facts.push(m.check_at > now ? t('ctx.check', { n: Math.ceil(m.check_at - now) }) : t('ctx.elapsed'));
+    }
+    if (st.last_progress_at) facts.push(t('ctx.progress', { age: age(st.last_progress_at) }));
+    refs.progressEl.textContent = facts.join(' · ');
+    refs.progressEl.hidden = !facts.length;
+    if (peer || st.last_progress_at) refs.progressTimer = window.setTimeout(tick, 1000);
+  }
+  tick();
+}
+
 export function reconcileLiveZone(room: Room): void {
   const liveCls = room.layout === 'split' ? 'live-zone split' : 'live-zone';
   if (D.elLiveZone.className !== liveCls) D.elLiveZone.className = liveCls;
@@ -303,6 +336,8 @@ export function reconcileLiveZone(room: Room): void {
       refs.card.classList.toggle('queued', isQueued);
       refs.seatStopBtn.style.display = isQueued || isActive ? '' : 'none';
     }
+
+    updateProgress(refs, handle, runId, st, isStopping || !isActive);
 
     const act = st.activity || '';
     if (act !== refs.lastActivity) {
