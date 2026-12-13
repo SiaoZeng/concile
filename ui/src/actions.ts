@@ -44,9 +44,18 @@ import {
 function announceArrivals(events: ConcileEvent[]): void {
   const replies = events.filter((ev) => ev.author_seat !== 'user' && ['proposal', 'critique', 'decision'].includes(ev.kind));
   const notes = events.filter((ev) => ev.kind === 'system_note');
+  const latest = notes[notes.length - 1];
+  const pause = latest?.metadata;
+  const needsHuman = pause?.autopilot && pause.autopilot_event === 'stop_andon' && pause.reason_code === 'need_human';
+  if (needsHuman) {
+    // A decision often arrives alongside its seat reply. Speak both, with the decision first.
+    const chars = Array.from(latest.display_content ?? latest.content);
+    const text = chars.length <= 1024 ? chars.join('') : chars.slice(0, 512).join('') + ' … ' + chars.slice(-512).join('');
+    announce(t('a11y.newNote', { text }), 'waiting');
+  }
   if (replies.length === 1) announce(t('a11y.newReply', { seat: replies[0].author_seat }), 'reply');
   else if (replies.length > 1) announce(t('a11y.newReplies', { count: replies.length }), 'reply');
-  else if (notes.length) announce(t('a11y.newNote', { text: notes[notes.length - 1].content.slice(0, 200) }), 'reply');
+  else if (latest && !needsHuman) announce(t('a11y.newNote', { text: latest.content.slice(0, 200) }), 'reply');
 }
 
 export async function createConversationInProject(

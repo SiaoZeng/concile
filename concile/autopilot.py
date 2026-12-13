@@ -16,17 +16,20 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Set, Tuple, TypedDict, Union
 
 from concile.db_schema import (
+    MAX_ADAPTER_RESPONSE_CHARS,
     UNLIMITED_AUTO_MAX_ROUNDS,
     VALID_AUTO_MODES,
     clamp_auto_max_rounds as clamp_auto_max_rounds,
 )
-from concile.i18n import t
+from concile.event_log_write import MAX_EVENT_CHARS
+from concile.i18n import SUPPORTED_LOCALES, t
 from concile.orchestrator_common import _MENTION_RE
 from concile.log import get_logger
 from concile.providers.base import Capabilities
 from concile.providers.context_policy import ContextProfile
 from concile.providers.drivers import default_capabilities
-from concile.reply_text import status_fields
+from concile.redaction import redact_text
+from concile.reply_text import keep_ends, status_fields
 
 logger = get_logger(__name__)
 
@@ -254,10 +257,13 @@ def parse_seat_signal(
             targets = _resolve_peer_handles(fields.get("to", ""), enabled_handles, handle)
             if norm_status == "handoff" and not targets:
                 norm_status = "discuss"
+            # Human decisions need the final question. Keep routine peer signals compact.
+            limit = MAX_ADAPTER_RESPONSE_CHARS if norm_status == "need_human" else 240
+            reason = redact_text(fields.get("reason", ""))
             return {
                 "status": norm_status,
                 "to": targets,
-                "reason": fields.get("reason", "")[:240],
+                "reason": keep_ends(reason, limit),
                 "explicit": True,
             }
 
@@ -555,6 +561,46 @@ def _seats(handles: Sequence[str]) -> str:
     return ", ".join(f"@{h}" for h in handles)
 
 
+def _human_pause(questions: Sequence[Tuple[str, str]], locale: Optional[str]) -> str:
+    """Budget the combined note so a very long question cannot displace another seat's decision."""
+    labels = [f"@{seat}" for seat, _ in questions]
+    empty = t("autopilot.stop.need_human", locale, detail="")
+    room = MAX_EVENT_CHARS - len(empty) - sum(len(label) + 4 for label in labels)
+    reasons = [redact_text(why) if why != "human_question_detected" else "" for _, why in questions]
+    if sum(map(len, reasons)) > room:
+        reasons = [keep_ends(why, room // len(questions)) for why in reasons]
+    detail = "; ".join(label + (f": {why}" if why else "") for label, why in zip(labels, reasons))
+    return t("autopilot.stop.need_human", locale, detail=detail)
+
+
+def legacy_pause_display(reply: Mapping[str, Any], note: Mapping[str, Any]) -> Optional[str]:
+    """Recover a clipped legacy note for display only when the adjacent reply proves the exact match."""
+    meta = note["metadata"]
+    if (note["kind"] != "system_note" or meta.get("autopilot") is not True
+            or meta.get("autopilot_event") != "stop_andon"
+            or meta.get("reason_code") != "need_human" or reply["kind"] not in ("proposal", "critique")
+            or reply["room_id"] != note["room_id"] or reply["seq"] >= note["seq"]):
+        return None
+    signal = reply["metadata"].get("autopilot")
+    if (not isinstance(signal, dict) or signal.get("explicit") is not True or signal.get("status") != "need_human"
+            or not signal.get("round") or signal["round"] != meta.get("round")):
+        return None
+    prefix = signal.get("reason")
+    if not isinstance(prefix, str) or len(prefix) != 240:
+        return None
+    footer = _TRAILING_STATUS_TAG_RE.fullmatch(reply["content"].rstrip().rpartition("\n")[2])
+    fields = status_fields(footer.group()) if footer else {}
+    full = fields.get("reason", "")
+    if (fields.get("status") != "need_human" or full == prefix or not full.startswith(prefix)
+            or "[truncated " in full):
+        return None
+    seat = reply["author_seat"]
+    for locale in SUPPORTED_LOCALES:
+        if _human_pause([(seat, prefix)], locale) == note["content"]:
+            return _human_pause([(seat, full)], locale)
+    return None
+
+
 def _stop(r: _Round, *, reason_code: str, text: str, done: Set[str]) -> RoundDecision:
     return {
         "action": "stop_andon", "next_targets": [], "next_mode": "chat",
@@ -599,10 +645,8 @@ def _check_signals(r: _Round, failed: List[str], timeouts: List[str], allow_part
 
     questions = [(h, s.get("reason") or "") for h, s in r.signals.items() if s["status"] == "need_human"]
     if questions:
-        detail = "; ".join(f"@{h}" + (f": {why}" if why and why != "human_question_detected" else "")
-                           for h, why in questions)
         return _stop(r, reason_code="need_human", done=r.done - r.inflight,
-                     text=t("autopilot.stop.need_human", r.locale, detail=detail))
+                     text=_human_pause(questions, r.locale))
     return None
 
 

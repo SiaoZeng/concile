@@ -148,6 +148,8 @@ Die ursprüngliche Produktfrage war, ob `/goal` ohne verifizierbaren Zielstatus 
 
 ### 4 · P2 · Lange Turns verständlich machen
 
+Der [Entwurf für Langzeitaufträge](LANGZEITAUFTRAEGE.md) beschreibt die getrennte Beobachtung von Aufträgen, die über einen einzelnen Turn hinauslaufen können.
+
 - [x] **A / B / D · Wartekarte.** `concile/turns/coordinator.py`, `ui/src/live_zone.ts`, `ui/src/transcript.ts` und die Sprachkataloge um Ziel-Run, offene Bitte, Alter, letzte fachliche Aktivität und nächste Prüfung ergänzen. Bei wiederholtem Marker im laufenden Text einmal auf fehlenden Abschluss hinweisen. Test mit 42 `continue`, aktivem Tool, Kontingentmeldung, Freigabe und gleichzeitigem Stop. Keine neue Runde aus Zwischenmarkern, keine Doppelzustellung, kein automatischer Abbruch eines aktiven Tools. Rücknahme zur einmaligen vorhandenen Eskalation.
 - [x] **C7 · Fortschritt und Verbindung trennen.** In `concile/codex_adapter.py` reine Kontomeldungen getrennt von fachlichem Fortschritt erfassen. Eine simulierte Uhr mit nur Ratenupdates darf den Fortschrittswächter nicht dauerhaft zurücksetzen. Gültige Tool- oder Freigabephasen separat prüfen. Rücknahme zur bisherigen Zeitmessung mit sichtbarer Unsicherheit.
 - [x] **Wiederaufnahme und Fork.** In `concile/slash/session.py`, `concile/server_dispatch.py` und `ui/src/transcript.ts` Raumkopie, bestätigten nativen Fork und neue Frage unterschiedlich benennen. Test mit gemischten Providern und teilweise fehlgeschlagenem Fork. Bei Rücknahme nur belegte Raumkopien anzeigen.

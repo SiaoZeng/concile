@@ -331,9 +331,12 @@ def test_autopilot_stagnation_need_human_and_usage_limit_andon_stops(
         assert res_stag["autopilot"]["rounds"] == 2
 
         # 2. Explicit `need_human` Andon stops immediately after round 1
+        question = "Choose the final export?"
+        reason = "Ä" * (266 - len(question)) + question
+
         def ask_human(prompt: str, **kw: Any) -> Dict[str, Any]:
             return {
-                "response": 'Which license should we pick?\n[CONCILE_STATUS status=need_human reason="choose MIT or Apache"]',
+                "response": f'Export prepared.\n[CONCILE_STATUS status=need_human reason="{reason}"]',
                 "thread_id": str(kw.get("conversation_id") or kw.get("thread_id") or "tid-idle"),
                 "transport": "mock",
                 "model": "mock",
@@ -344,6 +347,11 @@ def test_autopilot_stagnation_need_human_and_usage_limit_andon_stops(
         res_human = orch.send_message(SendRequest(room_id=r_stag["room_id"], prompt="Prepare release", wait_seconds=15))
         assert res_human["autopilot"]["stop_reason"] == "need_human"
         assert res_human["autopilot"]["rounds"] == 1
+        events = log.list_events(r_stag["room_id"])
+        pause = next(e for e in events if e["metadata"].get("reason_code") == "need_human")
+        assert reason in pause["content"] and pause["metadata"]["resumable"] is False
+        assert any(e["metadata"].get("autopilot", {}).get("reason") == reason
+                   for e in events if e["kind"] == "proposal")
 
         # 3. A provider usage limit parks only that seat: the other one keeps working (here into stagnation)
         limited_calls = [0]
@@ -1977,3 +1985,58 @@ def test_unconfirmed_prompt_blocks_new_wave_even_after_peer_success(tmp_path, mo
         adapter.close()
         orch.close()
         log.close()
+
+
+@pytest.mark.parametrize("locale", ["en", "de", "zh-TW"])
+def test_legacy_pause_display_requires_matching_reply(tmp_path, locale):
+    from concile.i18n import t
+
+    log = EventLog(tmp_path / "legacy.db")
+    orch = ConcileOrchestrator(log)
+    try:
+        rid = log.create_room(workspace_path=str(tmp_path), seat_configs=_two_seat_configs())["room_id"]
+        prefix = "🎬" * 240
+        reason = prefix + " Export version A or B?"
+        original = t("autopilot.stop.need_human", locale, detail=f"@codex: {prefix}")
+        for author, number, suffix in [("codex", 4, ""), ("antigravity", 4, ""), ("codex", 3, ""),
+                                       ("codex", 4, " unrelated text")]:
+            log.append_event(rid, author_seat=author, kind="critique",
+                             content=f'[CONCILE_STATUS status=need_human reason="{reason}"]{suffix}',
+                             metadata={"autopilot": {"status": "need_human", "explicit": True,
+                                                     "reason": prefix, "round": number}})
+            log.append_event(rid, author_seat="user", kind="system_note", content=original,
+                             metadata={"autopilot": True, "autopilot_event": "stop_andon",
+                                       "reason_code": "need_human", "round": 4, "resumable": False})
+        notes = [e for e in orch.get_snapshot(rid)["events"] if e["kind"] == "system_note"]
+        assert reason in notes[0].get("display_content", "")
+        assert all("display_content" not in e for e in notes[1:])
+        after = notes[0]["seq"] - 1
+        incremental = orch.get_snapshot(rid, after_seq=after, event_limit=1)["events"]
+        assert incremental == notes[:1]
+        log.append_event(rid, author_seat="user", kind="system_note", content=original,
+                         metadata=notes[0]["metadata"])
+        orphan, = orch.get_snapshot(rid, after_seq=notes[-1]["seq"])["events"]
+        assert "display_content" not in orphan
+        assert all(e["content"] == original for e in notes)
+        assert all("display_content" not in e for e in log.list_events(rid))
+    finally:
+        orch.close()
+        log.close()
+
+
+def test_parallel_human_questions_keep_each_decision_in_one_event():
+    from concile.event_log_write import clean_event_content
+
+    results = [{"handle": seat, "ok": True,
+                "text": f'[CONCILE_STATUS status=need_human reason="Start {seat} ' + "word " * 18000
+                        + f'Final question from {seat}?"]'} for seat in ("alpha", "beta")]
+    decision = evaluate_autopilot_round(auto_mode="complete", round_num=1, max_rounds=0,
+                                         results=results, enabled_handles=["alpha", "beta"],
+                                         done_seats=set(), dissent=None, workspace_changed=False,
+                                         no_progress_streak=0, locale="en")
+    assert decision["reason_code"] == "need_human"
+    note = decision["reason_text"]
+    assert clean_event_content(note) == note
+    assert note.count("[truncated ") == 2
+    for seat in ("alpha", "beta"):
+        assert f"Start {seat}" in note and f"Final question from {seat}?" in note

@@ -287,5 +287,8 @@ def test_peer_excerpt_preserves_both_ends_and_refuses_partial_replies():
     request, = requests_from(result, {"codex": "run"}, ["pi", "codex"])
     assert "START" in request.text and "END" in request.text
     assert "x" * 4000 not in request.text
+    event["content"] = ASK.replace("check isolation", "start " + "x" * 300 + " finish")
+    request, = requests_from(result, {"codex": "run"}, ["pi", "codex"])
+    assert "start " in request.text and " finish" in request.text and "x" * 240 not in request.text
     event["metadata"] = {"incomplete": True}
     assert not requests_from(result, {"codex": "run"}, ["pi", "codex"])

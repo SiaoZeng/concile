@@ -583,11 +583,20 @@ def test_browser_end_to_end_ui_ux_flows(tmp_path: Path, monkeypatch: pytest.Monk
                     (ctrl_dir / "late_btw_reply_injected").write_text("1")
                 if (ctrl_dir / "inject_need_human").exists():
                     (ctrl_dir / "inject_need_human").unlink()
+                    # A legacy pause note lost the question. Its redacted source is still available.
+                    prefix = "Rendering complete. " * 12
+                    assert len(prefix) == 240
+                    log.append_event(
+                        rid, author_seat="astra", kind="proposal",
+                        content=f'Finished.\n[CONCILE_STATUS status=need_human reason="{prefix}choose option A or B"]',
+                        metadata={"autopilot": {"status": "need_human", "round": 1,
+                                                "explicit": True, "reason": prefix}},
+                    )
                     log.append_event(
                         rid,
                         author_seat="user",
                         kind="system_note",
-                        content="[Autopilot] Paused — input needed (@astra: choose option A or B).",
+                        content=f"[Autopilot] Paused — input needed (@astra: {prefix}).",
                         metadata={
                             "autopilot": True,
                             "autopilot_event": "stop_andon",
@@ -843,6 +852,7 @@ function signalAndWait(triggerName, ackName, timeoutMs = 8000) {
   signalAndWait('inject_need_human', 'need_human_injected');
   const nhSel = '.history-zone .sys-note.autopilot-paused[data-pause-reason="need_human"]';
   await page.waitForSelector(`${nhSel} .autopilot-pause-btn[data-pause-action="reply"]`, { timeout: 8000 });
+  assert.match(await page.locator(nhSel + ' > span').innerText(), /choose option A or B/);
   const eventsBeforeReplyClick = await page.locator('.history-zone > *').count();
   await page.locator(`${nhSel} .autopilot-pause-btn[data-pause-action="reply"]`).click();
   const focusedId = await page.evaluate(() => document.activeElement?.id || '');

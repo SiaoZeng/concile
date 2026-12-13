@@ -15,6 +15,7 @@ import threading
 import time
 from typing import Any, Dict, List, Mapping, Optional
 
+from concile.autopilot import legacy_pause_display
 from concile.catalog_service import CatalogDiscoveryCache, discover_workspaces
 from concile.event_log_rooms import RoomNotFoundError
 from concile.i18n import resolve_locale, t
@@ -571,6 +572,16 @@ class CatalogService:
         rid = room["room_id"]
         after = max(0, int(after_seq or 0))
         events = self.log.list_events(rid, after_seq=after, limit=event_limit)
+        for index, event in enumerate(events):
+            if event["metadata"].get("reason_code") != "need_human":
+                continue
+            # Incremental polls can split the reply and its note across two responses.
+            previous = events[index - 1] if index else self.log.event_before(rid, event["seq"])
+            if previous is None:
+                continue
+            display = legacy_pause_display(previous, event)
+            if display:
+                event["display_content"] = display
         runs = self.log.list_runs(rid, limit=10, include_all_running=True)
         sessions = self.log.list_seat_sessions(rid)
         running_runs = [r for r in reversed(runs) if r["status"] == "running"]
