@@ -43,6 +43,7 @@ const num = (v: unknown): number => {
 
 function addTo(row: UsageRow, usage: Record<string, unknown>, cost: number | null): void {
   row.turns += 1;
+  if (usage.token_scope === 'thread') usage = {total_tokens: usage.turn_tokens};
   const input = num(usage.input_tokens);
   const output = num(usage.output_tokens);
   row.inputTokens += input;
@@ -57,13 +58,19 @@ export function aggregateUsage(events: readonly ConcileEvent[]): UsageSummary {
   const bySeat = new Map<string, UsageRow>();
   const byInstance = new Map<string, UsageRow>();
   const total = emptyRow('');
+  const keyOf = (ev: ConcileEvent) => JSON.stringify([ev.metadata?.run_id, ev.metadata?.seat_handle || ev.author_seat]);
+  const charged = new Set(events.filter(ev => REPLY_KINDS.has(ev.kind) && ev.metadata?.cost_reported).map(keyOf));
   for (const ev of events) {
     const meta = ev.metadata || {};
-    if (ev.author_seat === 'user' || !REPLY_KINDS.has(ev.kind) || !meta.run_id) continue;
+    if (ev.author_seat === 'user' || !meta.run_id) continue;
+    if (!REPLY_KINDS.has(ev.kind)) {
+      if (!meta.terminal_notice || !meta.cost_reported || charged.has(keyOf(ev))) continue;
+      charged.add(keyOf(ev));
+    }
     const usage = meta.usage && typeof meta.usage === 'object' ? (meta.usage as Record<string, unknown>) : {};
     const cost = meta.cost_reported === true && Number.isFinite(Number(meta.cost_usd)) ? Math.max(0, Number(meta.cost_usd)) : null;
     const instance = typeof meta.instance === 'string' ? meta.instance.trim() : '';
-    for (const [map, key] of [[bySeat, ev.author_seat], [byInstance, instance]] as const) {
+    for (const [map, key] of [[bySeat, meta.seat_handle || ev.author_seat], [byInstance, instance]] as const) {
       let row = map.get(key);
       if (!row) map.set(key, (row = emptyRow(key)));
       addTo(row, usage, cost);

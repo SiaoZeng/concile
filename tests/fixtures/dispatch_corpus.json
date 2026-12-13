@@ -2,6 +2,31 @@
  "description": "Task 4E compatibility corpus of `concile_app_dispatch` payloads: every payload the test suite sent through the pre-4E server (captured at the validator, `source: tests`) and one payload per UI call site in ui/src (`source: ui/...`). `legacy_validated` is the pre-4E validator's verdict.",
  "entries": [
   {
+   "source": "ui/src/composer.ts#request_context_gap",
+   "action": "request_context_gap",
+   "args": {
+    "action": "request_context_gap",
+    "room_id": "room_001",
+    "seat_handle": "beta",
+    "seq": 42,
+    "revision": "v1"
+   },
+   "legacy_validated": false,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/composer.ts#confirm_goal",
+   "action": "confirm_goal",
+   "args": {
+    "action": "confirm_goal",
+    "room_id": "room_001",
+    "goal_id": "goal_001",
+    "expected_goal_revision": 3
+   },
+   "legacy_validated": false,
+   "expect": "accept"
+  },
+  {
    "source": "tests",
    "action": "upload_attachment",
    "args": {

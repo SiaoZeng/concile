@@ -163,6 +163,9 @@ def persist_partial_checkpoints(
             continue
         meta = {
             "checkpoint_version": 1,
+            **({"usage": st["usage"], "cost_usd": st["cost_usd"], "cost_reported": True,
+                "instance": st.get("instance") or st.get("provider")}
+               if st.get("cost_reported") and st.get("usage") and "cost_usd" in st else {}),
             "partial_checkpoint": has_partial,
             "terminal_notice": True,
             "has_partial_text": has_partial,
@@ -230,11 +233,12 @@ class _LiveRun:
     """Buffered composed seat states of one running run (guarded by `SeatCoalescer._lock`)."""
 
     __slots__ = ("room_id", "states", "version", "status_dirty", "dirty_items", "last_flush", "last_touch",
-                 "red_version", "red_states", "flush_lock")
+                 "red_version", "red_states", "flush_lock", "progress")
 
     def __init__(self, room_id: str, states: Dict[str, Any], version: int) -> None:
         self.room_id = room_id
         self.states = states
+        self.progress: Dict[str, float] = {}
         self.version = version
         self.status_dirty = False
         self.dirty_items: Set[Tuple[str, str]] = set()
@@ -345,6 +349,9 @@ class SeatCoalescer:
                 value = truncate_text(value, limit)
             if key in cur and cur[key] == value:
                 continue
+            # Progress is a live observation. Keep it out of persisted status and the streaming write path.
+            if value and key in ("partial_text", "partial_thinking", "activity"):
+                entry.progress[handle] = patch["updated_at"]
             cur[key] = value
             kind = FIELD_KIND.get(key) or (CHECKPOINT_KIND if key in CHECKPOINT_FIELDS else "")
             if kind:
@@ -640,6 +647,10 @@ class SeatCoalescer:
                 return {h: dict(st) if isinstance(st, dict) else st for h, st in entry.red_states.items()}
             version = entry.version
             raw_copy = {h: dict(st) if isinstance(st, dict) else st for h, st in entry.states.items()}
+            for handle, at in entry.progress.items():
+                state = raw_copy.get(handle)
+                if isinstance(state, dict) and state.get("status") in ("running", "streaming"):
+                    state["last_progress_at"] = at
         # Run heavy redaction OUTSIDE `_lock` so streaming writers never stall on polls.
         red_copy = redact_nested(raw_copy)
         with self._lock:

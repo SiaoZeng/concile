@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
 from concile import __version__
+from concile.context_coverage import remap_receipts
 from concile.db_schema import (
     MAX_AUTO_MAX_ROUNDS,
     MAX_EVENT_CHARS,
@@ -459,7 +460,11 @@ class _IdMap:
     def remap(self, value: Any, key: str = "") -> Any:
         """A JSON value with every id string and dict key mapped, and `seq`-valued keys mapped by order."""
         if isinstance(value, dict):
-            return {self.ids.get(k, k): self.remap(v, k) for k, v in value.items()}
+            # Generic cursor remapping rounds down to the nearest event. Source receipts require
+            # an exact match, including when an older export had references outside the room.
+            receipts = remap_receipts(value, self.seqs)
+            mapped = {self.ids.get(k, k): self.remap(v, k) for k, v in value.items() if k not in receipts}
+            return {**mapped, **receipts}
         if isinstance(value, list):
             return [self.remap(v, key) for v in value]
         if isinstance(value, str):

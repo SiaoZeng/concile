@@ -234,6 +234,8 @@ def test_migrated_release_database_has_identical_schema_and_data(tmp_path, fixtu
     # Migration 006: new, empty `effects` table (effects exist only for work started after the upgrade).
     assert after_rows["effects"] == []
     before_rows["effects"] = []
+    # Migration 008 has no evidence for historical context gaps.
+    before_rows["seat_sessions"] = [{**r, "context_gaps_json": "[]"} for r in before_rows["seat_sessions"]]
     stored_states = _assert_seat_states_composed(db, before_rows["runs"])
     before_rows["runs"] = sorted(({**r, "seat_states_json": stored_states[r["run_id"]]} for r in before_rows["runs"]),
                                  key=lambda r: json.dumps(r, sort_keys=True))

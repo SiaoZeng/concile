@@ -169,7 +169,6 @@ class WaveContext:
     seat_goals: Dict[str, Dict[str, Any]]
     seat_attempts: Dict[str, Dict[str, Any]]
     seat_before_anchors: Dict[str, Dict[str, Any]]
-    multi_seat_goal: bool
     active_goal_id: str
     workflow_id: str
     active_workflow_id: str

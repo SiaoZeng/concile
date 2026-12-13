@@ -213,6 +213,27 @@ class UpdateSeatsRequest(DispatchRequest):
 
 
 @dataclass(frozen=True)
+class ConfirmGoalRequest(DispatchRequest):
+    goal_id: str = ""
+    expected_goal_revision: int = -1
+
+    def check(self) -> None:
+        if not self.goal_id or self.expected_goal_revision < 0:
+            raise DispatchInputError(t("goal.resume_stale"))
+
+
+@dataclass(frozen=True)
+class RequestContextGapRequest(DispatchRequest):
+    seat_handle: str = ""
+    seq: int = 0
+    revision: str = ""
+
+    def check(self) -> None:
+        if not self.seat_handle or self.seq < 1 or not self.revision:
+            raise DispatchInputError(t("context.gap_changed"))
+
+
+@dataclass(frozen=True)
 class SetAccessAllRequest(DispatchRequest):
     """`set_access_all`: one access mode for every seat (`full-access`/`turbo` map to each driver's full mode)."""
 
@@ -557,6 +578,8 @@ REQUEST_TYPES: Dict[str, Type[DispatchRequest]] = {
     "set_room_flags": SetRoomFlagsRequest,
     "fork_room": ForkRoomRequest,
     "copy_room": CopyRoomRequest,
+    "confirm_goal": ConfirmGoalRequest,
+    "request_context_gap": RequestContextGapRequest,
     "update_seats": UpdateSeatsRequest,
     "set_access_all": SetAccessAllRequest,
     "record_decision": RecordDecisionRequest,

@@ -54,6 +54,10 @@ _DRIVER = "antigravity"  # credential-table driver for child_seat_env()/run_prob
 DeltaCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
 
+_ACP_TRANSPORT = "agy_acp_stdio"
+_WARM_TRANSPORT = "agy_warm_stream_json"
+COMPACT_UNCONFIRMED_KEY = "compact.native_unconfirmed"
+READ_ONLY_STREAM_KEY = "policy.read_only_stream"
 _EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
 _EFFORT_SUFFIX_RE = re.compile(r"^(.*?)-(low|medium|high|xhigh|max)$")
 _DISPLAY_EFFORT_RE = re.compile(r"\s*\((Low|Medium|High|XHigh|Max)\)\s*$", re.IGNORECASE)
@@ -71,6 +75,16 @@ AGY_READ_ONLY_DENY_RULES = (
     "execute_url(*)",
     "download_url(*)",
 )
+
+
+def _directory_args(add_dirs: Optional[List[str]]) -> List[str]:
+    """Forward existing, canonical room roots. A replaced symlink must not expand the original grant."""
+    args: List[str] = []
+    for directory in add_dirs or ():
+        path = Path(directory)
+        if path.is_absolute() and path.is_dir() and path.resolve() == path:
+            args.extend(["--add-dir", str(path)])
+    return args
 
 
 def build_agy_read_only_settings() -> Dict[str, Any]:
@@ -816,7 +830,6 @@ class AgyAdapter:
                                              busy=AcpClient.has_open_continuation, label=_LABEL)
         self._acp_lock = threading.Lock()
         self._acp_active_sessions: Dict[str, str] = {}  # seat key -> session id of its running ACP turn
-        self._acp_sidecar_clients: Dict[str, AcpClient] = {}
         self._on_continuation: Optional[ContinuationCallback] = None
 
     @property
@@ -898,7 +911,7 @@ class AgyAdapter:
                     run_key, event.get("session_id") or "?",
                 )
                 return
-            handler({**event, "run_key": run_key, "transport": "agy_acp_stdio"})
+            handler({**event, "run_key": run_key, "transport": _ACP_TRANSPORT})
         return _sink
 
     def _acp_launch(self, binary: str, mcp_profile: str, *, isolated_app_data: bool = False
@@ -930,7 +943,7 @@ class AgyAdapter:
         )
 
     def _lease_acp_client(self, binary: str, clean_key: str, norm_mcp: str, *, ephemeral: bool,
-                          turn_locale: str) -> Lease[AcpClient]:
+                          turn_locale: str, directory_args: List[str]) -> Lease[AcpClient]:
         """Lease the seat's pooled `agy acp` client (a fresh one when its MCP profile changed) and mark the turn active.
 
         F24: a second concurrent turn on the same seat key would share the client and lose track of the first
@@ -938,6 +951,7 @@ class AgyAdapter:
         the turn, so only they carry a continuation; an ephemeral client is closed when its lease ends.
         """
         launch = self._acp_launch(binary, norm_mcp)
+        launch[0].extend(directory_args)
         sink = None if ephemeral else self._continuation_sink(clean_key)
         with self._acp_lock:
             if not ephemeral and clean_key in self._acp_active_sessions:
@@ -950,7 +964,7 @@ class AgyAdapter:
                 lease = self._acp.acquire(
                     clean_key, lambda: self._build_acp_client(
                         launch, on_continuation=sink, on_continuation_activity=lambda: self._acp.touch(clean_key)),
-                    fingerprint=norm_mcp, exclusive=True)
+                    fingerprint=json.dumps([norm_mcp, directory_args]), exclusive=True)
         except BaseException as exc:
             with self._acp_lock:
                 self._acp_active_sessions.pop(clean_key, None)
@@ -978,6 +992,7 @@ class AgyAdapter:
         guard_quiet_prompt: bool = False,
         max_timeout: Optional[int] = None,
         mcp_profile: str = "lean",
+        add_dirs: Optional[List[str]] = None,
         allow_slash_commands: bool = False,
         on_delta: Optional[DeltaCallback] = None,
         on_thinking: Optional[DeltaCallback] = None,
@@ -1001,7 +1016,28 @@ class AgyAdapter:
         ephemeral = not bool(str(run_key or "").strip())
         cwd = str(Path(workspace_path).resolve()) if workspace_path and Path(workspace_path).is_dir() else None
 
-        lease = self._lease_acp_client(binary, clean_key, norm_mcp, ephemeral=ephemeral, turn_locale=turn_locale)
+        compact = allow_slash_commands and prompt.split(None, 1)[:1] == ["/compact"]
+        if compact:
+            if not (conversation_id or "").strip() or fork_session or mode_norm == "read-only":
+                raise RuntimeError(t(COMPACT_UNCONFIRMED_KEY, turn_locale))
+            strict_resume = True
+        common = dict(run_key=run_key, workspace_path=workspace_path, model=model, effort=effort,
+                      timeout=timeout, idle_timeout=idle_timeout, max_timeout=max_timeout,
+                      on_delta=on_delta, on_thinking=on_thinking, on_status=on_status)
+        stream = dict(**common, access_mode=mode_norm, conversation_id=conversation_id, mcp_profile=norm_mcp,
+                      add_dirs=add_dirs, on_session_bound=on_session_bound, on_context_delivered=on_context_delivered)
+        if mode_norm == "read-only":
+            # ACP does not accept --settings and local pregrants can skip the permission bridge.
+            if strict_resume:
+                raise PermissionError(t("policy.unverified_tool_boundary", turn_locale))
+            if fork_session:
+                return self.run_acp_stateless_sidecar(prompt, **common)
+            self._acp.discard(clean_key)
+            return self.run_turn(prompt, allow_slash_commands=allow_slash_commands, **stream)
+
+        directory_args = _directory_args(add_dirs)
+        lease = self._lease_acp_client(binary, clean_key, norm_mcp, ephemeral=ephemeral, turn_locale=turn_locale,
+                                       directory_args=directory_args)
         client = lease.resource
 
         # Pre-flight connect so older `agy` binaries lacking `acp` fall back cleanly before prompt send.
@@ -1015,49 +1051,12 @@ class AgyAdapter:
             lease.release()  # closes the client that failed to start
             if was_startup_cancel or isinstance(connect_exc, TurnCancelledError):
                 raise TurnCancelledError(t("agy.cancelled", turn_locale)) from connect_exc
-            if fork_session:
+            if compact:
+                raise RuntimeError(t(COMPACT_UNCONFIRMED_KEY, turn_locale)) from connect_exc
+            if fork_session or strict_resume or allow_slash_commands:
                 raise
-            # Graceful pre-prompt fallback to legacy stream-json if `agy acp` fails to start.
-            if mode_norm in ("turbo", "full-access", "danger-full-access") and not allow_slash_commands:
-                return self.run_warm_turn(
-                    prompt,
-                    session_key=clean_key,
-                    run_key=run_key,
-                    workspace_path=workspace_path,
-                    model=model,
-                    effort=effort,
-                    access_mode=mode_norm,
-                    timeout=timeout,
-                    idle_timeout=idle_timeout,
-                    max_timeout=max_timeout,
-                    conversation_id=conversation_id,
-                    fresh_session=(not conversation_id),
-                    mcp_profile=norm_mcp,
-                    on_delta=on_delta,
-                    on_thinking=on_thinking,
-                    on_status=on_status,
-                    on_session_bound=on_session_bound,
-                    on_context_delivered=on_context_delivered,
-                )
-            return self.run_turn(
-                prompt,
-                run_key=run_key,
-                workspace_path=workspace_path,
-                conversation_id=conversation_id,
-                model=model,
-                effort=effort,
-                access_mode=mode_norm,
-                timeout=timeout,
-                idle_timeout=idle_timeout,
-                max_timeout=max_timeout,
-                on_delta=on_delta,
-                on_thinking=on_thinking,
-                on_status=on_status,
-                on_session_bound=on_session_bound,
-                on_context_delivered=on_context_delivered,
-                allow_slash_commands=allow_slash_commands,
-                mcp_profile=norm_mcp,
-            )
+            # Only ordinary unrestricted prompts may switch transport before the first send.
+            return self.run_warm_turn(prompt, session_key=clean_key, fresh_session=not conversation_id, **stream)
 
         base_model, norm_effort = split_agy_model_effort(model, effort)
 
@@ -1067,7 +1066,7 @@ class AgyAdapter:
                     if clean_key in self._acp_active_sessions:
                         self._acp_active_sessions[clean_key] = sid
             if on_session_bound is not None:
-                on_session_bound(sid, "agy_acp_stdio")
+                on_session_bound(sid, _ACP_TRANSPORT)
 
         try:
             res = client.run_turn(
@@ -1090,11 +1089,21 @@ class AgyAdapter:
                 on_context_delivered=on_context_delivered,
                 on_permission_request=on_permission_request,
             )
+            # Native /compact completes in the existing ACP session without a model answer.
+            if compact and (res.get("thread_id") != conversation_id or res.get("stop_reason") != "end_turn"
+                            or str(res.get("response") or "").strip() or res.get("incomplete")):
+                error = TurnExecutionError(t(COMPACT_UNCONFIRMED_KEY, turn_locale), outcome_unknown=True,
+                                           partial_text=str(res.get("response") or ""), thread_id=conversation_id)
+                error.pause_autopilot = True
+                raise error
+            confirmed = str(res.get("confirmed_effort") or "")
             return {
-                "transport": "agy_acp_stdio",
+                "transport": _ACP_TRANSPORT,
                 "thread_id": str(res.get("thread_id") or res.get("session_id") or conversation_id or ""),
                 "model": str(res.get("model") or base_model or model or ""),
-                "effort": norm_effort or str(effort or ""),
+                "effort": confirmed, "confirmed_effort": confirmed,
+                "forwarded_extra_dirs": len(directory_args) // 2,
+                **({"compact_confirmed": True} if compact else {}),
                 "thinking": str(res.get("thinking") or ""),
                 "response": str(res.get("response") or ""),
                 **({"status_fields": res["status_fields"]} if "status_fields" in res else {}),
@@ -1126,47 +1135,14 @@ class AgyAdapter:
         on_thinking: Optional[DeltaCallback] = None,
         on_status: Optional[StatusCallback] = None,
     ) -> Dict[str, Any]:
-        """Run an isolated, Zero-MCP read-only `agy acp` sidecar for non-blocking `/btw` while a seat is busy."""
-        binary = self._agy_bin or find_agy_bin()
-        if not binary:
-            raise RuntimeError("Antigravity CLI (`agy`) not found on PATH.")
-        clean_key = str(run_key or "").strip() or f"sidecar:{time.monotonic_ns()}"
-        launch = self._acp_launch(binary, "lean", isolated_app_data=True)
-        lease = self._acp.ephemeral(lambda: self._build_acp_client(launch))
-        client = lease.resource
-        base_model, norm_effort = split_agy_model_effort(model, effort or "medium")
-        with self._acp_lock:
-            self._acp_sidecar_clients[clean_key] = client
-        try:
-            res = client.run_turn(
-                prompt,
-                workspace_path=workspace_path,
-                session_id=None,
-                model=base_model or model,
-                effort=norm_effort or "medium",
-                access_mode="read-only",
-                timeout=timeout,
-                idle_timeout=idle_timeout,
-                max_timeout=max_timeout,
-                on_delta=on_delta,
-                on_thinking=on_thinking,
-                on_status=on_status,
-            )
-            return {
-                "transport": "agy_acp_sidecar",
-                "thread_id": "",
-                "model": str(res.get("model") or base_model or model or ""),
-                "effort": norm_effort or "medium",
-                "thinking": str(res.get("thinking") or ""),
-                "response": str(res.get("response") or ""),
-                **({"status_fields": res["status_fields"]} if "status_fields" in res else {}),
-                "usage": dict(res.get("usage") or {}),
-                "prompt_delivered": False,
-            }
-        finally:
-            with self._acp_lock:
-                self._acp_sidecar_clients.pop(clean_key, None)
-            lease.release()  # ephemeral: closes the sidecar client
+        """Ask in a fresh protected process. Never resume, bind or advance the parent session."""
+        res = self.run_turn(
+            prompt, run_key=run_key, workspace_path=workspace_path, conversation_id=None,
+            model=model, effort=effort or "medium", access_mode="read-only", mcp_profile="lean",
+            timeout=timeout, idle_timeout=idle_timeout, max_timeout=max_timeout,
+            on_delta=on_delta, on_thinking=on_thinking, on_status=on_status)
+        return {**res, "transport": "agy_stream_json_sidecar", "btw_sidecar": True,
+                "thread_id": "", "prompt_delivered": False}
 
     def steer_turn(self, text: str, *, run_key: str = "", session_id: str = "") -> Dict[str, Any]:
         """Mid-turn steering for an active Antigravity ACP turn (`steersWithPrompt`, zero `session/cancel`)."""
@@ -1295,6 +1271,7 @@ class AgyAdapter:
         fresh_session: bool = False,
         run_key: str = "",
         mcp_profile: str = "lean",
+        add_dirs: Optional[List[str]] = None,
         on_session_bound: Optional[Callable[[str, str], None]] = None,
         on_context_delivered: Optional[Callable[[], None]] = None,
         on_delta: Optional[DeltaCallback] = None,
@@ -1317,10 +1294,12 @@ class AgyAdapter:
         model_id = self.resolve_model_id(model, effort)
         norm_mcp = "full" if str(mcp_profile or "lean").strip().lower() == "full" else "lean"
         # One process per seat and launch configuration: another configuration gets a fresh process.
-        fingerprint = json.dumps([cwd, model_id, effort, mode_norm, norm_mcp])
-        lease = self._warm.acquire(session_key, lambda: {"lock": threading.Lock(), "proc": None}, fingerprint=fingerprint)
+        directory_args = _directory_args(add_dirs)
+        fingerprint = json.dumps([cwd, model_id, effort, mode_norm, norm_mcp, directory_args])
+        lease = self._warm.acquire(session_key, lambda: {"lock": threading.Lock(), "proc": None,
+                                                         "directory_args": directory_args}, fingerprint=fingerprint)
         try:
-            return self._run_warm_slot_turn(
+            result = self._run_warm_slot_turn(
                 lease.resource,
                 binary=binary,
                 prompt=prompt,
@@ -1340,6 +1319,7 @@ class AgyAdapter:
                 on_session_bound=on_session_bound,
                 on_context_delivered=on_context_delivered,
             )
+            return {**result, "confirmed_effort": "", "forwarded_extra_dirs": len(directory_args) // 2}
         finally:
             lease.release()
 
@@ -1395,7 +1375,7 @@ class AgyAdapter:
                     slot["proc"] = None
             if proc is None:
                 cmd = [
-                    binary, "--input-format", "stream-json", "--output-format", "stream-json",
+                    binary, "--input-format", "stream-json", "--output-format", "stream-json", *slot["directory_args"],
                     "--disable-slash-commands", "--mode", "auto", "--dangerously-skip-permissions",
                     "--settings", json.dumps(build_agy_mcp_settings(mcp_profile), separators=(",", ":")),
                 ]
@@ -1644,7 +1624,7 @@ class AgyAdapter:
                         if cid and not bound:
                             slot["cid"] = cid
                             if on_session_bound:
-                                on_session_bound(cid, "agy_warm_stream_json")
+                                on_session_bound(cid, _WARM_TRANSPORT)
                             bound = True
                     if ev_type == "step_update":
                         su = event.get("step_update") if isinstance(event.get("step_update"), dict) else {}
@@ -1652,11 +1632,11 @@ class AgyAdapter:
                         if su_cid and not slot["cid"]:
                             slot["cid"] = su_cid
                             if on_session_bound:
-                                on_session_bound(su_cid, "agy_warm_stream_json")
+                                on_session_bound(su_cid, _WARM_TRANSPORT)
                             bound = True
                         elif su_cid and slot["cid"] and su_cid == slot["cid"] and not bound:
                             if on_session_bound:
-                                on_session_bound(su_cid, "agy_warm_stream_json")
+                                on_session_bound(su_cid, _WARM_TRANSPORT)
                             bound = True
                         # Subagents emit step_updates with their own conversation_id: ignore cleanly.
                         same_conv = (not su_cid) or (not slot["cid"]) or (su_cid == slot["cid"])
@@ -1731,7 +1711,7 @@ class AgyAdapter:
                     if not delivered_emitted and on_context_delivered:
                         delivered_emitted = True
                         on_context_delivered()
-                    return {"transport": "agy_warm_stream_json", "thread_id": slot["cid"], "model": model_id,
+                    return {"transport": _WARM_TRANSPORT, "thread_id": slot["cid"], "model": model_id,
                             "effort": effort or "", "thinking": redacted_thinking,
                             **bounded_reply(response), "usage": result.get("usage") or {}}
             except BaseException:
@@ -1750,7 +1730,10 @@ class AgyAdapter:
         return bool(self._agy_bin or find_agy_bin())
 
     def resolve_access_policy(self, access_mode: str) -> Dict[str, Any]:
-        return resolve_agy_access_policy(access_mode, approval_bridge_enabled=self._approval_bridge_enabled)
+        policy = resolve_agy_access_policy(access_mode, approval_bridge_enabled=self._approval_bridge_enabled)
+        if self.supports_acp_transport and policy["effective_access_mode"] == "read-only":
+            policy["reason_key"] = READ_ONLY_STREAM_KEY
+        return policy
 
     def health(self) -> Dict[str, Any]:
         binary = self._agy_bin or find_agy_bin()
@@ -1835,12 +1818,8 @@ class AgyAdapter:
         outcomes: List[bool] = []
         if key:
             acp_matches: List[Tuple[AcpClient, str]] = []
-            sidecar_matches: List[AcpClient] = []
             with self._acp_lock:
                 active = [(k, sid) for k, sid in self._acp_active_sessions.items() if k == key or k.startswith(key + ":")]
-                for k, client in list(self._acp_sidecar_clients.items()):
-                    if k == key or k.startswith(key + ":"):
-                        sidecar_matches.append(client)
             for k, sid in active:
                 seat_client = self._acp.peek(k)
                 if seat_client is not None:
@@ -1850,11 +1829,6 @@ class AgyAdapter:
                     outcomes.append(client.cancel_session(sid) if sid else client.abort_connect())
                 except Exception:
                     logger.debug("AGY cancel of a live ACP session failed", exc_info=True)
-            for client in sidecar_matches:
-                try:
-                    outcomes.append(client.abort_connect())
-                except Exception:
-                    logger.debug("AGY abort of a connecting ACP client failed", exc_info=True)
         outcomes.append(self._active_procs.cancel(key))
         return any(outcomes)
 
@@ -1862,7 +1836,6 @@ class AgyAdapter:
         """Terminate every in-flight `agy` process tree, warm process and ACP client (in parallel, bounded)."""
         with self._acp_lock:
             self._acp_active_sessions.clear()
-            self._acp_sidecar_clients.clear()
         self._pool_binding.close()
         self._active_procs.close()
 
@@ -1887,6 +1860,7 @@ class AgyAdapter:
         allow_slash_commands: bool = False,
         agent: str = "",
         mcp_profile: str = "lean",
+        add_dirs: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """One stream-json turn in its own `agy` process; the prompt goes over stdin (never argv)."""
         turn_locale = current_locale()
@@ -1915,7 +1889,8 @@ class AgyAdapter:
 
         # P2-10: `--input-format stream-json` reads one NDJSON user message per stdin line (agy >= 1.5 `--help`),
         # so the prompt never travels on argv (no E2BIG for large prompts, not visible in `ps`).
-        cmd = [binary, "--input-format", "stream-json", "--output-format", "stream-json"]
+        directory_args = _directory_args(add_dirs)
+        cmd = [binary, "--input-format", "stream-json", "--output-format", "stream-json", *directory_args]
         clean_agent = str(agent or "").strip()
         if clean_agent:
             cmd.extend(["--agent", validate_cli_token(clean_agent, "agent")])
@@ -1966,7 +1941,8 @@ class AgyAdapter:
                     runner.close_stdin()  # end of input: the CLI exits after this turn
         # Never silently fall back to a blank session on timeout/cancel/error:
         # SessionResumeError is handled by ConcileOrchestrator, which rebuilds full chat history.
-        return stream.finish(runner.outcome, locale=turn_locale, effort=clean_effort)
+        result = stream.finish(runner.outcome, locale=turn_locale, effort=clean_effort)
+        return {**result, "confirmed_effort": "", "forwarded_extra_dirs": len(directory_args) // 2}
 
 
 class _AgyStream:

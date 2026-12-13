@@ -201,3 +201,53 @@ def test_reopen_after_lost_compact_ack_checks_busy_thread_before_reprojecting(tm
     assert len(sends) == 1
     assert sends[0].count("original-request") == 1 and sends[0].count("resume-request") == 1
     assert sends[0].count("held-request") == int(disconnect)
+
+
+@pytest.mark.parametrize("automatic", [False, True], ids=["manual", "automatic"])
+@pytest.mark.parametrize("outcome", ["connect_error", "new_thread", "model_text", "native_ack"])
+def test_agy_compact_only_rebases_the_resumed_native_command(tmp_path, monkeypatch, automatic, outcome):
+    """A plain reply with the same conversation id can never acknowledge an ACP compaction."""
+    import json
+
+    from test_concile_agy_acp_and_fast_btw import FAKE_AGY_ACP_SCRIPT, _write_exec
+
+    from concile.agy_adapter import AgyAdapter
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CONCILE_AGY_LEAN_HOME", str(tmp_path / "lean"))
+    monkeypatch.setenv("CONCILE_AGY_TRANSPORT", "acp")
+    monkeypatch.setenv("FAKE_AGY_LOG", str(tmp_path / "rpc.log"))
+    monkeypatch.setenv("FAKE_AGY_FAIL_ACP", "1" if outcome == "connect_error" else "0")
+    script = FAKE_AGY_ACP_SCRIPT
+    if outcome == "new_thread":
+        script = script.replace('sid = params.get("sessionId") or "agy_resumed"', 'sid = "different"')
+    if outcome == "native_ack":
+        script = script.replace('    else:\n        reply = f"ACP_OK', '    elif text != "/compact":\n        reply = f"ACP_OK')
+    adapter = AgyAdapter(agy_bin=_write_exec(tmp_path / "fake", script), prefer_acp=True,
+                         data_dir=tmp_path / "data", brain_root=tmp_path / "brain")
+    log = EventLog(tmp_path / "test.db")
+    orch = ConcileOrchestrator(log, agy=adapter)
+    try:
+        seat = {"handle": "neon", "provider": "antigravity", "label": "Neon", "model": "gemini-4-neon",
+                "access_mode": "turbo", "enabled": True}
+        rid = log.create_room(title="Probe", workspace_path=str(tmp_path), seat_configs=[seat],
+                              auto_compact=automatic, default_access_mode="turbo")["room_id"]
+        log.upsert_seat_session(rid, "neon", external_thread_id="conv_fallback_1", transport="agy_acp_stdio")
+        log.update_seat_session_meta(rid, "neon", last_usage={
+            "modelContextWindow": 100000, "last": {"totalTokens": 97000}})
+        orch.send_message(SendRequest(room_id=rid, prompt="Inspect" if automatic else "/compact", wait_seconds=10))
+        session = log.get_seat_session(rid, "neon")
+        assert ("compact_baseline" in session["last_usage"]) == (outcome == "native_ack")
+        if automatic:
+            assert any(note["auto_compact"] for note in _compact_notes(log, rid)) == (outcome == "native_ack")
+        events = [json.loads(line) for line in (tmp_path / "rpc.log").read_text().splitlines()]
+        if outcome == "connect_error":
+            # An ordinary pending question can still fall back on a new attempt.
+            assert sum("--input-format" in e["argv"] for e in events if e.get("event") == "spawn") <= int(automatic)
+        else:
+            commands = [e["params"] for e in events if e.get("method") == "session/prompt"
+                        and e["params"]["prompt"][0]["text"] == "/compact"]
+            assert [p["sessionId"] for p in commands] == ([] if outcome == "new_thread" else ["conv_fallback_1"])
+    finally:
+        orch.close()
+        log.close()

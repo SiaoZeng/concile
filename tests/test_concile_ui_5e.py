@@ -221,6 +221,13 @@ const events = [
   { ...reply(7, 'opus', 'claude', null, 1), kind: 'system_note' },
   reply(8, 'astra', 'codex', { input_tokens: -5, output_tokens: 'NaN' }, -3, {}),     // legacy, garbage clamps to 0
 ];
+const failed = { ...reply(9, 'opus', 'claude', { total_tokens: 21 }, 0.20,
+  { terminal_notice: true, run_id: 'failed' }), kind: 'system_note' };
+const deltas = ui.aggregateUsage([events[1], failed, failed, reply(10, 'astra', 'codex',
+  { token_scope: 'thread', total_tokens: 9000, turn_tokens: 300, input_tokens: 5500 }, null)]);
+assert.equal(deltas.total.totalTokens, 441);
+assert.equal(deltas.total.costUsd, 0.70);
+assert.equal(deltas.total.turns, 3);
 const s = ui.aggregateUsage(events);
 const row = (rows, key) => rows.find((r) => r.key === key);
 assert.deepEqual(row(s.bySeat, 'opus'),

@@ -290,8 +290,11 @@ class GoalService:
                     if not callable(set_goal_fn):
                         raise keyed_error(ValueError, "goal.budget_unsupported")
                     set_goal_fn(tid, token_budget=int(bt), origin="user")
+                checkpoint = dict(open_goal["checkpoint"])
+                if bu is not None:
+                    checkpoint.pop("cost_uncertain", None)
                 updated = self.ledger.transition_goal(
-                    gid, budget_tokens=bt, budget_usd=bu, budget_seconds=bs, fence=fence,
+                    gid, budget_tokens=bt, budget_usd=bu, budget_seconds=bs, fence=fence, checkpoint=checkpoint,
                 )
             if updated["status"] == "budget_limited":
                 exhausted, _ = check_goal_budget_exhausted(updated)

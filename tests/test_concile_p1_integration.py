@@ -644,11 +644,12 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": cid, "statu
         rid = room["room_id"]
         out = orch.send_message(SendRequest(room_id=rid, prompt="@antigravity /goal Run background benchmark", wait_seconds=12))
         run = _wait_run_done(log, out["run_id"], timeout=10.0)
-        assert run["status"] == "error"
+        assert run["status"] == "completed"
         goal = orch.ledger.get_goal(out["goal_id"])
-        assert goal is not None and goal["status"] == "needs_reconcile"
+        assert goal is not None and goal["status"] == "blocked"
         events = log.list_events(rid)
-        assert any("BG_TASK_COMPLETED_OK" in e["content"] for e in events)
+        assert [e["event_id"] for e in events if "BG_TASK_COMPLETED_OK" in e["content"]] == [
+            goal["checkpoint"]["review_event_id"]]
     finally:
         orch.close()
         log.close()
@@ -702,7 +703,7 @@ print(json.dumps({{
     )
     assert direct_res["session_id"] == "cl_forked_2"
     assert direct_res["cost_usd"] == pytest.approx(0.42)
-    assert direct_res["usage"] == {"input_tokens": 300, "output_tokens": 120}
+    assert direct_res["usage"] == {"input_tokens": 300, "output_tokens": 120, "cost_scope": "session", "cost_usd": 0.42}
     tr = json.loads(direct_trace.read_text(encoding="utf-8"))
     argv = tr["argv"]
     assert "--resume" in argv and argv[argv.index("--resume") + 1] == "cl_parent_1"
@@ -724,7 +725,7 @@ with trace_p.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"call": call_num, "argv": args, "prompt": prompt}}) + "\\n")
 
 sid = "cl_goal_sess_1"
-cost = 0.60 if call_num == 1 else 0.50
+cost = 0.60 if call_num == 1 else 1.10  # cumulative session counter
 in_tok = 1000 if call_num == 1 else 700
 out_tok = 500 if call_num == 1 else 300
 print(json.dumps({{"type": "system", "subtype": "init", "session_id": sid, "model": "claude-opus-4-6"}}), flush=True)

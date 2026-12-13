@@ -1225,7 +1225,7 @@
      "pi": "1.6.0"
     },
     "usage": "/mcp",
-    "description": "Inspect MCP server exposure and read-only MCP enforcement per seat.",
+    "description": "Inspect per-seat MCP policy. Connected servers are not verified.",
     "badges": [
      "Concile"
     ],
@@ -1260,7 +1260,7 @@
      "pi": "1.6.0"
     },
     "usage": "/hooks",
-    "description": "Inspect active hooks and safety guards for the current workspace.",
+    "description": "Inspect hook paths and guards. Hook execution is unverified.",
     "badges": [
      "Concile"
     ],
@@ -1901,7 +1901,7 @@
      "name": "mcp",
      "execution_kind_label": "Concile",
      "usage": "/mcp",
-     "description": "Zeigt MCP-Server-Status und Read-Only-MCP-Durchsetzung pro Seat.",
+     "description": "Zeigt die MCP-Regeln je Seat. Serververbindungen sind ungeprüft.",
      "badges": [
       "Concile"
      ]
@@ -1910,7 +1910,7 @@
      "name": "hooks",
      "execution_kind_label": "Concile",
      "usage": "/hooks",
-     "description": "Zeigt aktive Hooks und Sicherheitsregeln im aktuellen Workspace.",
+     "description": "Zeigt gefundene Hook-Pfade und Schutzregeln. Ausführung ungeprüft.",
      "badges": [
       "Concile"
      ]
@@ -2327,7 +2327,7 @@
      "name": "mcp",
      "execution_kind_label": "Concile",
      "usage": "/mcp",
-     "description": "檢視各成員的 MCP 伺服器狀態與唯讀封鎖策略。",
+     "description": "檢視各成員的 MCP 政策，未驗證伺服器連線。",
      "badges": [
       "Concile"
      ]
@@ -2336,7 +2336,7 @@
      "name": "hooks",
      "execution_kind_label": "Concile",
      "usage": "/hooks",
-     "description": "檢視目前工作區啟用的 Hooks 與安全防護。",
+     "description": "檢視 Hooks 路徑與安全防護，未驗證是否執行。",
      "badges": [
       "Concile"
      ]
@@ -4605,7 +4605,7 @@
      "pi": "1.6.0"
     },
     "usage": "/mcp",
-    "description": "Zeigt MCP-Server-Status und Read-Only-MCP-Durchsetzung pro Seat.",
+    "description": "Zeigt die MCP-Regeln je Seat. Serververbindungen sind ungeprüft.",
     "badges": [
      "Concile"
     ],
@@ -4667,7 +4667,7 @@
      "pi": "1.6.0"
     },
     "usage": "/hooks",
-    "description": "Zeigt aktive Hooks und Sicherheitsregeln im aktuellen Workspace.",
+    "description": "Zeigt gefundene Hook-Pfade und Schutzregeln. Ausführung ungeprüft.",
     "badges": [
      "Concile"
     ],

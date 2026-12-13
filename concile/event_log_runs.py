@@ -16,8 +16,10 @@ import time
 import uuid
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
+from concile.context_coverage import event_excerpt
 from concile.db_schema import (
     DEFAULT_PROJECTION_BUDGET,
+    LATEST_EVENT_CAP,
     VALID_CHAT_MODES,
     _allocate_event_caps,
 )
@@ -540,43 +542,115 @@ class EventLogRunsMixin:
         return out
 
     def _warm_backlog(self, conn: sqlite3.Connection, room_id: str, seat: str, current_round_id: str,
-                      last_seq: int, delivered_above: set, capacity: int) -> List[Dict[str, Any]]:
-        """Preserve FIFO catch-up, reserving one slot for a recent explicit request on overflow.
+                      last_seq: int, delivered_above: set, capacity: int,
+                      gaps: Dict[int, Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Reserve the oldest direct request and manual recovery, then fill the window in FIFO order.
 
-        Reuse the watermark, gap and round filters for both windows. A steering attempt alone never
-        acknowledges the reply. The regular projection and its acknowledgement own that decision.
+        Page through metadata, including beyond housekeeping-only pages. Keep large sparse receipt
+        sets out of SQL variable lists and fetch full bodies only for the selected window.
         """
-        filters = ["room_id=?", "seq>?", "kind!='decision'"]
+        query = "SELECT seq, kind, author_seat, metadata_json FROM events WHERE room_id=? AND seq>? AND kind!='decision'"
         args: List[Any] = [room_id, last_seq]
-        if delivered_above:
-            filters.append("seq NOT IN (" + ",".join("?" for _ in delivered_above) + ")")
-            args.extend(delivered_above)
         if current_round_id:
-            filters.append("round_id != ?")
+            query += " AND round_id!=?"
             args.append(current_round_id)
-        where = " AND ".join(filters)
-        rows = conn.execute("SELECT * FROM events WHERE " + where + " ORDER BY seq ASC LIMIT 48", args).fetchall()
-        first = [
-            ev for ev in (self._row_to_event(row) for row in rows)
-            if not self._is_housekeeping_system_note(ev["kind"], ev.get("metadata"))
-        ][:capacity]
-        if len(rows) < 48 and len(first) < capacity:
-            return first
-        after = first[-1]["seq"] if first else 0
-        recent = conn.execute(
-            "SELECT seq, metadata_json FROM events WHERE " + where +
-            " AND seq>? AND kind IN ('proposal','critique') AND author_seat!=? ORDER BY seq DESC LIMIT 48",
-            [*args, after, seat],
+        rows = conn.execute(query + " ORDER BY seq ASC", args)
+        first: List[int] = []
+        direct = requested = None
+        has_request = any(g["requested"] for g in gaps.values())
+        while page := rows.fetchmany(48):
+            for row in page:
+                seq = row["seq"]
+                if seq in delivered_above or self._is_housekeeping_system_note(row["kind"], row["metadata_json"]):
+                    continue
+                gap = gaps.get(seq)
+                if gap and gap["requested"] and requested is None:
+                    requested = seq
+                elif gap and gap["deferred"] and not gap["requested"]:
+                    continue
+                if len(first) < capacity:
+                    first.append(seq)
+                if direct is None and row["kind"] in ("proposal", "critique") and row["author_seat"] != seat:
+                    signal = json.loads(row["metadata_json"] or "{}").get("autopilot")
+                    if (isinstance(signal, dict) and signal.get("explicit") is True
+                            and signal.get("status") in ("discuss", "handoff")
+                            and isinstance(signal.get("to"), list) and seat in signal["to"]):
+                        direct = seq
+            if len(first) == capacity and direct is not None and (not has_request or requested is not None):
+                break
+        reserved = {seq for seq in (direct, requested) if seq is not None}
+        selected = [seq for seq in first if seq not in reserved][:capacity - len(reserved)] + sorted(reserved)
+        if not selected:
+            return []
+        result = conn.execute(
+            "SELECT * FROM events WHERE room_id=? AND seq IN (" + ",".join("?" for _ in selected) + ") ORDER BY seq",
+            (room_id, *selected),
         )
-        for row in recent:
-            signal = json.loads(row["metadata_json"] or "{}").get("autopilot")
-            if (isinstance(signal, dict) and signal.get("explicit") is True
-                    and signal.get("status") in ("discuss", "handoff")
-                    and isinstance(signal.get("to"), list) and seat in signal["to"]):
-                requested = conn.execute("SELECT * FROM events WHERE room_id=? AND seq=?", (room_id, row["seq"])).fetchone()
-                if requested is not None:
-                    return first[:capacity - 1] + [self._row_to_event(requested)]
-        return first
+        return [self._row_to_event(row) for row in result]
+
+    @staticmethod
+    def _own_checkpoints(conn: sqlite3.Connection, room_id: str, seat: str, thread_id: str,
+                         events: List[Dict[str, Any]]) -> set:
+        """Abbreviate a checkpoint only with evidence the same native session produced it."""
+        own = set()
+        for event in events:
+            meta = event.get("metadata") or {}
+            if event["author_seat"] != seat or not meta.get("partial_checkpoint") or not meta.get("run_id"):
+                continue
+            row = conn.execute("SELECT seat_states_json FROM runs WHERE room_id=? AND run_id=?",
+                               (room_id, meta["run_id"])).fetchone()
+            state = parse_status_states(row[0]).get(seat) if row else None
+            if isinstance(state, dict) and state.get("thread_id") == thread_id:
+                own.add(event["seq"])
+        return own
+
+    @staticmethod
+    def _projection_author(event: Dict[str, Any]) -> str:
+        author = event["author_seat"]
+        meta = event.get("metadata") or {}
+        if author == "user":
+            recips = ", ".join("@" + h for h in event.get("target_seats", []))
+            is_sys_note = event.get("kind") == "system_note" and not (meta.get("queued_guidance") or meta.get("steer"))
+            speaker = "System" if is_sys_note else "User"
+            who = speaker + (" -> " + recips if recips else "")
+        elif meta.get("partial_checkpoint") or meta.get("terminal_notice"):
+            who = f"@{author} (interrupted partial checkpoint)" if meta.get("partial_checkpoint") else f"@{author} (terminal notice)"
+        else:
+            who = f"@{author}" + (f" ({meta['model']})" if meta.get("model") else "")
+        return redact_text(who)
+
+    def _render_history(self, lines: List[str], footer: str, max_chars: int, relevant: List[Dict[str, Any]],
+                        gaps: Dict[int, Dict[str, Any]], own: set) -> Dict[str, Any]:
+        complete, partial, sources = [], [], []
+        if relevant:
+            lines.append("\n## Group Chat History (includes @-addressed exchanges with other participants so you stay fully in sync)")
+            authors = [self._projection_author(event) for event in relevant]
+            contents = [redact_text(event["content"]) for event in relevant]
+            free = max(0, max_chars - len("\n".join(lines + [footer])) - sum(len(who) + 5 for who in authors))
+            lengths = []
+            for event, content in zip(relevant, contents):
+                seq = event["seq"]
+                gap = gaps.get(seq)
+                if gap and gap["chars"] == len(content):
+                    lengths.append(sum(len(f"[#{seq} {a}:{b}]\n") + b - a + 1 for a, b in gap["missing"]) - 1)
+                else:
+                    lengths.append(min(384, len(content)) if seq in own else len(content))
+            # Even a long current question should leave room for peer requests and catch-up.
+            latest_cap = min(LATEST_EVENT_CAP, max(free // 2, free - 128 * (len(lengths) - 1)))
+            caps = _allocate_event_caps(lengths, free, latest_cap=latest_cap)
+            for event, who, content, cap in zip(relevant, authors, contents, caps):
+                seq = event["seq"]
+                body, receipt = event_excerpt(content, seq, cap, gaps.get(seq), seq in own and seq not in gaps)
+                if not body and content:
+                    continue
+                lines.append(f"[{who}]: {body}")
+                if receipt is None:
+                    complete.append(seq)
+                    sources.append({"seq": seq, "chars": len(content), "ranges": [[0, len(content)]]})
+                else:
+                    partial.append(receipt)
+                    sources.append(receipt)
+        return {"projected_seqs": complete, "projected_ranges": partial, "projected_sources": sources}
 
     def build_projection(
         self,
@@ -603,6 +677,8 @@ class EventLogRunsMixin:
         last_seq = session["last_projected_seq"] if session else 0
         delivered_above = set(session.get("delivered_seqs") or []) if session else set()
 
+        gaps = {g["seq"]: g for g in (session or {}).get("context_gaps", [])} if has_warm_thread else {}
+        own: set = set()
         cold_start_floor_seq = 0
         if has_warm_thread and clean_mode not in ("discuss", "critique"):
             # Warm-thread fast path: avoid loading 250 full historical events when only catch-up
@@ -624,7 +700,8 @@ class EventLogRunsMixin:
                     if cur_row is not None:
                         current = [self._row_to_event(cur_row)]
                 relevant = self._warm_backlog(
-                    conn, room_id, seat, current_round_id, last_seq, delivered_above, 12 - len(current)) + current
+                    conn, room_id, seat, current_round_id, last_seq, delivered_above, 12 - len(current), gaps) + current
+                own = self._own_checkpoints(conn, room_id, seat, session["external_thread_id"], relevant)
         else:
             events = self.list_events(room_id, limit=250)
             max_seq = events[-1]["seq"] if events else 0
@@ -644,7 +721,11 @@ class EventLogRunsMixin:
                         )
                     )
                     and not self._is_same_round_peer_answer(e, current_round_id, seat)
+                    and not gaps.get(e["seq"], {}).get("deferred")
                 ][-12:]
+                if has_warm_thread:
+                    with self._read() as conn:
+                        own = self._own_checkpoints(conn, room_id, seat, session["external_thread_id"], relevant)
             else:
                 # Exclude peer answers from the SAME concurrent round so responses stay independent,
                 # and exclude internal Concile housekeeping notes (Autopilot/Auto-Compact banners).
@@ -691,33 +772,7 @@ class EventLogRunsMixin:
         if prompt_override:
             footer += "\n[User]: " + truncate_text(redact_text(str(prompt_override).strip()), max_chars - len(header) - len(footer) - 200)
         lines = [header]
-        projected_seqs = []
-        if relevant:
-            lines.append("\n## Group Chat History (includes @-addressed exchanges with other participants so you stay fully in sync)")
-            authors = []
-            for event in relevant:
-                author = event["author_seat"]
-                meta = event.get("metadata") or {}
-                if author == "user":
-                    recips = ", ".join("@" + h for h in event.get("target_seats", []))
-                    is_sys_note = event.get("kind") == "system_note" and not (meta.get("queued_guidance") or meta.get("steer"))
-                    speaker = "System" if is_sys_note else "User"
-                    who = speaker + (" -> " + recips if recips else "")
-                elif meta.get("partial_checkpoint") or meta.get("terminal_notice"):
-                    who = f"@{author} (interrupted partial checkpoint)" if meta.get("partial_checkpoint") else f"@{author} (terminal notice)"
-                else:
-                    who = f"@{author}" + (f" ({meta['model']})" if meta.get("model") else "")
-                authors.append(redact_text(who))
-            free = max_chars - len("\n".join(lines + [footer])) - sum(len(who) + 5 for who in authors)
-            caps = _allocate_event_caps([len(e["content"]) for e in relevant], max(0, free))
-            for event, who, cap in zip(relevant, authors, caps):
-                if cap <= 0:
-                    continue
-                content = redact_text(event["content"])
-                # Account for the label and truncation marker before acknowledging this event.
-                body = truncate_text(content, cap)[:cap]
-                lines.append(f"[{who}]: {body}")
-                projected_seqs.append(int(event["seq"]))
+        history = self._render_history(lines, footer, max_chars, relevant, gaps, own)
         lines.append(footer)
         projected_text = "\n".join(lines)
         return {
@@ -726,8 +781,8 @@ class EventLogRunsMixin:
             "mode": clean_mode,
             "text": projected_text,
             "max_seq": max_seq,
-            "projected_seqs": projected_seqs,
+            **history,
             "cold_start_floor_seq": cold_start_floor_seq,
-            "included_events": len(projected_seqs) + len(decisions),
+            "included_events": len(history["projected_sources"]) + len(decisions),
             "session": session,
         }

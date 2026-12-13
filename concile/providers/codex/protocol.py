@@ -28,7 +28,10 @@ THREAD_ITEM_TYPES: Tuple[str, ...] = schema.THREAD_ITEM_TYPES
 ERROR_INFOS: Tuple[str, ...] = schema.ERROR_INFOS
 
 # `codexErrorInfo` values that mean the account hit a quota or rate limit (`ProviderFailure.cls == "usage_limit"`).
-USAGE_LIMIT_ERROR_INFOS: FrozenSet[str] = frozenset({"usageLimitExceeded", "rateLimitExceeded"}) & frozenset(ERROR_INFOS)
+SPEND_LIMIT_ERROR_INFOS: FrozenSet[str] = frozenset({
+    "apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded",
+})
+USAGE_LIMIT_ERROR_INFOS: FrozenSet[str] = SPEND_LIMIT_ERROR_INFOS | {"usageLimitExceeded", "rateLimitExceeded"}
 
 _warned: Set[Tuple[str, str]] = set()
 _warned_lock = threading.Lock()

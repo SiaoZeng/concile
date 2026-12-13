@@ -328,6 +328,49 @@ def native_compaction(parsed_slash: Any, provider: str, instance: Any) -> bool:
                 and seat_execution_kind("compact", provider, instance.capabilities) == "native")
 
 
+def goal_outcome(out: Dict[str, Any], *, native: bool, has_reply: bool) -> Tuple[str, bool]:
+    """Return ledger status and whether an ended contribution awaits a user's verdict."""
+    if out.get("goal_cleared"):
+        return "cancelled", False
+    state = out.get("goal_state") if isinstance(out.get("goal_state"), dict) else {}
+    status = map_codex_goal_status(str(state.get("status") or ""))
+    if status and status != "active":
+        return status, False
+    if native or not has_reply or out.get("incomplete"):
+        return "", False  # an unobserved native operation needs recovery
+    return "blocked", True
+
+
+def normalize_counters(raw: Dict[str, Any], previous: Dict[str, Any], same_session: bool,
+                       cost: Any) -> Tuple[Dict[str, Any], Optional[float]]:
+    """Convert cumulative samples to deltas within one confirmed session only."""
+    sample = dict(raw)
+    try:
+        amount = float(cost) if cost is not None else None
+    except (TypeError, ValueError, OverflowError):
+        amount = None
+    if amount is not None and (not math.isfinite(amount) or amount < 0):
+        amount = None
+    if sample.get("cost_scope") == "session":
+        prior = previous.get("session_cost_usd") if same_session else 0
+        sample.pop("cost_usd", None)
+        if amount is not None:
+            sample["session_cost_usd"] = amount
+        if amount is None or not isinstance(prior, (float, int)) or amount < prior:
+            sample["cost_uncertain"] = True
+            amount = None
+        else:
+            amount = round(amount - prior, 8)
+    if sample.get("token_scope") == "thread":
+        total = sample.get("total_tokens")
+        prior = previous.get("total_tokens") if same_session else 0
+        if type(total) is int and type(prior) is int and total >= prior:
+            sample["turn_tokens"] = total - prior
+        else:
+            sample["turn_tokens"] = None
+    return sample, amount
+
+
 def usage_to_persist(prev_usage: Any, usage: TurnUsage, *, native_compact: bool, reply_seq: int,
                      active_context_compaction: bool) -> Optional[Dict[str, Any]]:
     """The seat session's `last_usage` after a completed turn (None: keep it). A native compaction writes the
@@ -398,6 +441,7 @@ def seat_turn_facts(
         "output_schema": workflow_schema,
         "goal_mode": bool(seat_goal_id),
         "budget_tokens": budget_tokens,
+        "goal_token_budget": seat_goal.get("budget_tokens") if seat_goal else None,
         "on_goal_event": on_goal_event,
         "on_mutating_send": on_mutating_send,
         "max_budget_usd": min(rem_budget_usd or workflow_usd, workflow_usd) if workflow_usd else rem_budget_usd,
@@ -674,8 +718,13 @@ class SeatTurn:
             lock_acquired=False, is_btw=w.is_btw_slash,
             read_only_enforced=bool(st.policy.get("blocks_file_writes")), has_goal=bool(st.goal_id),
             workflow_turn=self.req.workflow_prompt is not None)
-        st.lock_acquired, st.ticket = st.seat_lock.admit(w.queue_order, queue_if_busy=not can_bypass)
-        st.sidecar = can_bypass and not st.lock_acquired
+        # Some read-only transports cannot fork a session at all. On those seats an idle /btw
+        # must use the same independent process as a busy /btw, even before the first normal turn.
+        if can_bypass and registry.requires_stateless_sidecar(self.host.instances.seat_instance(self.cfg)):
+            st.sidecar = True
+        else:
+            st.lock_acquired, st.ticket = st.seat_lock.admit(w.queue_order, queue_if_busy=not can_bypass)
+            st.sidecar = can_bypass and not st.lock_acquired
         if st.sidecar:
             st.run_key = f"{w.room_id}:{st.handle}:btw:{w.run_id}"
         elif not st.lock_acquired:
@@ -1032,7 +1081,7 @@ class SeatTurn:
         slash = self.req.parsed_slash
         q_body = redact_text(str((slash.arg if slash else "") or w.prompt or "").strip())
         parts_sc = [
-            f"SIDE QUESTION (`/btw`, READ-ONLY, LIVE SIDECAR): @{handle} is currently busy in an ongoing turn. "
+            f"SIDE QUESTION (`/btw`, READ-ONLY, LIVE SIDECAR) for @{handle}. "
             "Answer the user's side question concisely and immediately using the live room context below "
             "(and read-only workspace inspection only if needed). Do NOT modify files, run shell commands, "
             "or interrupt the active task.",
@@ -1078,7 +1127,7 @@ class SeatTurn:
             try:
                 return self._invoke(st.proj["text"], st.thread_id or None)
             except SessionResumeError:
-                if (st.mutating_sent or st.goal_id or st.isolated_command
+                if (st.mutating_sent or st.goal_id or st.isolated_command or st.sidecar or st.btw_fork
                         or st.session.get("transport") == ROOM_FORK_PENDING_TRANSPORT):
                     raise
                 return self._retry_with_full_history()
@@ -1102,7 +1151,7 @@ class SeatTurn:
             w.room_id, target_seat=st.handle, mode=w.mode, current_round_id=w.round_id,
             prompt_override=w.ap_prompt_override, extra_instruction=st.ap_instruction,
             parallel_writers=w.effective_parallel, force_full_history=True, room=w.room)
-        if not st.native_slash and self.req.workflow_prompt is None:
+        if not st.isolated_command and self.req.workflow_prompt is None:
             st.projected_seqs = list(st.proj.get("projected_seqs") or [])
             self._apply_queued_notes(st.proj, st.projected_seqs)
         st.thread_id = ""
@@ -1182,7 +1231,7 @@ class SeatTurn:
         # A pure continuation adds no user/peer input. Observe an autonomous provider turn
         # without submitting the scheduler's continuation instruction a second time.
         if (w.autopilot_active and w.ap_round > 1 and not w.question_ev and not st.projected_seqs
-                and not st.queued_notes and not req.parsed_slash and req.workflow_prompt is None):
+                and not st.proj.get("projected_ranges") and not st.queued_notes and not req.parsed_slash and req.workflow_prompt is None):
             facts["observe_continuation"] = True
         st.provider_failure = None
         st.trace = AttemptTrace(native_session_id=str(tid or ""))
@@ -1304,6 +1353,15 @@ class SeatTurn:
         if st.attempt_id:
             host.ledger.update_attempt(st.attempt_id, external_thread_id=clean_tid, fence=st.leases.seat_fence)
 
+    def _history_receipt(self, delivered: bool = True) -> Dict[str, Any]:
+        st = self.st
+        if (not delivered or st.isolated_command or st.sidecar or st.btw_fork
+                or self.req.workflow_prompt is not None):
+            return {}
+        ranges = st.proj.get("projected_ranges") or []
+        return {"floor_seq": int(st.proj.get("cold_start_floor_seq") or 0),
+                **({"projected_ranges": ranges} if ranges else {})}
+
     def _on_context_delivered(self) -> None:
         # I7: Acknowledge ONLY the exact events projected into this turn AFTER the provider confirms receipt.
         st = self.st
@@ -1312,9 +1370,10 @@ class SeatTurn:
         if st.sidecar or st.btw_fork:
             st.context_delivered = True
             return
-        if st.projected_seqs:
+        receipt = self._history_receipt()
+        if st.projected_seqs or receipt.get("projected_ranges"):
             self.host.log.acknowledge_delivered_events(
-                self.w.room_id, st.handle, st.projected_seqs, floor_seq=int(st.proj.get("cold_start_floor_seq") or 0),
+                self.w.room_id, st.handle, st.projected_seqs, **receipt,
                 guard=self._assert_fences)
         else:
             self._assert_fences()
@@ -1387,6 +1446,9 @@ class SeatTurn:
         """A completed turn: usage, reply event, I7 acknowledgement, goal checkpoint, `completed` state."""
         st, w, host = self.st, self.w, self.host
         elapsed_ms = int((time.monotonic() - st.started) * 1000)
+        if (native_compaction(self.req.parsed_slash, st.provider, st.instance)
+                and not registry.compact_confirmed(st.instance, out)):
+            raise keyed_error(TurnExecutionError, registry.COMPACT_UNCONFIRMED)
         new_tid = "" if st.sidecar else (st.thread_id if st.btw_fork else str(out.get("thread_id") or st.thread_id))
         if (not st.sidecar and not st.btw_fork and new_tid
                 and (st.leases.session_lease is None or st.leases.session_lease["external_thread_id"] != new_tid)):
@@ -1408,9 +1470,10 @@ class SeatTurn:
                                 transport=transport, elapsed_ms=elapsed_ms, seat_signal=seat_signal,
                                 delivered=delivered)
         if delivered is not None:
-            self._acknowledge(ev, usage, delivered, new_tid=new_tid, transport=transport)
+            self._acknowledge(ev, usage, delivered, new_tid=new_tid, transport=transport,
+                              receipt=self._history_receipt(bool(out.get("prompt_delivered", True))))
         if st.goal_id and st.attempt_id:
-            self._checkpoint_goal(out, usage, resp_text=resp_text, new_tid=new_tid, elapsed_ms=elapsed_ms)
+            self._checkpoint_goal(out, usage, event_id=ev["event_id"], resp_text=resp_text, new_tid=new_tid, elapsed_ms=elapsed_ms)
         st.finished.set()
         host.log.coalescer.update_seat(w.run_id, st.handle, {
             "status": "completed",
@@ -1445,12 +1508,13 @@ class SeatTurn:
         cost_raw = out.get("cost_usd")
         if cost_raw is None and isinstance(out.get("cost"), dict):
             cost_raw = out["cost"].get("total")
-        try:
-            st.cost_usd = float(cost_raw) if cost_raw is not None else 0.0
-        except (TypeError, ValueError, OverflowError):
-            cost_raw, st.cost_usd = None, 0.0
-        if not math.isfinite(st.cost_usd) or st.cost_usd < 0:
-            cost_raw, st.cost_usd = None, 0.0
+        prior = st.session.get("last_usage") or {}
+        same = bool(st.session.get("external_thread_id") and
+                    st.session["external_thread_id"] == (out.get("thread_id") or st.thread_id)
+                    and not st.btw_fork and not st.sidecar)
+        usage_raw, cost_raw = normalize_counters(usage_raw, prior, same, cost_raw if cost_raw is not None
+                                                 else usage_raw.get("cost_usd"))
+        st.cost_usd = cost_raw or 0.0
         in_toks = int(usage_raw.get("input_tokens") or usage_raw.get("inputTokens") or 0)
         out_toks = int(usage_raw.get("output_tokens") or usage_raw.get("outputTokens") or 0)
         st.total_tokens = int(usage_raw.get("total_tokens") or usage_raw.get("totalTokens") or (in_toks + out_toks))
@@ -1461,7 +1525,11 @@ class SeatTurn:
             "total_tokens": st.total_tokens,
             **({"cost_usd": round(st.cost_usd, 6)} if cost_raw is not None else {}),
         })
-        return TurnUsage(raw=usage_raw, input_tokens=in_toks, total_tokens=st.total_tokens, cost_raw=cost_raw,
+        if st.goal and (usage_raw.get("token_scope") == "thread" or "goal_tokens" in usage_raw):
+            goal_total = usage_raw.get("goal_tokens")
+            used = int(st.goal.get("used_tokens") or 0)
+            st.total_tokens = max(0, goal_total - used) if type(goal_total) is int else 0
+        return TurnUsage(raw=usage_raw, input_tokens=in_toks, total_tokens=telemetry["total_tokens"], cost_raw=cost_raw,
                          cost_usd=st.cost_usd, telemetry=telemetry)
 
     def _append_reply(self, out: Dict[str, Any], usage: TurnUsage, *, resp_text: str, resp_model: str,
@@ -1471,6 +1539,7 @@ class SeatTurn:
         plan_payload = out.get("plan") if out.get("plan") else None
         diff_payload = out.get("diff") if out.get("diff") else None
         rate_limits_payload = out.get("rate_limits") if isinstance(out.get("rate_limits"), dict) else None
+        ranges = self._history_receipt(bool(out.get("prompt_delivered", True))).get("projected_ranges")
         return self.host.log.append_event(
             w.room_id,
             author_seat=st.handle, guard=self._assert_fences,
@@ -1483,7 +1552,10 @@ class SeatTurn:
                 "instance": self.host.instances.seat_instance_id(self.cfg),
                 "label": self.cfg.get("label", st.handle),
                 "model": resp_model,
-                "effort": st.effort or out.get("effort") or "",
+                "effort": out.get("confirmed_effort", st.effort or out.get("effort") or ""),
+                **({"requested_effort": st.effort} if "confirmed_effort" in out else {}),
+                **{k: out[k] for k in ("requested_model", "model_reroute_reason", "forwarded_extra_dirs") if k in out},
+                **({"delivered_ranges": ranges} if ranges else {}),
                 "access_mode": st.effective_access_mode,
                 "configured_access_mode": st.access_mode,
                 "effective_access_mode": st.effective_access_mode,
@@ -1491,8 +1563,8 @@ class SeatTurn:
                 "duration_ms": elapsed_ms,
                 **({"delivered_seqs": delivered} if delivered is not None else {}),
                 **({"slash": slash.name} if slash else {}),
-                **({"btw_sidecar": True} if st.sidecar else {}),
-                **({"btw_fork": True} if st.btw_fork else {}),
+                **({"btw_sidecar": True} if st.sidecar or out.get("btw_sidecar") else {}),
+                **({"btw_fork": True} if st.btw_fork and not out.get("btw_sidecar") else {}),
                 **({"goal_id": st.goal_id} if st.goal_id else {}),
                 **({"workflow_id": w.active_workflow_id} if w.active_workflow_id else {}),
                 **({"autopilot": {**seat_signal, "round": w.ap_round, "max_rounds": w.ap_max_rounds}}
@@ -1515,7 +1587,7 @@ class SeatTurn:
         )
 
     def _acknowledge(self, ev: Dict[str, Any], usage: TurnUsage, delivered: List[int], *, new_tid: str,
-                     transport: str) -> None:
+                     transport: str, receipt: Dict[str, Any]) -> None:
         # I7: Acknowledge ONLY the exact events actually transmitted into this turn PLUS this seat's own reply
         # seq. Never jump `last_projected_seq` past parallel peer events or unprojected history (e.g. Codex
         # `review/start`, standalone `/compact`/`/goal clear`, or native AGY slash without history).
@@ -1530,20 +1602,25 @@ class SeatTurn:
             st.instance.open_session(SeatRef(w.room_id, st.handle)).reset_warm_session(st.run_key)
         self.host.log.acknowledge_delivered_events(
             w.room_id, st.handle, ack_seqs, guard=self._assert_fences, external_thread_id=new_tid,
-            transport=transport, last_usage=persisted, floor_seq=int(st.proj.get("cold_start_floor_seq") or 0))
+            transport=transport, last_usage=persisted, **receipt)
 
-    def _checkpoint_goal(self, out: Dict[str, Any], usage: TurnUsage, *, resp_text: str, new_tid: str,
+    def _checkpoint_goal(self, out: Dict[str, Any], usage: TurnUsage, *, event_id: str, resp_text: str, new_tid: str,
                          elapsed_ms: int) -> None:
         st, w, host = self.st, self.w, self.host
         tok_delta = st.total_tokens
-        state = out.get("goal_state") if isinstance(out.get("goal_state"), dict) else {}
-        final_g_status = "cancelled" if out.get("goal_cleared") else map_codex_goal_status(str(state.get("status") or ""))
-        if not final_g_status or final_g_status == "active":
-            if w.multi_seat_goal and resp_text.strip():
-                final_g_status = "completed"
-            else:
-                raise TurnExecutionError(t("goal.end_unobserved", w.run_locale), partial_text=resp_text,
-                                         thread_id=new_tid, outcome_unknown=True)
+        final_g_status, review = goal_outcome(
+            out, native=bool(st.caps and st.caps.native_goal == "thread_api"), has_reply=bool(resp_text.strip()))
+        if not final_g_status:
+            raise TurnExecutionError(t("goal.end_unobserved", w.run_locale), partial_text=resp_text,
+                                     thread_id=new_tid, outcome_unknown=True)
+        checkpoint = dict((st.goal or {}).get("checkpoint") or {})
+        checkpoint.pop("review_event_id", None)
+        if review:
+            checkpoint["review_event_id"] = event_id
+        if usage.telemetry.get("cost_uncertain") and (st.goal or {}).get("budget_usd") is not None:
+            checkpoint["cost_uncertain"] = True
+            if final_g_status not in TERMINAL_GOAL_STATUSES:
+                final_g_status = "budget_limited"
         after_anchor = capture_workspace_anchor(st.workspace, prior_anchor=st.before_anchor)
         host.ledger.update_attempt(
             st.attempt_id, status="completed", external_thread_id=new_tid,
@@ -1553,6 +1630,7 @@ class SeatTurn:
         )
         updated_g = host.ledger.transition_goal(
             st.goal_id, status=final_g_status, external_thread_id=new_tid, used_tokens_delta=tok_delta,
+            checkpoint=checkpoint,
             used_usd_delta=st.cost_usd, used_seconds_delta=max(0, int(round(elapsed_ms / 1000.0))),
             fence=st.leases.seat_fence,
         )
@@ -1568,9 +1646,17 @@ class SeatTurn:
         err = self._classify(exc)
         if isinstance(err.usage, dict) and err.usage:
             try:
-                st.total_tokens = max(st.total_tokens, int(err.usage.get("total_tokens") or 0))
-            except (TypeError, ValueError):
-                logger.debug("seat error usage has no integer total_tokens", exc_info=True)
+                usage = self._measure_usage({"usage": err.usage, "thread_id": err.thread_id})
+                if any(key in err.usage for key in ("cost_scope", "cost_usd", "token_scope")):
+                    err.usage = usage.telemetry
+                if "session_cost_usd" in err.usage and not st.sidecar and not st.btw_fork:
+                    bound = host.log.get_seat_session(w.room_id, st.handle) or {}
+                    if err.thread_id and bound.get("external_thread_id") == err.thread_id:
+                        host.log.update_seat_session_meta(
+                            w.room_id, st.handle, guard=self._assert_fences,
+                            last_usage={**(bound.get("last_usage") or {}), "session_cost_usd": err.usage["session_cost_usd"]})
+            except Exception:
+                logger.warning("could not checkpoint failed turn usage", exc_info=True)
         # An error can carry an untrusted or stale thread ID. Only a successful fenced binding may replace the
         # canonical session.
         seat_patch: Dict[str, Any] = {"status": err.status, "error": err.message, "activity": "",
@@ -1583,6 +1669,8 @@ class SeatTurn:
             seat_patch["thread_id"] = err.thread_id
         if isinstance(err.usage, dict) and err.usage:
             seat_patch["usage"] = redact_nested(err.usage)
+            if "cost_usd" in err.usage:
+                seat_patch.update(cost_usd=st.cost_usd, cost_reported=True)
         try:
             # The failed/interrupted seat's state and its partial checkpoint commit together, now, instead of
             # waiting for slow sibling peers in `finish_run()` (which retries a failure).
@@ -1659,8 +1747,12 @@ class SeatTurn:
                     next_g_stat = "usage_limited"
                 else:
                     next_g_stat = "interrupted" if err.status in ("cancelled", "interrupted") else "failed"
+                checkpoint = dict(cur_g["checkpoint"])
+                checkpoint.pop("review_event_id", None)
+                if (err.usage or {}).get("cost_uncertain") and cur_g.get("budget_usd") is not None:
+                    checkpoint["cost_uncertain"] = True
                 updated_g = host.ledger.transition_goal(
-                    st.goal_id, status=next_g_stat, used_tokens_delta=st.total_tokens, used_usd_delta=st.cost_usd,
+                    st.goal_id, status=next_g_stat, checkpoint=checkpoint, used_tokens_delta=st.total_tokens, used_usd_delta=st.cost_usd,
                     used_seconds_delta=max(0, int(round(elapsed_ms / 1000.0))),
                     last_reconcile={"stage": 4 if next_g_stat == "needs_reconcile" else 3, "reason": err.message,
                                     "workspace_diff": diff_info, "reconciled_at": time.time()},

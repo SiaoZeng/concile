@@ -71,6 +71,8 @@ from concile.providers.pi.driver import create_adapter as create_pi_adapter
 
 logger = get_logger(__name__)
 
+COMPACT_UNCONFIRMED = "compact.native_unconfirmed"
+READ_ONLY_STREAM = "policy.read_only_stream"
 _STEER_KEY = "supports_mid_turn_steering"
 _INTERVIEW_KEY = "supports_structured_interview"
 
@@ -403,6 +405,27 @@ def bind_instance(
 def access_policy(inst: Instance, access_mode: str, *, approval_bridge_enabled: bool) -> Dict[str, Any]:
     """Raw access policy (`resolve_*_access_policy` shape) of `access_mode` on a bound instance."""
     return inst.driver.access_policy(inst.spec, inst.adapter, access_mode, approval_bridge_enabled=approval_bridge_enabled)
+
+
+def requires_stateless_sidecar(inst: Union[Instance, Unavailable]) -> bool:
+    """The AGY read-only transport cannot make an isolated session fork, even on an idle seat."""
+    return isinstance(inst, Instance) and inst.spec.driver == "antigravity"
+
+
+def capabilities_for_access(inst: Instance, access_mode: str) -> Capabilities:
+    """Capabilities of this seat's actual transport, including the protected read-only route."""
+    if (inst.spec.driver == "antigravity" and inst.capabilities.transport == "acp"
+            and (access_mode or "read-only").strip().lower() == "read-only"):
+        return inst.driver.spec.capabilities({**dict(inst.spec.config), "transport": "stream-json"})
+    return inst.capabilities
+
+
+def compact_confirmed(inst: Instance, out: Mapping[str, Any]) -> bool:
+    """AGY must acknowledge the native command. A text reply with the right id is insufficient."""
+    if inst.spec.driver != "antigravity":
+        return True
+    return (out.get("compact_confirmed") is True and out.get("transport") == "agy_acp_stdio"
+            and bool(out.get("thread_id")) and not out.get("incomplete"))
 
 
 def _advertised_capabilities(adapter: Any) -> Optional[Mapping[str, Any]]:

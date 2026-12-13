@@ -1,0 +1,25 @@
+{
+  "version": "codex-cli 0.171.0",
+  "required": {
+    "thread/read": [
+      "threadId"
+    ],
+    "thread/turns/list": [
+      "threadId"
+    ],
+    "turn/start": [
+      "input",
+      "threadId"
+    ],
+    "thread/goal/set": [
+      "threadId"
+    ],
+    "thread/compact/start": [
+      "threadId"
+    ]
+  },
+  "limit_errors": [
+    "usageLimitExceeded",
+    "rateLimitExceeded"
+  ]
+}

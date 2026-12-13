@@ -208,6 +208,7 @@ class _AcpTurnTracker:
         self.latest_plan: Any = None
         self.usage: Dict[str, Any] = {}
         self.stop_reason: str = ""
+        self.confirmed_effort: str = ""
         self.error: str = ""
         self.cancelled: bool = False
         self.cancel_event = threading.Event()
@@ -989,19 +990,16 @@ class AcpClient:
                                         id=want_sid, detail=redact_text(str(exc.rpc_message))))
         return None
 
-    def _fork_session(self, base_params: Dict[str, Any], want_sid: str, *, strict_resume: bool) -> Tuple[str, bool, Dict[str, Any]]:
+    def _fork_session(self, base_params: Dict[str, Any], want_sid: str) -> Tuple[str, bool, Dict[str, Any]]:
+        # A failed side question is not a lost parent. Never trigger ordinary resume recovery for it.
         try:
             res = self._request("session/fork", {**base_params, "sessionId": want_sid}, timeout=_SESSION_TIMEOUT)
         except RpcRemoteError as exc:
-            lost = self._session_lost(exc, want_sid)
-            if lost is not None:
-                raise lost from exc
-            if strict_resume:
-                raise SessionResumeError(f"ACP `session/fork` failed for {want_sid!r}: {exc.rpc_message}") from exc
-            raise
+            raise RuntimeError(t("session.fork_unconfirmed", None)) from exc
         new_sid = str(res.get("sessionId") or res.get("session_id") or "").strip()
-        if not new_sid:
-            raise RuntimeError("ACP `session/fork` returned no sessionId")
+        with self._state_lock:
+            if not new_sid or new_sid == want_sid or new_sid in self._open_sessions:
+                raise RuntimeError(t("session.fork_unconfirmed", None))
         self._remember_session(new_sid, res)
         return new_sid, False, res
 
@@ -1026,6 +1024,8 @@ class AcpClient:
                         f"ACP provider `{self._provider_id}` returned method-not-found for `{method_name}`.") from exc
                 return self._new_session(base_params, recreated=True)
             bound_sid = str(res.get("sessionId") or res.get("session_id") or want_sid).strip()
+            if strict_resume and bound_sid != want_sid:
+                raise SessionResumeError(f"ACP `{method_name}` returned an unexpected session id.")
             self._remember_session(bound_sid, res)
             return bound_sid, False, res
         raise AssertionError("unreachable: _resume_session needs at least one method")
@@ -1036,6 +1036,10 @@ class AcpClient:
         want_sid = (session_id or "").strip()
         base_params: Dict[str, Any] = {"cwd": cwd, "mcpServers": []}
         if not want_sid:
+            if fork_session:
+                raise RuntimeError(t("session.fork_unconfirmed", None))
+            if strict_resume:
+                raise SessionResumeError("Strict ACP resume requires a session id.")
             return self._new_session(base_params, recreated=False)
         with self._state_lock:
             if not fork_session and want_sid in self._open_sessions:
@@ -1044,10 +1048,9 @@ class AcpClient:
             can_fork = self._supports_fork_session
             order = self._flavor.resume_methods
         if fork_session:
-            if can_fork:
-                return self._fork_session(base_params, want_sid, strict_resume=strict_resume)
-            if strict_resume:
-                raise SessionResumeError(f"ACP provider `{self._provider_id}` does not advertise `session/fork` capability.")
+            if not can_fork:
+                raise RuntimeError(t("session.fork_unconfirmed", None))
+            return self._fork_session(base_params, want_sid)
         methods = [m for m in order if advertised[m]]
         if methods:
             return self._resume_session(base_params, want_sid, methods, strict_resume=strict_resume)
@@ -1079,7 +1082,8 @@ class AcpClient:
             self._session_settings[sid] = merged
         return merged
 
-    def _select_model(self, sid: str, settings: Dict[str, Any], requested: Optional[str], *, effort: Optional[str] = None) -> str:
+    def _select_model(self, sid: str, settings: Dict[str, Any], requested: Optional[str], *,
+                      effort: Optional[str] = None, tracker: Optional[_AcpTurnTracker] = None) -> str:
         """Select the requested model (`session/set_config_option`, else `session/set_model`) and thought level.
 
         The catalog's default-model selector is the provider id itself; a model the agent does not confirm
@@ -1118,10 +1122,16 @@ class AcpClient:
                     self._session_settings[sid] = merged
         if tl_id and eff_req and eff_req != tl_cur and (not tl_allowed or eff_req in tl_allowed):
             try:
-                self._merge_settings(sid, settings, self._request(
-                    "session/set_config_option", {"sessionId": sid, "configId": tl_id, "value": eff_req}, timeout=20.0))
+                updated = self._request("session/set_config_option",
+                                        {"sessionId": sid, "configId": tl_id, "value": eff_req}, timeout=20.0)
+                self._merge_settings(sid, settings, updated)
+                # A successful RPC alone does not acknowledge the value, nor does our cached selection.
+                _, tl_cur, _ = wire.thought_level_option(updated)
             except Exception:
-                logger.debug("ACP thought_level selection failed; keeping the current level", exc_info=True)
+                tl_cur = ""
+                logger.debug("ACP thought_level selection failed; current level unknown", exc_info=True)
+        if tracker is not None:
+            tracker.confirmed_effort = tl_cur
         return selected_model or desired
 
     # ------------------------------------------------------------------ control
@@ -1441,6 +1451,9 @@ class AcpClient:
         turn_locale = current_locale()
         provider_label = f"ACP ({self._provider_id})"
         cancel_msg = t("provider.cancelled", turn_locale, provider=provider_label)
+        # A local pregrant can bypass session/request_permission entirely.
+        if self._use_live_permissions and mode_norm not in ("turbo", "full-access", "danger-full-access"):
+            raise PermissionError(t("policy.unverified_tool_boundary", turn_locale))
         if not self._use_live_permissions:
             with self._state_lock:
                 bridge_enabled = self._approval_bridge_enabled
@@ -1469,7 +1482,7 @@ class AcpClient:
                 on_session_bound(sid, transport)  # bound before `session/prompt` is sent
             self._record_discovered_models(settings)
             try:
-                resolved_model = self._select_model(sid, settings, model, effort=effort)
+                resolved_model = self._select_model(sid, settings, model, effort=effort, tracker=tracker)
             except Exception as exc:
                 with self._state_lock:
                     stopped = self._cancel_pending_locked(sid)
@@ -1500,6 +1513,7 @@ class AcpClient:
                 "elicitation_events": list(tracker.elicitation_events), "plan": tracker.latest_plan,
                 "available_commands": self.available_commands(), "capabilities": self.capabilities(),
                 "session_recreated": session_recreated, "prompt_delivered": tracker.delivered_emitted,
+                "confirmed_effort": tracker.confirmed_effort,
             }
         finally:
             with self._state_lock:

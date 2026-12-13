@@ -822,10 +822,14 @@ class AutopilotCoordinator:
                     # A stale wake merely rechecks the current deadline. Do not pin a finished coordinator.
                     ref = weakref.ref(self)
                     CLOCK.call_at(deadline, lambda ref=ref: _wake_peer_wait(ref))
+                wait = st.peer_waits.get(target)
+                check = time.time() + max(0, wait.deadline - time.monotonic()) if wait and wait.deadline else None
                 if item.run_id != request.run_id:
-                    self.host.submit_peer(lambda req=request: self._forward_peer(req))
+                    self.host.submit_peer(lambda req=request, at=check: self._forward_peer(req, at))
+                elif check is not None:
+                    self._peer_note(request, check, sent=False)
 
-    def _forward_peer(self, request: PeerRequest) -> None:
+    def _forward_peer(self, request: PeerRequest, check_at: Optional[float] = None) -> None:
         """A queued attempt may outlive the target or a Stop. Never redirect to a replacement turn."""
         def stopped() -> bool:
             return (self._user_stopped() or self.session.superseded_ev.is_set() or self._aborting
@@ -846,12 +850,15 @@ class AutopilotCoordinator:
             sent = False
         if stopped():
             return
+        self._peer_note(request, check_at, sent=sent)
+
+    def _peer_note(self, request: PeerRequest, check_at: Optional[float], *, sent: bool) -> None:
         key = "autopilot.peer.forwarded" if sent else "autopilot.peer.deferred"
         self._note(t(key, self.locale, source=request.source, target=request.target), {
             "autopilot": True, "autopilot_event": "peer_request",
             "reason_code": "peer_forwarded" if sent else "peer_deferred",
             "source_event_id": request.event_id, "source_seat": request.source, "target_seat": request.target,
-            "signal": request.status,
+            "signal": request.status, "target_run_id": request.run_id, "check_at": check_at,
         }, what="peer request", target_seats=[request.target])
 
     def _expire_peer_wait(self) -> bool:
@@ -877,7 +884,7 @@ class AutopilotCoordinator:
                 return self._advance(decision, st.deferred, st.no_progress_streak, st.stance_key, active)
             self._note(t("autopilot.peer.overdue", self.locale, seat=handle), {
                 "autopilot": True, "autopilot_event": "peer_wait", "reason_code": "peer_wait_expired",
-                "target_seat": handle, "round": st.round,
+                "target_seat": handle, "target_run_id": wait.run_id, "round": st.round,
             }, what="peer wait")
         return False
 

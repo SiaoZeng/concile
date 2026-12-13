@@ -1008,3 +1008,82 @@ const { url, prompts } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
         thread.join(timeout=3)
         orch.close()
         log.close()
+
+
+def test_browser_context_review_and_waiting_peer(tmp_path, monkeypatch):
+    """Use keyboard confirmation, switch rooms, and verify the gap reservation survived."""
+    pw = _find_playwright_module_path()
+    if not pw or not NODE_BIN:
+        pytest.skip("Playwright/Node not installed in this environment")
+    srv, orch, log, httpd, thread, base = _start_isolated_http_server(tmp_path, monkeypatch)
+    try:
+        seats = [{"handle": "alpha", "provider": "codex", "model": "gpt-6.2-astra"},
+                 {"handle": "beta", "provider": "antigravity", "model": "gemini-4-neon"}]
+
+        def room(title):
+            return log.create_room(title=title, workspace_path=str(tmp_path / "workspace"), seat_configs=seats)["room_id"]
+
+        other = room("Waiting")
+        run = log.create_run(room_id=other, round_id="one", mode="chat", prompt_preview="ask", seat_configs=seats)
+        log.coalescer.update_seat(run["run_id"], "beta", {
+            "status": "streaming", "activity": "Tool",
+            "partial_text": '[CONCILE_STATUS status=continue to=@alpha]\n' * 42})
+        log.append_event(other, author_seat="user", kind="system_note", content="Peer deferred", metadata={
+            "autopilot_event": "peer_request", "source_seat": "alpha", "target_seat": "beta",
+            "target_run_id": run["run_id"], "check_at": time.time() + 300, "signal": "discuss"})
+        rid = room("Evidence")
+        log.upsert_seat_session(rid, "alpha", external_thread_id="warm")
+        ev = log.append_event(rid, author_seat="beta", kind="proposal", content="abcdefghij")
+        ranges = [{"seq": ev["seq"], "chars": 10, "ranges": [[0, 2], [8, 10]]}]
+        log.acknowledge_delivered_events(rid, "alpha", [], projected_ranges=ranges)
+        answer = log.append_event(rid, author_seat="alpha", kind="proposal", content="Review output",
+                                  metadata={"delivered_ranges": ranges})
+        goal = orch.ledger.create_goal(room_id=rid, seat_handle="alpha", provider="codex", objective="Check task")
+        orch.ledger.transition_goal(goal["goal_id"], status="blocked", checkpoint={"review_event_id": answer["event_id"]})
+        cap = srv.session_manager.mint_capability()["capability"]
+        script = r"""
+const { chromium } = require(process.argv[1]);
+const url = require("node:fs").readFileSync(0, "utf8");
+(async () => {
+  const browser = await chromium.launch({headless:true});
+  try {
+    const page = await browser.newPage({viewport:{width:1440,height:900}});
+    page.setDefaultTimeout(6000);
+    await page.goto(url);
+    const select = title => page.locator('.room-item-title').filter({hasText:title}).first().click();
+    await select('Evidence');
+    await page.locator('.telemetry-pill').filter({hasText:'[0,2)'}).first().waitFor();
+    async function confirm(text, body) {
+      const btn = page.locator('.ctx-chip').filter({hasText:text});
+      await btn.press('Enter');
+      await page.locator('.confirm-body').filter({hasText:body}).waitFor();
+      await page.locator('.confirm-actions .btn-primary').press('Enter');
+    }
+    await confirm('Load gap', '[2,8)');
+    const queued = page.locator('.ctx-chip:disabled').filter({hasText:'queued'});
+    await queued.waitFor();
+    await confirm('Confirm goal', 'Review output');
+    await page.locator('.ctx-chip').filter({hasText:'Confirm goal'}).waitFor({state:'detached'});
+    await select('Waiting');
+    const info = page.locator('.peer-progress').filter({hasText:'Repeated status'});
+    await info.waitFor();
+    if ((await info.count()) !== 1 || !(await info.innerText()).includes('Check in')) throw Error('peer evidence');
+    await select('Evidence');
+    await queued.waitFor();
+  } finally { await browser.close(); }
+})().catch(e => { console.error(e.message); process.exitCode = 1; });
+"""
+        proc = subprocess.run([NODE_BIN, "-e", script, pw], capture_output=True, text=True, timeout=40,
+                              input=base + "/#cap=" + cap)
+        if proc.returncode and "Executable doesn't exist" in proc.stderr:
+            pytest.skip("Chromium not installed")
+        if proc.returncode:
+            pytest.fail(proc.stderr.replace(cap, "[redacted]")[:700])
+        assert log.get_seat_session(rid, "alpha")["context_gaps"][0]["requested"]
+        assert orch.ledger.get_goal(goal["goal_id"])["status"] == "completed"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=3)
+        orch.close()
+        log.close()
