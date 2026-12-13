@@ -22,7 +22,8 @@ import itertools
 import math
 import threading
 from collections import deque
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from contextlib import contextmanager
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from concile.execution_ledger import StaleLeaseOwnerError
 from concile.i18n import resolve_locale, t
@@ -105,6 +106,22 @@ class RunRegistry:
         self.inflight_runs: Dict[str, InflightRun] = {}
         self.active_seats: Dict[str, Dict[str, Any]] = {}
         self.cancelled_runs: Set[str] = set()
+
+    @contextmanager
+    def steering_target(self, key: str, handle: str, run_id: str) -> Iterator[Optional[str]]:
+        """Pin the original seat until native steering returns. Release and Stop use the same control lock."""
+        with self.lock:
+            active = self.active_seats.get(key)
+        if not active or not run_id or active["run_id"] != run_id:
+            yield None
+            return
+        with active["control_lock"]:
+            with self.lock:
+                run = self.inflight_runs.get(run_id)
+                valid = (self.active_seats.get(key) is active and run is not None and not run.cancel_ev.is_set()
+                         and not run.seat_cancel_evs[handle].is_set() and run_id not in self.cancelled_runs)
+            # Never hold the registry lock across provider I/O.
+            yield active["instance"] if valid else None
 
 
 class Executors:

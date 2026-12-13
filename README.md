@@ -33,6 +33,7 @@ for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and
 - **Concile Autopilot & Native Auto-Compact:** Optional autonomous consensus/completion loops (`concile/autopilot.py`) and native context auto-compaction for long multi-seat sessions. Codex defaults to [hybrid compaction](docs/compaction-strategies.md). Concile checks the thread before sending waiting input and follows active native goals. Choose ∞, 12, 30, 60 or 120 rounds for the next Autopilot run. Only ∞ removes the round limit. Stop and stagnation checks remain active.
 - **Model context** — Set the requested Codex window, an Antigravity ACP budget and [automatic compaction thresholds](docs/compaction-strategies.md) by provider instance and model. The context indicator shows the last window reported by the provider.
 - Interactive ACP Autopilot turns warn after five quiet minutes and pause after fifteen without progress. Active tools and pending approvals are exempt. Set `CONCILE_IDLE_TIMEOUT=0` to allow extended silence.
+- When a seat explicitly requests discussion or hands work to a busy peer in a different round, Autopilot tries live steering where supported. After 15 minutes it reports the delay or lets the requester take one independent step within the round limit. The busy turn keeps running. Set `CONCILE_AUTOPILOT_DISCUSS_WAIT_S=0` to disable this deadline.
 - **Built-in Live Multilingual UI (`EN` / `DE` / `zh-TW`):** Instant language switching in the header (`🌐 EN` / `🌐 DE` / `🌐 繁中`), via `?lang=en|de|zh-TW`, Hermes `/concile lang <locale>`, or `CONCILE_LANG`.
 
 ---
@@ -104,9 +105,9 @@ See [docs/INSTALLATION.md](docs/INSTALLATION.md#5-runtime-tuning-lean-mcp-diet--
 
 ## Supported Providers & Access Control
 
-Concile enforces **fail-closed access policies**: brand-new rooms start ready-to-run in **`Turbo / Full-Access`** (existing rooms preserve their saved modes), while switching to `read-only` or `workspace-edit` blocks providers without a verified enforcement boundary and offers a **1-click unlock button** plus **provider-switch auto-heal**.
+New rooms start in **`Turbo / Full-Access`**. Existing rooms keep their saved modes. Switching providers preserves the requested access level. If the policy blocks that mode, the seat stays blocked until you choose a supported mode. Granting more access requires a separate edit.
 
-- **Antigravity (`agy` CLI):** Gemini 4 / Claude models, **verified `read-only`** (`--sandbox --settings` deny rules), `turbo` Turn-1 warm `stream-json` pool, `--effort`, native `/goal` start (`workspace-edit` blocked without stdio approval bridge).
+- **Antigravity (`agy` CLI):** Gemini 4 / Claude models, `read-only` (stream-json sandbox rules and ACP live permissions differ), `turbo` Turn-1 warm `stream-json` pool, `--effort`, native `/goal` start (`workspace-edit` blocked without stdio approval bridge).
 - **ChatGPT / Codex (`codex app-server`):** GPT-5.x / 6.x, reasoning effort, native `/goal` lifecycle (clean `usage_limited` lease release on quota limits), `/compact`, `/review`, `/fork`, `/grill-me`, live `/steer`, attachments, Lean/Full MCP override routing (`full-access`).
 - **Claude Code (`claude` CLI):** Opus / Sonnet / Haiku, **verified `read-only`** (`--restricted --strict-mcp-config`), **verified bidirectional `workspace-edit`** approval bridge, `full-access`, native `/goal`, `--max-budget-usd`, `--fork-session`.
 - **Pi Coding Agent (`pi --mode rpc`):** **Verified `read-only`** (`--tools read,grep,find,ls --no-mcp --no-extensions`), persistent RPC stream, native live `/steer`, warm LRU+TTL pool.

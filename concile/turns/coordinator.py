@@ -8,7 +8,7 @@ re-entered (`kick`) by the events that can change its decision and steps until i
 * a seat of a streaming wave finished (`_on_seat_done`, on the seat's thread),
 * a batch wave settled (`_on_wave_settled`, on the thread that finished its last seat),
 * Stop, supersession and `close()` (`wake`, through `AutopilotSession.wakeup_cb`),
-* the end of a rolling grace window (`DeadlineClock`).
+* the end of a rolling grace window or a peer wait (`DeadlineClock`).
 
 Phases (`Phase`): COLLECTING (waves run; completions are evaluated as they arrive) -> GRACE (rolling: the
 completions wait up to the grace window for slower peers) -> COLLECTING ... -> DRAINING (a stop is decided,
@@ -38,6 +38,7 @@ import itertools
 import threading
 import time
 import uuid
+import weakref
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Deque, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
@@ -46,9 +47,9 @@ from concile.autopilot import (
     RoundDecision,
     evaluate_autopilot_round,
     explicit_stop_decision,
+    independent_step,
     normalize_auto_mode,
     parked_seat_note,
-    parse_seat_signal,
     result_signal,
     round_cap_label,
     usage_limit_stop_decision,
@@ -59,6 +60,7 @@ from concile.orchestrator_common import detect_dissent
 from concile.services.runtime import OrchestratorClosedError
 from concile.redaction import redact_text
 from concile.turns.effects import RoomDeletionRejected
+from concile.turns.peer import PeerRequest, PeerWait, requests_from
 from concile.turns.waves import AutopilotSession, WaveKind, WaveRunner, WaveSubmitError
 from concile.workspace_evidence import (
     capture_artifact_fingerprint,
@@ -217,6 +219,7 @@ class CoordinatorState:
     finished_after_stop: List[str] = field(default_factory=list)  # the Stop reached them; they still answered
     deferred: Progress = Progress()
     last_wait_key: Tuple[str, ...] = ()
+    peer_waits: Dict[str, PeerWait] = field(default_factory=dict)
     prev_anchors: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     artifact_fps: Dict[str, Any] = field(default_factory=dict)
     round_started_ns: int = field(default_factory=time.time_ns)
@@ -260,6 +263,12 @@ class DeadlineClock:
 CLOCK = DeadlineClock()
 
 
+def _wake_peer_wait(ref: weakref.ReferenceType[AutopilotCoordinator]) -> None:
+    coordinator = ref()
+    if coordinator is not None and coordinator.phase is not Phase.DONE:
+        coordinator.wake()
+
+
 class AutopilotCoordinator:
     """Drives one Autopilot session from its root wave to its end (see the module docstring).
 
@@ -267,7 +276,8 @@ class AutopilotCoordinator:
     (`_stepping`); the mailbox (`_completed`, `_active`, `_to_finalize`, `_waves`) is shared under `_lock`.
     """
 
-    def __init__(self, host: Any, root: WaveRunner, *, timeout: Optional[int], explicit_auto_mode: bool) -> None:
+    def __init__(self, host: Any, root: WaveRunner, *, timeout: Optional[int], explicit_auto_mode: bool,
+                 peer_wait_s: float = 0.0) -> None:
         ctx = root.ctx
         assert ctx.ap_session is not None
         self.host = host
@@ -280,6 +290,7 @@ class AutopilotCoordinator:
         self.explicit_auto_mode = explicit_auto_mode  # `send_message(auto_mode=...)`: the room setting is ignored
         self.max_rounds = ctx.ap_max_rounds
         self.timeout = timeout
+        self.peer_wait_s = peer_wait_s
         self.policy = ROLLING if root.kind is WaveKind.STREAMING else ROUND
         self.summary = AutopilotSummary(mode=ctx.effective_auto_mode, active=ctx.autopilot_active, rounds=ctx.ap_round,
                                         max_rounds=ctx.ap_max_rounds)
@@ -444,6 +455,8 @@ class AutopilotCoordinator:
             self._finalize_ready()
             taken = self._collect()
             if taken is None:
+                if self.phase is Phase.COLLECTING and self.state.peer_waits:
+                    return self._expire_peer_wait()
                 return self.phase is Phase.GRACE  # entered the grace window: check its end at once
             batch, inflight_turns = taken
         self._finalize_ready()
@@ -554,6 +567,10 @@ class AutopilotCoordinator:
         # is atomic with the batch, even if another seat finished during evaluation.
         for run_id in batch_wave_rids.difference(inflight_turns.values()):
             st.wave_had_ok.pop(run_id, None)
+        if decision["action"] in ("stop_done", "stop_andon"):
+            return self._terminal(decision, progress.scan_capped)
+        if self.policy.stream_seats and not any(self._stop_flags(live_room)):
+            self._peer_requests(batch, inflight_turns)
         if decision["action"] == "wait_inflight":
             st.deferred = progress
             wait_key = tuple(sorted(inflight_now))
@@ -565,8 +582,6 @@ class AutopilotCoordinator:
                 }, what="coordinator note")
             self._hook(Transition.WAIT_INFLIGHT, in_flight=sorted(inflight_now))
             return True
-        if decision["action"] in ("stop_done", "stop_andon"):
-            return self._terminal(decision, progress.scan_capped)
         return self._advance(decision, progress, prev_streak, prev_stance, inflight_turns)
 
     def _decide(self, cur_results: List[Dict[str, Any]], cur_dissent: Dict[str, Any], progress: Progress,
@@ -774,7 +789,10 @@ class AutopilotCoordinator:
 
     def _prompt_override(self, decision: RoundDecision, handoff_hints: Sequence[str]) -> str:
         nxt = f"Autopilot Round {self.state.round + 1}/{round_cap_label(self.max_rounds)}"
-        if decision["reason_code"] == "late_result_sync":
+        if decision["reason_code"] == "peer_wait_expired":
+            text = (f"{nxt}: Your peer has not finished. The discussion is still pending. Take one independent "
+                    "step only if safe. Otherwise report the blocker and end this turn.")
+        elif decision["reason_code"] == "late_result_sync":
             text = f"{nxt}: New background results arrived above. Integrate and verify all team findings."
         elif decision["action"] == "continue_discuss":
             text = f"{nxt}: Resolve the open peer question, blocker, or disagreement above."
@@ -783,6 +801,85 @@ class AutopilotCoordinator:
         if handoff_hints:
             text += " Deferred peer handoff: " + "; ".join(handoff_hints[:3])
         return text
+
+    def _peer_requests(self, batch: Sequence[SeatCompletion], running: Dict[str, str]) -> None:
+        """Completions are booked once per wave. Retain only outstanding target runs, never reply histories."""
+        st = self.state
+        for item in batch:
+            st.peer_waits.pop(item.handle, None)
+            for wait in st.peer_waits.values():
+                if wait.requester == item.handle:
+                    wait.requester = None
+        if not running:
+            return
+        for item in batch:
+            for request in requests_from(item.result, running, st.room_enabled):
+                target = request.target
+                if self.peer_wait_s and target not in st.peer_waits:
+                    deadline = time.monotonic() + self.peer_wait_s
+                    sender = item.handle if request.status == "discuss" else None
+                    st.peer_waits[target] = PeerWait(request.run_id, deadline, sender)
+                    # A stale wake merely rechecks the current deadline. Do not pin a finished coordinator.
+                    ref = weakref.ref(self)
+                    CLOCK.call_at(deadline, lambda ref=ref: _wake_peer_wait(ref))
+                if item.run_id != request.run_id:
+                    self.host.submit_peer(lambda req=request: self._forward_peer(req))
+
+    def _forward_peer(self, request: PeerRequest) -> None:
+        """A queued attempt may outlive the target or a Stop. Never redirect to a replacement turn."""
+        def stopped() -> bool:
+            return (self._user_stopped() or self.session.superseded_ev.is_set() or self._aborting
+                    or self.phase is Phase.DONE or self.state.pending_terminal is not None)
+
+        if stopped():
+            return
+        try:
+            room = self.host.log.get_room(self.room_id)
+            if any(self._stop_flags(room)) or not room:
+                return
+            enabled = {c["handle"] for c in room["seat_configs"] if c.get("enabled")}
+            if request.target not in enabled or request.source not in enabled:
+                return
+            sent = self.host.steer_peer(self.room_id, request.target, request.run_id, request.text, stopped)
+        except Exception:
+            logger.warning("autopilot peer steering was not confirmed", exc_info=True)
+            sent = False
+        if stopped():
+            return
+        key = "autopilot.peer.forwarded" if sent else "autopilot.peer.deferred"
+        self._note(t(key, self.locale, source=request.source, target=request.target), {
+            "autopilot": True, "autopilot_event": "peer_request",
+            "reason_code": "peer_forwarded" if sent else "peer_deferred",
+            "source_event_id": request.event_id, "source_seat": request.source, "target_seat": request.target,
+            "signal": request.status,
+        }, what="peer request", target_seats=[request.target])
+
+    def _expire_peer_wait(self) -> bool:
+        """Run only after Stop/drain and all ready completions. Consume each target deadline exactly once."""
+        st = self.state
+        with self._lock:
+            if self._completed or not self._active:
+                return False
+            active = dict(self._active)
+        for handle, wait in st.peer_waits.items():
+            if wait.deadline is None or time.monotonic() < wait.deadline or active.get(handle) != wait.run_id:
+                continue
+            wait.deadline = None
+            if self._user_stopped() or self.session.superseded_ev.is_set() or st.pending_terminal:
+                return False
+            eligible = (st.last_wait_key and wait.requester in st.participants
+                        and wait.requester not in active and wait.requester not in st.parked)
+            decision = independent_step(
+                mode=self.auto_mode, round_num=st.round, cap=self.max_rounds, streak=st.no_progress_streak,
+                stance=st.stance_key, done=st.done_seats, requester=wait.requester if eligible else None,
+                queued=st.pending_discuss, wakes=st.pending_wakes, locale=self.locale)
+            if decision:
+                return self._advance(decision, st.deferred, st.no_progress_streak, st.stance_key, active)
+            self._note(t("autopilot.peer.overdue", self.locale, seat=handle), {
+                "autopilot": True, "autopilot_event": "peer_wait", "reason_code": "peer_wait_expired",
+                "target_seat": handle, "round": st.round,
+            }, what="peer wait")
+        return False
 
     def _launch_failed(self, exc: Exception, next_targets: Sequence[str]) -> bool:
         cause = exc.cause if isinstance(exc, WaveSubmitError) else exc
@@ -813,8 +910,8 @@ class AutopilotCoordinator:
             batch_wave_rids.add(w_rid)
             if seat_res.get("ok"):
                 st.wave_had_ok[w_rid] = True
-                sig_b = parse_seat_signal(str(seat_res.get("text") or ""), handle=seat_h,
-                                          enabled_handles=st.room_enabled, mode=st.phase_mode, ok=True)
+                sig_b = result_signal({**seat_res, "handle": seat_h}, mention_universe=st.room_enabled,
+                                      phase=st.phase_mode)
                 if (sig_b.get("status") == "handoff" or (sig_b.get("status") == "done" and sig_b.get("explicit"))) \
                         and sig_b.get("reason"):
                     for tgt_h in sig_b.get("to") or ():

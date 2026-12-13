@@ -277,3 +277,41 @@ sys.exit(1)
     assert (terminal.failure.cls, terminal.failure.code, terminal.failure.reset_at, terminal.failure.retryable) == (
         "usage_limit", "rate_limit", 1765119600.0, True)
 
+
+
+@pytest.mark.parametrize("results", [[], ["first", "second"]])
+def test_claude_success_requires_one_terminal_record(tmp_path, results):
+    from concile.redaction import TurnExecutionError
+
+    binary = tmp_path / "claude-fixture"
+    binary.write_text(f"""#!{sys.executable}
+import json, sys
+sys.stdin.read()
+print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Partial"}}]}}}}))
+for text in {results!r}:
+    print(json.dumps({{"type": "result", "is_error": False, "result": text}}))
+""", encoding="utf-8")
+    binary.chmod(0o755)
+    with pytest.raises(TurnExecutionError) as exc:
+        ClaudeCodeAdapter(claude_bin=str(binary)).run_turn("test", timeout=5)
+    assert exc.value.outcome_unknown and exc.value.pause_autopilot
+    assert exc.value.partial_text
+
+
+@pytest.mark.parametrize("length", [119999, 120000, 120001])
+def test_claude_status_at_response_limit(tmp_path, length):
+    binary = tmp_path / "claude-fixture"
+    binary.write_text(f"""#!{sys.executable}
+import json, sys
+sys.stdin.read()
+tag = "[CONCILE_STATUS status=need_human]"
+print(json.dumps({{"type": "result", "is_error": False, "result": "x" * ({length} - len(tag)) + tag}}))
+""", encoding="utf-8")
+    binary.chmod(0o755)
+    out = ClaudeCodeAdapter(claude_bin=str(binary)).run_turn("test", timeout=5)
+    assert out["response"].endswith("[CONCILE_STATUS status=need_human]")
+    if length > 120000:
+        assert len(out["response"]) <= 120000
+        assert out["status_fields"] == {"status": "need_human"}
+    else:
+        assert len(out["response"]) == length and "status_fields" not in out

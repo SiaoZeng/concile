@@ -80,6 +80,7 @@ from concile.redaction import (
     redact_text,
     truncate_text,
 )
+from concile.reply_text import bounded_reply
 
 
 DeltaCallback = Callable[[str, str], None]
@@ -287,7 +288,10 @@ class _TurnTracker:
         self.answered_batches = 0
         self.text = _TextBuffer()
         self.thinking = _TextBuffer()
-        self.completed_item_text: str = ""
+        self.completed_item_text = ""
+        self.review_text = ""
+        self.review_conflict = False
+        self.turn_offset = 0
         self.error: str = ""
         self.error_info: Any = None  # `codexErrorInfo` of the turn error, when Codex reported one
         self.terminal_status: str = ""
@@ -391,9 +395,29 @@ class _TurnTracker:
                     if _LOG_LIMITER.allow("Codex on_thinking callback failed"):
                         logger.debug("Codex on_thinking callback failed", exc_info=True)
 
+    def complete_item(self, item: Dict[str, Any]) -> None:
+        if item.get("type") == "exitedReviewMode":
+            value = item.get("review")
+            if isinstance(value, str) and value.strip():
+                if self.review_text and self.review_text != value.strip():
+                    self.review_conflict = True
+                self.review_text = value.strip()
+        elif item.get("type") == "agentMessage" and item.get("phase") != "commentary":
+            self.completed_item_text = _extract_item_text(item) or self.completed_item_text
+
+    def begin_child(self) -> None:
+        # Freeze the parent's authoritative answer before a native goal streams its next turn.
+        prior = self.final_text()
+        self.text = _TextBuffer()
+        if prior:
+            self.text.append(prior + "\n\n")
+        self.turn_offset = len(self.text)
+        self.completed_item_text = self.review_text = self._last_item_id = ""
+        self.review_conflict = False
+
     def final_text(self) -> str:
-        joined = self.text.value().strip()
-        return joined or self.completed_item_text.strip()
+        final = self.review_text or self.completed_item_text
+        return (self.text.value()[:self.turn_offset] + final if final else self.text.value()).strip()
 
     def final_thinking(self) -> str:
         return self.thinking.value().strip()
@@ -677,8 +701,11 @@ class CodexAppServerClient:
         params = params if isinstance(params, dict) else {}
         thread_id = str(params.get("threadId") or "")
         turn_id = str(params.get("turnId") or "")
-        if not turn_id and isinstance(params.get("turn"), dict):
-            turn_id = str(params["turn"].get("id") or "")
+        if isinstance(params.get("turn"), dict):
+            nested_id = str(params["turn"].get("id") or "")
+            if turn_id and nested_id and turn_id != nested_id:
+                return
+            turn_id = turn_id or nested_id
         if method == "account/rateLimits/updated":
             self._merge_rate_limits(params)
         elif method == "serverRequest/resolved":
@@ -706,6 +733,11 @@ class CodexAppServerClient:
                 tracker = next(iter(self._turns_by_thread.values()))
         if tracker is None or (thread_id and thread_id != tracker.thread_id):
             return None
+        if turn_id and tracker.turn_id and turn_id != tracker.turn_id:
+            child = (tracker.goal_mode and method == "turn/started" and not tracker.turn_in_flight
+                     and not tracker.done.is_set() and turn_id not in tracker.turn_ids)
+            if not child:
+                return None
         if tracker.interview and (
             (turn_id and turn_id != tracker.turn_id)
             or (method in ("turn/started", "turn/completed") and not (thread_id and turn_id))
@@ -756,6 +788,8 @@ class CodexAppServerClient:
     def _on_turn_started(self, tracker: _TurnTracker, params: Dict[str, Any], _thread_id: str, turn_id: str) -> None:
         turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
         new_tid = str(turn.get("id") or turn_id or "")
+        if tracker.turn_id and new_tid and new_tid != tracker.turn_id:
+            tracker.begin_child()
         tracker.turn_in_flight = True
         tracker.terminal_turn_id = ""
         tracker.terminal_status = ""
@@ -804,10 +838,8 @@ class CodexAppServerClient:
             tracker.emit_goal_event("commandExecution/completed", {
                 "command": item.get("command"), "cwd": item.get("cwd"), "exit_code": item["exitCode"],
             })
-        if item.get("type") == "agentMessage":
-            extracted = _extract_item_text(item)
-            if extracted:
-                tracker.completed_item_text = extracted
+        if turn_id and turn_id == tracker.turn_id and tracker.turn_in_flight:
+            tracker.complete_item(item)
 
     def _on_goal_updated(self, tracker: _TurnTracker, params: Dict[str, Any], *_ids: str) -> None:
         gobj = params.get("goal") if isinstance(params.get("goal"), dict) else {}
@@ -888,14 +920,10 @@ class CodexAppServerClient:
         tracker.terminal_turn_id = completed_tid
         if completed_tid not in tracker.turn_ids:
             tracker.turn_ids.append(completed_tid)
-        if not tracker.final_text():
-            items = turn.get("items")
-            for it in reversed(items if isinstance(items, list) else []):
-                if isinstance(it, dict) and it.get("type") == "agentMessage":
-                    extracted = _extract_item_text(it)
-                    if extracted:
-                        tracker.completed_item_text = extracted
-                        break
+        items = turn.get("items")
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict):
+                tracker.complete_item(item)
         turn_status = str(turn.get("status") or "").strip().lower()
         if turn_status:
             tracker.terminal_status = turn_status
@@ -1900,7 +1928,8 @@ class _TurnRun:
         if self.slash_notes:
             prefix = "\n".join(self.slash_notes)
             text = f"{prefix}\n\n{text}".strip() if text else prefix
-        redacted_text = self._partial(text, 120_000)
+        reply = bounded_reply(text)
+        redacted_text = reply["response"]
         redacted_thinking = self._partial(tracker.final_thinking(), 16_000)
         final_turn = tracker.turn_id or turn_id
         stopped = tracker.terminal_status in _STOPPED_STATUSES
@@ -1928,6 +1957,14 @@ class _TurnRun:
                                                                         or "").lower() not in _HALTED_CODEX_GOAL_STATUSES)),
                 **failure,
             )
+        if used_native_review and (tracker.terminal_status != "completed" or not tracker.review_text
+                                   or tracker.review_conflict):
+            invalid = TurnExecutionError(t("provider.invalid_result", self.locale, provider="Codex /review"),
+                                         partial_text=redacted_text, partial_thinking=redacted_thinking,
+                                         thread_id=tid, turn_id=final_turn, outcome_unknown=True,
+                                         usage=tracker.usage_snapshot())
+            invalid.pause_autopilot = True
+            raise invalid
         if self.interview:
             with tracker.input_lock:
                 if (tracker.terminal_status != "completed" or not tracker.answered_batches
@@ -1942,7 +1979,7 @@ class _TurnRun:
             "model": self.resolved_model or MODEL_FALLBACK,
             "effort": self.clean_effort,
             "thinking": redacted_thinking,
-            "response": redacted_text,
+            **reply,
             "goal_state": dict(tracker.goal_state) if tracker.goal_state else None,
             "goal_cleared": tracker.goal_cleared,
             "usage": tracker.usage_snapshot(),
@@ -2139,7 +2176,7 @@ def run_codex_exec_fallback(
             "model": model or MODEL_FALLBACK,
             "effort": effort or "",
             "thinking": "",
-            "response": truncate_text(redact_text(text), 120_000),
+            **bounded_reply(text),
             "prompt_delivered": True,
         }
 

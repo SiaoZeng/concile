@@ -24,7 +24,7 @@ from concile.db_schema import (
 )
 from concile.event_log_write import clean_event_content, insert_event
 from concile.git_utils import register_filter_trust_source
-from concile.i18n import normalize_locale, t
+from concile.i18n import keyed_error, normalize_locale, t
 from concile.redaction import (
     VALID_EVENT_KINDS,
     extract_file_refs,
@@ -48,6 +48,21 @@ class RoomNotFoundError(ValueError):
 # Access modes whose seats run without a provider sandbox: they can already execute arbitrary code
 # as the user, so a filter driver Concile runs on their behalf adds no new capability.
 _UNSANDBOXED_ACCESS_MODES = frozenset({"full-access", "turbo"})
+
+
+def _check_seat_access_changes(old: Dict[str, Dict[str, Any]], new: Dict[str, Dict[str, Any]]) -> None:
+    """Reject combined replacement and privilege expansion, including automatic handle changes."""
+    rank = {"read-only": 0, "workspace-edit": 1, "full-access": 2, "turbo": 2}
+    # When several seats disappear, the mapping to new handles is ambiguous. Require separate
+    # edits if any possible predecessor had a narrower scope. Pure additions have no predecessor.
+    removed = [rank[old[h]["access_mode"]] for h in old.keys() - new.keys()]
+    for handle, seat in new.items():
+        prior = old.get(handle)
+        if prior and all(prior[k] == seat[k] for k in ("provider", "instance")):
+            continue
+        ceiling = rank[prior["access_mode"]] if prior else min(removed, default=2)
+        if rank[seat["access_mode"]] > ceiling:
+            raise keyed_error(ValueError, "dispatch.app.separate_access_change", seat=handle)
 
 
 def sandbox_writable_paths(room: Dict[str, Any]) -> List[str]:
@@ -467,6 +482,7 @@ class EventLogRoomsMixin:
         auto_max_rounds: Optional[int] = None,
         auto_compact: Optional[bool] = None,
         must_exist: bool = False,
+        separate_access_changes: bool = False,
     ) -> Dict[str, Any]:
         """Update the room `room_id` (or the most recent room when no id is given), creating it when absent.
 
@@ -514,6 +530,8 @@ class EventLogRoomsMixin:
                     old_list = list(room.get("seat_configs") or [])
                     old_by_handle = {str(c.get("handle") or ""): c for c in old_list}
                     new_by_handle = {str(c.get("handle") or ""): c for c in new_cfgs}
+                    if separate_access_changes:
+                        _check_seat_access_changes(old_by_handle, new_by_handle)
                     renamed_map: Dict[str, str] = {}
                     # Preserve provider session thread when a seat is purely renamed (same provider/profile/hermes_provider).
                     if len(old_list) == len(new_cfgs):

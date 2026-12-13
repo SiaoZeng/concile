@@ -59,7 +59,7 @@ OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
     "concile/agy_adapter.py::AgyAdapter._run_warm_slot_turn": 399,
     "concile/agy_adapter.py::_AgyBrainMonitor._poll_locked": 187,
     "concile/event_log_rooms.py::EventLogRoomsMixin.ensure_room": 229,
-    "concile/event_log_runs.py::EventLogRunsMixin.build_projection": 169,
+    "concile/event_log_runs.py::EventLogRunsMixin.build_projection": 153,
     "concile/hermes_adapter.py::_parse_hermes_config": 164,
     "concile/http_transport.py::make_http_server": 271,
     "concile/ledger_leases.py::LedgerLeaseMixin._acquire_lease_key": 172,
@@ -77,6 +77,7 @@ OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
 # MAX_FUNCTION_LOC) and no I/O, locking, clock or randomness imports. MAY ONLY SHRINK (budgets) / GROW (modules).
 PURE_MODULE_BUDGETS: Dict[str, int] = {
     "concile/turns/plan.py": 150,
+    "concile/turns/peer.py": 150,
 }
 _IMPURE_IMPORTS = frozenset({
     "os", "time", "threading", "sqlite3", "subprocess", "socket", "uuid", "random", "datetime", "select", "signal",

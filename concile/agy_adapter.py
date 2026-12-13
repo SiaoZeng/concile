@@ -44,6 +44,7 @@ from concile.redaction import (
     truncate_text,
     validate_cli_token,
 )
+from concile.reply_text import bounded_reply
 
 logger = get_logger(__name__)
 _LOG_LIMITER = RateLimiter(30.0)
@@ -1096,6 +1097,7 @@ class AgyAdapter:
                 "effort": norm_effort or str(effort or ""),
                 "thinking": str(res.get("thinking") or ""),
                 "response": str(res.get("response") or ""),
+                **({"status_fields": res["status_fields"]} if "status_fields" in res else {}),
                 "usage": dict(res.get("usage") or {}),
                 "tool_calls": list(res.get("tool_calls") or []),
                 "plan": res.get("plan"),
@@ -1157,6 +1159,7 @@ class AgyAdapter:
                 "effort": norm_effort or "medium",
                 "thinking": str(res.get("thinking") or ""),
                 "response": str(res.get("response") or ""),
+                **({"status_fields": res["status_fields"]} if "status_fields" in res else {}),
                 "usage": dict(res.get("usage") or {}),
                 "prompt_delivered": False,
             }
@@ -1730,7 +1733,7 @@ class AgyAdapter:
                         on_context_delivered()
                     return {"transport": "agy_warm_stream_json", "thread_id": slot["cid"], "model": model_id,
                             "effort": effort or "", "thinking": redacted_thinking,
-                            "response": truncate_text(redact_text(response), 120_000), "usage": result.get("usage") or {}}
+                            **bounded_reply(response), "usage": result.get("usage") or {}}
             except BaseException:
                 # A late result from an interrupted request must never acknowledge the next frame.
                 terminate_tree(proc, grace=0.5, wait=True)
@@ -2247,7 +2250,8 @@ class _AgyStream:
             combined_text = (self._final or "".join(self._text).strip() or fallback).strip()
             think_base, think_extras = self._thinking_snapshot_locked()
         thinking = self._format_thinking(think_base, think_extras)
-        partial = truncate_text(redact_text(combined_text), 120_000) if combined_text else ""
+        reply = bounded_reply(combined_text)
+        partial = reply["response"]
         if combined_text:
             self._call(self._on_delta, "final on_delta", combined_text, "")
         if thinking:
@@ -2275,6 +2279,6 @@ class _AgyStream:
             "model": self.model,
             "effort": effort,
             "thinking": thinking,
-            "response": partial,
+            **reply,
             "usage": self._usage,
         }

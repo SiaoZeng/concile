@@ -1397,7 +1397,8 @@ class SeatTurn:
         thinking_text = str(out.get("thinking") or "")
         usage = self._measure_usage(out)
         seat_signal = (
-            parse_seat_signal(resp_text, handle=st.handle, enabled_handles=w.all_enabled_handles, mode=w.mode, ok=True)
+            parse_seat_signal(resp_text, handle=st.handle, enabled_handles=w.all_enabled_handles, mode=w.mode,
+                              control_fields=out.get("status_fields"))
             if w.autopilot_active else None)
         # I7: what this turn delivered to the seat's session (none for a sidecar or a fork), recorded on the reply
         # too, so a queued turn of the seat can see that its input was already answered (`_coalesce_queued`).

@@ -803,25 +803,9 @@ export function updateProviderPanel(): void {
   S.lastProviderKey = key;
 
   const defaultMode = (p: ProviderId) => (p === 'antigravity' ? 'turbo' : 'full-access');
-  const safeModeFor = (p: ProviderId, want: string) => {
-    const full = defaultMode(p);
-    const m = want === 'turbo' || want === 'full-access' ? full : want;
-    const list = ST.catalog?.providers?.[p]?.accessModes || [];
-    if (list.length > 0) {
-      if (!list.find((a) => a.id === m)?.blocked) return m;
-      // Fail closed (CONTRIBUTING #4): fall back to the LEAST permissive enforceable mode.
-      const rank = (id: string) => ['read-only', 'workspace-edit', 'full-access', 'turbo'].indexOf(id);
-      const open = list.filter((a) => !a.blocked).sort((a, b) => rank(a.id) - rank(b.id));
-      return open[0]?.id || full;
-    }
-    const staticBlocked =
-      (p === 'hermes' && m !== 'full-access') ||
-      (p === 'codex' && m !== 'full-access') ||
-      (p === 'antigravity' && m === 'workspace-edit') ||
-      (p === 'pi' && m === 'workspace-edit') ||
-      ((p === 'opencode' || p === 'acp' || p === 'hermes_acp') && m !== 'full-access');
-    return staticBlocked ? full : m;
-  };
+  // Keep unsupported requests blocked. Only a separate access edit may widen them.
+  const requestedMode = (p: ProviderId, want: string) =>
+    want === 'turbo' || want === 'full-access' ? defaultMode(p) : want || 'read-only';
 
   // A catalog refresh after saving a strategy can otherwise drop keyboard focus from the reopened editor.
   instFocus ||= D.elProviderSlot.querySelector<HTMLElement>('[data-ifocus]:focus')?.dataset.ifocus || '';
@@ -1159,7 +1143,7 @@ export function updateProviderPanel(): void {
                 instance: newProv,
                 model: nextModel,
                 effort: firstModel?.defaultEffort || newProvCat?.defaultEffort || 'high',
-                access_mode: safeModeFor(newProv, s.access_mode),
+                access_mode: requestedMode(newProv, s.access_mode),
                 profile: nextProfile,
                 hermes_provider: nextHermesProv,
               }
@@ -1300,14 +1284,18 @@ export function updateProviderPanel(): void {
     const accSel = document.createElement('select');
     accSel.className = 'cfg-select';
     accSel.setAttribute('aria-label', `@${cfg.handle} ${t('provider.labelAccess')}`);
-    const accChoices = provCat?.accessModes || [
+    const accChoices = [...(provCat?.accessModes || [
       { id: 'read-only', label: localizedAccessModeOption(cfg.provider, 'read-only') },
       { id: 'workspace-edit', label: localizedAccessModeOption(cfg.provider, 'workspace-edit') },
       {
         id: cfg.provider === 'antigravity' ? 'turbo' : 'full-access',
         label: localizedAccessModeOption(cfg.provider, cfg.provider === 'antigravity' ? 'turbo' : 'full-access'),
       },
-    ];
+    ])];
+    const selectedMode = requestedMode(cfg.provider, cfg.access_mode);
+    if (!accChoices.some((a) => a.id === selectedMode)) {
+      accChoices.unshift({ id: selectedMode, label: localizedAccessModeOption(cfg.provider, selectedMode), blocked: true });
+    }
     for (const a of accChoices) {
       const opt = document.createElement('option');
       opt.value = a.id;
@@ -1321,13 +1309,7 @@ export function updateProviderPanel(): void {
         label = `${label} (${unavailText})`;
       }
       opt.textContent = label;
-      if (
-        a.id === cfg.access_mode ||
-        (a.id === 'turbo' && cfg.access_mode === 'full-access') ||
-        (a.id === 'full-access' && cfg.access_mode === 'turbo')
-      ) {
-        opt.selected = true;
-      }
+      opt.selected = a.id === selectedMode;
       accSel.appendChild(opt);
     }
     accSel.onchange = () => {
@@ -1418,7 +1400,7 @@ export function updateProviderPanel(): void {
         provider: addProv,
         model: addModel,
         effort: pickedEntry?.defaultEffort || ST.catalog?.providers?.[addProv]?.defaultEffort || 'medium',
-        access_mode: safeModeFor(addProv, (ST.currentRoom || room).default_access_mode || 'full-access'),
+        access_mode: requestedMode(addProv, (ST.currentRoom || room).default_access_mode || 'read-only'),
         profile: '',
         enabled: true,
       },

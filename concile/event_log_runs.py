@@ -539,6 +539,45 @@ class EventLogRunsMixin:
             )
         return out
 
+    def _warm_backlog(self, conn: sqlite3.Connection, room_id: str, seat: str, current_round_id: str,
+                      last_seq: int, delivered_above: set, capacity: int) -> List[Dict[str, Any]]:
+        """Preserve FIFO catch-up, reserving one slot for a recent explicit request on overflow.
+
+        Reuse the watermark, gap and round filters for both windows. A steering attempt alone never
+        acknowledges the reply. The regular projection and its acknowledgement own that decision.
+        """
+        filters = ["room_id=?", "seq>?", "kind!='decision'"]
+        args: List[Any] = [room_id, last_seq]
+        if delivered_above:
+            filters.append("seq NOT IN (" + ",".join("?" for _ in delivered_above) + ")")
+            args.extend(delivered_above)
+        if current_round_id:
+            filters.append("round_id != ?")
+            args.append(current_round_id)
+        where = " AND ".join(filters)
+        rows = conn.execute("SELECT * FROM events WHERE " + where + " ORDER BY seq ASC LIMIT 48", args).fetchall()
+        first = [
+            ev for ev in (self._row_to_event(row) for row in rows)
+            if not self._is_housekeeping_system_note(ev["kind"], ev.get("metadata"))
+        ][:capacity]
+        if len(rows) < 48 and len(first) < capacity:
+            return first
+        after = first[-1]["seq"] if first else 0
+        recent = conn.execute(
+            "SELECT seq, metadata_json FROM events WHERE " + where +
+            " AND seq>? AND kind IN ('proposal','critique') AND author_seat!=? ORDER BY seq DESC LIMIT 48",
+            [*args, after, seat],
+        )
+        for row in recent:
+            signal = json.loads(row["metadata_json"] or "{}").get("autopilot")
+            if (isinstance(signal, dict) and signal.get("explicit") is True
+                    and signal.get("status") in ("discuss", "handoff")
+                    and isinstance(signal.get("to"), list) and seat in signal["to"]):
+                requested = conn.execute("SELECT * FROM events WHERE room_id=? AND seq=?", (room_id, row["seq"])).fetchone()
+                if requested is not None:
+                    return first[:capacity - 1] + [self._row_to_event(requested)]
+        return first
+
     def build_projection(
         self,
         room_id: str,
@@ -576,18 +615,6 @@ class EventLogRunsMixin:
                     (room_id,),
                 ).fetchall()
                 decisions = [self._row_to_event(r) for r in reversed(dec_rows)]
-                filters = ["room_id=?", "seq>?", "kind!='decision'"]
-                args: List[Any] = [room_id, last_seq]
-                if delivered_above:
-                    filters.append("seq NOT IN (" + ",".join("?" for _ in delivered_above) + ")")
-                    args.extend(delivered_above)
-                if current_round_id:
-                    filters.append("round_id != ?")
-                    args.append(current_round_id)
-                rows = conn.execute(
-                    "SELECT * FROM events WHERE " + " AND ".join(filters) + " ORDER BY seq ASC LIMIT 48",
-                    args,
-                ).fetchall()
                 current: List[Dict[str, Any]] = []
                 if current_round_id:
                     cur_row = conn.execute(
@@ -596,11 +623,8 @@ class EventLogRunsMixin:
                     ).fetchone()
                     if cur_row is not None:
                         current = [self._row_to_event(cur_row)]
-            filtered_rows = [
-                ev for ev in (self._row_to_event(row) for row in rows)
-                if not self._is_housekeeping_system_note(ev["kind"], ev.get("metadata"))
-            ]
-            relevant = filtered_rows[: max(0, 12 - len(current))] + current
+                relevant = self._warm_backlog(
+                    conn, room_id, seat, current_round_id, last_seq, delivered_above, 12 - len(current)) + current
         else:
             events = self.list_events(room_id, limit=250)
             max_seq = events[-1]["seq"] if events else 0

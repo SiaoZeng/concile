@@ -939,3 +939,72 @@ function signalAndWait(triggerName, ackName, timeoutMs = 8000) {
         thread.join(timeout=3)
         orch.close()
         log.close()
+
+
+def test_browser_provider_switch_and_route_parity(tmp_path, monkeypatch):
+    """Compare the shipped preview with the turn planner, and a real provider change with SQLite."""
+    from concile.slash_commands import parse_slash_command
+    from concile.turns.plan import SendCommand, route_send
+
+    pw = _find_playwright_module_path()
+    if not pw or not NODE_BIN:
+        pytest.skip("Playwright/Node not installed in this environment")
+    srv, orch, log, httpd, thread, base = _start_isolated_http_server(tmp_path, monkeypatch)
+    try:
+        catalog = orch.get_catalog()
+        catalog["providers"]["codex"]["accessModes"] = orch.catalog._localized_access_modes("codex", "en")
+        room = log.create_room(
+            title="Routing", workspace_path=str(tmp_path / "workspace"), default_access_mode="read-only",
+            seat_configs=[{"handle": "alpha", "provider": "claude", "model": "claude-opus-4-6"},
+                          {"handle": "beta", "provider": "antigravity", "model": "gemini-4-neon"}])
+        seats = room["seat_configs"]
+        prompts = ["@alpha /discuss Audit", "/discuss @alpha Audit", "@alpha Audit", "@alpha /btw ask @beta",
+                   "/goal ask @alpha", "@beta /goal ask @alpha", "@agy Audit", "/discuss @unknown"]
+        cap = srv.session_manager.mint_capability()["capability"]
+        script = r"""
+const { chromium } = require(process.argv[1]);
+const { url, prompts } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+(async () => {
+  const browser = await chromium.launch({headless:true});
+  try {
+    const page = await browser.newPage({viewport:{width:1360,height:900}});
+    page.setDefaultTimeout(7000);
+    await page.goto(url);
+    await page.waitForFunction(() => document.querySelector('.title-input')?.value === 'Routing');
+    const previews = [];
+    for (const msg of prompts) {
+      await page.fill('#concile-composer', msg);
+      previews.push(await page.locator('.route-preview').textContent());
+    }
+    if (!(await page.locator('.seat-cfg-card').count())) await page.locator('.header-right .btn').click();
+    const field = page.locator('.seat-cfg-card.prov-claude .seat-cfg-field').first().locator('select');
+    const reply = page.waitForResponse(r => r.url().endsWith('/api/tool') &&
+        JSON.parse(r.request().postData() || '{}').arguments?.action === 'update_seats');
+    await field.selectOption('codex');
+    await (await reply).finished();
+    const card = page.locator('.seat-cfg-card.prov-codex');
+    await card.locator('.seat-policy-warn').waitFor();
+    console.log(JSON.stringify(previews));
+  } finally { await browser.close(); }
+})().catch(e => { console.error(e.message); process.exitCode = 1; });
+"""
+        run = subprocess.run([NODE_BIN, "-e", script, pw], capture_output=True, text=True, timeout=35,
+                             input=json.dumps({"url": base + "/#cap=" + cap, "prompts": prompts}))
+        if run.returncode and "Executable doesn't exist" in run.stderr:
+            pytest.skip("Chromium not installed")
+        if run.returncode:
+            pytest.fail(run.stderr.replace(cap, "[redacted]")[:600])
+        actual = log.get_room(room["room_id"])["seat_configs"][0]
+        assert (actual["provider"], actual["access_mode"]) == ("codex", "read-only")
+        previews = json.loads(run.stdout)
+        assert len(previews) == len(prompts)
+        for msg, preview in zip(prompts, previews):
+            route = route_send(SendCommand(msg), parse_slash_command(msg), seats)
+            assert [s["handle"] for s in seats if "@" + s["handle"] in preview] == [
+                s["handle"] for s in route.targets], (msg, preview)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=3)
+        orch.close()
+        log.close()

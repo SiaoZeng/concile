@@ -141,7 +141,7 @@ class ConcileOrchestrator:
         room_work = self.room_work = RoomWorkService(log, effects=effects, runs=runs, gate=gate)
         autopilot = self.autopilot = AutopilotService(
             log, scheduler=scheduler, effects=effects, runs=runs, gate=gate, executors=executors, scopes=scopes,
-            room_work=room_work, waves=self)
+            room_work=room_work, waves=self, instances=instances)
         rooms = self.rooms = RoomControlService(
             log, effects=effects, runs=runs, gate=gate, instances=instances, room_work=room_work, autopilot=autopilot,
             worktrees=worktrees, attachments=attachments, seat_locks=seat_locks)

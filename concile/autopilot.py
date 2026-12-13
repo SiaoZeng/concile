@@ -26,6 +26,7 @@ from concile.log import get_logger
 from concile.providers.base import Capabilities
 from concile.providers.context_policy import ContextProfile
 from concile.providers.drivers import default_capabilities
+from concile.reply_text import status_fields
 
 logger = get_logger(__name__)
 
@@ -39,19 +40,10 @@ DEFAULT_COMPACT_TOTAL_DELTA = 3_500_000
 DEFAULT_COMPACT_CACHE_DELTA = 45_000_000
 DEFAULT_COMPACT_COOLDOWN_S = 300.0
 
-_STATUS_TAG_RE = re.compile(
-    r"`?\[CONCILE_STATUS\s+([^\]]+)\]`?",
-    re.IGNORECASE,
-)
 _TRAILING_STATUS_TAG_RE = re.compile(
     r"\s*`?\[CONCILE_STATUS\s+[^\]]+\]`?\s*$",
     re.IGNORECASE,
 )
-_KV_RE = re.compile(
-    r'([a-z_]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s\]]+))',
-    re.IGNORECASE,
-)
-
 _STATUS_ALIASES = {
     "continue": "continue",
     "working": "continue",
@@ -170,7 +162,8 @@ def build_autopilot_instruction(
             "Use `status=continue` if more work/verification remains for you; "
             "use `status=discuss` or `status=handoff to=@peer` if you hit a blocker, need peer review, or want to discuss a finding; "
             "use `status=done` ONLY when your part is verified complete; "
-            "use `status=need_human` ONLY if a human decision is strictly required."
+            "use `status=need_human` ONLY if a human decision is strictly required. "
+            "End your turn after the status line. Report long-running jobs and their state instead of polling indefinitely."
         )
     notes: List[str] = []
     busy_list = [h for h in dict.fromkeys(in_flight_handles or ()) if h]
@@ -178,7 +171,9 @@ def build_autopilot_instruction(
         busy_txt = ", ".join(f"@{h}" for h in busy_list)
         notes.append(
             f"Note: {busy_txt} is still working in the background — continue independently without duplicating its work "
-            "or waiting on it; its result will be fed in automatically once finished."
+            "or waiting on it. End this turn when you need a peer. An explicit discuss or handoff to a busy peer "
+            "may reach an earlier turn through live steering. Otherwise the peer can read it in later context. "
+            "Do not assume delivery or start work that depends on an unanswered question."
         )
     late_list = [h for h in dict.fromkeys(late_result_handles or ()) if h]
     if late_list:
@@ -232,6 +227,7 @@ def parse_seat_signal(
     user_stopped: bool = False,
     failure_class: str = "",
     reset_at: Optional[float] = None,
+    control_fields: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Parse structured `[CONCILE_STATUS ...]` marker or derive a deterministic fallback signal.
 
@@ -250,14 +246,8 @@ def parse_seat_signal(
         return {"status": "error", "to": [], "reason": error[:200], "explicit": False}
 
     raw_text = str(text or "")
-    matches = list(_STATUS_TAG_RE.finditer(raw_text))
-    if matches:
-        body = matches[-1].group(1)
-        fields: Dict[str, str] = {}
-        for km in _KV_RE.finditer(body):
-            key = km.group(1).lower()
-            val = km.group(2) if km.group(2) is not None else (km.group(3) if km.group(3) is not None else (km.group(4) or ""))
-            fields[key] = val.strip()
+    fields = status_fields(raw_text) if control_fields is None else control_fields
+    if fields:
         raw_status = fields.get("status", "").lower()
         norm_status = _STATUS_ALIASES.get(raw_status, "")
         if norm_status:
@@ -397,6 +387,22 @@ class RoundDecision(_DecisionExtras):
     no_progress_streak: int
     stance_key: str
     pending_wakes: List[str]
+
+
+def independent_step(*, mode: str, round_num: int, cap: int, streak: int, stance: str, done: Set[str],
+                     requester: Optional[str], queued: bool, wakes: Sequence[str],
+                     locale: Optional[str]) -> Optional[RoundDecision]:
+    """One opportunity to work independently, never a bypass of a stop, cap or pending discussion."""
+    if (not requester or mode != "complete" or not queued or requester in done or streak >= 2
+            or round_cap_reached(round_num, cap)):
+        return None
+    return {
+        "action": "continue_work", "next_targets": [requester], "next_mode": "chat",
+        "reason_code": "peer_wait_expired",
+        "reason_text": t("autopilot.peer.independent", locale, seat=requester),
+        "done_seats": set(done), "no_progress_streak": streak, "stance_key": stance,
+        "pending_wakes": list(wakes), "pending_discuss": True,
+    }
 
 
 def usage_limit_stop_decision(limited: Mapping[str, Optional[float]], *, done_seats: Set[str],
