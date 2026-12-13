@@ -876,3 +876,26 @@ def test_send_message_unresolvable_seat_scope_marks_request_failed(harness_facto
     assert rec is not None and rec["status"] == "failed", rec
     assert rec["result"]["error"] == "worktree for @codex is broken"
     assert h.log.list_events(h.room_id) == [] and h.log.list_runs(h.room_id) == []
+
+
+def test_manual_steer_rejects_previous_run_on_reused_session(harness_factory, monkeypatch):
+    monkeypatch.setattr(ScriptedProvider, "supports_acp_transport", True, raising=False)
+    monkeypatch.setattr(ScriptedProvider, "run_acp_turn", ScriptedProvider.run_turn, raising=False)
+    h = harness_factory(gates=["active"], seats=[_seat("beta", "antigravity", "gemini-4-neon", "turbo")])
+    adapter = h.providers["agy"]
+    previous = h.finish(h.send_async("Initial request"))["run_id"]
+    adapter.script("reply", text="second", gate="active")
+    box = h.send_async("New request")
+    h.gates.wait_reached("active", timeout=5)
+    with h.orch.runs.lock:
+        current = h.orch.runs.active_seats[h.room_id + ":beta"]["run_id"]
+    assert current != previous
+    with pytest.raises(ValueError, match="no longer active"):
+        h.orch.steer_seat(h.room_id, "Delayed", seat_handle="beta", run_id=previous)
+    assert not adapter.steers
+    assert not any(e["metadata"].get("steer") for e in h.log.list_events(h.room_id))
+    result = h.orch.steer_seat(h.room_id, "Current", seat_handle="beta", run_id=current)
+    assert result["run_id"] == current
+    assert [s["text"] for s in adapter.steers] == ["Current"]
+    h.gates.release("active")
+    h.finish(box)

@@ -587,28 +587,37 @@ def test_e2e_slash_clear_rewind_interleaved_learn_model_effort_and_fork(tmp_path
         log.close()
 
 
-def test_e2e_steer_seat_reconcile_non_daemon_and_eventlog_live_reattach(tmp_path):
+def test_e2e_steer_seat_reconcile_non_daemon_and_eventlog_live_reattach(tmp_path, monkeypatch):
     log, orch, server = _make_server(tmp_path)
     try:
         room = log.create_room(title="Steer", workspace_path=str(tmp_path), seat_configs=_make_seats())
         rid = room["room_id"]
 
         # 4e. steer_seat normalizes @pi and routes to Pi adapter.
-        pi_seats = [s for s in _make_seats() if s["handle"] == "pi"]
-        run = log.create_run(room_id=rid, round_id="rnd_1", mode="chat", prompt_preview="p", seat_configs=pi_seats)
-        with orch.runs.lock:
-            orch.runs.active_seats[f"{run['run_id']}:pi"] = {
-                "provider": "pi", "run_id": run["run_id"], "room_id": rid, "seat_handle": "pi"
-            }
-        steered = _call_tool(server, "concile_app_dispatch", {
-            "action": "steer_seat",
-            "room_id": rid,
-            "seat_handle": "@pi",
-            "run_id": run["run_id"],
-            "prompt": "focus on tests",
-        })
-        assert not steered.get("isError")
-        assert orch.pi.steers[-1]["text"] == "focus on tests"
+        entered, release = threading.Event(), threading.Event()
+        original = orch.pi.run_turn
+
+        def hold_turn(prompt, **kwargs):
+            entered.set()
+            assert release.wait(10)
+            return original(prompt, **kwargs)
+
+        monkeypatch.setattr(orch.pi, "run_turn", hold_turn)
+        active = orch.send_message(SendRequest(room_id=rid, prompt="@pi inspect", wait_seconds=0))
+        try:
+            assert entered.wait(5)
+            steered = _call_tool(server, "concile_app_dispatch", {
+                "action": "steer_seat",
+                "room_id": rid,
+                "seat_handle": "@pi",
+                "run_id": active["run_id"],
+                "prompt": "focus on tests",
+            })
+            assert not steered.get("isError")
+            assert orch.pi.steers[-1]["text"] == "focus on tests"
+            assert orch.pi.steers[-1]["kwargs"]["run_key"] == f"{rid}:pi"
+        finally:
+            release.set()
 
         # 4f. Crashed non-daemon goal in waiting_approval reconciles instead of staying wedged forever.
         g_wait = orch.ledger.create_goal(room_id=rid, seat_handle="antigravity", provider="antigravity", objective="Crash test")
@@ -618,6 +627,8 @@ def test_e2e_steer_seat_reconcile_non_daemon_and_eventlog_live_reattach(tmp_path
         assert orch.ledger.get_goal(g_wait["goal_id"])["status"] == "needs_reconcile"
 
         # 4g. The seat coalescer re-attaches a run whose live state was evicted.
+        pi_seats = [s for s in _make_seats() if s["handle"] == "pi"]
+        run = log.create_run(room_id=rid, round_id="rnd_1", mode="chat", prompt_preview="p", seat_configs=pi_seats)
         log.coalescer.discard([run["run_id"]])
         log.coalescer.update_seat(run["run_id"], "pi", {"partial_text": "reattached delta"})
         log.coalescer.flush_all()

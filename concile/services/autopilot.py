@@ -110,17 +110,10 @@ class AutopilotService:
     def steer_peer(self, room_id: str, handle: str, run_id: str, text: str, stopped: Callable[[], bool]) -> bool:
         """Bind the send to the original turn. SeatTurn.release holds this same lock until unregister."""
         key = f"{room_id}:{handle}"
-        with self._runs.lock:
-            active = self._runs.active_seats.get(key)
-        if not active or not run_id or active["run_id"] != run_id:
-            return False
-        with active["control_lock"]:
-            with self._runs.lock:
-                run = self._runs.inflight_runs.get(run_id)
-                if (self._runs.active_seats.get(key) is not active or not run or run.cancel_ev.is_set()
-                        or run.seat_cancel_evs[handle].is_set() or run_id in self._runs.cancelled_runs):
-                    return False
-            inst = self._instances.instance(active["instance"])
+        with self._runs.steering_target(key, handle, run_id) as instance_id:
+            if not instance_id:
+                return False
+            inst = self._instances.instance(instance_id)
             if (not isinstance(inst, Instance) or not registry.native_steering(inst)
                     or not callable(getattr(inst.adapter, "steer_turn", None)) or stopped()):
                 return False

@@ -401,8 +401,16 @@ class RoomControlService:
         # Negotiated steering is answered by the agent itself; a provider that never steers fails here.
         if not isinstance(inst, Instance) or inst.capabilities.mid_turn_steering == "never":
             raise keyed_error(ValueError, "steer.err.unsupported", provider=provider)
-        res = registry.steer(inst, clean, room_id=room_id, seat=norm_h, run_id=run_id, run_key=run_key,
-                             session_id=ext_tid)
+        if run_id:
+            with self._runs.steering_target(run_key, norm_h, run_id) as instance_id:
+                if not instance_id or instance_id != inst.instance_id:
+                    raise keyed_error(ValueError, "steer.err.stale_run")
+                res = registry.steer(inst, clean, room_id=room_id, seat=norm_h, run_id=run_id,
+                                     run_key=run_key, session_id=ext_tid)
+        else:
+            # A manual /steer without a run id addresses the current native session.
+            res = registry.steer(inst, clean, room_id=room_id, seat=norm_h, run_id="", run_key=run_key,
+                                 session_id=ext_tid)
         ev = self.log.append_event(
             room_id,
             author_seat="user",
