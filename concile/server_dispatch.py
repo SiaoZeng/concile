@@ -20,6 +20,7 @@ from concile.dispatch_models import (
     WorkCreateRequest,
     WorkScheduleRequest,
     WorkReviewRequest,
+    WorkTeamRequest,
     WorkUpdateRequest,
     WorkLinkRequest,
     WorkForwardRequest,
@@ -187,7 +188,7 @@ class ServerDispatchMixin:
         effective_run_id = data.get("run_id") or (
             data["result"].get("run_id") if isinstance(data.get("result"), dict) else None
         )
-        if action in ("send", "discuss", "workflow_action", "work_update", "work_review") and effective_run_id:
+        if action in ("send", "discuss", "workflow_action", "work_update", "work_review", "work_team") and effective_run_id:
             journal = self.orch.ledger.get_request(request_id, scope_room_id=scope)
             if journal and journal["run_id"] == effective_run_id:
                 return reply
@@ -443,6 +444,16 @@ class ServerDispatchMixin:
                                     reference=request.work_reference, due_at=request.work_due_at,
                                     resource=request.work_resource, depends_on=request.work_depends_on)
         return self._snapshot_reply(t("work.saved"), request.action, rid)
+
+    def _on_work_team(self, request: WorkTeamRequest, room: Dict[str, Any], reserved: Reserved) -> Reply:
+        from concile.work_resume import prepare_team
+
+        rid = room["room_id"]
+        prompt, targets = prepare_team(self.orch.log, rid, request)
+        dispatched = self.orch.send_message(SendRequest(
+            room_id=rid, prompt=prompt, explicit_targets=targets, reserved_request=reserved, work_resume=request,
+        ))
+        return self._snapshot_reply(t("dispatch.app.sent", run=dispatched["run_id"]), request.action, rid, **dispatched)
 
     def _on_work_review(self, request: WorkReviewRequest, room: Dict[str, Any], reserved: Reserved) -> Reply:
         from concile.work_resume import prepare_review
@@ -774,6 +785,7 @@ _HANDLERS: Dict[Type[DispatchRequest], Handler] = {
     ConfirmGoalRequest: ServerDispatchMixin._on_confirm_goal,
     WorkCreateRequest: ServerDispatchMixin._on_work_create,
     WorkReviewRequest: ServerDispatchMixin._on_work_review,
+    WorkTeamRequest: ServerDispatchMixin._on_work_team,
     WorkUpdateRequest: ServerDispatchMixin._on_work_update,
     WorkLinkRequest: ServerDispatchMixin._on_work_link,
     WorkForwardRequest: ServerDispatchMixin._on_work_forward,

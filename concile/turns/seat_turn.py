@@ -89,7 +89,7 @@ from concile.turns.plan import (
     plan_btw_access,
     queued_turn_coalescible,
 )
-from concile.work_resume import review_context
+from concile.work_resume import peer_context, review_context
 from concile.work_protocol import WORK_INSTRUCTION, confirm_projection, record_reply, work_context
 from concile.workspace_evidence import capture_workspace_anchor, compare_anchors, detect_git_root
 
@@ -1012,6 +1012,8 @@ class SeatTurn:
             st.work_revisions = inbox.get("revisions", {})
             st.work_feedback_seq = inbox.get("feedback_seq", 0)
             instructions = [inbox.get("text"), WORK_INSTRUCTION if st.ap_instruction else "", st.ap_instruction]
+            if meta.get("work_team") and isinstance(meta.get("team_jobs"), dict):
+                instructions.insert(0, peer_context(host.log, w.room_id, st.handle, meta["team_jobs"]))
             st.ap_instruction = "\n".join(p for p in instructions if p)
         st.proj = host.log.build_projection(
             w.room_id, target_seat=st.handle, mode=w.mode, current_round_id=w.round_id,

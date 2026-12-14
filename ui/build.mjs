@@ -227,8 +227,10 @@ export function createCompactI18nPlugin(sharedFile = SHARED_CATALOG_FILE) {
           }
         }
         const values = (loc, name) => [...uiKeys.map((k) => tables[name][k]), ...sharedKeys.map((k) => shared[k][loc])];
+        const keys = [...uiKeys, ...sharedKeys];
+        if (keys.some(k => !k || k.includes(' '))) throw new Error('Expected space-free i18n keys');
         const compact = [
-          `const _K = ${JSON.stringify([...uiKeys, ...sharedKeys])};`,
+          `const _K = ${JSON.stringify(keys.join(' '))}.split(' ');`,
           `const _mk = (v: string[]) => Object.fromEntries(_K.map((k, i) => [k, v[i]])) as Record<string, string>;`,
           `export type SharedKey = string;`,
           `export type MessageKey = string;`,

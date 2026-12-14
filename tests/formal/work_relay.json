@@ -15,6 +15,10 @@
     ["Pause", "Aufgaben anzeigen", "Aufgaben"],
     ["Aufgaben", "Schließen", "Pause"],
     ["Pause", "Erinnerung fällig", "Pause"],
+    ["Pause", "Teamarbeit fortsetzen", "Team bestätigen"],
+    ["Aufgaben", "Teamarbeit fortsetzen", "Team bestätigen"],
+    ["Team bestätigen", "Geändert oder abgebrochen", "Pause"],
+    ["Team bestätigen", "Team und Kosten bestätigt", "Weiterarbeit"],
     ["Pause", "Stand abfragen", "Bestätigung"],
     ["Aufgaben", "Stand abfragen", "Bestätigung"],
     ["Bestätigung", "Veraltet oder abgebrochen", "Pause"],
@@ -26,6 +30,9 @@
     ["Aufgaben", "Letzte Abnahme und Fortsetzung bestätigt", "Weiterarbeit"]
   ],
   "cases": [
+    [["Ergebnis an fertigen Seat", "Reine Bestätigung", "Externe Arbeit offen", "Teamarbeit fortsetzen", "Team und Kosten bestätigt"], "Weiterarbeit"],
+    [["Ergebnis an fertigen Seat", "Reine Bestätigung", "Externe Arbeit offen", "Stand abfragen", "Kosten und Rechte bestätigt", "Kein neuer Beleg", "Teamarbeit fortsetzen", "Geändert oder abgebrochen"], "Pause"],
+    [["Ergebnis an fertigen Seat", "Reine Bestätigung", "Externe Arbeit offen", "Aufgaben anzeigen", "Teamarbeit fortsetzen", "Team und Kosten bestätigt"], "Weiterarbeit"],
     [["Ergebnis an beschäftigten Seat", "Andere Antwort kam zuerst", "Reine Bestätigung", "Externe Arbeit offen"], "Pause"],
     [["Ergebnis an fertigen Seat", "Neuer verbuchter Befund", "Erneutes done an bisherigen Seat", "Externe Arbeit offen", "Erinnerung fällig"], "Pause"],
     [["Ergebnis an fertigen Seat", "Ausdrücklicher Folgeauftrag"], "Weiterarbeit"],

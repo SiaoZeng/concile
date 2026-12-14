@@ -6,6 +6,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ## [Unreleased]
 
 ### Added
+- **Resume teamwork** starts a separate, explicitly confirmed Autopilot session from a job pause. It preserves pending acceptance, revalidates the original team and shares bounded job summaries for independent review.
 - **Ask for status** sends one confirmed chat round to the seats responsible for running or waiting jobs. The pause card separates recorded states, reminders, scheduled checks and outstanding human reviews.
 - **Accept and resume** can continue a chat with its original participants when the last job is ready for human acceptance. Acceptance alone stays silent. A stale confirmation cannot start another run.
 - Open jobs now flag possible duplicate observations across pages and show time since the last record. A new note can refresh a running or waiting job without changing its status. Explicit one-off read-only checks also support jobs without a future reminder.

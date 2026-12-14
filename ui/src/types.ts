@@ -337,6 +337,7 @@ export interface WorkReview {
 
 export interface Snapshot {
   work_review?: WorkReview | null;
+  work_team?: WorkReview | null;
   work_items?: WorkItem[];
   work_open?: number;
   work_blockers?: Record<string, number>;
