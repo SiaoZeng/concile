@@ -37,6 +37,8 @@ from concile.execution_ledger import (
 )
 from concile.i18n import error_text, keyed_error, t, use_locale
 from concile.ledger_common import check_goal_budget_exhausted
+from concile.work_resume import accept_resume_locked
+from concile.workspace_evidence import capture_rewind_base
 from concile.work_checks import WorkItemError, verify_check
 from concile.orchestrator_common import strip_leading_target_mentions
 from concile.providers import registry
@@ -312,6 +314,7 @@ class TurnService:
             room=room, room_id=room_id, locale=effective_locale(self.log), cmd=cmd, route=route,
             targets=list(route.targets), request=request, dedup_req_id=dedup_req_id, raw_prompt=prompt,
             attachment_ids=attachment_ids, scheduled_limits=scheduled_limits, work_check_id=req.work_check_id,
+            work_resume=req.work_resume,
             confirmed_resume_revision=confirmed_resume_revision, workflow_verify_only=req.workflow_verify_only,
         )
         early = self._send_side_path(spec)
@@ -401,7 +404,7 @@ class TurnService:
         if self._room_work.is_room_deleting(spec.room_id):
             self._reject_send(spec.request, RoomDeletionRejected(
                 t("dispatch.app.room_deleting", spec.locale, room=spec.room_id)))
-        if not spec.route.queued_guidance:
+        if spec.work_resume or not spec.route.queued_guidance:
             return None
         queued = self._send_queued_guidance(spec)
         return queued if queued is not None else self._send_live_steer(spec)
@@ -880,6 +883,8 @@ class TurnService:
             cfg["handle"]: self.instances.seat_access_policy(cfg, seat_scopes[cfg["handle"]][1], locale=locale)
             for cfg in targets}
         plan = self._plan_wave(spec, seat_scopes, target_policies)
+        if spec.work_resume and (plan.autopilot.session != SESSION_START or plan.question != "question"):
+            self._reject_send(spec.request, WorkItemError(t("work.resume_denied", locale)))
         self._start_goals(spec)
         active_goal_id = spec.active_goal["goal_id"] if spec.active_goal else ""
         active_workflow_id = spec.cmd.workflow_id
@@ -893,8 +898,8 @@ class TurnService:
                 steps=[dict(step) for step in wf_plan.single_native_steps] if wf_plan.single_native_steps else None,
             )["workflow_id"]
         round_id = str(spec.round_id or "").strip() or f"rnd_{uuid.uuid4().hex[:8]}"
-        # A cancelled check must not leave behind a user question if atomic admission refuses it.
-        question_ev = None if spec.work_check_id else self._open_question(
+        # A refused observation or acceptance must never leave a phantom question.
+        question_ev = None if spec.work_check_id or spec.work_resume else self._open_question(
             spec, plan, round_id, active_goal_id, active_workflow_id)
         ap_session: Optional[AutopilotSession] = None
         if plan.autopilot.session == SESSION_CONTINUE:
@@ -909,7 +914,9 @@ class TurnService:
         seat_before_anchors: Dict[str, Dict[str, Any]] = {}
         wave: Optional[WaveRunner] = None
         try:
-            if spec.work_check_id:
+            if spec.work_resume:
+                question_ev = spec.accepted_question
+            elif spec.work_check_id:
                 question_ev = self._open_question(spec, plan, round_id, active_goal_id, active_workflow_id)
             self._reserve_goal_attempts(spec, run_id, seat_scopes, target_policies, seat_attempts, seat_before_anchors)
             timeouts = plan_timeouts(
@@ -1040,14 +1047,19 @@ class TurnService:
         slash = spec.parsed_slash
         admission = self.effects.run_admission(
             spec.room_id, coordinator=ap_session is not None and spec.ap_session is None, locale=spec.locale)
+        base = capture_rewind_base(spec.room["workspace_path"]) if spec.work_resume else None
+
         def guard(conn: Any) -> None:
+            if spec.work_resume:
+                spec.accepted_question = accept_resume_locked(conn, self.log, spec, round_id, base)
+                return
             verify_check(conn, self.log, self.instances, spec.work_check_id, spec.room_id, spec.dedup_req_id,
                          spec.route.prompt, targets=spec.targets)
 
         run: Dict[str, Any] = {}
         try:
             run = self.log.create_run(
-                guard=guard if spec.work_check_id else None,
+                guard=guard if spec.work_check_id or spec.work_resume else None,
                 room_id=spec.room_id, run_id=spec.dedup_req_id if spec.scheduled_limits is not None else None,
                 round_id=round_id, mode=spec.route.mode,
                 prompt_preview=spec.route.prompt or spec.prompt_override or t("dispatch.discuss_preview", spec.locale),

@@ -256,9 +256,13 @@ class WorkScheduleRequest(WorkCheckRequest):
 class WorkUpdateRequest(WorkCheckRequest):
     work_state: str = ""
     work_detail: str = ""
+    work_resume_token: str = ""
 
     def check(self) -> None:
         super().check()
+        token = self.work_resume_token
+        if token and (self.work_state != "completed" or len(token) != 64 or any(c not in "0123456789abcdef" for c in token)):
+            raise DispatchInputError(t("work.resume_denied"))
         if not self.work_state or self.work_state == "forwarded":
             raise DispatchInputError(t("ledger.work.invalid"))
 
@@ -853,6 +857,7 @@ class SendRequest:
     client_request_id: Optional[str] = None
     scheduled_limits: Optional[Dict[str, float]] = None
     work_check_id: str = ""
+    work_resume: Optional[WorkUpdateRequest] = None
     confirmed_resume_revision: Optional[int] = None
     reserved_request: Optional[Tuple[str, str]] = None
     workflow_id: str = ""

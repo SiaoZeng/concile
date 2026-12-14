@@ -186,7 +186,7 @@ class ServerDispatchMixin:
         effective_run_id = data.get("run_id") or (
             data["result"].get("run_id") if isinstance(data.get("result"), dict) else None
         )
-        if action in ("send", "discuss", "workflow_action") and effective_run_id:
+        if action in ("send", "discuss", "workflow_action", "work_update") and effective_run_id:
             journal = self.orch.ledger.get_request(request_id, scope_room_id=scope)
             if journal and journal["run_id"] == effective_run_id:
                 return reply
@@ -445,6 +445,14 @@ class ServerDispatchMixin:
 
     def _on_work_update(self, request: WorkUpdateRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
         rid = room["room_id"]
+        if request.work_resume_token:
+            from concile.work_resume import prepare_resume
+
+            prompt, targets = prepare_resume(self.orch.log, rid, request)
+            dispatched = self.orch.send_message(SendRequest(
+                room_id=rid, prompt=prompt, explicit_targets=targets, reserved_request=_reserved, work_resume=request,
+            ))
+            return self._snapshot_reply(t("dispatch.app.sent", run=dispatched["run_id"]), request.action, rid, **dispatched)
         self.orch.log.transition_work_item(rid, request.work_item_id, revision=request.work_revision,
                                            state=request.work_state, detail=request.work_detail)
         return self._snapshot_reply(t("work.saved"), request.action, rid)
