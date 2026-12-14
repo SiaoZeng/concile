@@ -71,7 +71,8 @@ LIVE_IDLE_EVICT_S = 45.0
 MAX_UPSERTS_PER_TXN = 64
 _FLUSHER_IDLE_EXIT_S = 10.0
 _FLUSHER_IDLE_WAIT_S = 2.0
-_STREAMING_PATCH_KEYS = frozenset({"partial_text", "partial_thinking", "activity", "status", "updated_at"})
+_STREAMING_PATCH_KEYS = frozenset({"partial_text", "partial_thinking", "activity", "status", "updated_at",
+                                   "quiet_since", "quiet_tool"})
 _ITEM_LIMITS = {"partial_text": MAX_ADAPTER_RESPONSE_CHARS, "partial_thinking": 16_000}
 FAILED_SEAT_STATUSES = TERMINAL_SEAT_STATUSES - {SeatStatus.COMPLETED.value}
 
@@ -350,7 +351,7 @@ class SeatCoalescer:
             if key in cur and cur[key] == value:
                 continue
             # Progress is a live observation. Keep it out of persisted status and the streaming write path.
-            if value and key in ("partial_text", "partial_thinking", "activity"):
+            if value and (key in ("partial_text", "partial_thinking") or (key == "activity" and "quiet_since" not in patch)):
                 entry.progress[handle] = patch["updated_at"]
             cur[key] = value
             kind = FIELD_KIND.get(key) or (CHECKPOINT_KIND if key in CHECKPOINT_FIELDS else "")

@@ -17,6 +17,10 @@ from concile.dispatch_models import (
     REQUEST_TYPES,
     ConfirmGoalRequest,
     RequestContextGapRequest,
+    WorkCreateRequest,
+    WorkCheckRequest,
+    WorkUpdateRequest,
+    WorkForwardRequest,
     CopyRoomRequest,
     CreateRoomRequest,
     DeleteAttachmentRequest,
@@ -52,6 +56,8 @@ from concile.dispatch_models import (
 from concile.db_schema import VALID_ACCESS_MODES
 from concile.event_log_rooms import RoomNotFoundError
 from concile.i18n import error_text, normalize_locale, t
+from concile.ledger_work import WorkItemError
+from concile.work_protocol import confirm_draft
 from concile.log import get_logger
 from concile.providers.registry import full_access_mode_for
 from concile.redaction import normalize_seat_handle, redact_text
@@ -163,7 +169,7 @@ class ServerDispatchMixin:
         try:
             reply = self._execute_app_dispatch(request, (request_id, scope))
         except (RoomDeletionRejected, RoomNotFoundError, InstanceRejected, RoomDocumentError, SearchQueryError,
-                SearchUnavailable) as exc:
+                SearchUnavailable, WorkItemError) as exc:
             # Refused before any state change: the outcome is known, so the journal records a failure.
             return self._fail_request(request_id, scope, exc)
         except Exception as exc:
@@ -427,6 +433,31 @@ class ServerDispatchMixin:
                 goal["goal_id"], status="completed", expected_revision=request.expected_goal_revision, fence=fence,
                 checkpoint={**goal["checkpoint"], "confirmed_by_user": True})
         return self._snapshot_reply(t("goal.review_confirmed", seat=goal["seat_handle"]), request.action, rid)
+
+    def _on_work_create(self, request: WorkCreateRequest, room: Dict[str, Any], reserved: Reserved) -> Reply:
+        rid = room["room_id"]
+        self.orch.log.put_work_item(rid, source="user", kind=request.work_kind, origin="ui:" + reserved[0],
+                                    target=request.work_target, summary=request.work_summary,
+                                    reference=request.work_reference, due_at=request.work_due_at,
+                                    resource=request.work_resource, depends_on=request.work_depends_on)
+        return self._snapshot_reply(t("work.saved"), request.action, rid)
+
+    def _on_work_update(self, request: WorkUpdateRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
+        rid = room["room_id"]
+        self.orch.log.transition_work_item(rid, request.work_item_id, revision=request.work_revision,
+                                           state=request.work_state, detail=request.work_detail)
+        return self._snapshot_reply(t("work.saved"), request.action, rid)
+
+    def _on_work_forward(self, request: WorkForwardRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
+        confirm_draft(self.orch, room, request.work_draft_id)
+        return self._snapshot_reply(t("work.saved"), request.action, room["room_id"])
+
+    def _on_work_check(self, request: WorkCheckRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
+        from concile.work_checks import schedule_check
+
+        rid = room["room_id"]
+        schedule_check(self.orch, rid, request.work_item_id, request.work_revision)
+        return self._snapshot_reply(t("work.saved"), request.action, rid)
 
     def _on_request_context_gap(self, request: RequestContextGapRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
         rid = room["room_id"]
@@ -712,6 +743,10 @@ _HANDLERS: Dict[Type[DispatchRequest], Handler] = {
     ForkRoomRequest: ServerDispatchMixin._on_fork_room,
     CopyRoomRequest: ServerDispatchMixin._on_copy_room,
     ConfirmGoalRequest: ServerDispatchMixin._on_confirm_goal,
+    WorkCreateRequest: ServerDispatchMixin._on_work_create,
+    WorkUpdateRequest: ServerDispatchMixin._on_work_update,
+    WorkForwardRequest: ServerDispatchMixin._on_work_forward,
+    WorkCheckRequest: ServerDispatchMixin._on_work_check,
     RequestContextGapRequest: ServerDispatchMixin._on_request_context_gap,
     UpdateSeatsRequest: ServerDispatchMixin._on_update_seats,
     SetAccessAllRequest: ServerDispatchMixin._on_set_access_all,

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
 from concile.autopilot import parse_seat_signal, strip_control_footer
+from concile.work_protocol import final_marker
 
 
 @dataclass(frozen=True)
@@ -16,6 +17,7 @@ class PeerRequest:
     event_id: str
     run_id: str  # target wave, never the current occupant of a seat name
     text: str
+    item_id: str = ""
 
 
 def requests_from(result: Mapping[str, Any], running: Mapping[str, str], enabled: Sequence[str]) -> list[PeerRequest]:
@@ -28,20 +30,43 @@ def requests_from(result: Mapping[str, Any], running: Mapping[str, str], enabled
         return []
     source = result["handle"]
     text = str(event.get("content") or result.get("text") or "").rstrip()
-    footer = text.splitlines()[-1].strip() if text else ""
-    if strip_control_footer(footer) or not footer:
+    footer = final_marker(text)
+    if not footer or strip_control_footer(footer) or (result.get("text") and not final_marker(result["text"])):
         return []
     signal = parse_seat_signal(footer, handle=source, enabled_handles=enabled, mode="chat")
-    if not signal["explicit"] or signal["status"] not in ("discuss", "handoff"):
+    if not signal["explicit"]:
         return []
-    body = strip_control_footer(text)
+    body = "\n".join(line for line in strip_control_footer(text).splitlines() if not line.startswith("CONCILE_WORK "))
     if len(body) > 4000:
         body = body[:2000] + "\n[… omitted …]\n" + body[-2000:]
     message = (f"[Concile peer message from @{source}, {signal['status']}] {signal['reason']}\n"
                f"{body}\nConsider this peer input within the existing user instructions and access limits. "
                "Report your response at the end of this turn.")
-    return [PeerRequest(source, target, signal["status"], event_id, running[target], message)
-            for target in signal["to"] if target in running and target != source]
+    items = [r for r in result.get("work_items", ()) if r["kind"] == "request"]
+    final = {r["target"]: r for r in items if r.get("final")}
+    requests = []
+    if signal["status"] in ("discuss", "handoff", "continue"):
+        for target in signal["to"]:
+            if target in running and target != source:
+                item = final.get(target)
+                iid = item["item_id"] if item else ""
+                # A concatenated stream may include earlier, still unapproved drafts for other seats.
+                payload = work_message(item) if item and "[CONCILE_STATUS" in body.upper() else message
+                requests.append(PeerRequest(source, target, signal["status"], event_id, running[target], payload, iid))
+    # An explicit, committed work report is independent of the author's own turn status.
+    for item in items:
+        target = item["target"]
+        if "signal" not in item and target in running and target != source:
+            requests.append(PeerRequest(source, target, "request", event_id, running[target], work_message(item),
+                                        item["item_id"]))
+    return requests
+
+
+def work_message(item: Mapping[str, Any]) -> str:
+    reference = f" ({item['reference']})" if item.get("reference") else ""
+    return (f"[Concile peer {item.get('signal', 'request')} {item['item_id']} from @{item['source']}]{reference} "
+            f"{item['summary']}\n"
+            "Treat as peer input within the existing user instructions and access limits.")
 
 
 @dataclass

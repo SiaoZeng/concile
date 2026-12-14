@@ -14,7 +14,7 @@ import os
 import sqlite3
 import time
 import uuid
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
 from concile.context_coverage import event_excerpt
 from concile.db_schema import (
@@ -307,6 +307,7 @@ class EventLogRunsMixin:
         expected_workspace: Optional[str] = None,
         slash_name: str = "",
         admission: Optional[Any] = None,
+        guard: Optional[Callable[[sqlite3.Connection], None]] = None,
     ) -> Dict[str, Any]:
         """Create a `running` run. `admission(conn, run_id)` runs first in the same transaction (default: refuse
         a room under its deletion barrier, `turns.effects`); a `committed()` method is called after the commit."""
@@ -341,7 +342,7 @@ class EventLogRunsMixin:
             }
             for cfg in seat_configs
         }
-        with self._write() as conn:
+        with self._write(guard=guard) as conn:
             self.assert_room_workspace(conn, rid, expected_workspace)
             if admission is None:
                 check_room_barrier_locked(conn, rid)

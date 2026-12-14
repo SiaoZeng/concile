@@ -30,6 +30,7 @@ def _coordinator(root):
         seat_execution_scope=lambda *_: ("",), closed=False, shutting_down=lambda: False,
         end_autopilot_session=Mock(), transition_hook=None,
     )
+    host.log.has_open_obligations.return_value = False
     host.log.get_room.return_value = {"auto_mode": "complete", "seat_configs": root.ctx.targets}
     return AutopilotCoordinator(host, root, timeout=None, explicit_auto_mode=False)
 

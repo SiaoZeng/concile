@@ -15,6 +15,7 @@ from concile.redaction import normalize_seat_handle
 from concile.services.ports import Instances, TurnDispatcher
 from concile.services.runtime import effective_locale
 from concile.slash_commands import parse_slash_command
+from concile.work_checks import WorkItemError, is_work_check, verify_check
 
 
 class ScheduleService:
@@ -27,6 +28,13 @@ class ScheduleService:
         self._dispatcher = dispatcher
 
     def check_schedule_policy(self, sched: Dict[str, Any]) -> Tuple[bool, str]:
+        if is_work_check(sched):
+            try:
+                with self.log._read() as conn:
+                    verify_check(conn, self.log, self._instances, sched["schedule_id"], sched["room_id"],
+                                 sched["claim_run_id"], sched["prompt"])
+            except WorkItemError as exc:
+                return False, str(exc)
         room = self.log.get_room(str(sched.get("room_id") or ""))
         if room is None:
             return False, t("scheduler.policy")
@@ -87,6 +95,8 @@ class ScheduleService:
             explicit_targets=[str(sched["seat_handle"])],
             client_request_id=sched["claim_run_id"],
             scheduled_limits=remaining,
+            work_check_id=sched["schedule_id"] if is_work_check(sched) else "",
+            auto_mode="off" if is_work_check(sched) else None,
             wait_seconds=0,
         ))
         return {"run_id": res["run_id"], "pending_run": True}

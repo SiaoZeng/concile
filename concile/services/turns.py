@@ -37,6 +37,7 @@ from concile.execution_ledger import (
 )
 from concile.i18n import error_text, keyed_error, t, use_locale
 from concile.ledger_common import check_goal_budget_exhausted
+from concile.work_checks import WorkItemError, verify_check
 from concile.orchestrator_common import strip_leading_target_mentions
 from concile.providers import registry
 from concile.providers.base import SeatRef, TurnCallbacks, TurnInput
@@ -310,7 +311,7 @@ class TurnService:
         spec = WaveSpec(
             room=room, room_id=room_id, locale=effective_locale(self.log), cmd=cmd, route=route,
             targets=list(route.targets), request=request, dedup_req_id=dedup_req_id, raw_prompt=prompt,
-            attachment_ids=attachment_ids, scheduled_limits=scheduled_limits,
+            attachment_ids=attachment_ids, scheduled_limits=scheduled_limits, work_check_id=req.work_check_id,
             confirmed_resume_revision=confirmed_resume_revision, workflow_verify_only=req.workflow_verify_only,
         )
         early = self._send_side_path(spec)
@@ -892,7 +893,9 @@ class TurnService:
                 steps=[dict(step) for step in wf_plan.single_native_steps] if wf_plan.single_native_steps else None,
             )["workflow_id"]
         round_id = str(spec.round_id or "").strip() or f"rnd_{uuid.uuid4().hex[:8]}"
-        question_ev = self._open_question(spec, plan, round_id, active_goal_id, active_workflow_id)
+        # A cancelled check must not leave behind a user question if atomic admission refuses it.
+        question_ev = None if spec.work_check_id else self._open_question(
+            spec, plan, round_id, active_goal_id, active_workflow_id)
         ap_session: Optional[AutopilotSession] = None
         if plan.autopilot.session == SESSION_CONTINUE:
             ap_session = spec.ap_session
@@ -906,6 +909,8 @@ class TurnService:
         seat_before_anchors: Dict[str, Dict[str, Any]] = {}
         wave: Optional[WaveRunner] = None
         try:
+            if spec.work_check_id:
+                question_ev = self._open_question(spec, plan, round_id, active_goal_id, active_workflow_id)
             self._reserve_goal_attempts(spec, run_id, seat_scopes, target_policies, seat_attempts, seat_before_anchors)
             timeouts = plan_timeouts(
                 os.environ, timeout=spec.cmd.timeout, long_horizon=plan.long_horizon, scheduled_limits=spec.scheduled_limits,
@@ -934,6 +939,7 @@ class TurnService:
                 workflow_id=spec.cmd.workflow_id, active_workflow_id=active_workflow_id,
                 workflow_verifier=spec.cmd.workflow_verifier, workflow_verify_only=spec.workflow_verify_only,
                 confirmed_resume_revision=spec.confirmed_resume_revision, scheduled_limits=spec.scheduled_limits,
+                work_check_id=spec.work_check_id,
                 question_ev=question_ev, run_request=spec.request[0], request_scope=spec.request[1],
                 seat_scopes=seat_scopes, target_policies=target_policies, dispatch_policy_hashes=dispatch_policy_hashes,
                 writers=list(plan.writers), strict_serial=plan.strict_serial, serial_chat=plan.serial_chat,
@@ -996,6 +1002,8 @@ class TurnService:
         targets = [c["handle"] for c in spec.targets]
         if plan.question == "question":
             q_meta: Dict[str, Any] = {"mode": spec.route.mode}
+            if spec.work_check_id:
+                q_meta["work_check_id"] = spec.work_check_id
             if spec.attachment_ids:
                 q_meta["attachment_ids"] = list(dict.fromkeys(spec.attachment_ids))
             if spec.parsed_slash:
@@ -1032,16 +1040,21 @@ class TurnService:
         slash = spec.parsed_slash
         admission = self.effects.run_admission(
             spec.room_id, coordinator=ap_session is not None and spec.ap_session is None, locale=spec.locale)
+        def guard(conn: Any) -> None:
+            verify_check(conn, self.log, self.instances, spec.work_check_id, spec.room_id, spec.dedup_req_id,
+                         spec.route.prompt, targets=spec.targets)
+
         run: Dict[str, Any] = {}
         try:
             run = self.log.create_run(
+                guard=guard if spec.work_check_id else None,
                 room_id=spec.room_id, run_id=spec.dedup_req_id if spec.scheduled_limits is not None else None,
                 round_id=round_id, mode=spec.route.mode,
                 prompt_preview=spec.route.prompt or spec.prompt_override or t("dispatch.discuss_preview", spec.locale),
                 seat_configs=spec.targets, goal_id=active_goal_id, expected_workspace=spec.room["workspace_path"],
                 slash_name=(slash.name if slash else ""), admission=admission,
             )
-        except RoomDeletionRejected as refused:
+        except (RoomDeletionRejected, WorkItemError) as refused:
             self._reject_send(spec.request, refused)
         run_id = run["run_id"]
         if active_workflow_id:

@@ -52,6 +52,7 @@ from concile.autopilot import (
     parked_seat_note,
     result_signal,
     round_cap_label,
+    round_cap_reached,
     usage_limit_stop_decision,
 )
 from concile.i18n import t
@@ -60,7 +61,8 @@ from concile.orchestrator_common import detect_dissent
 from concile.services.runtime import OrchestratorClosedError
 from concile.redaction import redact_text
 from concile.turns.effects import RoomDeletionRejected
-from concile.turns.peer import PeerRequest, PeerWait, requests_from
+from concile.turns.peer import PeerRequest, PeerWait, requests_from, work_message
+from concile.ledger_work import WorkItemError
 from concile.turns.waves import AutopilotSession, WaveKind, WaveRunner, WaveSubmitError
 from concile.workspace_evidence import (
     capture_artifact_fingerprint,
@@ -455,6 +457,8 @@ class AutopilotCoordinator:
             self._finalize_ready()
             taken = self._collect()
             if taken is None:
+                if self.phase is Phase.COLLECTING and self._confirmed_work():
+                    return True
                 if self.phase is Phase.COLLECTING and self.state.peer_waits:
                     return self._expire_peer_wait()
                 return self.phase is Phase.GRACE  # entered the grace window: check its end at once
@@ -560,9 +564,20 @@ class AutopilotCoordinator:
             if inflight_now:
                 return True
             return self._finish("superseded")
+        # Addressed work and the author's own progress are independent. Coalesce multiple
+        # requests for a seat into one wake. The inbox retains each request separately.
+        new_work = [item for r in cur_results for item in r.get("work_items", ())]
+        self._add_wakes([i["target"] for i in new_work if i["kind"] == "request"
+                         and not i.get("signal")
+                         and i["target"] in st.participants and i["target"] not in st.parked])
         prev_streak, prev_stance = st.no_progress_streak, st.stance_key
         decision = self._decide(cur_results, cur_dissent, progress, user_stopped, inflight_now, late_arrivals_now,
                                 batch_wave_rids)
+        if decision["action"] in ("continue_work", "continue_discuss", "stop_done", "wait_inflight"):
+            decisions = [i for i in new_work if i["kind"] == "decision"]
+            if decisions or (decision["action"] == "stop_done" and self.host.log.has_open_obligations(self.room_id)):
+                decision.update(action="stop_andon", reason_code="work_pending", next_targets=[],
+                                reason_text=t("work.pause_pending", self.locale))
         # Keep the successful-peer evidence until the last seat's decision. The snapshot
         # is atomic with the batch, even if another seat finished during evaluation.
         for run_id in batch_wave_rids.difference(inflight_turns.values()):
@@ -699,7 +714,7 @@ class AutopilotCoordinator:
             self._defer(prev_streak, prev_stance, progress)
             if decision["next_mode"] == "discuss":
                 st.pending_discuss = True
-            elif decision["reason_code"] in ("peer_handoff", "rolling_handoff"):
+            elif decision["reason_code"] in ("peer_handoff", "rolling_handoff", "confirmed_request"):
                 self._add_wakes(decision["next_targets"])
             self._hook(Transition.REEVALUATE, in_flight=sorted(live_inflight))
             return True
@@ -802,6 +817,39 @@ class AutopilotCoordinator:
             text += " Deferred peer handoff: " + "; ".join(handoff_hints[:3])
         return text
 
+    def _confirmed_work(self) -> bool:
+        """An explicit user action can release one peer while a provider still owns its source turn."""
+        with self.host.run_lock:
+            if not self.session.confirmed_work:
+                return False
+            work = dict(self.session.confirmed_work)
+            self.session.confirmed_work.clear()
+        with self._lock:
+            active = dict(self._active)
+        st = self.state
+        targets = []
+        for iid, source_run in work.items():
+            item = self.host.log.get_work_item(self.room_id, iid)
+            if (not item or item["state"] != "pending" or item["forward_claimed"]
+                    or active.get(item["source"]) != source_run):
+                continue
+            target = item["target"]
+            if target in active:
+                req = PeerRequest(item["source"], target, "request", iid, active[target], work_message(item), iid)
+                self.host.submit_peer(lambda req=req: self._forward_peer(req))
+            elif target in st.participants and target not in targets and target not in st.parked:
+                targets.append(target)
+        if (not targets or not self.policy.stream_seats or round_cap_reached(st.round, self.max_rounds)
+                or st.no_progress_streak >= 2 or self.auto_mode != "complete"):
+            return False
+        decision: RoundDecision = {
+            "action": "continue_discuss", "next_targets": targets, "next_mode": "chat",
+            "reason_code": "confirmed_request", "reason_text": "", "done_seats": st.done_seats - set(targets),
+            "no_progress_streak": st.no_progress_streak, "stance_key": st.stance_key, "pending_wakes": st.pending_wakes,
+        }
+        st.done_seats = decision["done_seats"]
+        return self._advance(decision, st.deferred, st.no_progress_streak, st.stance_key, active)
+
     def _peer_requests(self, batch: Sequence[SeatCompletion], running: Dict[str, str]) -> None:
         """Completions are booked once per wave. Retain only outstanding target runs, never reply histories."""
         st = self.state
@@ -815,7 +863,7 @@ class AutopilotCoordinator:
         for item in batch:
             for request in requests_from(item.result, running, st.room_enabled):
                 target = request.target
-                if self.peer_wait_s and target not in st.peer_waits:
+                if request.status in ("handoff", "discuss") and self.peer_wait_s and target not in st.peer_waits:
                     deadline = time.monotonic() + self.peer_wait_s
                     sender = item.handle if request.status == "discuss" else None
                     st.peer_waits[target] = PeerWait(request.run_id, deadline, sender)
@@ -824,7 +872,7 @@ class AutopilotCoordinator:
                     CLOCK.call_at(deadline, lambda ref=ref: _wake_peer_wait(ref))
                 wait = st.peer_waits.get(target)
                 check = time.time() + max(0, wait.deadline - time.monotonic()) if wait and wait.deadline else None
-                if item.run_id != request.run_id:
+                if item.run_id != request.run_id or request.status in ("continue", "request"):
                     self.host.submit_peer(lambda req=request, at=check: self._forward_peer(req, at))
                 elif check is not None:
                     self._peer_note(request, check, sent=False)
@@ -844,7 +892,18 @@ class AutopilotCoordinator:
             enabled = {c["handle"] for c in room["seat_configs"] if c.get("enabled")}
             if request.target not in enabled or request.source not in enabled:
                 return
+            if request.item_id:
+                item = self.host.log.get_work_item(self.room_id, request.item_id)
+                if not item or item["forward_claimed"] or item["state"] != "pending":
+                    return
+                claim = self.host.log.claim_work_forward(self.room_id, request.item_id, revision=item["revision"])
             sent = self.host.steer_peer(self.room_id, request.target, request.run_id, request.text, stopped)
+            if sent and request.item_id:
+                self.host.log.transition_work_item(self.room_id, request.item_id, revision=claim["revision"],
+                                                   state="forwarded")
+        except WorkItemError:
+            logger.debug("Peer work changed before forwarding completed", exc_info=True)
+            return
         except Exception:
             logger.warning("autopilot peer steering was not confirmed", exc_info=True)
             sent = False
@@ -857,7 +916,9 @@ class AutopilotCoordinator:
         self._note(t(key, self.locale, source=request.source, target=request.target), {
             "autopilot": True, "autopilot_event": "peer_request",
             "reason_code": "peer_forwarded" if sent else "peer_deferred",
-            "source_event_id": request.event_id, "source_seat": request.source, "target_seat": request.target,
+            **({"source_event_id": request.event_id} if request.event_id != request.item_id else {}),
+            **({"work_item_id": request.item_id} if request.item_id else {}),
+            "source_seat": request.source, "target_seat": request.target,
             "signal": request.status, "target_run_id": request.run_id, "check_at": check_at,
         }, what="peer request", target_seats=[request.target])
 

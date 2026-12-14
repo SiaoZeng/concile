@@ -24,6 +24,7 @@ from concile.migrations_004_provider_instances import migrate_004_provider_insta
 from concile.migrations_005_seat_items import migrate_005_seat_items
 from concile.migrations_006_effects import migrate_006_effects
 from concile.migrations_007_search import disable_unloadable_search_index, migrate_007_search
+from concile.migrations_009_work_items import migrate_009_work_items
 from concile.providers.drivers import INSTANCE_ONLY_DRIVERS
 from concile.providers.instances import seat_instance
 from concile.redaction import normalize_seat_handle, redact_text
@@ -912,6 +913,7 @@ MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (6, "effects", migrate_006_effects),
     (7, "full-text search index", migrate_007_search),
     (8, "seat context coverage", _migration_008_context_gaps),
+    (9, "room work items", migrate_009_work_items),
 ]
 
 

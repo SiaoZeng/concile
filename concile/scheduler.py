@@ -288,6 +288,7 @@ class ConcileScheduler:
         now: Optional[float] = None,
         provider_schedules: Optional[Sequence[Dict[str, Any]]] = None,
         tz: Optional[str] = None,
+        guard: Optional[Callable[[sqlite3.Connection], None]] = None,
     ) -> Dict[str, Any]:
         """Create a schedule; `tz` defaults to the user's detected zone (cron fields and naive ISO times)."""
         rid = validate_id(room_id, "room_id")
@@ -330,7 +331,7 @@ class ConcileScheduler:
         if self.provider_schedules_fn is not None:
             merged_provider.extend(self.provider_schedules_fn(rid, handle))
 
-        with self.log._write() as conn:
+        with self.log._write(guard=guard) as conn:
             room_row = conn.execute("SELECT 1 FROM rooms WHERE room_id = ?", (rid,)).fetchone()
             if room_row is None:
                 raise ValueError(f"Unknown room_id: {rid}")
