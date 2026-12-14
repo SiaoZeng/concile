@@ -203,7 +203,7 @@ function itemCard(w: WorkItem, jobs: WorkItem[]) {
 
   if (w.kind === 'job' && ['running', 'waiting'].includes(w.state)) card.append(mk('p', undefined, t('work.watch')));
   const targets = w.resume_targets;
-  const resume = review && typeof w.resume_token === 'string' && w.resume_token.trim() &&
+  const resume = review && typeof w.resume_digest === 'string' && w.resume_digest.trim() &&
     Array.isArray(targets) && targets.length && targets.every(id => typeof id === 'string' && id.trim())
     ? mk('button', 'btn work-resume', t('work.resume')) : null;
   if (review) card.append(mk('p', undefined, t('work.evidence') + (resume ? '' : ' ' + t('work.manual'))));
@@ -237,7 +237,7 @@ function itemCard(w: WorkItem, jobs: WorkItem[]) {
       confirm = [w.detail, reason && t('msg.you') + ' · ' + reason, effect].filter(Boolean).join('\n');
     }
     void submit(start || save, w.room_id, { action: 'work_update', ...ids, work_state: next, work_detail: reason,
-      ...(start ? { work_resume_token: w.resume_token } : {}) },
+      ...(start ? { work_resume_digest: w.resume_digest } : {}) },
       confirm ? context + '\n' + confirm : undefined, start ? t('work.resume') : label(w, next, true));
   };
   form.onsubmit = e => { e.preventDefault(); update(state.value as WorkState); };
@@ -387,7 +387,7 @@ export function openWork(): void {
         for (const w of items()) {
           if (ended(w)) closed++;
           const key = JSON.stringify([w.revision, w.kind === 'job' ? refs : '', w.dependency_state, w.match_id,
-            w.resume_token, w.resume_targets, w.check_eligible, w.check_now_eligible, w.check_status, w.allowed_next]);
+            w.resume_digest, w.resume_targets, w.check_eligible, w.check_now_eligible, w.check_status, w.allowed_next]);
           put(w.item_id, key, () => itemCard(w, jobs), ended(w) ? archive : list);
         }
         for (const [id, card] of cards) if (!next.has(id)) card.remove();

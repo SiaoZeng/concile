@@ -110,7 +110,7 @@ def resume_offer(conn: sqlite3.Connection, log: Any, rid: str, item: dict) -> di
                                    (rid, cfg["handle"])).fetchone()
             material.append([dict(instance), binding[0] if binding else ""])
     token = hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
-    return {"resume_token": token, "resume_targets": targets}
+    return {"resume_digest": token, "resume_targets": targets}
 
 
 def _verified(conn: sqlite3.Connection, log: Any, rid: str, request: WorkUpdateRequest) -> Tuple[dict, List[str]]:
@@ -118,7 +118,7 @@ def _verified(conn: sqlite3.Connection, log: Any, rid: str, request: WorkUpdateR
     if row and row["revision"] == request.work_revision and request.work_state == "completed":
         item = _as_item(row)
         offer = resume_offer(conn, log, rid, item)
-        if offer and request.work_resume_token == offer["resume_token"]:
+        if offer and request.work_resume_digest == offer["resume_digest"]:
             return item, offer["resume_targets"]
     raise keyed_error(WorkItemError, "work.resume_denied")
 

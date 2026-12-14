@@ -131,7 +131,7 @@ flowchart TD
 
 Der Server bindet die Bestätigung an Raum, Revision, aktive Arbeitspause, ursprüngliche Frage, Adressaten und Konfiguration. Ältere Pausen ohne Frage-ID verwenden die letzte passende Chatfrage. Der Server betrachtet höchstens 64 Ereignisse nach der Pause einschließlich der Pause selbst. Markierte Prüfungen desselben Auftrags dürfen dazwischenliegen. Bei Unklarheit bleibt die normale Abnahme verfügbar. Eine Frage an einen anderen Teilnehmerkreis wird nicht automatisch um weitere Seats erweitert.
 
-`work_update` mit `completed` und dem angebotenen `work_resume_token` fordert beide Aktionen an. Der Wert dient dem Versionsabgleich. Die Zulassung von Abnahme, Frage und Lauf erfolgt in einer SQLite-Transaktion. Der Provider startet danach über die üblichen Berechtigungsprüfungen. Bei einem späteren Providerfehler bleibt die Abnahme gültig. Der Nutzer kann im selben Raum weiterfragen. Eine Wiederholung derselben Anfrage verwendet den vorhandenen Beleg.
+`work_update` mit `completed` und dem angebotenen `work_resume_digest` fordert beide Aktionen an. Der Wert dient dem Versionsabgleich. Die Zulassung von Abnahme, Frage und Lauf erfolgt in einer SQLite-Transaktion. Der Provider startet danach über die üblichen Berechtigungsprüfungen. Bei einem späteren Providerfehler bleibt die Abnahme gültig. Der Nutzer kann im selben Raum weiterfragen. Eine Wiederholung derselben Anfrage verwendet den vorhandenen Beleg.
 
 ```sh
 lean +leanprover/lean4:v4.36.0 --run tests/formal/WorkRoles.lean | cmp - tests/fixtures/work_roles.txt

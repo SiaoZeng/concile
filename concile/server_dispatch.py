@@ -445,7 +445,7 @@ class ServerDispatchMixin:
 
     def _on_work_update(self, request: WorkUpdateRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
         rid = room["room_id"]
-        if request.work_resume_token:
+        if request.work_resume_digest:
             from concile.work_resume import prepare_resume
 
             prompt, targets = prepare_resume(self.orch.log, rid, request)

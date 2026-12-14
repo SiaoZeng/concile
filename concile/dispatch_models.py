@@ -256,11 +256,11 @@ class WorkScheduleRequest(WorkCheckRequest):
 class WorkUpdateRequest(WorkCheckRequest):
     work_state: str = ""
     work_detail: str = ""
-    work_resume_token: str = ""
+    work_resume_digest: str = ""
 
     def check(self) -> None:
         super().check()
-        token = self.work_resume_token
+        token = self.work_resume_digest
         if token and (self.work_state != "completed" or len(token) != 64 or any(c not in "0123456789abcdef" for c in token)):
             raise DispatchInputError(t("work.resume_denied"))
         if not self.work_state or self.work_state == "forwarded":

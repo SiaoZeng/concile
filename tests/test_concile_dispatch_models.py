@@ -191,7 +191,7 @@ _MINIMAL: Dict[str, Dict[str, Any]] = {
     "delete_attachment": {"attachment_id": "a"}, "search": {"query": "abc"}, "export_room": {"room_id": "r"},
     "import_room": {"document": "{}"}, "export_room_chunk": {"room_id": "r"},
 }
-_VALID_SAMPLES = {"work_resume_token": "a" * 64, "subaction": "list", "locale": "de", "chunk_bytes": 64 * 1024}
+_VALID_SAMPLES = {"work_resume_digest": "a" * 64, "subaction": "list", "locale": "de", "chunk_bytes": 64 * 1024}
 
 
 def _sample(name: str, schema: Dict[str, Any]) -> Any:

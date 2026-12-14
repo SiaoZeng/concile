@@ -30,7 +30,7 @@ def pause(h, prompt="@pi Check output"):
     result = h.finish(h.send_async(prompt))
     assert result["autopilot"]["stop_reason"] == "work_pending"
     assert h.orch.get_snapshot(h.room_id)["work_blockers"]["observing"] >= 1
-    assert "resume_token" not in item(h, job["item_id"])
+    assert "resume_digest" not in item(h, job["item_id"])
     h.log.transition_work_item(h.room_id, job["item_id"], revision=1, state="review", detail="ready")
     assert h.orch.get_snapshot(h.room_id)["work_blockers"]["review"] == 1
     return item(h, job["item_id"])
@@ -38,7 +38,7 @@ def pause(h, prompt="@pi Check output"):
 
 def submit(h, w, key="accept", **extra):
     args = dict(action="work_update", room_id=h.room_id, client_request_id=key, work_state="completed",
-                work_item_id=w["item_id"], work_revision=w["revision"], work_resume_token=w.get("resume_token", ""))
+                work_item_id=w["item_id"], work_revision=w["revision"], work_resume_digest=w.get("resume_digest", ""))
     reply = concile_server.ConcileServer(h.orch).handle_rpc({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "concile_app_dispatch", "arguments": {**args, **extra}},
@@ -51,18 +51,18 @@ def test_accept_without_resuming_is_silent(room):
     w = pause(h)
     assert w["resume_targets"] == ["pi"]
     before = h.log.list_events(h.room_id)
-    assert not submit(h, w, work_resume_token="").get("isError")
+    assert not submit(h, w, work_resume_digest="").get("isError")
     assert h.log.list_events(h.room_id) == before
     saved = item(h, w["item_id"])
     assert saved["state"] == "completed" and saved["detail"] == "ready"
-    assert "resume_token" not in saved
+    assert "resume_digest" not in saved
 
 
 def test_last_acceptance_starts_once_and_keeps_original_targets(room):
     h = room
     second = put(h, "job", "second", state="running", target="pi")
     w = pause(h)
-    assert "resume_token" not in w
+    assert "resume_digest" not in w
     h.log.transition_work_item(h.room_id, second["item_id"], revision=1, state="review")
     assert not submit(h, item(h, second["item_id"]), "first").get("isError")
     w = item(h, w["item_id"])
@@ -86,7 +86,7 @@ def test_last_acceptance_starts_once_and_keeps_original_targets(room):
 def test_race_during_start_cannot_silently_accept_or_post(room, monkeypatch, change):
     h = room
     w = pause(h)
-    assert w["resume_token"]
+    assert w["resume_digest"]
     create = h.log.create_run
 
     def race(**kwargs):
@@ -120,7 +120,7 @@ def test_race_during_start_cannot_silently_accept_or_post(room, monkeypatch, cha
 def test_competing_clients_cannot_double_start(room):
     h = room
     w = pause(h)
-    assert w["resume_token"]
+    assert w["resume_digest"]
     ready = Barrier(2)
 
     def confirm(key):
@@ -136,9 +136,9 @@ def test_review_alone_is_not_a_resume_offer(room):
     h = room
     w = put(h, "job", "review", state="running", target="pi")
     h.log.transition_work_item(h.room_id, w["item_id"], revision=1, state="review")
-    assert "resume_token" not in item(h, w["item_id"])
+    assert "resume_digest" not in item(h, w["item_id"])
     for token in ("invalid", "0" * 64):
-        assert submit(h, item(h, w["item_id"]), token, work_resume_token=token)["isError"]
+        assert submit(h, item(h, w["item_id"]), token, work_resume_digest=token)["isError"]
     assert item(h, w["item_id"])["state"] == "review" and not h.log.list_runs(h.room_id)
 
 
@@ -151,7 +151,7 @@ def test_status_check_does_not_replace_the_original_participants(room):
                        metadata=meta, content="One observation")
     h.log.append_event(h.room_id, author_seat="pi", kind="proposal", metadata=meta, content="Observed result")
     refreshed = item(h, w["item_id"])
-    assert refreshed["resume_targets"] == w["resume_targets"] and refreshed["resume_token"] != w["resume_token"]
+    assert refreshed["resume_targets"] == w["resume_targets"] and refreshed["resume_digest"] != w["resume_digest"]
     assert submit(h, w)["isError"]
     assert not submit(h, refreshed, "refreshed").get("isError")
     assert len(h.log.list_runs(h.room_id)) == 2
@@ -161,7 +161,7 @@ def test_status_check_does_not_replace_the_original_participants(room):
 def test_no_offer_without_the_same_active_work_pause(room, reason):
     h = room
     w = pause(h)
-    assert w["resume_token"]
+    assert w["resume_digest"]
     with h.log._write() as conn:
         if reason == "off":
             conn.execute("UPDATE rooms SET auto_mode='off' WHERE room_id=?", (h.room_id,))
@@ -177,7 +177,7 @@ def test_no_offer_without_the_same_active_work_pause(room, reason):
             meta.update({"reason_code": "need_human"} if reason == "different" else {"work_question_id": "other"})
             conn.execute("UPDATE events SET metadata_json=? WHERE seq=(SELECT MAX(seq) FROM events WHERE room_id=?)",
                          (json.dumps(meta), h.room_id))
-    assert "resume_token" not in item(h, w["item_id"])
+    assert "resume_digest" not in item(h, w["item_id"])
     assert submit(h, w)["isError"]
     assert h.log.get_work_item(h.room_id, w["item_id"])["state"] == "review"
 
@@ -193,4 +193,4 @@ def test_legacy_pause_and_unrelated_seat(room):
         conn.execute("UPDATE events SET metadata_json=? WHERE seq=?", (json.dumps(event["metadata"]), event["seq"]))
     assert item(h, w["item_id"])["resume_targets"] == ["pi"]
     h.finish(h.send_async("@codex A different question"))
-    assert "resume_token" not in item(h, w["item_id"])
+    assert "resume_digest" not in item(h, w["item_id"])

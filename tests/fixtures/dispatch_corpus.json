@@ -36,7 +36,7 @@
     "work_item_id": "wi_ab",
     "work_revision": 1,
     "work_state": "completed",
-    "work_resume_token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "work_resume_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
    },
    "legacy_validated": false,
    "expect": "accept"

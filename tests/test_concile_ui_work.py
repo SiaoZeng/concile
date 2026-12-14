@@ -306,7 +306,7 @@ def test_browser_job_acceptance_and_optional_resume_are_separate_confirmed_actio
         return {room_id:'r', item_id, kind:'job', state, source:'user', target:'a', created_at:now, updated_at:now,
           revision:3+i, reference:'ref-'+i, summary:'Check '+i, detail:'Latest evidence <img src=x> '+i,
           allowed_next:state==='review' ? ['failed','completed'] : [],
-          ...(n===1 && i===1 ? {resume_token:token, resume_targets:['a','b']} : {})};
+          ...(n===1 && i===1 ? {resume_digest:token, resume_targets:['a','b']} : {})};
       });
       return {room,rooms:[room],events,runs:[],locale:'en',work_items:items,
         work_blockers:{job:2-n,review:n<2?1:0,observing:n===0?1:0},state_version:token+n};
@@ -352,7 +352,7 @@ def test_browser_job_acceptance_and_optional_resume_are_separate_confirmed_actio
     assert.equal(actions[0].action,'work_update');
     assert.equal(actions[0].work_item_id,'first');
     assert.equal(actions[0].work_state,'completed');
-    assert.equal('work_resume_token' in actions[0],false);
+    assert.equal('work_resume_digest' in actions[0],false);
     await card.locator('[name=work_state]').selectOption('failed');
     assert.ok(await resume.isDisabled());
     await card.locator('[name=work_state]').selectOption('');
@@ -377,5 +377,63 @@ def test_browser_job_acceptance_and_optional_resume_are_separate_confirmed_actio
     const {client_request_id, ...payload} = actions[1];
     assert.ok(client_request_id);
     assert.deepEqual(payload,{action:'work_update',room_id:'r',work_item_id:'last',work_revision:4,
-      work_state:'completed',work_detail:'Verified',work_resume_token:'fresh'});
+      work_state:'completed',work_detail:'Verified',work_resume_digest:'fresh'});
     """)
+
+
+def test_browser_last_review_round_trips_through_the_real_transport(tmp_path, monkeypatch):
+    """A digest must survive MCP/HTTP redaction and reach the atomic admission guard unchanged."""
+    import test_concile_ui_e2e as ui
+    from concile.dispatch_models import SendRequest
+    from concile.orchestrator import ConcileOrchestrator
+    from replay.fake_provider import scripted_providers
+    from replay.gates import ReplayGates
+    from test_work_checks import _finish
+    from test_work_coordination import DONE
+
+    monkeypatch.setenv("CONCILE_DATA_DIR", str(tmp_path / "data"))
+    providers = scripted_providers(ReplayGates([]))
+    for provider in providers.values():
+        provider.default_text = DONE
+    monkeypatch.setattr(ui, "ConcileOrchestrator", lambda event_log: ConcileOrchestrator(event_log=event_log, **providers))
+    srv, orch, log, httpd, thread, base = _start_isolated_http_server(tmp_path, monkeypatch)
+    try:
+        room = log.create_room(title="Export", workspace_path=str(tmp_path / "workspace"), auto_mode="complete",
+                               seat_configs=[{"handle": "codex", "provider": "codex", "enabled": True,
+                                              "access_mode": "read-only", "model": "gpt-6.2-astra"}])
+        rid = room["room_id"]
+        job = log.put_work_item(rid, kind="job", target="codex", source="user", summary="Export film", origin="ui:1",
+                                reference="v3", state="running")
+        result = orch.send_message(SendRequest(room_id=rid, prompt="Inspect output", wait_seconds=15))
+        assert result["autopilot"]["stop_reason"] == "work_pending"
+        assert len(providers["codex"].calls) == 1
+        cap = srv.session_manager.mint_capability()["capability"]
+        _browser(r"""
+        await page.goto(url);
+        await page.locator('[data-pause-action=work]').click();
+        const card=page.locator('[data-work-state=running]');
+        await card.locator('summary').click();
+        await card.locator('[name=work_state]').selectOption('review');
+        await card.locator('[name=work_detail]').fill('Checked all frames');
+        await card.locator('[type=submit]').click();
+        const next=page.locator('[data-work-state=review]');
+        await next.waitFor();
+        if (!await next.evaluate(el => el.open)) await next.locator('summary').click();
+        await next.locator('.work-resume').click();
+        const body=page.locator('.confirm-body');
+        assert.match(await body.innerText(),/Checked all frames/);
+        assert.match(await body.innerText(),/@codex/);
+        await confirm();
+        await page.locator('[data-work-state=completed]').waitFor({state:'attached'});
+        """, url=base + "/#cap=" + cap, secret=cap)
+        runs = log.list_runs(rid)
+        assert len(runs) == 2 and all(_finish(orch, r["run_id"]) == "completed" for r in runs)
+        assert len(providers["codex"].calls) == 2
+        assert "Checked all frames" in providers["codex"].calls[-1]["prompt"]
+        assert log.get_work_item(rid, job["item_id"])["state"] == "completed"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(3)
+        orch.close()
+        log.close()
