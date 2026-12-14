@@ -33,7 +33,7 @@ flowchart TD
 
 ## Choosing how to continue
 
-The composer shows the conversation mode beside **Next run**. Both settings persist in the room. If another window changes either setting before a send, review the updated selection and resend the preserved draft. A new selection leaves the current run alone.
+The composer shows the conversation mode beside **Next run**. Both settings persist in the room. If another window changes either setting before a send, review the updated selection and resend the preserved draft. A new limit applies to the next run. Changing mode can prevent further automatic turns in a running conversation. Use Stop to interrupt a running speaker.
 
 | Mode | What starts another round? |
 |---|---|
@@ -42,6 +42,12 @@ The composer shows the conversation mode beside **Next run**. Both settings pers
 | Auto: Until Done | The existing Autopilot checks agent status, progress, outstanding work and requests for human input. It can pause before reaching the selected maximum. |
 
 Both multi-round modes offer ∞, 3, 6, 12, 30, 60 and 120. Group chat also offers a single sequential round. Older custom limits and the current mode in saved Consensus rooms remain visible. After switching away from Consensus, the composer offers the three modes above.
+
+### Why did the conversation stop?
+
+- **Group chat, ∞.** A message to everyone starts one round. If the last speaker writes “I agree with @editor”, the queue can be empty. “@editor Please verify the new output” requests another reply. To resume, send a message to the intended recipient in the same room.
+- **Auto: Until Done, ∞.** A seat can finish its turn while a request it acknowledged remains open. The send preview counts outstanding jobs, requests and decisions that may prevent completion. The Work button can show a higher number because it includes drafts and other nonblocking items. Review the specific records before requesting another round. A generic “continue” can lead to the same pause.
+- **Changed back to Group chat.** A previous Autopilot pause becomes a historical note. The records remain available in Work. Ordinary group replies cannot approve a decision, close an existing job or trigger a work pause.
 
 ## Long work, permissions and recovery
 

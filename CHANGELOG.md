@@ -12,6 +12,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - Keep Work in the provider panel while empty and show it in the header when attention is needed.
 
 ### Fixed
+- Identify Autopilot and possible work blockers in the Until Done preview. Show previous pauses as history when switching to group chat.
 - Reject a send from a stale composer if another client changed its round limit. Preserve the draft for review.
 
 ## [1.4.1] — 2026-12-15

@@ -126,6 +126,14 @@ CONCILE_CODEX_MCP_ALLOWLIST="github,postgres" \
 
 ---
 
+## First conversation after an update
+
+Open the room and check the mode beside the composer. Existing rooms keep their saved values. For sequential turns without Autopilot, choose **Group chat**. For one round, choose **Manual**. **Auto: Until Done** enables Autopilot. The **Next run** selector sets the maximum for multi-round conversations. If another client changes these settings, review the new preview before sending the retained draft again.
+
+If ∞ ends after one round, check for a leading peer address in group chat or a pause reason in Auto. Opening **Work** shows records without starting a model call. See [routing examples and recovery](GROUP-CHAT.md).
+
+---
+
 ## 6. Rebuilding the UI & Running Tests
 
 ```bash
@@ -136,7 +144,7 @@ CONCILE_CODEX_MCP_ALLOWLIST="github,postgres" \
 npm --prefix ui install
 npm --prefix ui run build
 
-# 3. Run the complete 1990-test suite (CI verifies Python 3.9 via uv, 3.12 & 3.13)
+# 3. Run the full test suite (CI verifies Python 3.9 via uv, 3.12 & 3.13)
 uv run --python 3.9 --no-project --with pytest pytest -W error::pytest.PytestUnhandledThreadExceptionWarning tests/ -q
 ```
 

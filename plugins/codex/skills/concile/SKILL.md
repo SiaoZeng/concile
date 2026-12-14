@@ -30,7 +30,11 @@ back into the conversation: the app result is not meant for the model.
 - New rooms use group chat. A plain message lets all enabled seats answer in order. Everyone
   can read the conversation. An exact leading @handle selects a speaker. An agent can call a
   peer with one leading @handle. A later mention or @user starts no agent. Calls may cost credits.
-  Manual mode sends one round. Existing rooms keep their setting.
+  New rooms start at ∞. An empty queue ends the exchange. Existing rooms retain their settings.
+- Choose Manual for one round or Auto: Until Done for Autopilot. Next run sets the maximum
+  rounds. At ∞ Autopilot can still pause for work, human input or lack of progress.
+- Work appears in the header for open items and in provider settings otherwise. Opening it
+  costs no credits. An external job finishing alone does not restart the conversation.
 - `/discuss <topic>`: a structured peer-review round with dissent detection.
 - `/goal <objective>`: a durable, budgeted goal for a seat (`/goal status|pause|resume|clear`).
 - `/btw <question>`: a quick side question. It runs as a concurrent sidecar only on seats that
@@ -38,7 +42,7 @@ back into the conversation: the app result is not meant for the model.
 - `/steer <text>`: live guidance for a running seat (on providers that support steering).
 - `/stop [@seat]`, `/compact`, `/model`, `/effort`, `/mode`, `/schedule`, `/worktree`, `/diff`.
 - The room toolbar sets access mode (read-only, workspace-edit, full-access/turbo), Serial vs.
-  parallel writers, the Lean vs. Full MCP profile, and the Autopilot (consensus / complete) loop.
+  parallel writers where applicable, and the Lean vs. Full MCP profile.
 
 ## Rules
 

@@ -26,11 +26,24 @@ für **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop** und
 
 Mit **Concile** arbeitest du mit **Antigravity**, **ChatGPT / Codex**, **Claude Code**, **Pi Coding Agent**, **OpenCode (ACP)**, **Antigravity-/Hermes-ACP**, **Hermes Agent**, eigenen **ACP-Agents** und **OpenAI-kompatiblen HTTP-Endpunkten** (lokal oder entfernt) gleichzeitig in einem gemeinsamen, synchronisierten Gruppenchat direkt auf deinem lokalen Projektverzeichnis.
 
-- **Neue Räume starten im Gruppenchat.** Auf eine normale Nachricht antworten alle aktiven Agenten nacheinander. Alle können mitlesen. Ein exakter `@Name` am Anfang wählt den ersten Sprecher. Ein Agent kann mit genau einer führenden Adresse um eine weitere Antwort bitten. Spätere Erwähnungen und `@user` starten keinen Agenten. Jeder Aufruf kann Kosten verursachen. Neue Gruppenchats starten mit ∞. Vor dem Senden kannst du ein Rundenlimit wählen. Mit Stopp beendest du eine laufende Folge von Aufrufen. Für eine einzelne Runde gibt es den manuellen Modus, für parallele Gegenprüfungen `/discuss`. Bestehende Räume behalten ihren Modus.
+### Welcher Modus passt?
+
+| Modus | Was geschieht nach dem Senden? |
+|---|---|
+| **Gruppenchat** (Standard) | Die aktiven Agenten antworten nacheinander. Mit einem exakten `@Namen` am Anfang wählst du den Empfänger. Beginnt eine Antwort mit der Adresse eines anderen Agenten, kommt dieser zu Wort. Ist die Warteschlange leer, endet der Austausch auch bei ∞. |
+| **Manuell** | Die ausgewählten Agenten antworten eine Runde lang. |
+| **Auto: Bis fertig** | Der Autopilot beurteilt den Fortschritt und kann weitere Antworten anfordern. Er kann auch bei ∞ wegen offener Aufgaben, einer nötigen Entscheidung oder fehlenden Fortschritts pausieren. |
+
+**Nächster Lauf** setzt eine Obergrenze. Zur Wahl stehen ∞ (Standard für neue Räume), 3, 6, 12, 30, 60 oder 120 Runden. Der Gruppenchat bietet zusätzlich 1. Der Raum speichert Modus und Grenze für alle Fenster. Jeder Modellaufruf kann Kosten verursachen. Mit Stopp beendest du eine Folge von Antworten.
+
+**Aufgaben** findest du bei offenen Einträgen oben im Chat, bei leerer Liste in den Anbieter-Einstellungen. Die Liste zu öffnen oder einen externen Prozess abzuschließen startet keine neue Runde. Siehe [Gruppenchat](docs/GROUP-CHAT.md) und [Langzeitaufträge](docs/LANGZEITAUFTRAEGE.md).
+
+### Funktionen
+
 - **Single-Layer Anti-Recursion & Lean MCP-Diät:** `concile` MCP läuft ausschließlich auf der Host-Ebene (`CONCILE_CHILD_SEAT=1` verhindert rekursive Child-Server), und Räume starten im schnellen `Lean MCPs`-Profil (pro Raum auf `Full MCPs` umschaltbar) inkl. 1-Klick-Effort-Wahl & `/compact`-Kontextanzeige.
 - **Host-übergreifend synchronisiert:** Alle Desktop-Clients teilen sich eine lokale SQLite-WAL-Datenbank (`~/.concile/concile.db`, wird beim ersten Start sauber neu angelegt) über einen langlebigen, benutzerprivaten Worker (`~/.concile/run/worker.sock`, Rechte `0700`/`0600`).
-- **Keine externen Python-Laufzeitabhängigkeiten:** Läuft vollständig auf der **Python 3.9+ Standardbibliothek** und liefert ein vorgebautes, netzwerkfreies Single-File-UI-Bundle (`ui/dist/concile.html`, `510.9 KiB`, strikte CSP `default-src 'none'`).
-- **Concile Autopilot & natives Auto-Compact:** Optionale autonome Konsens-/Abschluss-Schleifen (`concile/autopilot.py`) sowie native automatische Kontext-Komprimierung für lange Multi-Seat-Sitzungen. Codex verwendet standardmäßig die [hybride Komprimierung](docs/compaction-strategies.md). Concile prüft den Thread vor der Zustellung und verfolgt laufende native Goals. Bei **Auto: Bis fertig** fordert der Koordinator bei Bedarf weitere Antworten an. **Nächster Lauf** steht direkt neben dem Modus. Zur Wahl stehen ∞, 3, 6, 12, 30, 60 oder 120 Runden als Obergrenze. Das Ende eines externen Prozesses startet keinen neuen Chatbeitrag. Bei leerer Aufgabenliste findest du **Aufgaben** in den Anbieter-Einstellungen. Bei ∞ entfällt die Rundengrenze. Stopp und Stagnationserkennung bleiben aktiv.
+- **Keine externen Python-Laufzeitabhängigkeiten:** Läuft vollständig auf der **Python 3.9+ Standardbibliothek** und liefert ein vorgebautes, netzwerkfreies Single-File-UI-Bundle (`ui/dist/concile.html`, `510.8 KiB`, strikte CSP `default-src 'none'`).
+- **Kontextverwaltung** umfasst die automatische Komprimierung langer Sitzungen. Codex verwendet standardmäßig die [hybride Komprimierung](docs/compaction-strategies.md). Concile prüft den Thread vor der Zustellung und verfolgt laufende native Goals.
 - Wenn der Autopilot auf offene Arbeit wartet, zeigt **Aufgaben** die Aufträge, Bitten und Entscheidungen im Raum. Das Öffnen verbraucht keine Modelltokens. Ein Termin allein ist eine Erinnerung. Ordne doppelte Meldungen nur zu, wenn sie denselben externen Versuch betreffen.
 - Die Liste markiert mögliche Duplikate anhand einer eindeutigen Referenz oder desselben Hosts und Pfads. Mit **Neuer Beleg** lässt sich der letzte Eintrag bei unverändertem Status aktualisieren. Für Aufträge ohne Termin oder mit verstrichenem Termin können geeignete Seats mit Lesezugriff nach Bestätigung einmal prüfen.
 - Ein Seat kann einen Prüfbeleg vorlegen. Die Abnahme liegt bei dir. **Nur abnehmen** speichert das Ergebnis ohne Modellaufruf. Bei der letzten offenen Prüfung eines pausierten Chats zeigt **Abnehmen und fortsetzen** vor deiner Bestätigung die Beteiligten und einen Kostenhinweis.
@@ -180,6 +193,7 @@ uv run --python 3.9 --no-project python scripts/bump_version.py --check
 
 | Dokument | Inhalt |
 |---|---|
+| **[docs/GROUP-CHAT.md](docs/GROUP-CHAT.md)** | Gruppenchat, Rundenlimits, Autopilot-Pausen und Fortsetzung |
 | **[docs/INSTALLATION.md](docs/INSTALLATION.md)** | Voraussetzungen, Installer-Optionen, manuelle MCP-Konfiguration, Lean-MCP-Tuning, HTTP-Auth, Upgrades & Troubleshooting |
 | **[docs/PROVIDERS_AND_SLASH.md](docs/PROVIDERS_AND_SLASH.md)** | Provider-Treiber und -Instanzen (eigene ACP-Agents, OpenAI-kompatibles HTTP), Secret-Referenzen, Wiederholungsrichtlinie, verifizierte Zugriffsmatrix, sämtliche Slash-Befehle, Worktrees & Workflows |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Paketübersicht, Ablauf einer Anfrage, Autopilot-Koordinator, Stop-Semantik, Persistenz & Migrationen, Sicherheitsmodell, Performance-Gates |
