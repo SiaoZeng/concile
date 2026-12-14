@@ -70,7 +70,8 @@ export function clampMaxRounds(raw: unknown): number {
   return n === 0 ? 0 : Math.max(1, Math.min(MAX_AUTO_MAX_ROUNDS, n));
 }
 
-const roomMaxRounds = (room: { auto_max_rounds?: number }): number => clampMaxRounds(room.auto_max_rounds);
+const roomMaxRounds = (room: { auto_max_rounds?: number; auto_mode?: string }): number =>
+  clampMaxRounds(room.auto_max_rounds) || (room.auto_mode === 'group' ? DEFAULT_AUTO_MAX_ROUNDS : 0);
 
 // ------------------------------------------------------------ provider instances (plan A.1 / A.2, tasks 3I / 3K)
 
@@ -787,6 +788,7 @@ export function updateProviderPanel(): void {
     seats: room.seat_configs,
     serialWriters: Boolean(room.serial_writers),
     mcpProfile: room.mcp_profile || 'lean',
+    autoMode: room.auto_mode,
     autoCompact: room.auto_compact !== false,
     autoMaxRounds: roomMaxRounds(room),
     policies: ST.effectiveSeatPolicies,
@@ -811,21 +813,16 @@ export function updateProviderPanel(): void {
   instFocus ||= D.elProviderSlot.querySelector<HTMLElement>('[data-ifocus]:focus')?.dataset.ifocus || '';
   D.elProviderSlot.innerHTML = '';
 
-  const runtimeBar = document.createElement('div');
-  runtimeBar.className = 'room-runtime-bar';
+  const runtimeBar = mk('div', 'room-runtime-bar');
 
-  const modeSeg = document.createElement('div');
-  modeSeg.className = 'seg';
+  const modeSeg = mk('div', 'seg');
   modeSeg.title = t('provider.roomModeTitle');
   const isSerial = Boolean(room.serial_writers);
   for (const [serialVal, lbl] of [
     [false, t('provider.roomModeParallel')],
     [true, t('provider.roomModeSerial')],
   ] as const) {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = isSerial === serialVal ? 'active' : '';
-    b.textContent = lbl;
+    const b = mk('button', isSerial === serialVal ? 'active' : '', lbl);
     b.onclick = () => {
       const curRoom = ST.currentRoom;
       if (!curRoom || Boolean(curRoom.serial_writers) === serialVal) return;
@@ -835,18 +832,14 @@ export function updateProviderPanel(): void {
     modeSeg.appendChild(b);
   }
 
-  const mcpSeg = document.createElement('div');
-  mcpSeg.className = 'seg';
+  const mcpSeg = mk('div', 'seg');
   mcpSeg.title = t('provider.mcpTitle');
   const curMcp = room.mcp_profile === 'full' ? 'full' : 'lean';
   for (const [mcpVal, lbl] of [
     ['lean', t('provider.mcpLean')],
     ['full', t('provider.mcpFull')],
   ] as const) {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = curMcp === mcpVal ? 'active' : '';
-    b.textContent = lbl;
+    const b = mk('button', curMcp === mcpVal ? 'active' : '', lbl);
     b.onclick = () => {
       const curRoom = ST.currentRoom;
       const activeMcp = curRoom?.mcp_profile === 'full' ? 'full' : 'lean';
@@ -857,13 +850,12 @@ export function updateProviderPanel(): void {
     mcpSeg.appendChild(b);
   }
 
-  runtimeBar.append(modeSeg, mcpSeg);
+  if (room.auto_mode !== 'group') runtimeBar.append(modeSeg);
+  runtimeBar.append(mcpSeg);
   if (room.auto_mode !== undefined) {
     const curAutoCompact = room.auto_compact !== false;
-    const acBtn = document.createElement('button');
-    acBtn.type = 'button';
-    acBtn.className = `effort-quick-sel${curAutoCompact ? ' auto-active' : ''}`;
-    acBtn.textContent = curAutoCompact ? t('provider.autoCompactOn') : t('provider.autoCompactOff');
+    const acBtn = mk('button', `effort-quick-sel${curAutoCompact ? ' auto-active' : ''}`,
+      t(curAutoCompact ? 'provider.autoCompactOn' : 'provider.autoCompactOff'));
     acBtn.title = t('provider.autoCompactTitle');
     acBtn.onclick = () => {
       const curRoom = ST.currentRoom;
@@ -874,16 +866,16 @@ export function updateProviderPanel(): void {
     };
 
     const curMaxRounds = roomMaxRounds(room);
-    const rSel = document.createElement('select');
-    rSel.className = 'effort-quick-sel';
-    rSel.title = t('provider.autoRoundsTitle');
-    rSel.setAttribute('aria-label', t('provider.autoRoundsTitle'));
-    const roundChoices = [...AUTO_ROUND_CHOICES];
+    const rSel = mk('select', 'effort-quick-sel');
+    const group = room.auto_mode === 'group';
+    rSel.title = t(group ? 'provider.groupRounds' : 'provider.autoRoundsTitle');
+    rSel.setAttribute('aria-label', rSel.title);
+    const roundChoices = group ? [1, 3, 6, ...AUTO_ROUND_CHOICES.slice(1)] : [...AUTO_ROUND_CHOICES];
     if (!roundChoices.includes(curMaxRounds)) roundChoices.push(curMaxRounds);
     // Unlimited (0) first, then the caps in ascending order.
     roundChoices.sort((a, b) => a - b);
     for (const n of roundChoices) {
-      const opt = document.createElement('option');
+      const opt = mk('option');
       opt.value = String(n);
       opt.textContent = n === 0 ? t('provider.autoRoundsUnlimited') : t('provider.autoRoundsOption', { n });
       if (n === curMaxRounds) opt.selected = true;

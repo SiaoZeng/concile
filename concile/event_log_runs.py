@@ -14,7 +14,7 @@ import os
 import sqlite3
 import time
 import uuid
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from concile.context_coverage import event_excerpt
 from concile.db_schema import (
@@ -182,7 +182,7 @@ class EventLogRunsMixin:
         if meta.get("queued_guidance") or meta.get("steer"):
             return False
         return bool(
-            meta.get("autopilot") is True
+            meta.get("autopilot") is True or meta.get("auto_mode") == "group"
             or meta.get("coalesced_turn") is True
             or "auto_compact" in meta
             or meta.get("external_artifacts_hint") is True
@@ -308,6 +308,7 @@ class EventLogRunsMixin:
         attempt_id: str = "",
         expected_workspace: Optional[str] = None,
         slash_name: str = "",
+        group_chat: bool = False,
         admission: Optional[Any] = None,
         guard: Optional[Callable[[sqlite3.Connection], None]] = None,
     ) -> Dict[str, Any]:
@@ -335,6 +336,7 @@ class EventLogRunsMixin:
                 "effort": cfg.get("effort", ""),
                 "access_mode": cfg.get("access_mode", ""),
                 **({"slash": clean_slash} if clean_slash else {}),
+                **({"auto_mode": "group"} if group_chat else {}),
                 "transport": "",
                 "thread_id": "",
                 "event_id": "",
@@ -632,7 +634,8 @@ class EventLogRunsMixin:
         return [self._row_to_event(row)] if row is not None else []
 
     def _render_history(self, lines: List[str], footer: str, max_chars: int, relevant: List[Dict[str, Any]],
-                        gaps: Dict[int, Dict[str, Any]], own: set, question_seq: int) -> Dict[str, Any]:
+                        gaps: Dict[int, Dict[str, Any]], own: set, question_seq: int,
+                        group_inputs: Tuple[int, ...] = ()) -> Dict[str, Any]:
         complete, partial, sources = [], [], []
         if relevant:
             lines.append("\n## Group Chat History (includes @-addressed exchanges with other participants so you stay fully in sync)")
@@ -652,7 +655,7 @@ class EventLogRunsMixin:
             caps = _allocate_event_caps(lengths, free, latest_cap=latest_cap)
             for event, who, content, cap in zip(relevant, authors, contents, caps):
                 seq = event["seq"]
-                if seq == question_seq:
+                if seq == question_seq or seq in group_inputs:
                     body, receipt = content, None
                 else:
                     body, receipt = event_excerpt(content, seq, cap, gaps.get(seq), seq in own and seq not in gaps)
@@ -679,6 +682,7 @@ class EventLogRunsMixin:
         extra_instruction: str = "",
         parallel_writers: int = 1,
         force_full_history: bool = False,
+        group_inputs: Tuple[int, ...] = (),
         room: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Build a compact group-chat context projection tailored for one seat."""
@@ -755,6 +759,16 @@ class EventLogRunsMixin:
             if current:
                 relevant = [e for e in relevant if e["seq"] != current[0]["seq"]] + current
 
+        if group_inputs:
+            # Serial predecessors have definitively settled. Pin the exact causal replies even across
+            # a cold retry, long warm backlog or concurrent notes. Never relabel a peer as the user.
+            with self._read() as conn:
+                pinned = [self._row_to_event(row) for row in conn.execute(
+                    "SELECT * FROM events WHERE room_id=? AND seq IN (" + ",".join("?" for _ in group_inputs)
+                    + ") ORDER BY seq", (room_id, *group_inputs))]
+            if len(pinned) != len(set(group_inputs)):
+                raise ValueError(t("group.group_blocked"))
+            relevant = [e for e in relevant if e["seq"] not in group_inputs] + pinned
         peers = [f"@{c['handle']} ({c['provider']}/{c['model'] or 'default'})" for c in room["seat_configs"] if c.get("enabled")]
         lines: List[str] = [
             f"[Concile Group Chat: {room['title']} | You are @{seat}]",
@@ -786,7 +800,8 @@ class EventLogRunsMixin:
         # Charge the history window for historical material. Approved work and
         # current instructions must never silently evict one another.
         lines = [header]
-        history = self._render_history(lines, footer, max_chars, relevant, gaps, own, current[0]["seq"] if current else 0)
+        history = self._render_history(lines, footer, max_chars, relevant, gaps, own, current[0]["seq"] if current else 0,
+                                       group_inputs)
         if extra_instruction:
             footer += "\n" + redact_text(str(extra_instruction).strip())
         if prompt_override:

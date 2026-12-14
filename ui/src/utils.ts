@@ -411,9 +411,24 @@ export function accessLabel(provider: string, mode: string): string {
 }
 
 /** Match route_send for composer sends, which have no explicit API targets. */
-export function resolvePreviewTargets(raw: string, seats: SeatConfig[], command?: string): { targets: SeatConfig[]; isMention: boolean } {
+export function resolvePreviewTargets(raw: string, seats: SeatConfig[], command?: string, group = false): { targets: SeatConfig[]; isMention: boolean } {
   const text = command === 'discuss' ? '' : command === 'goal' || command === 'btw' ? raw.split('/')[0] : raw;
   const enabled = seats.filter((s) => s.enabled);
+  // Group messages select exact handles only in the opening address. Keep slash and legacy parsing intact.
+  if (group) {
+    let rest = text.trimStart();
+    if (!rest.startsWith('@')) return { targets: enabled, isMention: false };
+    const chosen = new Set<string>();
+    while (rest.startsWith('@')) {
+      const prefix = rest.match(/^@([\w.-]+)[:,]?(?=\s|$)[ \t]*/);
+      if (!prefix) return { targets: [], isMention: true };
+      chosen.add(prefix[1].toLowerCase());
+      rest = rest.slice(prefix[0].length);
+    }
+    const targets = chosen.size === 1 && chosen.has('all') ? enabled : [...chosen].map(name =>
+      enabled.find(s => name !== 'user' && name !== 'all' && s.handle === name));
+    return { targets: rest.trim() && targets.every(s => !!s) ? targets : [], isMention: true };
+  }
   const matches = Array.from(text.matchAll(/(?<![A-Za-z0-9_])@([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,63})/g)).map((m) =>
     m[1].toLowerCase(),
   );

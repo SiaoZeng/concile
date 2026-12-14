@@ -970,7 +970,7 @@ def test_browser_provider_switch_and_route_parity(tmp_path, monkeypatch):
         catalog = orch.get_catalog()
         catalog["providers"]["codex"]["accessModes"] = orch.catalog._localized_access_modes("codex", "en")
         room = log.create_room(
-            title="Routing", workspace_path=str(tmp_path / "workspace"), default_access_mode="read-only",
+            title="Routing", auto_mode="off", workspace_path=str(tmp_path / "workspace"), default_access_mode="read-only",
             seat_configs=[{"handle": "alpha", "provider": "claude", "model": "claude-opus-4-6"},
                           {"handle": "beta", "provider": "antigravity", "model": "gemini-4-neon"}])
         seats = room["seat_configs"]
@@ -1037,7 +1037,8 @@ def test_browser_context_review_and_waiting_peer(tmp_path, monkeypatch):
                  {"handle": "beta", "provider": "antigravity", "model": "gemini-4-neon"}]
 
         def room(title):
-            return log.create_room(title=title, workspace_path=str(tmp_path / "workspace"), seat_configs=seats)["room_id"]
+            return log.create_room(title=title, workspace_path=str(tmp_path / "workspace"),
+                                   auto_mode="complete", seat_configs=seats)["room_id"]
 
         other = room("Waiting")
         run = log.create_run(room_id=other, round_id="one", mode="chat", prompt_preview="ask", seat_configs=seats)

@@ -27,8 +27,10 @@ back into the conversation: the app result is not meant for the model.
 
 ## What users do inside a room
 
-- Plain message: every enabled seat answers in parallel. `@seat` (or a model nickname such as
-  `@Neon` or `@Opus`) targets one seat, and the other seats read along.
+- New rooms use group chat. A plain message lets all enabled seats answer in order. Everyone
+  can read the conversation. An exact leading @handle selects a speaker. An agent can call a
+  peer with one leading @handle. A later mention or @user starts no agent. Calls may cost credits.
+  Manual mode sends one round. Existing rooms keep their setting.
 - `/discuss <topic>`: a structured peer-review round with dissent detection.
 - `/goal <objective>`: a durable, budgeted goal for a seat (`/goal status|pause|resume|clear`).
 - `/btw <question>`: a quick side question. It runs as a concurrent sidecar only on seats that

@@ -24,7 +24,7 @@ def _write_exec(path: Path, body: str) -> str:
     return str(path)
 
 
-def test_multi_seat_writers_run_parallel_by_default_in_chat_and_discuss(tmp_path):
+def test_multi_seat_writers_run_parallel_in_manual_chat_and_discuss(tmp_path):
     barrier = threading.Barrier(2, timeout=3.0)
     prompts_seen = {}
 
@@ -56,7 +56,7 @@ def test_multi_seat_writers_run_parallel_by_default_in_chat_and_discuss(tmp_path
     orch = ConcileOrchestrator(event_log=log, agy=ParallelAgy(), codex=ParallelCodex())
     try:
         room = log.create_room(
-            workspace_path=str(tmp_path),
+            workspace_path=str(tmp_path), auto_mode="off",
             seat_configs=[
                 {"handle": "antigravity", "provider": "antigravity", "access_mode": "turbo", "enabled": True},
                 {"handle": "codex", "provider": "codex", "access_mode": "full-access", "enabled": True},
@@ -65,7 +65,7 @@ def test_multi_seat_writers_run_parallel_by_default_in_chat_and_discuss(tmp_path
         assert room["serial_writers"] is False
         assert room["mcp_profile"] == "lean"
 
-        # 1. Default `chat` executes both writers concurrently (barrier succeeds!)
+        # 1. Manual `chat` executes both writers concurrently (barrier succeeds!)
         r_chat = orch.send_message(SendRequest(room_id=room["room_id"], prompt="wie ist der status?", mode="chat"))
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:

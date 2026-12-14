@@ -79,7 +79,7 @@ def _meta(*, required: str = "", **schema: Any) -> Dict[str, Any]:
 _LAYOUT = {"enum": ["stream", "split"]}
 _ACCESS_MODE = {"enum": ["read-only", "workspace-edit", "full-access", "turbo"]}
 _MCP_PROFILE = {"enum": ["lean", "full"]}
-_AUTO_MODE = {"enum": ["off", "consensus", "complete"]}
+_AUTO_MODE = {"enum": ["off", "group", "consensus", "complete"]}
 _AUTO_MAX_ROUNDS = {"minimum": MIN_AUTO_MAX_ROUNDS, "maximum": MAX_AUTO_MAX_ROUNDS,
                     "description": "Autopilot round cap; 0 = no round cap (the stagnation stop still applies)."}
 _COPY_MODE = {"enum": ["markdown", "last_round", "room_id", "workspace"]}
@@ -120,6 +120,7 @@ class SendChatRequest(DispatchRequest):
     """`send`: a chat message (slash commands and `@mentions` are parsed by the turn engine)."""
 
     prompt: str = field(default="", metadata=_meta(required="dispatch.app.prompt"))
+    expected_auto_mode: Optional[str] = field(default=None, metadata=_meta(**_AUTO_MODE))
     targets: Optional[List[str]] = None
     attachment_ids: Optional[List[str]] = None
 
@@ -147,7 +148,7 @@ class CreateRoomRequest(DispatchRequest):
     access_mode: str = field(default="full-access", metadata=_meta(**_ACCESS_MODE))
     serial_writers: bool = False
     mcp_profile: str = field(default="lean", metadata=_meta(**_MCP_PROFILE))
-    auto_mode: str = field(default="off", metadata=_meta(**_AUTO_MODE))
+    auto_mode: str = field(default="group", metadata=_meta(**_AUTO_MODE))
     auto_max_rounds: int = field(default=12, metadata=_meta(**_AUTO_MAX_ROUNDS))
     auto_compact: bool = True
 
@@ -886,3 +887,4 @@ class SendRequest:
     workflow_verifier: str = ""
     workflow_verify_only: bool = False
     auto_mode: Optional[str] = None
+    expected_auto_mode: Optional[str] = None

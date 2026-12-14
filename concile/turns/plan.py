@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from concile.autopilot import clamp_auto_max_rounds, normalize_auto_mode
+from concile.db_schema import DEFAULT_AUTO_MAX_ROUNDS
+from concile.turns.group import user_targets
 from concile.orchestrator_common import _MENTION_RE, parse_mentions
 from concile.redaction import normalize_seat_handle
 from concile.slash_commands import AGY_NATIVE_SLASH, LONG_HORIZON_SLASH, expands_natively, find_embedded_agy_slash
@@ -204,7 +206,11 @@ def route_send(cmd: SendCommand, slash: Any, seat_configs: Sequence[Dict[str, An
     mode, prompt = cmd.mode, cmd.prompt
     if slash is not None and slash.name == "discuss":
         mode, prompt, slash = "discuss", slash.arg, None
-    if cmd.explicit_targets:
+    group = (cmd.auto_mode == "group" and mode == "chat" and slash is None
+             and not cmd.scheduled and not cmd.workflow_id)
+    if group:
+        targets = user_targets(prompt, cmd.explicit_targets, seat_configs, locale)
+    elif cmd.explicit_targets:
         targets = parse_mentions(_addresses(cmd.explicit_targets), seat_configs, locale=locale)
     elif mode == "discuss":
         targets = [c for c in seat_configs if c.get("enabled")]
@@ -218,7 +224,7 @@ def route_send(cmd: SendCommand, slash: Any, seat_configs: Sequence[Dict[str, An
         targets = parse_mentions(prompt, seat_configs, locale=locale)
     queued_guidance = bool(
         mode == "chat" and slash is None and not cmd.has_attachments and not cmd.scheduled and not cmd.workflow_id
-        and prompt and (cmd.explicit_targets or _MENTION_RE.search(prompt)))
+        and prompt and (cmd.explicit_targets or (prompt.startswith("@") if group else _MENTION_RE.search(prompt))))
     live_steer = targets[0]["handle"] if queued_guidance and len(targets) == 1 and cmd.autopilot_round == 1 else ""
     return CommandRoute(kind=ROUTE_TURN, mode=mode, prompt=prompt, slash=slash, targets=tuple(targets),
                         queued_guidance=queued_guidance, live_steer_handle=live_steer)
@@ -253,8 +259,10 @@ def plan_round(state: RoundState, cmd: SendCommand) -> RoundPlan:
     strict_serial = (bool(state.room_serial_writers) if cmd.serial_writers_override is None
                      else bool(cmd.serial_writers_override))
     workflow_cmd = bool(cmd.workflow_id) or route.is_workflow_slash
-    # Multi-seat `discuss` is always parallel; `chat` serializes only with `serial_writers` or a multi-seat `/goal`.
-    serial_chat = shared_writers and (strict_serial or route.is_goal) and not workflow_cmd and route.mode == "chat"
+    # Group chat is ordered even for readers. Other modes retain the existing writer policy.
+    group = _group_chat(state, cmd, workflow_cmd)
+    serial_chat = group or (shared_writers and (strict_serial or route.is_goal) and not workflow_cmd
+                            and route.mode == "chat")
     parallel_shared_writers = (shared_writers and not serial_chat and not route.is_goal and not workflow_cmd
                                and route.mode in ("chat", "discuss"))
     workflow_serial = route.is_workflow_slash and not cmd.workflow_id
@@ -351,6 +359,12 @@ def _plan_workflow(state: RoundState, cmd: SendCommand, verifier: str) -> Workfl
                         verifier_max_seconds=min(int(cmd.timeout) if cmd.timeout is not None else 3600, 300))
 
 
+def _group_chat(state: RoundState, cmd: SendCommand, workflow: bool) -> bool:
+    mode = cmd.auto_mode if cmd.auto_mode is not None else state.room_auto_mode
+    return (mode == "group" and state.route.mode == "chat" and not workflow and not state.durable_goal_run
+            and state.route.slash is None and not cmd.scheduled)
+
+
 def _plan_autopilot(state: RoundState, cmd: SendCommand, workflow_cmd: bool, serial_chat: bool) -> AutopilotPlan:
     route = state.route
     mode = normalize_auto_mode(cmd.auto_mode if cmd.auto_mode is not None else state.room_auto_mode)
@@ -359,6 +373,9 @@ def _plan_autopilot(state: RoundState, cmd: SendCommand, workflow_cmd: bool, ser
                   and route.slash is None and not cmd.scheduled)
     max_rounds = clamp_auto_max_rounds(
         cmd.autopilot_max_rounds if cmd.autopilot_max_rounds is not None else state.room_auto_max_rounds)
+    if _group_chat(state, cmd, workflow_cmd):
+        return AutopilotPlan(mode=mode, active=True, max_rounds=max_rounds or DEFAULT_AUTO_MAX_ROUNDS,
+                             session=SESSION_CONTINUE if cmd.continues_autopilot else SESSION_START, rolling=False)
     if cmd.continues_autopilot:
         session = SESSION_CONTINUE
     elif active and cmd.autopilot_round == 1:

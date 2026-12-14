@@ -62,7 +62,7 @@ def test_room_autopilot_and_autocompact_settings_persist_and_fork(tmp_path: Path
             seat_configs=_two_seat_configs(),
             default_access_mode="full-access",
         )
-        assert room["auto_mode"] == "off"
+        assert room["auto_mode"] == "group"
         assert room["auto_max_rounds"] == 12
         assert room["auto_compact"] is True
 

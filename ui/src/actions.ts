@@ -46,16 +46,17 @@ function announceArrivals(events: ConcileEvent[]): void {
   const notes = events.filter((ev) => ev.kind === 'system_note');
   const latest = notes[notes.length - 1];
   const pause = latest?.metadata;
-  const needsHuman = pause?.autopilot && pause.autopilot_event === 'stop_andon' && pause.reason_code === 'need_human';
-  if (needsHuman) {
-    // A decision often arrives alongside its seat reply. Speak both, with the decision first.
+  const priorityNote = pause?.auto_mode === 'group' ||
+    (pause?.autopilot && pause.autopilot_event === 'stop_andon' && pause.reason_code === 'need_human');
+  if (priorityNote) {
+    // A stop notice can arrive alongside its seat reply. Speak both, with the notice first.
     const chars = Array.from(latest.display_content ?? latest.content);
     const text = chars.length <= 1024 ? chars.join('') : chars.slice(0, 512).join('') + ' … ' + chars.slice(-512).join('');
     announce(t('a11y.newNote', { text }), 'waiting');
   }
   if (replies.length === 1) announce(t('a11y.newReply', { seat: replies[0].author_seat }), 'reply');
   else if (replies.length > 1) announce(t('a11y.newReplies', { count: replies.length }), 'reply');
-  else if (latest && !needsHuman) announce(t('a11y.newNote', { text: latest.content.slice(0, 200) }), 'reply');
+  else if (latest && !priorityNote) announce(t('a11y.newNote', { text: latest.content.slice(0, 200) }), 'reply');
 }
 
 export async function createConversationInProject(
@@ -111,6 +112,7 @@ export function optimisticRoomPatch(roomId: string, patch: Partial<Room>): void 
   H.updateHeader();
   H.updateProviderPanel();
   H.updateMentionBar();
+  if (patch.auto_mode) H.updateComposerActions();
   H.syncAutopilotPauseCards?.();
 }
 
@@ -564,17 +566,19 @@ async function readOnlyDispatch(args: Record<string, any>): Promise<any> {
   return sc;
 }
 
-// Both operations replace the seat list. Keep their persistence order identical to the
+// Seat, mode and limit edits affect routing. Keep their persistence order identical to the
 // user's edits, including blur commits. A rejected predecessor invalidates dependent edits.
-type SeatWrite = { patch: Pick<Room, 'seat_configs' | 'default_access_mode'>; done: Promise<any>; stale?: boolean };
+type SeatWrite = { patch: Pick<Room, 'seat_configs' | 'default_access_mode' | 'auto_mode' | 'auto_max_rounds'>; done: Promise<any>; stale?: boolean };
 const seatWrites = new Map<string, SeatWrite>();
 
 export async function dispatch(args: Record<string, any>): Promise<any> {
   if (READ_ONLY_ACTIONS.has(String(args.action))) return readOnlyDispatch(args);
   const room = ST.currentRoom;
   const previous = seatWrites.get(args.room_id);
-  if (room && room.room_id === args.room_id && ['update_seats', 'set_access_all'].includes(args.action)) {
-    const patch = { seat_configs: args.seat_configs ?? room.seat_configs, default_access_mode: room.default_access_mode };
+  if (room && room.room_id === args.room_id && (['update_seats', 'set_access_all'].includes(args.action)
+      || (args.action === 'update_room' && (args.auto_mode != null || args.auto_max_rounds != null)))) {
+    const patch = { seat_configs: args.seat_configs ?? room.seat_configs, default_access_mode: room.default_access_mode,
+      auto_mode: room.auto_mode, auto_max_rounds: room.auto_max_rounds };
     const done = (previous?.done ?? Promise.resolve()).then(() => dispatchMutation(args, patch));
     seatWrites.set(args.room_id, { patch, done });
     try {
@@ -797,6 +801,7 @@ export async function sendPrompt(
       action: 'send',
       room_id: roomId,
       prompt: text,
+      ...(!isMeta && { expected_auto_mode: ST.currentRoom.auto_mode }),
       ...(selected.length ? { attachment_ids: selected } : {}),
     });
     ok = true;

@@ -66,7 +66,7 @@ from concile.turns.effects import RoomDeletionRejected
 from concile.turns.peer import PeerRequest, PeerWait, requests_from, work_message
 from concile.work_gate import WorkGate
 from concile.ledger_work import TERMINAL_WORK_STATES, WorkItemError
-from concile.turns.waves import AutopilotSession, WaveKind, WaveRunner, WaveSubmitError
+from concile.turns.waves import AutopilotSession, AutopilotSummary, WaveKind, WaveLaunch, WaveRunner, WaveSubmitError
 from concile.workspace_evidence import (
     capture_artifact_fingerprint,
     capture_workspace_anchor,
@@ -113,28 +113,6 @@ ROLLING = LoopPolicy(stream_seats=True)
 ROUND = LoopPolicy(stream_seats=False)
 
 
-@dataclass
-class AutopilotSummary:
-    """The `autopilot` block of the `send_message` response; updated when the session ends."""
-
-    mode: str
-    active: bool
-    rounds: int
-    max_rounds: int
-    stop_reason: str = ""
-    final_run_id: str = ""
-    # `user_stop` only, when a seat finished its answer despite the Stop: {"stopped": [...], "finished": [...]}.
-    stop_report: Optional[Dict[str, List[str]]] = None
-
-    def to_dict(self) -> Dict[str, Any]:
-        out: Dict[str, Any] = {"mode": self.mode, "active": self.active, "rounds": self.rounds,
-                               "max_rounds": self.max_rounds, "stop_reason": self.stop_reason,
-                               "final_run_id": self.final_run_id}
-        if self.stop_report is not None:
-            out["stop_report"] = {key: list(handles) for key, handles in self.stop_report.items()}
-        return out
-
-
 class Progress(NamedTuple):
     ws_changed: bool = False
     scan_capped: bool = False
@@ -151,21 +129,6 @@ class SeatCompletion(NamedTuple):
     result: Dict[str, Any]
     run_id: str
     round_num: int
-
-
-@dataclass(frozen=True)
-class WaveLaunch:
-    """The next wave as the coordinator decided it (`AutopilotService.launch_autopilot_wave`)."""
-
-    mode: str
-    targets: Tuple[str, ...]
-    round_num: int
-    round_id: str
-    prompt_override: str
-    in_flight: Tuple[str, ...]
-    late_results: Tuple[str, ...]
-    serial_writers: Optional[bool]  # None: the room's setting
-    stream: bool
 
 
 @dataclass
@@ -1229,7 +1192,7 @@ class AutopilotCoordinator:
         """(explicit stop: room gone, Stop, close or drain; `auto_mode` switched off in the room)."""
         explicit = bool(live_room is None or self._user_stopped())
         auto_off = bool(not explicit and live_room is not None and not self.explicit_auto_mode
-                        and normalize_auto_mode(live_room.get("auto_mode")) == "off")
+                        and normalize_auto_mode(live_room.get("auto_mode")) in ("off", "group"))
         return explicit, auto_off
 
     def _flag_stop(self, auto_off: bool) -> Dict[str, Any]:

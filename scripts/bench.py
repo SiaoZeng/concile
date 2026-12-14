@@ -618,7 +618,8 @@ class Rig:
              **({"profile": "default"} if p == "hermes" else {})}
             for p in self.seats
         ]
-        auto = {"auto_mode": "complete", "auto_max_rounds": AUTOPILOT_ROUNDS} if autopilot else {}
+        # Keep the historical parallel-vs-parallel benchmark comparable across the new room default.
+        auto = {"auto_mode": "complete", "auto_max_rounds": AUTOPILOT_ROUNDS} if autopilot else {"auto_mode": "off"}
         self.room = self.log.create_room(title="Bench", workspace_path=str(self.workspace), seat_configs=seat_configs,
                                          **auto)
         self.room_id = self.room["room_id"]

@@ -122,7 +122,7 @@ CONCILE_CODEX_MCP_ALLOWLIST="github,postgres" \
   /usr/bin/python3 concile_server.py --worker --data-dir "$HOME/.concile"
 ```
 
-- **Parallel vs. Serial Multi-Seat Execution (`serial_writers`):** Rooms execute enabled seats in parallel by default (`serial_writers = 0`). Toggle `Serial` per room in the Provider Panel whenever you want strict sequential writes on a shared workspace without worktrees.
+- **Parallel vs. Serial Multi-Seat Execution (`serial_writers`):** New rooms use sequential group chat. Manual mode and parallel review support concurrent replies. Toggle `Serial` per room in the Provider Panel whenever you want strict sequential writes on a shared workspace without worktrees.
 
 ---
 

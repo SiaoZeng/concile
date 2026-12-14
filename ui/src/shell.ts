@@ -219,6 +219,7 @@ export function mountShell(): void {
   };
 
   D.elRoutePreview = mk('span', 'route-preview');
+  D.elRoutePreview.id = 'route';
 
   const cBox = mk('div', 'composer-box');
 
@@ -227,6 +228,7 @@ export function mountShell(): void {
   D.elComposerTa.placeholder = t('composer.placeholder');
   D.elComposerTa.setAttribute('aria-label', t('a11y.composer'));
   D.elComposerTa.setAttribute('aria-controls', D.elSlashPopup.id);
+  D.elComposerTa.setAttribute('aria-describedby', D.elRoutePreview.id);
   D.elComposerTa.setAttribute('aria-autocomplete', 'list');
   D.elComposerTa.setAttribute('aria-expanded', 'false');
   D.elComposerTa.oninput = () => {

@@ -108,7 +108,7 @@ const EN = {
   // Empty state & canvas
   'empty.title': 'Concile Multi-Provider Chat',
   'empty.bodyHtml':
-    'Choose your project, providers, models &amp; thinking above. Write normally for <strong>group chat</strong> — or use <code>@neon</code>, <code>@codex</code>, <code>@claude</code>, <code>@hermes</code> for targeted replies (all others read along automatically).',
+    'Choose your agents and check their access. Start with <code>@name</code> to pick who replies first. In <strong>Group chat</strong>, agents can call each other. Choose <strong>Manual</strong> for one round.',
   'canvas.jumpBottom': '↓ Latest output',
   'canvas.pathCopied': 'Path copied: {path}',
 
@@ -393,15 +393,18 @@ const EN = {
   'banner.notice': 'Notice:',
 
   // Composer & Mention Bar
-  'composer.placeholder':
-    'Message all — /goal, /plan, /review … or @neon / @codex / @claude / @hermes … (Enter = Send)',
+  'composer.placeholder': 'Message everyone or start with @name · Enter to send',
   'composer.commandsChip': '/ Commands',
-  'composer.commandsTitle': 'Slash commands (/goal, /plan, /grill-me, /compact, /review, /boost …)',
+  'composer.commandsTitle': 'Slash commands',
   'composer.allChip': '@all',
   'composer.effortTitle': 'Quick thinking effort for all active seats (xhigh can take several minutes)',
   'composer.effortMixed': 'mixed',
-  'composer.autoTitle': 'Autopilot mode: Off (1 round), Consensus (discuss until agreed), Until Done (execute + discuss on blockers)',
-  'composer.autoOff': 'Auto: Off',
+  'composer.autoGroup': 'Group chat',
+  'provider.groupRounds': 'Group round limit · All selected agents share the first round',
+  'composer.groupInvalid': '⚠ Start with active @names and add a message.',
+  'composer.groupHint': '{names} · Everyone reads along. Agents reply in turn. A leading @name can call another agent at extra cost. @user addresses you.',
+  'composer.autoTitle': 'Conversation mode',
+  'composer.autoOff': 'Manual · one round',
   'composer.autoConsensus': 'Auto: Consensus',
   'composer.autoComplete': 'Auto: Until Done',
   'composer.context': 'Context {value}',
@@ -664,7 +667,7 @@ const ZH_TW: Record<UiKey, string> = {
   // Empty state & canvas
   'empty.title': 'Concile 多模型協作對話',
   'empty.bodyHtml':
-    '請在上方選擇專案、供應商、模型與思考強度。直接輸入即可進行<strong>群組對話</strong>，或使用 <code>@neon</code>、<code>@codex</code>、<code>@claude</code>、<code>@hermes</code> 指定回覆對象（其餘成員會自動同步閱讀）。',
+    '請選擇代理並檢查權限。以 <code>@name</code> 開頭可指定誰先回覆。<strong>群組對話</strong>中代理可互相呼叫。只需一輪請選<strong>手動</strong>。',
   'canvas.jumpBottom': '↓ 最新輸出',
   'canvas.pathCopied': '已複製路徑：{path}',
 
@@ -949,15 +952,18 @@ const ZH_TW: Record<UiKey, string> = {
   'banner.notice': '提示：',
 
   // Composer & Mention Bar
-  'composer.placeholder':
-    '傳送給所有人 — /goal、/plan、/review … 或 @neon / @codex / @claude / @hermes …（Enter 傳送）',
+  'composer.placeholder': '傳送給所有人或以 @name 開頭 · Enter 傳送',
   'composer.commandsChip': '/ 指令',
-  'composer.commandsTitle': '斜線指令（/goal、/plan、/grill-me、/compact、/review、/boost …）',
-  'composer.allChip': '@全部',
+  'composer.commandsTitle': '斜線指令',
+  'composer.allChip': '@all',
   'composer.effortTitle': '快速切換所有啟用席位的思考強度（xhigh 可能耗時數分鐘）',
   'composer.effortMixed': '混合',
-  'composer.autoTitle': '自動駕駛模式：關閉（單輪）、直到共識（討論至達成共識）、直到完成（持續執行，遇阻礙自動討論）',
-  'composer.autoOff': '自動：關',
+  'composer.autoGroup': '群組對話',
+  'provider.groupRounds': '群組回合上限 · 首輪由所有選定的代理回覆',
+  'composer.groupInvalid': '⚠ 請先輸入已啟用的 @名稱，再加上訊息。',
+  'composer.groupHint': '依序由 {names} 回覆 · 所有人皆可閱讀。以 @name 開頭可引發額外呼叫與費用。@user 代表向你發話。',
+  'composer.autoTitle': '對話模式',
+  'composer.autoOff': '手動 · 單輪',
   'composer.autoConsensus': '自動：達共識',
   'composer.autoComplete': '自動：至完成',
   'composer.context': '上下文 {value}',
@@ -1217,7 +1223,7 @@ const DE: Record<UiKey, string> = {
   // Empty state & canvas
   'empty.title': 'Concile Multi-Provider Chat',
   'empty.bodyHtml':
-    'Wähle oben dein Projekt, Provider, Modelle &amp; Thinking. Schreib normal für den <strong>Gruppenchat</strong> – oder nutze <code>@neon</code>, <code>@codex</code>, <code>@claude</code>, <code>@hermes</code> für gezielte Antworten (alle anderen lesen automatisch mit).',
+    'Wähle die Agenten und prüfe ihre Rechte. Mit <code>@name</code> am Anfang bestimmst du, wer zuerst antwortet. Im <strong>Gruppenchat</strong> können Agenten einander aufrufen. Für eine Runde wähle <strong>Manuell</strong>.',
   'canvas.jumpBottom': '↓ Aktuelle Ausgabe',
   'canvas.pathCopied': 'Pfad kopiert: {path}',
 
@@ -1502,15 +1508,18 @@ const DE: Record<UiKey, string> = {
   'banner.notice': 'Hinweis:',
 
   // Composer & Mention Bar
-  'composer.placeholder':
-    'Nachricht an alle – /goal, /plan, /review … oder @neon / @codex / @claude / @hermes … (Enter = Senden)',
+  'composer.placeholder': 'An alle oder mit @name beginnen · Enter zum Senden',
   'composer.commandsChip': '/ Befehle',
-  'composer.commandsTitle': 'Slash-Befehle (/goal, /plan, /grill-me, /compact, /review, /boost …)',
-  'composer.allChip': '@alle',
+  'composer.commandsTitle': 'Slash-Befehle',
+  'composer.allChip': '@all',
   'composer.effortTitle': 'Thinking-Stufe für alle aktiven Seats schnell umschalten (xhigh kann Minuten dauern)',
   'composer.effortMixed': 'gemischt',
-  'composer.autoTitle': 'Autopilot: Aus (1 Runde), Einigkeit (diskutiert bis Einigkeit), Bis Fertig (arbeitet weiter + Zwischen-Diskussion bei Blocker)',
-  'composer.autoOff': 'Auto: Aus',
+  'composer.autoGroup': 'Gruppenchat',
+  'provider.groupRounds': 'Rundenlimit · In der ersten Runde antworten alle Gewählten',
+  'composer.groupInvalid': '⚠ Aktive @Namen und eine Nachricht eingeben.',
+  'composer.groupHint': '{names} · Alle lesen mit. Antworten kommen der Reihe nach. @name am Anfang kann weitere Agenten kostenpflichtig aufrufen. @user spricht dich an.',
+  'composer.autoTitle': 'Gesprächsmodus',
+  'composer.autoOff': 'Manuell · eine Runde',
   'composer.autoConsensus': 'Auto: Einigkeit',
   'composer.autoComplete': 'Auto: Bis Fertig',
   'composer.context': 'Kontext {value}',

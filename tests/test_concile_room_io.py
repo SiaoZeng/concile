@@ -158,11 +158,12 @@ def test_export_import_round_trip_is_equal_modulo_ids(log, tmp_path):
     assert new_rid != rid and imported["counts"]["events"] == 2
     copy, _ = export_room(log, new_rid)
     source_doc, copy_doc = json.loads(text), json.loads(copy)
-    # The import quarantine drops the workspace and resets the MCP profile; everything else round-trips.
+    # The import quarantine drops the workspace and resets the MCP profile and mode. Everything else round-trips.
     assert (source_doc["room"]["workspace_path"], source_doc["room"]["mcp_profile"]) == (str(tmp_path.resolve()),
                                                                                          "full")
     assert (copy_doc["room"]["workspace_path"], copy_doc["room"]["mcp_profile"]) == ("", "lean")
-    source_doc["room"].update(workspace_path="", mcp_profile="lean")
+    assert (source_doc["room"]["auto_mode"], copy_doc["room"]["auto_mode"]) == ("group", "off")
+    source_doc["room"].update(workspace_path="", mcp_profile="lean", auto_mode="off")
     assert _canonical(copy_doc) == _canonical(source_doc)
     # Every id is new, and the references inside JSON values follow their records.
     source_ids = set(re.findall(r'"((?:evt|run|rnd|goal|att|int|wf)_[0-9a-f]{8,10})"', text))

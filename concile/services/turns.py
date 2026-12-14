@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from operator import attrgetter
-from typing import Any, Callable, Dict, List, NoReturn, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, NoReturn, Optional, Sequence, Tuple, Union
 
 from concile.autopilot import (
     should_auto_compact,
@@ -67,6 +67,7 @@ from concile.services.runtime import (
     settle_effect,
 )
 from concile.turns.coordinator import AutopilotCoordinator
+from concile.turns.group_chat import GroupChat
 from concile.turns.effects import RoomDeletionRejected
 from concile.turns.plan import (
     ROUTE_STOP,
@@ -299,9 +300,12 @@ class TurnService:
         cmd = SendCommand(
             prompt=clean_prompt, mode=mode, explicit_targets=tuple(explicit_targets or ()),
             has_attachments=bool(attachment_ids), scheduled=scheduled_limits is not None, workflow_id=req.workflow_id,
-            workflow_verifier=req.workflow_verifier, timeout=req.timeout, auto_mode=auto_mode,
+            workflow_verifier=req.workflow_verifier, timeout=req.timeout,
+            auto_mode=room.get("auto_mode") if auto_mode is None else auto_mode,
         )
         try:
+            if req.expected_auto_mode is not None and req.expected_auto_mode != room.get("auto_mode"):
+                raise ValueError(t("group.mode_changed", effective_locale(self.log)))
             self._validate_send_inputs(room["seat_configs"], parsed_slash, mode, explicit_targets, scheduled_limits,
                                        attachment_ids)
             # Concile-native meta slash commands (`/stop [@seat]`, `/discuss`) and the target seats.
@@ -883,6 +887,11 @@ class TurnService:
             cfg["handle"]: self.instances.seat_access_policy(cfg, seat_scopes[cfg["handle"]][1], locale=locale)
             for cfg in targets}
         plan = self._plan_wave(spec, seat_scopes, target_policies)
+        if plan.autopilot.active and plan.autopilot.mode == "group" and not spec.ap_session:
+            for cfg in room["seat_configs"]:
+                h = cfg["handle"]
+                if cfg.get("enabled") and h not in dispatch_policy_hashes:
+                    dispatch_policy_hashes[h] = self.scopes.compute_seat_policy_hash(room_id, h, room=room)
         if isinstance(spec.work_resume, WorkReviewRequest):
             if plan.autopilot.active or plan.question != "question":
                 self._reject_send(spec.request, WorkItemError(t("work.review_denied", locale)))
@@ -961,7 +970,7 @@ class TurnService:
                 effective_auto_mode=plan.autopilot.mode, ap_round=spec.cmd.autopilot_round,
                 ap_max_rounds=plan.autopilot.max_rounds, ap_session=ap_session,
                 all_enabled_handles=[c["handle"] for c in room["seat_configs"] if c.get("enabled")],
-                ap_in_flight=spec.in_flight, ap_late_results=spec.late_results, ap_prompt_override=spec.prompt_override,
+                group_inputs=spec.group_inputs, ap_in_flight=spec.in_flight, ap_late_results=spec.late_results, ap_prompt_override=spec.prompt_override,
             )
             if active_workflow_id:
                 kind = WaveKind.WORKFLOW
@@ -1065,7 +1074,9 @@ class TurnService:
                 guard=guard if spec.work_check_id or spec.work_resume else None,
                 room_id=spec.room_id, run_id=spec.dedup_req_id if spec.scheduled_limits is not None else None,
                 round_id=round_id, mode=spec.route.mode,
-                prompt_preview=spec.route.prompt or spec.prompt_override or t("dispatch.discuss_preview", spec.locale),
+                prompt_preview=spec.route.prompt or spec.prompt_override or t(
+                    "group.turn" if spec.group_inputs else "dispatch.discuss_preview", spec.locale),
+                group_chat=bool(ap_session and spec.cmd.auto_mode == "group"),
                 seat_configs=spec.targets, goal_id=active_goal_id, expected_workspace=spec.room["workspace_path"],
                 slash_name=(slash.name if slash else ""), admission=admission,
             )
@@ -1183,14 +1194,14 @@ class TurnService:
             ctx.deadline_timer = timer
 
     def _dispatch_wave(self, wave: WaveRunner, *, timeout: Optional[int],
-                       explicit_auto_mode: bool) -> Optional[AutopilotCoordinator]:
+                       explicit_auto_mode: bool) -> Optional[Union[GroupChat, AutopilotCoordinator]]:
         """Start the wave from a short coordinator-pool job; a session root starts its Autopilot coordinator.
 
         No pool thread waits for the wave: its seats settle it (and step the coordinator) when they finish. The
         room executor stays counted until the wave settled or the session ended; room deletion waits for it,
         since a run can still write into the room after its record was finalized.
         """
-        coordinator: Optional[AutopilotCoordinator] = None
+        coordinator: Optional[Union[GroupChat, AutopilotCoordinator]] = None
         if wave.session_root:
             coordinator = self.autopilot.coordinator_for(wave, timeout=timeout, explicit_auto_mode=explicit_auto_mode)
             job: Callable[[], None] = coordinator.start
@@ -1273,7 +1284,7 @@ class TurnService:
                 self.autopilot.unlist_locked(ctx.room_id, ctx.ap_session)
         wave.unregister()
 
-    def _send_response(self, wave: WaveRunner, coordinator: Optional[AutopilotCoordinator]) -> Dict[str, Any]:
+    def _send_response(self, wave: WaveRunner, coordinator: Optional[Union[GroupChat, AutopilotCoordinator]]) -> Dict[str, Any]:
         ctx = wave.ctx
         final_rid = (coordinator.summary.final_run_id if coordinator is not None else "") or ctx.run_id
         return {
