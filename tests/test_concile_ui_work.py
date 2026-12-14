@@ -107,6 +107,12 @@ def test_browser_archive_is_lazy_paginated_and_read_only(tmp_path, monkeypatch):
         cap = srv.session_manager.mint_capability()["capability"]
         _browser(r"""
     const pages = [], actions = [];
+    let releaseCatalog;
+    const catalogReady = new Promise(resolve => { releaseCatalog = resolve; });
+    await page.route('**/api/tool', async route => {
+      if (route.request().postDataJSON().name === 'concile_app_catalog') await catalogReady;
+      await route.continue();
+    });
     page.on('request', r => {
       if (!r.url().endsWith('/api/tool')) return;
       const {name,arguments:args} = r.postDataJSON();
@@ -120,7 +126,14 @@ def test_browser_archive_is_lazy_paginated_and_read_only(tmp_path, monkeypatch):
     await btn.waitFor();
     assert.equal(await page.locator('.header-right #concile-work-archive, #concile-work-btn').count(),0);
     assert.deepEqual(pages, []);
-    await btn.press('Enter');
+    // A slow provider catalog can rebuild the panel between keyboard focus and Enter.
+    await btn.focus();
+    const old = await btn.elementHandle();
+    releaseCatalog();
+    await page.waitForFunction(node => !node.isConnected, old);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'concile-work-archive');
+    await page.keyboard.press('Enter');
+    await page.locator('dialog.work-archive[open]').waitFor();
     const dlg = page.locator('dialog.work-archive');
     const cards = dlg.locator('details');
     const first = cards.first();

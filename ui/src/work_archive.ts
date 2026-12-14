@@ -100,6 +100,7 @@ function showArchive(roomId: string) {
 export function archiveButton(roomId: string) {
   const button = mk('button', 'btn', t('work.archive'));
   button.id = 'concile-work-archive';
+  button.dataset.ifocus = 'work-archive';
   button.setAttribute('aria-haspopup', 'dialog');
   button.onclick = () => showArchive(roomId);
   return button;
