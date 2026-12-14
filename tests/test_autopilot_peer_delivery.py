@@ -279,16 +279,16 @@ def test_repeated_discussion_cannot_rearm_the_same_target(rolling, monkeypatch):
     h.finish(box)
 
 
-def test_peer_excerpt_preserves_both_ends_and_refuses_partial_replies():
+def test_peer_message_preserves_body_and_reason_and_refuses_partial_replies():
     from concile.turns.peer import requests_from
     content = "START" + ("x" * 5000) + "END\n" + ASK
     event = {"event_id": "id", "content": content}
     result = {"ok": True, "event": event, "handle": "pi"}
     request, = requests_from(result, {"codex": "run"}, ["pi", "codex"])
     assert "START" in request.text and "END" in request.text
-    assert "x" * 4000 not in request.text
+    assert "x" * 5000 in request.text
     event["content"] = ASK.replace("check isolation", "start " + "x" * 300 + " finish")
     request, = requests_from(result, {"codex": "run"}, ["pi", "codex"])
-    assert "start " in request.text and " finish" in request.text and "x" * 240 not in request.text
+    assert "start " + "x" * 300 + " finish" in request.text
     event["metadata"] = {"incomplete": True}
     assert not requests_from(result, {"codex": "run"}, ["pi", "codex"])

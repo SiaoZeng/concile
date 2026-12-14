@@ -2161,6 +2161,8 @@ html, body {
   font-size: 15px;
   font-weight: 600;
 }
+.confirm-dialog[open]:has(.confirm-scope) { display: flex; flex-direction: column; }
+.confirm-scope { margin: 0 0 10px; white-space: pre-line; font-size: 13px; overflow-wrap: anywhere; }
 .confirm-body {
   max-height: 48vh;
   overflow: auto;
@@ -2267,6 +2269,8 @@ html, body {
 .work-dialog { overflow-wrap: anywhere; }
 .work-dialog .modal-body { display: flex; flex-direction: column; gap: 10px; line-height: 1.4; }
 .work-dialog .modal-body > * { flex-shrink: 0; }
+.work-actions { position: sticky; top: 0; z-index: 1; background: var(--color-background-primary); }
+.work-dialog .btn { margin: 3px; }
 .work-dialog summary { cursor: pointer; }
 .work-create, .work-item, .work-draft {
   border: 1px solid var(--color-border-primary);

@@ -61,14 +61,17 @@ SELECT * FROM rooms AS r WHERE r.room_id = ?
 """
 
 
-def _clean(value: str, limit: int, *, required: bool = False) -> str:
-    if not isinstance(value, str) or len(value) > limit or "\x00" in value or (required and not value.strip()):
+def _clean(value: str, limit: Optional[int] = None, *, required: bool = False) -> str:
+    if not isinstance(value, str) or (limit is not None and len(value) > limit) or "\x00" in value or (required and not value.strip()):
         raise keyed_error(WorkItemError, "ledger.work.invalid")
     try:
         value.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise keyed_error(WorkItemError, "ledger.work.invalid") from exc
-    return redact_text(value.strip())
+    # Preserve indentation and final newlines in supplied technical material.
+    if limit is not None or not value.strip():
+        value = value.strip()
+    return redact_text(value)
 
 
 def _allowed(row: sqlite3.Row) -> List[str]:
@@ -121,18 +124,25 @@ def _written(conn: sqlite3.Connection, rid: str, iid: str, now: float) -> Dict[s
     return _as_item(row)
 
 
+def _status_detail(kind: str, state: Optional[str], previous: str, incoming: str) -> str:
+    """Acceptance approves the reviewed revision. Older clients may still send a note."""
+    if kind == "job" and state == "completed":
+        return previous
+    return incoming or previous
+
+
 def _apply_status(conn: sqlite3.Connection, row: sqlite3.Row, state: Optional[str], detail: str) -> float:
     now = time.time()
     conn.execute(
         """UPDATE work_items SET revision = revision + 1, state = ?, detail = ?, forward_claimed = ?, updated_at = ?
            WHERE room_id = ? AND item_id = ? AND revision = ?""",
-        (state or row["state"], detail or row["detail"], int(state is None or row["forward_claimed"]), now,
+        (state or row["state"], _status_detail(row["kind"], state, row["detail"], detail), int(state is None or row["forward_claimed"]), now,
          row["room_id"], row["item_id"], row["revision"]),
     )
     return now
 
 
-def complete_review_locked(conn: sqlite3.Connection, room_id: str, item_id: str, revision: int, detail: str) -> None:
+def complete_review_locked(conn: sqlite3.Connection, room_id: str, item_id: str, revision: int) -> None:
     """Accept a job review inside the caller's transaction so failed run admission rolls back both."""
     if not conn.in_transaction or type(revision) is not int or revision < 1:
         raise keyed_error(WorkItemError, "ledger.work.invalid")
@@ -142,7 +152,7 @@ def complete_review_locked(conn: sqlite3.Connection, room_id: str, item_id: str,
         raise keyed_error(WorkItemError, "ledger.work.stale")
     if row["kind"] != "job" or row["state"] != "review" or "completed" not in _allowed(row):
         raise keyed_error(WorkItemError, "ledger.work.transition")
-    now = _apply_status(conn, row, "completed", _clean(detail, 2000))
+    now = _apply_status(conn, row, "completed", "")
     _written(conn, room_id, item_id, now)
 
 
@@ -172,8 +182,8 @@ class LedgerWorkMixin:
         if (state != "pending" and not (kind == "request" and state == "draft")
                 and not (kind == "job" and state in ("waiting", "running", "blocked"))):
             raise keyed_error(WorkItemError, "ledger.work.invalid")
-        summary = _clean(summary, 2000, required=True)
-        reference = _clean(reference, 512)
+        summary = _clean(summary, required=True)
+        reference = _clean(reference)
         resource = _clean(resource, 128).casefold()
         if due_at is not None:
             due_at = _time(due_at)
@@ -280,7 +290,7 @@ class LedgerWorkMixin:
     ) -> Dict[str, Any]:
         if not isinstance(state, str) or state not in WORK_STATES:
             raise keyed_error(WorkItemError, "ledger.work.invalid")
-        return self._write_work(room_id, item_id, revision, state, _clean(detail, 2000), actor_seat)
+        return self._write_work(room_id, item_id, revision, state, _clean(detail), actor_seat)
 
     def _write_work(
         self, room_id: str, item_id: str, revision: int, state: Optional[str], detail: str,
@@ -310,7 +320,8 @@ class LedgerWorkMixin:
                 if state in _RESERVED and not row["available"]:
                     raise keyed_error(WorkItemError, "ledger.work.resource")
                 raise keyed_error(WorkItemError, "ledger.work.transition")
-            if (actor_seat is not None and not detail) or (state == row["state"] and (not detail or detail == row["detail"])):
+            if ((actor_seat is not None and not detail)
+                    or (state == row["state"] and (not detail or detail.strip() == row["detail"].strip()))):
                 raise keyed_error(WorkItemError, "ledger.work.evidence")
             if row["kind"] == "decision" and state in {"completed", "failed"} and not detail:
                 raise keyed_error(WorkItemError, "ledger.work.reason")
@@ -333,44 +344,24 @@ class LedgerWorkMixin:
             return _written(conn, room_id, item_id, now)
 
     def work_inbox(self, room_id: str, seat: str) -> List[Dict[str, Any]]:
-        """Select actionable work before limiting results, independently of the catalog page.
-
-        Rotate each queue by this seat's persisted replies, not by UI reads or new arrivals.
-        Always interleave incoming work, decisions and follow-ups. A serializable read does
-        not itself acknowledge any item or change the next projection.
+        """Project all eligible work, independently of UI pages and history cursors."""
+        query = _SELECT + """
+            WHERE w.room_id=:room AND w.state NOT IN ('draft','completed','cancelled','failed')
+              AND (w.kind='decision' OR w.target=:seat OR w.source=:seat)
+              AND (w.depends_on IS NULL OR parent.state='completed')
+            ORDER BY w.target=:seat AND w.state='pending' DESC, w.kind='decision' DESC,
+                     w.target=:seat DESC, w.updated_at DESC, w.rowid DESC
         """
-        # Empty rooms are common. Avoid preparing a window query and two recursive
-        # joins on every seat turn when there has never been a work item.
         with self._read() as conn:
+            # Most turns have no work. Skip preparing both recursive joins in that case.
             if not conn.execute("SELECT 1 FROM work_items WHERE room_id=? LIMIT 1", (room_id,)).fetchone():
                 return []
-        query = """
-            WITH eligible AS (
-                SELECT w.item_id, w.rowid AS pos,
-                    CASE WHEN w.kind = 'decision' THEN 1
-                         WHEN w.target = :seat AND w.state = 'pending' THEN 0
-                         WHEN w.target = :seat THEN 2 ELSE 3 END AS lane
-                FROM work_items w LEFT JOIN work_items p ON p.item_id=w.depends_on AND p.room_id=w.room_id
-                WHERE w.room_id=:room AND w.state NOT IN ('draft','completed','cancelled','failed')
-                  AND (w.kind='decision' OR w.target=:seat OR w.source=:seat)
-                  AND (w.depends_on IS NULL OR p.state='completed')
-            ), queue AS (
-                SELECT item_id, lane, row_number() OVER (PARTITION BY lane ORDER BY pos)-1 AS idx,
-                       count(*) OVER (PARTITION BY lane) AS total FROM eligible
-            ), rotating AS (
-                SELECT item_id, lane, (idx+total-((SELECT count(*) FROM events WHERE room_id=:room
-                    AND author_seat=:seat AND kind IN ('proposal','critique')) % total)) % total AS priority
-                FROM queue
-            )
-        """ + _SELECT + """
-            JOIN rotating q ON q.item_id=w.item_id
-            WHERE q.priority < 12 ORDER BY q.priority, q.lane
-        """
-        with self._read() as conn:
-            rows = [_as_item(r) for r in conn.execute(query, {"room": room_id, "seat": seat})]
+            rows = [_as_item(row) for row in conn.execute(query, {"room": room_id, "seat": seat})]
+            # Recent outcomes are a reminder for the author. Every open item's own
+            # completed prerequisite is attached independently, however old it is.
             outcomes = conn.execute(
                 _SELECT + """ WHERE w.room_id=? AND w.kind='decision' AND w.source=?
                                AND w.state IN ('completed','cancelled','failed')
                                ORDER BY w.updated_at DESC, w.rowid DESC LIMIT 2""", (room_id, seat))
-            rows[2:2] = [_as_item(r) for r in outcomes]
+            rows.extend(_as_item(row) for row in outcomes)
         return rows

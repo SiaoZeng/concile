@@ -363,6 +363,9 @@ def test_oversized_documents_and_collections_are_refused(log, tmp_path, monkeypa
         export_room(log, rid)
     doc["events"][0]["content"] = "x" * (room_io.MAX_TEXT_CHARS + 1)
     monkeypatch.undo()
+    # Conversation sources can exceed the display limit within the document limit.
+    import_room(log, json.dumps(doc))
+    doc["events"][0]["content"] = 23
     with pytest.raises(RoomDocumentError, match=r"events\[0\]\.content"):
         import_room(log, json.dumps(doc))
 

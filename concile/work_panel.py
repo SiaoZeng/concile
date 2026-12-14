@@ -47,12 +47,23 @@ def read_panel(log: Any, rid: str, page: int, candidates: List[Dict[str, Any]]) 
                     counts["review"] = review
                 if running or waiting:
                     counts.update(observing=running + waiting, running=running, waiting=waiting)
+            # A receipt may be on any page. Resolve identities once for this snapshot,
+            # without fetching the bodies of unrelated work items.
+            recorded = [dict(row, allowed_next=[]) for row in conn.execute(
+                """SELECT item_id, source, target, state, origin, origin_seq FROM work_items
+                   WHERE room_id=? AND state='draft' AND origin_seq IS NOT NULL""", (rid,)
+            )]
+            annotate_drafts(conn, rid, recorded)
+            seen = {d["item_id"]: d["draft_seen_seq"] for d in recorded if "draft_seen_seq" in d}
+            opened -= len(seen)
             rows = conn.execute(_SELECT + """WHERE w.room_id=?
                 ORDER BY w.state IN ('completed','failed','cancelled'), w.state='draft',
                          w.kind!='decision', w.kind!='job', w.state!='review', w.created_at DESC, w.rowid DESC
                 LIMIT ? OFFSET ?""", (rid, _PAGE_SIZE, _PAGE_SIZE * page)).fetchall()
             items = [_as_item(row) for row in rows]
-            annotate_drafts(conn, rid, items)
+            for item in items:
+                if item["item_id"] in seen:
+                    item.update(draft_seen_seq=seen[item["item_id"]], allowed_next=[])
             if not page and counts.get("observing"):
                 candidate = review_offer(conn, log, rid)
                 if candidate and set(candidate["items"]).issubset(i["item_id"] for i in items):

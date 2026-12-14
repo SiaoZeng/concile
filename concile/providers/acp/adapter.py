@@ -80,7 +80,6 @@ from concile.redaction import (
     redact_text,
     truncate_text,
 )
-from concile.reply_text import bounded_reply
 
 __all__ = [
     "ACP_CLIENT_INFO",
@@ -323,14 +322,10 @@ class _AcpTurnTracker:
     def final_thinking(self) -> str:
         return "".join(self._reasoning.parts).strip()
 
-    def redacted_reply(self) -> Tuple[Dict[str, Any], str]:
-        thinking = self.final_thinking()
-        return (bounded_reply(self.final_text()),
-                truncate_text(redact_text(thinking), _THINKING_CHARS) if thinking else "")
-
     def redacted_output(self) -> Tuple[str, str]:
-        reply, thinking = self.redacted_reply()
-        return reply["response"], thinking
+        thinking = self.final_thinking()
+        return (redact_text(self.final_text()),
+                truncate_text(redact_text(thinking), _THINKING_CHARS) if thinking else "")
 
 
 def _apply_usage_update(tracker: _AcpTurnTracker, update: Mapping[str, Any]) -> None:
@@ -1398,8 +1393,7 @@ class AcpClient:
         if isinstance(error, RpcConnectionClosed) and turn_conn is not None:
             turn_conn.close(grace=_CLOSE_GRACE)  # drains the session lane: output read before the end counts
         tracker.flush_callbacks()
-        reply, thinking = tracker.redacted_reply()
-        text = reply["response"]
+        text, thinking = tracker.redacted_output()
         if error is not None:
             if tracker.cancelled:
                 raise TurnCancelledError(cancel_msg, partial_text=text, partial_thinking=thinking, thread_id=sid)
@@ -1441,7 +1435,7 @@ class AcpClient:
             refused = keyed_error(TurnExecutionError, "provider.refusal", provider=label)
             refused.partial_text, refused.partial_thinking, refused.thread_id = text, thinking, sid
             raise refused
-        out: Dict[str, Any] = {**reply, "thinking": thinking, "stop_reason": stop_reason}
+        out: Dict[str, Any] = {"response": text, "thinking": thinking, "stop_reason": stop_reason}
         if stop_reason in wire.INCOMPLETE_STOP_REASONS:
             # A completed turn whose answer stopped early: the reply says so (the note is part of the stored answer,
             # in the turn's locale) and the result carries the flag for the seat's metadata.

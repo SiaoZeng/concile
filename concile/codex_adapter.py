@@ -85,7 +85,6 @@ from concile.redaction import (
     redact_text,
     truncate_text,
 )
-from concile.reply_text import bounded_reply
 
 
 DeltaCallback = Callable[[str, str], None]
@@ -1978,8 +1977,7 @@ class _TurnRun:
         if self.slash_notes:
             prefix = "\n".join(self.slash_notes)
             text = f"{prefix}\n\n{text}".strip() if text else prefix
-        reply = bounded_reply(text)
-        redacted_text = reply["response"]
+        redacted_text = redact_text(text)
         redacted_thinking = self._partial(tracker.final_thinking(), 16_000)
         final_turn = tracker.turn_id or turn_id
         stopped = tracker.terminal_status in _STOPPED_STATUSES
@@ -2033,7 +2031,7 @@ class _TurnRun:
                if tracker.rerouted_model else {}),
             "effort": self.clean_effort,
             "thinking": redacted_thinking,
-            **reply,
+            "response": redacted_text,
             "goal_state": dict(tracker.goal_state) if tracker.goal_state else None,
             "goal_cleared": tracker.goal_cleared,
             "usage": tracker.usage_snapshot(),
@@ -2230,7 +2228,7 @@ def run_codex_exec_fallback(
             "model": model or MODEL_FALLBACK,
             "effort": effort or "",
             "thinking": "",
-            **bounded_reply(text),
+            "response": redact_text(text),
             "prompt_delivered": True,
         }
 

@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Set, Tuple, TypedDict, Union
 
 from concile.db_schema import (
-    MAX_ADAPTER_RESPONSE_CHARS,
     UNLIMITED_AUTO_MAX_ROUNDS,
     VALID_AUTO_MODES,
     clamp_auto_max_rounds as clamp_auto_max_rounds,
@@ -230,7 +229,6 @@ def parse_seat_signal(
     user_stopped: bool = False,
     failure_class: str = "",
     reset_at: Optional[float] = None,
-    control_fields: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Parse structured `[CONCILE_STATUS ...]` marker or derive a deterministic fallback signal.
 
@@ -250,7 +248,7 @@ def parse_seat_signal(
 
     raw_text = control_text(str(text or ""))
     footer = _TRAILING_STATUS_TAG_RE.fullmatch(raw_text.rstrip().rpartition("\n")[2])
-    fields = status_fields(footer.group()) if footer and control_fields is None else control_fields
+    fields = status_fields(footer.group()) if footer else {}
     if fields:
         raw_status = fields.get("status", "").lower()
         norm_status = _STATUS_ALIASES.get(raw_status, "")
@@ -258,20 +256,16 @@ def parse_seat_signal(
             targets = _resolve_peer_handles(fields.get("to", ""), enabled_handles, handle)
             if norm_status == "handoff" and not targets:
                 norm_status = "discuss"
-            # Human decisions need the final question. Keep routine peer signals compact.
-            limit = MAX_ADAPTER_RESPONSE_CHARS if norm_status == "need_human" else 240
             reason = redact_text(fields.get("reason", ""))
             return {
                 "status": norm_status,
                 "to": targets,
-                "reason": keep_ends(reason, limit),
+                "reason": reason,
                 "explicit": True,
             }
 
     # Deterministic heuristic fallback when a provider omits the machine footer.
-    # If the adapter rejected a clipped control block, a mention inside that
-    # same block must not become an implicit request through fallback parsing.
-    tail = "" if control_fields == {} and footer else raw_text[-1400:]
+    tail = raw_text[-1400:]
     by_lower = {h.lower(): h for h in enabled_handles}
     mentioned_peers: List[str] = []
     for m in _MENTION_RE.finditer(tail):

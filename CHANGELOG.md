@@ -6,10 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ## [Unreleased]
 
 ### Added
-- **Resume teamwork** starts a separate, explicitly confirmed Autopilot session from a job pause. It preserves pending acceptance, revalidates the original team and shares bounded job summaries for independent review.
+- **Resume teamwork** starts a separate, explicitly confirmed Autopilot session from a job pause. It preserves pending acceptance, revalidates the original team and shares full protected job records for independent review.
 - **Ask for status** sends one confirmed chat round to the seats responsible for running or waiting jobs. The pause card separates recorded states, reminders, scheduled checks and outstanding human reviews.
 - **Accept and resume** can continue a chat with its original participants when the last job is ready for human acceptance. Acceptance alone stays silent. A stale confirmation cannot start another run.
-- Open jobs now flag possible duplicate observations across pages and show time since the last record. A new note can refresh a running or waiting job without changing its status. Explicit one-off read-only checks also support jobs without a future reminder.
+- Open jobs now flag possible duplicate observations across pages and show time since the last record. New evidence can refresh a running or waiting job without changing its status. Explicit one-off read-only checks also support jobs without a future reminder.
 - [Room work](docs/LANGZEITAUFTRAEGE.md) persists requests, job references, dependencies, decisions and resource reservations across restarts. A user can authorize a single, isolated read-only status check on an eligible seat. Schema 9 adds room work without inferring tasks from history.
 - Live previews and confirmed requests are separate. Explicit directed continuation can reach an occupied peer, while the sender proceeds independently. ACP flushes trailing output and reports quiet time with active tool state.
 - [Context and usage](docs/compaction-report.md) distinguish the latest context sample, cumulative thread counters and per-turn input, cache and output. Missing breakdowns remain unknown.
@@ -17,6 +17,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - Codex instances support [hybrid, provider-managed and Concile-managed context compaction](docs/compaction-strategies.md). The [read-only report](docs/compaction-report.md) compares attempt frequency and duration. The live seat shows compaction, state checks and native goal activity.
 
 ### Changed
+- Work approvals show effective access, recipients, possible charges and round limits separately from the evidence. Accepting a job keeps the reviewed record, including with older clients. Delivered drafts move to history with a receipt.
+- Chat, teamwork and status checks use the same full work records after redaction. Current questions and confirmed evidence survive long replies, escaped JSON and large batches. Earlier messages still use the history window. A cropped live preview cannot authorize forwarding.
+- Only a final standalone status outside code controls a completed turn, regardless of answer length. An extended series of status reports no longer hides the original pause.
 - Waiting Autopilot cards open the Work panel without submitting a prompt. The panel prioritizes decisions, counts all open items and loads more on demand. Users can link redundant observations of the same attempt after reviewing both records.
 - Schema 10 separates delivery-only directions from assigned requests, tracks linked observations, and retires orphaned checks on rewind. Pending delivery now prevents premature completion. ACP distinguishes local queueing from transport acceptance.
 - Antigravity ACP uses the same 75% default window threshold as Codex. The previous 200,000-token cap is now opt-in. A reported occupancy of zero clears the previous sample.

@@ -20,6 +20,7 @@ from concile.ledger_work import _ROOM, WorkItemError, _as_item, _get
 from concile.providers.instances import spec_from_row
 from concile.providers.registry import Instance
 from concile.redaction import redact_text
+from concile.work_protocol import work_record
 
 _PREFIX = "sch_check_"
 _CHECK_SECONDS = 300
@@ -116,7 +117,7 @@ def schedule_check(orch: Any, room_id: str, item_id: str, revision: int, *, imme
     if not isinstance(immediate, bool) or not scheduler.is_enabled():
         raise _denied()
     immediate_at = time.time() if immediate else None
-    data = json.dumps({k: job[k] for k in ("item_id", "revision", "summary", "reference", "state", "detail")}, ensure_ascii=False)
+    data = work_record(log, room_id, job)
     prompt = redact_text(t("ledger.work.check", data=data))
     with log._read() as conn:
         item, digest = _binding(conn, log, orch.instances, room_id, item_id, prompt, future=True,

@@ -413,3 +413,19 @@ def test_immediate_grant_cannot_be_reused_after_change(tmp_path, change, monkeyp
             orch.log.transition_work_item(rid, iid, revision=1, state="review", detail="Reviewed")
         assert not any(result["dispatched"] for result in orch.scheduler.tick(now=now + 1))
         assert not orch.log.list_runs(rid) and not orch.claude.prompts
+
+
+def test_signed_observation_preserves_long_technical_evidence(tmp_path):
+    import json
+
+    with _session(tmp_path) as orch:
+        job = _job(orch, tmp_path, state="waiting", summary="s" * 2200, reference="ref/" * 200)
+        evidence = '  "frame" \n' + "a " * 82000 + "MID\tEND\n"
+        job = orch.log.transition_work_item(job["room_id"], job["item_id"], revision=1, state="waiting", detail=evidence)
+        assert job["detail"] == evidence
+        scheduled = _schedule(orch, job)
+        assert json.dumps(evidence) in scheduled["prompt"]
+        result, = orch.scheduler.tick(now=job["due_at"])
+        assert result["dispatched"], result
+        assert _finish(orch, result["run_id"]) == "completed"
+        assert json.dumps(evidence) in orch.claude.prompts[-1]

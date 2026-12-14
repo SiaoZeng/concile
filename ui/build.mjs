@@ -405,6 +405,8 @@ export async function buildUi({ write = true } = {}) {
     entryPoints: [path.join(__dirname, 'src', 'main.ts')],
     bundle: true,
     minify: true,
+    // Only private, statically addressed DOM references (D in state.ts). Keep wire keys intact.
+    mangleProps: /^el(ComposerTa|SlashPopup|RoomList|MentionBar|HistoryZone|ProviderSlot|Canvas|Sidebar|SearchBtn|LiveZone|ContextMenu|AttachmentBar|AttachInput|ImportBtn|Header|Toast|JumpBtn|EmptyZone|ComposerActions|NewChatBtn)$/,
     charset: 'utf8',
     format: 'iife',
     target: ['es2022'],

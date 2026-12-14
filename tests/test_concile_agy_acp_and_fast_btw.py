@@ -1080,7 +1080,7 @@ def test_native_agy_autopilot_stops_on_metadata_only_and_preserves_partial(tmp_p
         adapter.close()
 
 
-def test_agy_acp_preserves_control_fields_before_clipping(tmp_path, monkeypatch):
+def test_agy_acp_preserves_long_reply_without_promoting_inner_marker(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_AGY_LOG", str(tmp_path / "fake_agy.jsonl"))
     script = FAKE_AGY_ACP_SCRIPT.replace(
         '"text": reply}', '"text": "a" * 65000 + "[CONCILE_STATUS status=discuss to=@beta]" + "b" * 65000}')
@@ -1089,8 +1089,8 @@ def test_agy_acp_preserves_control_fields_before_clipping(tmp_path, monkeypatch)
         out = adapter.run_acp_turn("test", run_key="room:agy", workspace_path=str(tmp_path),
                                    access_mode="turbo", timeout=10)
         assert out["transport"] == "agy_acp_stdio"
-        assert out["status_fields"] == {"status": "discuss", "to": "@beta"}
-        assert "CONCILE_STATUS" not in out["response"]
+        assert "status_fields" not in out
+        assert out["response"] == "a" * 65000 + "[CONCILE_STATUS status=discuss to=@beta]" + "b" * 65000
         assert out["response"].startswith("aaa") and out["response"].endswith("bbb")
     finally:
         adapter.close()

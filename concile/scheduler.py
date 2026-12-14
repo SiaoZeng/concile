@@ -306,7 +306,10 @@ class ConcileScheduler:
         if clean_status not in ("active", "paused"):
             raise ValueError(f"Initial schedule status must be 'active' or 'paused', got {status!r}")
         clean_owner = normalize_execution_owner(execution_owner)
-        clean_prompt = truncate_text(redact_text(str(prompt or "").strip()), MAX_SCHEDULE_PROMPT_CHARS)
+        clean_prompt = redact_text(str(prompt or "").strip())
+        # A work check is bound to this exact prompt and revision at admission.
+        if not (guard and (budget or {}).get("work_digest")):
+            clean_prompt = truncate_text(clean_prompt, MAX_SCHEDULE_PROMPT_CHARS)
         if not clean_prompt:
             raise ValueError("Schedule `prompt` must be non-empty.")
         clean_tz = normalize_tz_name(tz) if tz else detect_user_tz().name

@@ -320,7 +320,9 @@ def _check_value(kind: str, value: Any, path: str) -> Any:
         ok = isinstance(value, list if kind == "json:list" else dict)
     elif base in ("id", "ref", "soft", "round"):
         ok = isinstance(value, str) and ((value == "" and base != "id") or _is_id(value))
-    else:  # text, str, handle, enum
+    elif base == "text":
+        ok = isinstance(value, str)  # The whole document already passed MAX_DOCUMENT_BYTES.
+    else:  # str, handle, enum
         ok = isinstance(value, str) and len(value) <= MAX_TEXT_CHARS
         if ok and base == "enum":
             ok = value in _ENUMS[kind.split(":", 1)[1]]

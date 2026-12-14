@@ -1,11 +1,9 @@
-"""Keep the control fields of a finished reply independent of its display budget."""
+"""Parse the original reply. Display excerpts must never authorize a control action."""
 
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, Iterator, Tuple
-
-from concile.redaction import redact_text
+from typing import Dict, Iterator, Tuple
 
 
 _STATUS_TAG_RE = re.compile(
@@ -63,17 +61,3 @@ def keep_ends(text: str, limit: int) -> str:
     head = (limit - 48) // 2
     marker = f"\n... [truncated {len(text) - 2 * head} chars] ...\n"
     return text[:head] + marker + text[-head:]
-
-
-def bounded_reply(text: str) -> Dict[str, Any]:
-    """Redact before slicing. Preserve the true tail for heuristic routing and human review."""
-    clean = redact_text(text) if text else ""
-    limit = 120_000
-    if len(clean) <= limit:
-        return {"response": clean}
-    visible = control_text(clean)
-    tail = clean.rstrip().rpartition("\n")[2]
-    # A cut can hide an opening fence. Earlier valid markers must not authorize
-    # a control block that was inside code in the original reply.
-    hidden = _STATUS_TAG_RE.fullmatch(tail.strip()) and not visible.rstrip().endswith(tail)
-    return {"response": keep_ends(clean, limit), "status_fields": {} if hidden else status_fields(visible)}

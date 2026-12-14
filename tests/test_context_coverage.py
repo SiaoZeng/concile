@@ -352,10 +352,9 @@ def test_manual_repair_and_direct_request_fit_behind_long_fifo(warm):
                                content="START" + "x" * 11000 + "DONE")["seq"]
     assert log.request_context_gap(rid, "codex", repair, gap["revision"])
     projection = log.build_projection(rid, target_seat="codex", current_round_id="new", budget_chars=1500)
-    assert len(projection["text"]) <= 1500
-    assert "START" in projection["text"] and "DONE" in projection["text"] and "Warning" in projection["text"]
-    assert projection["projected_seqs"][-1] == requested
-    assert [p["seq"] for p in projection["projected_ranges"]] == [repair, current]
+    assert "START" + "x" * 11000 + "DONE" in projection["text"] and "Warning" in projection["text"]
+    assert projection["projected_seqs"][-2:] == [requested, current]
+    assert [p["seq"] for p in projection["projected_ranges"]] == [repair]
     assert projection["projected_ranges"][0]["ranges"][0][0] == 1000
     assert projection["projected_ranges"][0]["ranges"][-1][-1] == 5000
 
@@ -368,3 +367,19 @@ def test_disabled_recipient_rejects_a_previously_visible_gap(warm):
     next(s for s in seats if s["handle"] == "codex")["enabled"] = False
     log.ensure_room(room_id=rid, seat_configs=seats)
     assert not log.request_context_gap(rid, "codex", seq, gap["revision"])
+
+
+@pytest.mark.parametrize("mode", ["chat", "discuss"])
+def test_current_instruction_survives_long_work_and_history_window(tmp_path, mode):
+    from contextlib import closing
+    with closing(EventLog(tmp_path / "current.db")) as log:
+        rid = log.create_room(workspace_path=str(tmp_path))["room_id"]
+        question = "OPEN " + "p " * 82000 + "CLOSE"
+        original = log.append_event(rid, kind="question", author_seat="user", round_id="now", content=question)
+        for _ in range(13):
+            _ask(log, rid, "Later update")
+        override = "Confirm " + "all " * 800 + "steps"
+        projection = log.build_projection(rid, mode=mode, target_seat="codex", current_round_id="now",
+                                          extra_instruction="work " * 600, prompt_override=override, budget_chars=1500)
+        assert question in projection["text"] and override in projection["text"]
+        assert original["seq"] in projection["projected_seqs"]

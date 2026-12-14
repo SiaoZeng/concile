@@ -18,7 +18,7 @@ export function mk<K extends keyof HTMLElementTagNameMap>(
  * Native modal confirmation (`<dialog>` + `showModal()`): the browser provides focus containment,
  * inert page, `Esc` dismissal and focus return. Resolves `true` only for the explicit confirm button.
  */
-export function confirmDialog(opts: { title: string; body?: string; confirmLabel: string; danger?: boolean }): Promise<boolean> {
+export function confirmDialog(opts: { title: string; scope?: string; body?: string; confirmLabel: string; danger?: boolean }): Promise<boolean> {
   return new Promise((resolve) => {
     const dlg = mk('dialog', 'confirm-dialog');
     const titleId = `cd-${Math.random().toString(36).slice(2)}`;
@@ -26,6 +26,7 @@ export function confirmDialog(opts: { title: string; body?: string; confirmLabel
     const h = mk('h1', 'confirm-title', opts.title);
     h.id = titleId;
     dlg.appendChild(h);
+    if (opts.scope) dlg.append(mk('p', 'confirm-scope', opts.scope));
     if (opts.body) dlg.appendChild(mk('p', 'confirm-body', opts.body));
     const form = mk('form', 'confirm-actions');
     form.method = 'dialog';
@@ -51,7 +52,7 @@ export function confirmDialog(opts: { title: string; body?: string; confirmLabel
       dlg.showModal();
     } else {
       dlg.remove();
-      resolve(window.confirm(opts.body ? `${opts.title}\n\n${opts.body}` : opts.title));
+      resolve(window.confirm([opts.title, opts.scope, opts.body].filter(Boolean).join('\n\n')));
     }
   });
 }

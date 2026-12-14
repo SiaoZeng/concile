@@ -9,11 +9,9 @@ from typing import Any, Dict, List, Mapping, Sequence
 
 from concile.autopilot import parse_seat_signal
 from concile.redaction import redact_text
-from concile.reply_text import control_lines, keep_ends, status_fields
+from concile.reply_text import control_lines, status_fields
 
 _STATUS = re.compile(r'^`?\[CONCILE_STATUS\s+[^\]\n]+\]`?', re.I)
-_MAX_REPORTS = 16
-_MAX_DIRECTIONS = 64
 
 
 def _digest(*parts: Any) -> str:
@@ -52,17 +50,17 @@ def directions(text: str, run_id: str, source: str, enabled: Sequence[str]) -> L
                 continue
             index = next((i for i, r in enumerate(reports) if _addresses(r, target)), None)
             report = reports[index] if index is not None else {}
-            description = redact_text(report["summary"].strip()) if report else summary
-            reference = redact_text(report.get("reference", "").strip())
+            description = redact_text(report["summary"]) if report else summary
+            reference = redact_text(report.get("reference", ""))
             if not description:
                 continue
             # Stable over trimming of the stream, distinct across repeated identical
             # sections. Changed text or reference invalidates prior human approval.
             key = _digest(run_id, source, target, section, marker.group(), description, reference)
             found.append(dict(draft_id=key, run_id=run_id, source=source, target=target, signal=signal["status"],
-                              summary=keep_ends(description, 2000), final=start == end, reference=reference,
+                              summary=description, final=start == end, reference=reference,
                               report_index=index))
-    return found[-_MAX_DIRECTIONS:]
+    return found
 
 
 def drafts(runs: Sequence[Mapping[str, Any]], enabled: Sequence[str],
@@ -75,10 +73,14 @@ def drafts(runs: Sequence[Mapping[str, Any]], enabled: Sequence[str],
         for source, seat in run.get("seat_states", {}).items():
             if source not in enabled or source in run.get("cancel_seats", ()) or seat.get("status") != "streaming":
                 continue
-            for item in directions(seat.get("partial_text") or "", run["run_id"], source, enabled):
+            text = seat.get("partial_text") or ""
+            if re.search(r"(?m)^\.\.\. \[truncated [0-9]+ chars\] \.\.\.$", text):
+                # The middle may contain the opening fence or part of the recipient's evidence.
+                continue
+            for item in directions(text, run["run_id"], source, enabled):
                 if item["draft_id"] not in known:
                     result.append(item)
-    return result[-_MAX_DIRECTIONS:]
+    return result
 
 
 def final_marker(text: str) -> str:
@@ -94,8 +96,8 @@ def _addresses(report: Mapping[str, Any], target: str) -> bool:
     name, summary, ref = report.get("to"), report.get("summary"), report.get("reference", "")
     return ("item_id" not in report and report.get("kind") == "request" and report.get("after") is None
             and isinstance(name, str) and name.lstrip("@") == target
-            and isinstance(summary, str) and bool(summary.strip()) and len(summary) <= 2000
-            and isinstance(ref, str) and len(ref) <= 512 and "\x00" not in summary + ref
+            and isinstance(summary, str) and bool(summary.strip())
+            and isinstance(ref, str) and "\x00" not in summary + ref
             and not re.search(r"[\ud800-\udfff]", summary + ref))
 
 
@@ -105,10 +107,7 @@ def reports_from(text: str) -> List[Dict[str, Any]]:
     for line in reversed(lines[:-1]):
         if not line.strip():
             continue
-        if not line.startswith("CONCILE_WORK ") or len(reports) >= _MAX_REPORTS:
-            break
-        if len(line) > 3200:
-            reports.append({})
+        if not line.startswith("CONCILE_WORK "):
             break
         try:
             row = json.loads(line[len("CONCILE_WORK "):])

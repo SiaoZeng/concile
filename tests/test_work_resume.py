@@ -194,3 +194,18 @@ def test_legacy_pause_and_unrelated_seat(room):
     assert item(h, w["item_id"])["resume_targets"] == ["pi"]
     h.finish(h.send_async("@codex A different question"))
     assert "resume_digest" not in item(h, w["item_id"])
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_old_client_note_never_replaces_accepted_evidence(room, resume):
+    h = room
+    w = pause(h)
+    assert not submit(h, w, work_detail="legacy replacement",
+                      work_resume_digest=w["resume_digest"] if resume else "").get("isError")
+    if resume:
+        from test_work_checks import _finish
+        run = h.orch.ledger.get_request("accept", scope_room_id=h.room_id)["run_id"]
+        assert _finish(h.orch, run) == "completed"
+        prompt = h.providers["pi"].calls[-1]["prompt"]
+        assert "ready" in prompt and "legacy replacement" not in prompt
+    assert item(h, w["item_id"])["detail"] == "ready"

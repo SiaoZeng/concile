@@ -622,8 +622,17 @@ class EventLogRunsMixin:
             who = f"@{author}" + (f" ({meta['model']})" if meta.get("model") else "")
         return redact_text(who)
 
+    def _round_question(self, conn: sqlite3.Connection, room_id: str, round_id: str) -> List[Dict[str, Any]]:
+        if not round_id:
+            return []
+        row = conn.execute(
+            "SELECT * FROM events WHERE room_id=? AND round_id=? AND kind='question' ORDER BY seq DESC LIMIT 1",
+            (room_id, round_id),
+        ).fetchone()
+        return [self._row_to_event(row)] if row is not None else []
+
     def _render_history(self, lines: List[str], footer: str, max_chars: int, relevant: List[Dict[str, Any]],
-                        gaps: Dict[int, Dict[str, Any]], own: set) -> Dict[str, Any]:
+                        gaps: Dict[int, Dict[str, Any]], own: set, question_seq: int) -> Dict[str, Any]:
         complete, partial, sources = [], [], []
         if relevant:
             lines.append("\n## Group Chat History (includes @-addressed exchanges with other participants so you stay fully in sync)")
@@ -643,7 +652,10 @@ class EventLogRunsMixin:
             caps = _allocate_event_caps(lengths, free, latest_cap=latest_cap)
             for event, who, content, cap in zip(relevant, authors, contents, caps):
                 seq = event["seq"]
-                body, receipt = event_excerpt(content, seq, cap, gaps.get(seq), seq in own and seq not in gaps)
+                if seq == question_seq:
+                    body, receipt = content, None
+                else:
+                    body, receipt = event_excerpt(content, seq, cap, gaps.get(seq), seq in own and seq not in gaps)
                 if not body and content:
                     continue
                 lines.append(f"[{who}]: {body}")
@@ -694,14 +706,7 @@ class EventLogRunsMixin:
                     (room_id,),
                 ).fetchall()
                 decisions = [self._row_to_event(r) for r in reversed(dec_rows)]
-                current: List[Dict[str, Any]] = []
-                if current_round_id:
-                    cur_row = conn.execute(
-                        "SELECT * FROM events WHERE room_id = ? AND round_id = ? AND kind = 'question' ORDER BY seq DESC LIMIT 1",
-                        (room_id, current_round_id),
-                    ).fetchone()
-                    if cur_row is not None:
-                        current = [self._row_to_event(cur_row)]
+                current = self._round_question(conn, room_id, current_round_id)
                 relevant = self._warm_backlog(
                     conn, room_id, seat, current_round_id, last_seq, delivered_above, 12 - len(current), gaps) + current
                 own = self._own_checkpoints(conn, room_id, seat, session["external_thread_id"], relevant)
@@ -741,6 +746,14 @@ class EventLogRunsMixin:
                 if not has_warm_thread and last_seq == 0 and len(eligible) > 12:
                     cold_start_floor_seq = int(eligible[-13]["seq"])
                 relevant = eligible[-12:]
+            current = []
+            if current_round_id:
+                current = [e for e in reversed(events) if e["kind"] == "question" and e["round_id"] == current_round_id][:1]
+                if not current and len(events) == 250:
+                    with self._read() as conn:
+                        current = self._round_question(conn, room_id, current_round_id)
+            if current:
+                relevant = [e for e in relevant if e["seq"] != current[0]["seq"]] + current
 
         peers = [f"@{c['handle']} ({c['provider']}/{c['model'] or 'default'})" for c in room["seat_configs"] if c.get("enabled")]
         lines: List[str] = [
@@ -770,12 +783,14 @@ class EventLogRunsMixin:
             "Respond naturally, concisely, and directly as part of this shared project chat."
         )
         footer = "\n## Turn Instruction\n" + instruction
+        # Charge the history window for historical material. Approved work and
+        # current instructions must never silently evict one another.
+        lines = [header]
+        history = self._render_history(lines, footer, max_chars, relevant, gaps, own, current[0]["seq"] if current else 0)
         if extra_instruction:
             footer += "\n" + redact_text(str(extra_instruction).strip())
         if prompt_override:
-            footer += "\n[User]: " + truncate_text(redact_text(str(prompt_override).strip()), max_chars - len(header) - len(footer) - 200)
-        lines = [header]
-        history = self._render_history(lines, footer, max_chars, relevant, gaps, own)
+            footer += "\n[User]: " + redact_text(str(prompt_override).strip())
         lines.append(footer)
         projected_text = "\n".join(lines)
         return {

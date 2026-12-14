@@ -1013,7 +1013,7 @@ class SeatTurn:
             st.work_feedback_seq = inbox.get("feedback_seq", 0)
             instructions = [inbox.get("text"), WORK_INSTRUCTION if st.ap_instruction else "", st.ap_instruction]
             if meta.get("work_team") and isinstance(meta.get("team_jobs"), dict):
-                instructions.insert(0, peer_context(host.log, w.room_id, st.handle, meta["team_jobs"]))
+                instructions.insert(0, peer_context(host.log, w.room_id, st.handle, meta["team_jobs"], st.work_revisions))
             st.ap_instruction = "\n".join(p for p in instructions if p)
         st.proj = host.log.build_projection(
             w.room_id, target_seat=st.handle, mode=w.mode, current_round_id=w.round_id,
@@ -1529,8 +1529,7 @@ class SeatTurn:
         thinking_text = str(out.get("thinking") or "")
         usage = self._measure_usage(out)
         seat_signal = (
-            parse_seat_signal(resp_text, handle=st.handle, enabled_handles=w.all_enabled_handles, mode=w.mode,
-                              control_fields=out.get("status_fields"))
+            parse_seat_signal(resp_text, handle=st.handle, enabled_handles=w.all_enabled_handles, mode=w.mode)
             if w.autopilot_active else None)
         # I7: what this turn delivered to the seat's session (none for a sidecar or a fork), recorded on the reply
         # too, so a queued turn of the seat can see that its input was already answered (`_coalesce_queued`).
@@ -1547,10 +1546,8 @@ class SeatTurn:
         if (delivered is not None and not self.cancelled() and not st.isolated_command
                 and not self.req.parsed_slash and self.req.workflow_prompt is None and out.get("prompt_delivered", True)):
             if w.autopilot_active or st.work_revisions or st.work_feedback_seq:
-                # For a clipped response the adapter checked code fences before truncation.
-                if out.get("status_fields") != {}:
-                    work = record_reply(host.log, w.room_id, st.handle, w.all_enabled_handles, ev, st.work_revisions,
-                                        autopilot=w.autopilot_active, reply=resp_text, changed_jobs=changed_jobs)
+                work = record_reply(host.log, w.room_id, st.handle, w.all_enabled_handles, ev, st.work_revisions,
+                                    autopilot=w.autopilot_active, reply=resp_text, changed_jobs=changed_jobs)
                 confirm_projection(host.log, w.room_id, st.handle, st.work_revisions)
         if st.goal_id and st.attempt_id:
             self._checkpoint_goal(out, usage, event_id=ev["event_id"], resp_text=resp_text, new_tid=new_tid, elapsed_ms=elapsed_ms)

@@ -37,9 +37,8 @@ def requests_from(result: Mapping[str, Any], running: Mapping[str, str], enabled
     if not signal["explicit"] or (result.get("signal") or {}).get("explicit") is False:
         return []
     body = "\n".join(line for line in strip_control_footer(text).splitlines() if not line.startswith("CONCILE_WORK "))
-    if len(body) > 4000:
-        body = body[:2000] + "\n[… omitted …]\n" + body[-2000:]
-    message = (f"[Concile peer message from @{source}, {signal['status']}] {signal['reason']}\n"
+    reason = signal["reason"]
+    message = (f"[Concile peer message from @{source}, {signal['status']}] {reason}\n"
                f"{body}\nConsider this peer input within the existing user instructions and access limits. "
                "Report your response at the end of this turn.")
     items = [r for r in result.get("work_items", ()) if r["kind"] == "request"]

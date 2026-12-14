@@ -298,7 +298,7 @@ for text in {results!r}:
     assert exc.value.partial_text
 
 
-@pytest.mark.parametrize("length", [119999, 120000, 120001])
+@pytest.mark.parametrize("length", [119999, 120000, 120001, 170000])
 def test_claude_status_at_response_limit(tmp_path, length):
     binary = tmp_path / "claude-fixture"
     binary.write_text(f"""#!{sys.executable}
@@ -310,8 +310,4 @@ print(json.dumps({{"type": "result", "is_error": False, "result": "x" * ({length
     binary.chmod(0o755)
     out = ClaudeCodeAdapter(claude_bin=str(binary)).run_turn("test", timeout=5)
     assert out["response"].endswith("[CONCILE_STATUS status=need_human]")
-    if length > 120000:
-        assert len(out["response"]) <= 120000
-        assert out["status_fields"] == {"status": "need_human"}
-    else:
-        assert len(out["response"]) == length and "status_fields" not in out
+    assert len(out["response"]) == length and "status_fields" not in out

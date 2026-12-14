@@ -1,6 +1,6 @@
 # Langzeitaufträge in Concile
 
-Stand 14. Dezember 2026 · Ergänzung zum [Plan für verlässliche Übergaben](CLI-UX-UMSETZUNGSPLAN-2026-12-14.md). Seit Schema 9 verwaltet Concile Aufträge, Entscheidungen und gerichtete Bitten dauerhaft im Raum.
+Stand 15. Dezember 2026 · Ergänzung zum [Plan für verlässliche Übergaben](CLI-UX-UMSETZUNGSPLAN-2026-12-14.md). Seit Schema 9 verwaltet Concile Aufträge, Entscheidungen und gerichtete Bitten dauerhaft im Raum.
 
 ## Bedienung und Grenzen
 
@@ -12,13 +12,13 @@ Für eine Entscheidung sind Fassung und bei Zustimmung oder Ablehnung eine Begr�
 
 ### Wenn der Autopilot auf Arbeit wartet
 
-**Aufgaben anzeigen** öffnet die Liste ohne Modellaufruf. Die gelbe Karte erklärt, warum die Seats pausieren. Nur die aktive Pause zeigt die aktuellen Blocker. Der Zähler oben umfasst zusätzlich Entwürfe und weitergeleitete Hinweise.
+**Aufgaben anzeigen** öffnet die Liste ohne Modellaufruf. Die gelbe Karte erklärt, warum die Seats pausieren. Nur die aktive Pause zeigt die aktuellen Blocker. Der Zähler oben umfasst zusätzlich unversandte Entwürfe und weitergeleitete Hinweise.
 
 | Was sehe ich? | Was mache ich? | Was passiert? |
 |---|---|---|
 | Läuft oder wartet | Den letzten Beleg und die externe Ausführung prüfen. Bei Bedarf im Chat gezielt nach dem Ergebnis fragen. | Externe Arbeit kann weiterlaufen. Die Liste zeigt den zuletzt erfassten Zustand. Eine neue Nachricht startet einen Turn. |
 | Ergebnis liegt vor | Den Prüfbeleg zum selben Versuch unter **Status erfassen** mit `review` festhalten oder vom zuständigen Seat prüfen lassen. | Die technische Prüfung bleibt bis zur menschlichen Abnahme offen. |
-| Zur Abnahme bereit | Beleg prüfen und **Nur abnehmen** speichern. | Der Auftrag wird abgeschlossen. Ein leeres Notizfeld erhält den bisherigen Beleg. Es erfolgt kein Modellaufruf. |
+| Zur Abnahme bereit | Beleg prüfen und **Nur abnehmen** bestätigen. | Der Auftrag wird abgeschlossen. Der bisherige Beleg bleibt unverändert, auch wenn ein alter Client eine Abnahmenotiz sendet. Es erfolgt kein Modellaufruf. |
 | Letzter geprüfter Auftrag in einer passenden Pause | **Abnehmen und fortsetzen** wählen, Beteiligte und mögliche Kosten prüfen und bestätigen. | Die Abnahme startet eine neue Autopilot-Sitzung im selben Chat mit den ursprünglichen Adressaten. Die Rundengrenze gilt erneut. |
 | Keine Fortsetzungsoption | Andere offene Aufgaben und Entscheidungen prüfen. Nach der Abnahme bei Bedarf eine gezielte Nachricht im Chat senden. | Eine veraltete oder unklare Pause erteilt keine Freigabe für einen neuen Turn. |
 
@@ -26,11 +26,11 @@ Für eine Entscheidung sind Fassung und bei Zustimmung oder Ablehnung eine Begr�
 
 Wenn alle Beteiligten ihre aktuelle Arbeit beendet haben, pausiert der Autopilot bei offenen Aufträgen. Die Pause beendet keinen externen Prozess. Ein bloßer Termin oder der Abschluss eines externen Prozesses startet keinen neuen Chat.
 
-**Teamarbeit fortsetzen** auf der gelben Karte oder oben unter **Aufgaben** startet nach Bestätigung eine neue Autopilot-Sitzung mit den ursprünglichen Adressaten. Das ist sinnvoll, wenn noch unabhängige Arbeit oder eine Gegenprüfung möglich ist. Die Beteiligten erhalten Auszüge der aufgeführten Aufträge. Ein Auszug allein berechtigt zu keiner Statusänderung. Ausstehende Abnahmen bleiben offen. Die Raumrechte gelten weiter, die Rundengrenze beginnt erneut und mehrere Runden können Kosten auslösen. Die Aufforderung, laufende Arbeit unangetastet zu lassen, ist eine Anweisung an die Beteiligten. Die Rechte ihrer Werkzeuge bleiben unverändert.
+**Teamarbeit fortsetzen** auf der gelben Karte oder oben unter **Aufgaben** startet nach Bestätigung eine neue Autopilot-Sitzung mit den ursprünglichen Adressaten. Das ist sinnvoll, wenn noch unabhängige Arbeit oder eine Gegenprüfung möglich ist. Alle Beteiligten erhalten die aufgeführten Aufträge mit ihren vollständigen Belegen. Nur der zuständige Seat darf den technischen Stand aktualisieren. Ausstehende Abnahmen bleiben offen. Die Raumrechte gelten weiter, die Rundengrenze beginnt erneut und mehrere Runden können Kosten auslösen. Die Aufforderung, laufende Arbeit unangetastet zu lassen, ist eine Anweisung an die Beteiligten. Die Rechte ihrer Werkzeuge bleiben unverändert.
 
-Die Aktion benötigt mindestens zwei ursprüngliche Teilnehmer, mindestens einen laufenden oder wartenden Auftrag und höchstens zwölf offene Aufträge einschließlich Abnahmen. Alle müssen bereit sein und im ursprünglichen Teilnehmerkreis liegen. Offene Bitten, Entscheidungen, fremde Prüfaufträge oder eine neuere Unterhaltung verhindern einen Start. Bei einer Änderung während der Bestätigung zuerst neu laden. Sind nur noch Abnahmen offen, prüfe die Belege einzeln. Wenn keine unabhängige Arbeit möglich ist, warte auf neue Belege. Das vermeidet eine erneute Pause nach einer kostenpflichtigen Runde.
+Die Aktion benötigt mindestens zwei ursprüngliche Teilnehmer, mindestens einen laufenden oder wartenden Auftrag und eine vollständige Vorschau der offenen Aufträge einschließlich Abnahmen auf der ersten Seite. Alle müssen bereit sein und im ursprünglichen Teilnehmerkreis liegen. Offene Bitten, Entscheidungen, fremde Prüfaufträge oder eine neuere Unterhaltung verhindern einen Start. Bei einer Änderung während der Bestätigung zuerst neu laden. Sind nur noch Abnahmen offen, prüfe die Belege einzeln. Wenn keine unabhängige Arbeit möglich ist, warte auf neue Belege. Das vermeidet eine erneute Pause nach einer kostenpflichtigen Runde.
 
-**Stand abfragen** bündelt bis zu zwölf laufende oder wartende Aufträge in einer Chatrunde. Ein Seat mit zwei Aufträgen erhält einen Turn. Die Zahl auf dem Knopf zählt Aufträge. Im Dialog stehen die betroffenen Aufträge, die zuständigen Seats, ihre Raumrechte und der Kostenhinweis. Die Antwort erscheint im Chat. Die zuständigen Seats können neue Befunde an den passenden Revisionen festhalten. Die menschliche Abnahme und der Autopilot bleiben davon unberührt.
+**Stand abfragen** bündelt laufende oder wartende Aufträge in einer Chatrunde. Ein Seat mit zwei Aufträgen erhält einen Turn. Die Zahl auf dem Knopf zählt Aufträge. Im Dialog stehen die betroffenen Aufträge, die zuständigen Seats, ihre wirksamen Rechte und der Kostenhinweis. Der Freigabekopf bleibt beim Lesen langer Belege sichtbar. Fehlen die Rechte oder ändern sie sich, bleibt der Start gesperrt. Die Antwort erscheint im Chat. Die zuständigen Seats können neue Befunde an den passenden Revisionen festhalten. Die menschliche Abnahme und der Autopilot bleiben davon unberührt.
 
 Die Statusrunde verwendet die normalen Berechtigungen der ausgewählten Seats. Die Anweisung beschränkt die Aufgabe auf vorhandene Belege und untersagt Neustarts. Für technisch erzwungenen Lesezugriff gibt es separat **Jetzt einmal prüfen** bei geeigneten Seats. Eine fällige Erinnerung löst weder die eine noch die andere Aktion aus.
 
@@ -46,20 +46,20 @@ Nach einer endgültig abgelehnten Voraussetzung bleiben abhängige Einträge sic
 
 Ein adressiertes `done to=@peer` meldet ein Ergebnis. Der Abschluss des Empfängers belegt noch keine Zustellung. Bei einem beschäftigten Seat merkt Concile das Ergebnis vor. Bei einem bereits fertigen Seat kann es einen Folgeturn auslösen. Eine reine Bestätigung kommt ohne erneute Adressierung aus. Ein neu erfasster Auftrag, ein Statuswechsel oder ein neuer Prüfbeleg darf auf demselben Weg einmal zurück. Für eine neue Aufgabe verwende `handoff` oder eine strukturierte Bitte. Stop, menschliche Freigaben und Rundengrenzen bleiben wirksam.
 
-Ein früherer Entwurf kann zusammen mit einer späteren Übergabe in derselben Antwort stehen. Ist die **ganze** Nachricht beim Empfänger belegt und die zugehörige reine Zustellbitte abgeschlossen, zeigt der Entwurf die Empfangsnummer. Verwirf ihn oder lege bei weiterem Bedarf eine neue Bitte an. Eine eigenständige fachliche Erledigung lässt sich aus dem Empfang allein nicht ableiten.
+Ein früherer Entwurf kann zusammen mit einer späteren Übergabe in derselben Antwort stehen. Ist die **ganze** Nachricht beim Empfänger belegt und die zugehörige reine Zustellbitte abgeschlossen, wandert der Entwurf mit Empfangsnummer in den Verlauf. Bei weiterem Bedarf lege eine neue Bitte an. Für unversandte gespeicherte Entwürfe stehen **Im nächsten Turn senden** und **Entwurf verwerfen** zur Wahl. Eine eigenständige fachliche Erledigung lässt sich aus dem Empfang allein nicht ableiten.
 
 ### Doppelte Meldung oder alter Stand?
 
 Die Liste vergleicht offene Aufträge im selben Raum über alle Seiten. Sie markiert übereinstimmende Referenzen mit Namensraum, URLs und UUIDs sowie denselben Host und Pfad. Beispielsweise passen `farm:/export/take-9/log` und `farm:pid-752:/export/take-9/log` zusammen. Die Großschreibung des Hosts ist unerheblich. Pfad, Parameter und Fassung bleiben erhalten. Unterschiedliche angegebene Prozessnummern schließen einen solchen Vorschlag aus. Ein identischer Titel, eine bloße Zahl oder eine PID allein reichen nicht. Die Referenz wird weder geöffnet noch als Befehl ausgeführt.
 
-**Mögliches Duplikat** nennt den Grund und einen Vergleichseintrag. Lade bei Bedarf weitere Einträge. Prüfe die tatsächliche Ausführung vor der Zuordnung, denn auch ein wiederverwendeter Pfad kann zwei Versuche bezeichnen. Nach dem Verknüpfen bleibt der gewählte Eintrag mit seiner bisherigen Notiz erhalten. Prüfe daher auch, welcher Eintrag die aussagekräftigeren Belege hat. Zwei Meldungen für verschiedene Versuche dürfen getrennt bleiben.
+**Mögliches Duplikat** nennt den Grund und einen Vergleichseintrag. Lade bei Bedarf weitere Einträge. Prüfe die tatsächliche Ausführung vor der Zuordnung, denn auch ein wiederverwendeter Pfad kann zwei Versuche bezeichnen. Nach dem Verknüpfen bleibt der gewählte Eintrag mit seinem bisherigen Beleg erhalten. Prüfe daher auch, welcher Eintrag die aussagekräftigeren Belege hat. Zwei Meldungen für verschiedene Versuche dürfen getrennt bleiben.
 
 **Letzter Eintrag** bezeichnet den Zeitpunkt der gespeicherten Meldung. Bei einem Export kann die neu gemeldete Bildnummer den Fortschritt belegen, bei einer Freigabe der datierte Eingang einer neuen Rückmeldung. Der Zeitablauf allein sagt nichts über das Ergebnis aus.
 
 | Beobachtung | Handlung in der englischen Oberfläche |
 |---|---|
-| Neue Information, weiterhin aktiv oder wartend | Unter **Record status** den Eintrag **New evidence** mit dem bisherigen Status wählen, eine neue Notiz eintragen und speichern. Eine ausstehende Prüfung bleibt geschützt. |
-| Ausführung beendet, Abnahme offen | **In review** wählen und Ergebnis samt Referenz dokumentieren. Erst nach der Abnahme **Completed** setzen. |
+| Neue Information, weiterhin aktiv oder wartend | Unter **Record status** den Eintrag **New evidence** mit dem bisherigen Status wählen, einen neuen Beleg eintragen und speichern. Eine ausstehende Prüfung bleibt geschützt. |
+| Ausführung beendet, Abnahme offen | **In review** wählen und Ergebnis samt Referenz dokumentieren. Das geprüfte Ergebnis mit **Accept only** abnehmen. |
 | Unklarer Zustand ohne künftigen Termin | Quelle prüfen oder, wenn verfügbar, **Check once now** bestätigen. Bei fehlender Sicht auf die Quelle bleibt der Ausgang offen. |
 
 **Jetzt einmal prüfen** setzt eine aktive Zeitplanung, einen geeigneten, technisch auf Lesezugriff begrenzten Seat und eine freie Prüfung für diese Revision voraus. Die Aktion kann Modellkosten verursachen. Sie legt nach Bestätigung genau einen Prüftermin zum aktuellen Zeitpunkt an. Die Zeitplanung überspringt verpasste Soforttermine. Nach fünf Minuten darf eine ausstehende Sofortfreigabe keinen Aufruf mehr starten. Der Bericht erscheint im Chat. Die Prüfung ändert den Auftragsstatus nicht. Eine spätere Änderung der Revision macht die Freigabe ungültig. Ein künftiger Termin wird nie eigenmächtig vorgezogen.
@@ -68,7 +68,7 @@ Die Liste vergleicht offene Aufträge im selben Raum über alle Seiten. Sie mark
 
 - Ein explizites `continue to=@peer` lässt den Autor weiterarbeiten und kann die Bitte bereits im selben Durchgang an einen laufenden Seat senden. `discuss` und `handoff` behalten ihre Warte- und Rundengrenzen. Die Zustellung hängt von den Fähigkeiten des Adapters ab.
 - Im laufenden Text sind adressierte Statuszeilen Entwürfe. Eine manuelle Freigabe prüft den Text und den aktiven Turn erneut. Frühe Marker einer abgeschlossenen Antwort bleiben als Entwürfe erhalten. Nur die letzte gültige Statuszeile und direkt davor stehende strukturierte Meldungen werden automatisch übernommen. Abgebrochene Antworten erzeugen keine neuen Aktionen.
-- Pro Antwort berücksichtigt Concile die letzten 64 adressierten Empfänger und höchstens 16 strukturierte Meldungen. Im Aufgabenfenster stehen offene Entscheidungen und Aufträge vorne. Weitere Einträge lassen sich in Seiten zu 100 nachladen. Der nächste normale Turn erhält bis zu zwölf relevante Datensätze innerhalb von 6.500 Zeichen. Eine versuchte Live-Zustellung darf nicht automatisch wiederholt werden. Weiterleitung und ausdrückliche Empfangsbestätigung sind getrennte Zustände.
+- Im Aufgabenfenster stehen offene Entscheidungen und Aufträge vorne. Weitere Einträge lassen sich in Seiten zu 100 nachladen. Der nächste normale Turn erhält alle bereiten, für den Seat relevanten Aufträge. Für einen abhängigen Auftrag erhält er auch die abgeschlossene Voraussetzung mit Revision und Beleg. Der Autor sieht zusätzlich die zwei jüngsten abgeschlossenen Entscheidungen. Eine versuchte Live-Zustellung darf nicht automatisch wiederholt werden. Weiterleitung und ausdrückliche Empfangsbestätigung sind getrennte Zustände.
 - In der Live-Ansicht ist das Alter der letzten Rückmeldung von der Dauer des Turns zu unterscheiden. Auch bei einem offenen Werkzeug kann der Text länger unverändert bleiben. Eine Ruhephase beweist weder einen Absturz noch die Fertigstellung.
 
 Eine strukturierte Bitte und die zugehörige abschließende Adressierung ergeben pro Empfänger eine Bitte. Der Marker bezieht sich auf die erste passende strukturierte Bitte im Abschlussblock. Weitere strukturierte Bitten bleiben einzeln erhalten. Ein reiner Adresshinweis ist mit der Weiterleitung bedient. Eine verbindliche Aufgabe bleibt bis zur ausdrücklichen Auflösung offen. Ein lokal eingereihter ACP-Aufruf hat noch keinen Zustellnachweis. Eine inhaltlich neue Ergebnisse enthaltende Meldung kann einen weiteren Turn auslösen.
@@ -77,7 +77,11 @@ Eine strukturierte Bitte und die zugehörige abschließende Adressierung ergeben
 
 Der Live-Text hat ein Budget von 120.000 Zeichen, ein separater Denkstream von 16.000. Bei Überlänge bleiben nach der Bereinigung jeweils Anfang und Ende sichtbar. Auch der gespeicherte Zwischenstand kann daher eine Lücke enthalten. Die native Sitzung eines Providers enthält gegebenenfalls weitere Werkzeugausgaben und interne Daten.
 
-Davon unabhängig verteilt Concile beim nächsten Prompt das Kontextbudget auf mehrere Nachrichten. Standardmäßig sind es 120.000 Zeichen insgesamt, davon höchstens 80.000 für die neueste Nachricht. Die tatsächlich übermittelten Ausschnitte hängen vom übrigen Kontext ab. Für einen eigenen Zwischenstand im selben nachgewiesenen Provider-Thread genügt ein kurzer Auszug.
+Eine gekürzte Live-Vorschau lässt sich nicht als Entwurf weiterleiten. Nach Turnende verarbeitet Concile die vollständige Antwort. Nur eine eigenständige Schlusszeile außerhalb von Code darf eine Aktion auslösen.
+
+Die aktuelle Frage und die für den jeweiligen Seat freigegebenen Auftragsfelder werden nach der Geheimnisbereinigung vollständig übergeben. JSON maskiert beispielsweise Zeilenumbrüche und Anführungszeichen. Beim Dekodieren bleibt der gespeicherte Inhalt erhalten. Umfangreiche Aufträge können den Tokenverbrauch erhöhen. Die Grenzen des jeweiligen Transports und des Providers gelten weiterhin. Eine Zustellung belegt weder, wie viel der Provider intern behält, noch eine fachliche Prüfung.
+
+Für ältere Chatnachrichten gilt weiterhin das Fenster von standardmäßig 120.000 Zeichen mit höchstens 80.000 für den jüngsten historischen Einzelbeitrag. Die tatsächlich übermittelten Ausschnitte hängen vom übrigen Kontext ab. Für einen eigenen Zwischenstand im selben nachgewiesenen Provider-Thread genügt ein kurzer Auszug.
 
 ### Protokoll für Seats
 

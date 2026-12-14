@@ -1,0 +1,27 @@
+{
+  "start": "Aufgaben",
+  "goals": ["Verlauf", "Warteschlange", "Abgenommen", "Gestartet", "Offen"],
+  "edges": [
+    ["Aufgaben", "Vollständige Zustellung belegt", "Verlauf"],
+    ["Aufgaben", "Entwurf offen", "Entwurf"],
+    ["Entwurf", "Im nächsten Turn senden", "Warteschlange"],
+    ["Entwurf", "Verwerfen", "Verlauf"],
+    ["Aufgaben", "Ergebnis prüfen", "Prüfbeleg"],
+    ["Prüfbeleg", "Nur abnehmen und bestätigen", "Abgenommen"],
+    ["Prüfbeleg", "Abnehmen und fortsetzen", "Freigabe"],
+    ["Aufgaben", "Team oder Status wählen", "Freigabe"],
+    ["Freigabe", "Rechte fehlen oder Daten geändert", "Offen"],
+    ["Freigabe", "Abbrechen", "Offen"],
+    ["Freigabe", "Umfang und Kosten bestätigt", "Gestartet"]
+  ],
+  "cases": [
+    [["Vollständige Zustellung belegt"], "Verlauf"],
+    [["Entwurf offen", "Im nächsten Turn senden"], "Warteschlange"],
+    [["Entwurf offen", "Verwerfen"], "Verlauf"],
+    [["Ergebnis prüfen", "Nur abnehmen und bestätigen"], "Abgenommen"],
+    [["Ergebnis prüfen", "Abnehmen und fortsetzen", "Umfang und Kosten bestätigt"], "Gestartet"],
+    [["Ergebnis prüfen", "Abnehmen und fortsetzen", "Abbrechen"], "Offen"],
+    [["Team oder Status wählen", "Rechte fehlen oder Daten geändert"], "Offen"],
+    [["Team oder Status wählen", "Umfang und Kosten bestätigt"], "Gestartet"]
+  ]
+}

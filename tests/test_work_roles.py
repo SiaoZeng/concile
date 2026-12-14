@@ -98,17 +98,17 @@ def test_locked_acceptance_shares_commit_and_rollback_with_its_caller(board):
     review = _report(board, job, "review")
     iid = job["item_id"]
     with pytest.raises(WorkItemError), log._read() as conn:
-        complete_review_locked(conn, rid, iid, review["revision"], "")
-    for key, revision, text in [(iid, 1, ""), (iid, True, ""), (iid, 2, "x" * 2001), (request["item_id"], 1, "")]:
+        complete_review_locked(conn, rid, iid, review["revision"])
+    for key, revision in [(iid, 1), (iid, True), (request["item_id"], 1)]:
         with pytest.raises(WorkItemError), log._write() as conn:
-            complete_review_locked(conn, rid, key, revision, text)
+            complete_review_locked(conn, rid, key, revision)
     with pytest.raises(RuntimeError, match="abort"), log._write() as conn:
-        complete_review_locked(conn, rid, iid, review["revision"], "Accepted")
+        complete_review_locked(conn, rid, iid, review["revision"])
         assert conn.execute("SELECT state FROM work_items WHERE item_id=?", (iid,)).fetchone()[0] == "completed"
         raise RuntimeError("abort")
     assert log.get_work_item(rid, iid) == review
     with log._write() as conn:
-        complete_review_locked(conn, rid, iid, review["revision"], "  ")
+        complete_review_locked(conn, rid, iid, review["revision"])
     closed = log.get_work_item(rid, iid)
     assert closed["state"] == "completed" and closed["detail"] == review["detail"] and closed["revision"] == 3
 
@@ -127,7 +127,7 @@ def test_concurrent_human_acceptance_and_agent_evidence_have_one_winner(board, t
                     _report((writer, rid), review, "review", "New evidence")
                     return "review"
                 with writer._write() as conn:
-                    complete_review_locked(conn, rid, iid, review["revision"], "Accepted")
+                    complete_review_locked(conn, rid, iid, review["revision"])
                 return "completed"
             except WorkItemError as exc:
                 return exc.i18n_key
@@ -137,11 +137,12 @@ def test_concurrent_human_acceptance_and_agent_evidence_have_one_winner(board, t
     current = log.get_work_item(rid, iid)
     assert sorted(outcomes) == sorted([current["state"], "ledger.work.stale"])
     assert current["revision"] == review["revision"] + 1
-    assert current["detail"] == {"review": "New evidence", "completed": "Accepted"}[current["state"]]
+    assert current["detail"] == {"review": "New evidence", "completed": review["detail"]}[current["state"]]
 
 
 def test_role_actions_match_lean_vectors():
     """Regenerate with lean --run tests/formal/WorkRoles.lean > tests/fixtures/work_roles.txt."""
+    from concile.ledger_work import _status_detail
     from concile.work_roles import WORK_KINDS, WORK_STATES, agent_actions, human_actions
 
     kinds = ("request", "job", "decision")
@@ -149,7 +150,11 @@ def test_role_actions_match_lean_vectors():
               "blocked", "completed", "failed", "cancelled")
     assert set(kinds) == WORK_KINDS and set(states) == WORK_STATES
     rows = (Path(__file__).parent / "fixtures/work_roles.txt").read_text().splitlines()
+    rows, evidence = rows[:-len(kinds)], rows[-len(kinds):]
     assert len(rows) == len(kinds) * len(states)
+    for kind, vector in zip(kinds, evidence):
+        assert vector.split() == [_status_detail(kind, dst, "old", incoming)
+                                  for dst, incoming in product(states, ("", "new"))]
     contexts = list(product((None, "assigned", "other"), ("completed", "running", "failed"), (False, True), (False, True)))
     for (kind, state), row in zip(product(kinds, states), rows):
         assert len(row.split()) == len(contexts)

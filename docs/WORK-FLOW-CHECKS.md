@@ -124,12 +124,12 @@ flowchart TD
 
 | Ebene | Regel und Nachweis |
 |---|---|
-| Rollen | [Lean](../tests/formal/WorkRoles.lean) prüft sieben Eigenschaften. Die [Python-Gegenprobe](../tests/test_work_roles.py) vergleicht 1.188 Kontexte mit je elf Zielzuständen. Ein technischer Nachtrag ist dem zuständigen Seat vorbehalten. Nur Menschen können einen geprüften Auftrag abnehmen. |
+| Rollen | [Lean](../tests/formal/WorkRoles.lean) prüft zehn Eigenschaften einschließlich der unveränderten Übernahme des Prüfbelegs. Die [Python-Gegenprobe](../tests/test_work_roles.py) vergleicht 1.188 Kontexte mit je elf Zielzuständen sowie 66 Fälle für die Übernahme des Belegs. Ein technischer Nachtrag ist dem zuständigen Seat vorbehalten. Nur Menschen können einen geprüften Auftrag abnehmen. |
 | Empfang | [Rückmeldungen](../tests/test_work_feedback.py) verwenden feste Fehlergründe und die Quellnachricht. Seitenfragen, unabhängige Prüfungen und unbestätigte Zustellungen quittieren den Hinweis nicht. Maßgeblich bleibt der gespeicherte Auftrag. Die ergänzende Chatnotiz kann bei einem Absturz zwischen den Schreibvorgängen fehlen. |
 | Sichtbarkeit | Die [Browserfälle](../tests/test_concile_ui_work.py) prüfen den Klick bei schmaler Ansicht, den Kostendialog, Abbrechen und veraltete Bestätigungen. Die Zähler für Prüfung und Beobachtung sind Teilmengen der Aufträge und werden nicht doppelt gezählt. |
 | Fortsetzung | [Integrationstests](../tests/test_work_resume.py) prüfen konkurrierende Clients, identische Anfragen, veränderte Räume, neue Blocker und Rücknahme bei abgelehntem Start. Die Rollenbeweise allein machen keine Aussage über SQLite oder Provider. |
 
-Der Server bindet die Bestätigung an Raum, Revision, aktive Arbeitspause, ursprüngliche Frage, Adressaten und Konfiguration. Ältere Pausen ohne Frage-ID verwenden die letzte passende Chatfrage. Der Server betrachtet höchstens 64 Ereignisse nach der Pause einschließlich der Pause selbst. Markierte Einzelprüfungen zu Aufträgen des Raums und ausdrücklich bestätigte Statusrunden derselben Pause dürfen dazwischenliegen. Bei Unklarheit bleibt die normale Abnahme verfügbar. Eine Frage an einen anderen Teilnehmerkreis wird nicht automatisch um weitere Seats erweitert.
+Der Server bindet die Bestätigung an Raum, Revision, aktive Arbeitspause, ursprüngliche Frage, Adressaten und Konfiguration. Ältere Pausen ohne Frage-ID verwenden die letzte passende Chatfrage. Der Server prüft die Ereignisfolge rückwärts bis zur Pause oder bis ein unzulässiges Ereignis den Bezug aufhebt. Markierte Einzelprüfungen zu Aufträgen des Raums und ausdrücklich bestätigte Statusrunden derselben Pause dürfen dazwischenliegen. Bei Unklarheit bleibt die normale Abnahme verfügbar. Eine Frage an einen anderen Teilnehmerkreis wird nicht automatisch um weitere Seats erweitert.
 
 `work_update` mit `completed` und dem angebotenen `work_resume_digest` fordert beide Aktionen an. Der Wert dient dem Versionsabgleich. Die Zulassung von Abnahme, Frage und Lauf erfolgt in einer SQLite-Transaktion. Der Provider startet danach über die üblichen Berechtigungsprüfungen. Bei einem späteren Providerfehler bleibt die Abnahme gültig. Der Nutzer kann im selben Raum weiterfragen. Eine Wiederholung derselben Anfrage verwendet den vorhandenen Beleg.
 
@@ -215,3 +215,52 @@ uv run --python 3.9 --no-project --with pytest pytest -q tests/test_done_relay.p
 ```
 
 **Betrieb und Rücknahme.** Die Änderung verwendet Schema 10 und benötigt keine Umschreibung alter Sitzungen. Bereits beendete Runden werden nicht rückwirkend gestartet. Vor einer Rücknahme Aufrufe auslaufen lassen, unbestätigte Anfragen abgleichen und UI und Worker gemeinsam auf die vorige Schema-10-Fassung zurücksetzen.
+
+## Was bleibt bei der Abnahme erhalten?
+
+Die bisherige Eingabe hatte zwei Bedeutungen. Bei einer neuen Beobachtung war sie der technische Beleg. Bei einer Abnahme konnte dieselbe Eingabe den geprüften Text überschreiben. Die Abnahme bestätigt nun die gelesene Revision. Ein Feld erscheint für neue Belege oder eine begründungspflichtige Entscheidung. Eine Eingabe zu einer zwischenzeitlich geänderten Revision bleibt im offenen Dialog zum Kopieren erhalten. Schließen verwirft lokale Eingaben.
+
+### Wer erhält welchen Inhalt?
+
+| Aktion | Adressaten und Wirkung |
+|---|---|
+| Nur abnehmen | Speichert den Abschluss mit dem bisherigen Beleg. Kein Modellaufruf. |
+| Abnehmen und fortsetzen | Die ursprünglichen Adressaten erhalten den abgenommenen Auftrag mit dem freigegebenen Beleg. |
+| Teamarbeit fortsetzen | Die ursprünglichen Teilnehmer sehen die bestätigten Aufträge. Nur der zuständige Seat kann den technischen Stand aktualisieren. |
+| Stand abfragen | Nur die zuständigen Seats erhalten ihre bestätigten Aufträge in einer Chatrunde. |
+| Einmal prüfen | Ein geeigneter Seat sieht den freigegebenen Auftrag in einer isolierten Sitzung mit Lesezugriff. |
+
+Der [Ablauf mit acht Fällen](../tests/formal/work_evidence.json) trennt den Versand einer Bitte von der Bestätigung einer kostenpflichtigen Aktion. Gestartet bedeutet hier, dass Concile den Start angenommen hat. Ob der Provider den Turn abschließt, ist separat zu prüfen.
+
+```mermaid
+flowchart TD
+  s0["Abgenommen"]
+  s1["Aufgaben"]
+  s2["Entwurf"]
+  s3["Freigabe"]
+  s4["Gestartet"]
+  s5["Offen"]
+  s6["Prüfbeleg"]
+  s7["Verlauf"]
+  s8["Warteschlange"]
+  s1 -->|"Vollständige Zustellung belegt"| s7
+  s1 -->|"Entwurf offen"| s2
+  s2 -->|"Im nächsten Turn senden"| s8
+  s2 -->|"Verwerfen"| s7
+  s1 -->|"Ergebnis prüfen"| s6
+  s6 -->|"Nur abnehmen und bestätigen"| s0
+  s6 -->|"Abnehmen und fortsetzen"| s3
+  s1 -->|"Team oder Status wählen"| s3
+  s3 -->|"Rechte fehlen oder Daten geändert"| s5
+  s3 -->|"Abbrechen"| s5
+  s3 -->|"Umfang und Kosten bestätigt"| s4
+```
+
+### Wie lässt sich ein Verlust erkennen?
+
+- [Auftragskontext](../tests/test_work_full_context.py) dekodiert die JSON-Daten aus den Prompts der simulierten Provider und vergleicht die Felder von 17 Aufträgen einschließlich Sonderzeichen mit dem gespeicherten Stand. Bei 101 Aufträgen fehlt die vollständige Vorschau. Es gibt keine pauschale Teilfreigabe. Bei 100 Aufträgen bleibt die Auswahl auch nach 65 Prüfmeldungen möglich.
+- [Aktuelle Frage](../tests/test_context_coverage.py) prüft eine Frage über 160.000 Zeichen außerhalb der jüngsten zwölf Nachrichten und konkurrierende Zusatzanweisungen. Ein historischer Ausschnitt bleibt als solcher gekennzeichnet.
+- [Einmalige Prüfung](../tests/test_work_checks.py) kontrolliert die signierte Anfrage und den tatsächlichen Eingang beim simulierten Provider einschließlich Einrückung, Zeilenumbrüchen und über 160.000 Zeichen. [Abnahme](../tests/test_work_resume.py) prüft auch alte Clients mit ausgefülltem Notizfeld.
+- [Browser](../tests/test_concile_ui_work.py) prüft die getrennte Anzeige von Rechten und Belegen, blockierte Starts, Änderungsrennen, Entwürfe und Quittungen. Diese Tests messen weder native Kontextkompression noch Kosten bei echten Modellen.
+
+Für eine Rücknahme gilt weiter Schema 10. Vor dem Rückwechsel ältere Clients auf Kompatibilität mit langen Feldern prüfen. Eine ältere Version kann solche Daten beim nächsten Versand oder bei einer expliziten Nachbereinigung wieder kürzen. Bestehende Lücken aus früheren Versionen lassen sich aus den verbleibenden Textstücken allein nicht schließen.

@@ -320,6 +320,7 @@ export interface WorkItem {
 }
 
 export interface WorkDraft {
+  reference?: string;
   draft_id: string;
   run_id: string;
   source: string;

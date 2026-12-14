@@ -51,9 +51,9 @@ def test_browser_unconfirmed_draft_live_clocks_and_explicit_forward(focus_id):
     const html = fs.readFileSync(file,'utf8');
     const now = Math.floor(Date.now()/1000);
     const room = {room_id:'r',title:'A',layout:'stream',workspace_path:'',default_access_mode:'read-only',
-      auto_mode:'complete',seat_configs:['a','b'].map(handle => ({handle, label:handle, provider:'claude',
+      auto_mode:'complete',auto_max_rounds:0,seat_configs:['a','b'].map(handle => ({handle, label:handle, provider:'claude',
         enabled:true, access_mode:'read-only', model:'test'}))};
-    const draft = {draft_id:'d1',run_id:'run',source:'a',target:'b',signal:'handoff',summary:'Check <img src=x> edit'};
+    const draft = {draft_id:'d1',run_id:'run',reference:'build-47',source:'a',target:'b',signal:'handoff',summary:'Check <img src=x> edit'};
     const state = {status:'streaming',provider:'claude',quiet_since:now-900,quiet_tool:true,
       activity:'stale message',partial_text:'[CONCILE_STATUS status=handoff to=@b]\n[CONCILE_STATUS status=discuss to=@b'};
     const actions = [];
@@ -101,6 +101,7 @@ def test_browser_unconfirmed_draft_live_clocks_and_explicit_forward(focus_id):
     assert.equal(await page.locator('.activity-line:visible').filter({hasText:'stale message'}).count(),0);
     const forward = page.locator('.work-draft button');
     await forward.click();
+    assert.match(await page.locator('.confirm-body').textContent(),/build-47/);
     assert.equal(await page.locator('.work-dialog img, .confirm-dialog img').count(),0);
     await page.keyboard.press('Escape');
     assert.equal(actions.length,0);
@@ -154,10 +155,11 @@ def test_browser_work_decision_reference_and_tracking_only(tmp_path, monkeypatch
     const decision = await create('decision','Approve the preview');
     const reason = 'Confirmed '.repeat(24) + 'Verified both versions now';
     assert.equal(reason.length,266);
-    await decision.locator('[name=work_detail]').fill(reason);
+    assert.equal(await decision.locator('[name=work_detail]:visible').count(),0);
     await decision.locator('[name=work_state]').selectOption('completed');
+    await decision.locator('[name=work_detail]').fill(reason);
     await decision.locator('[type=submit]').click();
-    const body = page.locator('.confirm-body');
+    const body = page.locator('.confirm-dialog');
     await body.filter({hasText:'v3.4'}).waitFor();
     assert.ok((await body.textContent()).includes('Approve the preview'));
     await confirm();
@@ -166,7 +168,11 @@ def test_browser_work_decision_reference_and_tracking_only(tmp_path, monkeypatch
     assert.equal(await completed.locator('p').textContent(),reason);
     const job = await create('job','Render an image');
     assert.equal(await job.locator('option[value=completed]').count(),0);
-    await job.locator('[name=work_detail]').fill('Still editing this note');
+    assert.equal(await job.locator('[name=work_detail]:visible').count(),0);
+    await job.locator('[name=work_state]').selectOption('review');
+    const evidence = 'Technical evidence '.repeat(300) + 'checksum';
+    await job.locator('[name=work_detail]').fill(evidence);
+    assert.ok(await job.locator('[name=work_state]').isDisabled());
     const check = job.locator('.work-check');
     await check.click();
     await body.filter({hasText:'read-only'}).waitFor();
@@ -176,7 +182,8 @@ def test_browser_work_decision_reference_and_tracking_only(tmp_path, monkeypatch
     await confirm();
     await job.filter({hasText:'Scheduled'}).waitFor();
     assert.equal(await check.count(),0);
-    assert.equal(await job.locator('[name=work_detail]').inputValue(),'Still editing this note');
+    assert.equal(await job.locator('[name=work_detail]').inputValue(),evidence);
+    await job.locator('[name=work_detail]').fill('');
     await job.locator('[name=work_state]').selectOption('cancelled');
     await job.locator('[type=submit]').click();
     await body.filter({hasText:'external'}).waitFor();
@@ -270,6 +277,7 @@ def test_browser_check_now_requires_cost_confirmation_and_never_updates_the_job(
         rid = room["room_id"]
         job = log.put_work_item(rid, kind="job", target="a", source="user", summary="Upload",
                                 origin="upload", state="running", reference="storage:upload-8", due_at=1)
+        job = log.transition_work_item(rid, job["item_id"], state="running", revision=1, detail="Chunk 25 of 79")
         cap = srv.session_manager.mint_capability()["capability"]
         _browser(r"""
     await open();
@@ -277,8 +285,9 @@ def test_browser_check_now_requires_cost_confirmation_and_never_updates_the_job(
     await job.locator('summary').click();
     const check = job.getByRole('button',{name:'Check once now'});
     await check.click();
-    const body = page.locator('.confirm-body');
+    const body = page.locator('.confirm-scope');
     assert.match(await body.innerText(),/read-only.*@a.*model credits/);
+    assert.match(await page.locator('.confirm-body').textContent(),/Chunk 25 of 79/);
     await page.keyboard.press('Escape');
     assert.equal(await job.locator('.work-check').count(),1);
     assert.equal(await page.locator('[data-work-state=running]').count(),1);
@@ -298,7 +307,7 @@ def test_browser_job_acceptance_and_optional_resume_are_separate_confirmed_actio
     const html = fs.readFileSync(file, 'utf8');
     const now = Math.floor(Date.now()/1000);
     const room = {room_id:'r',title:'Test',layout:'stream',workspace_path:'',default_access_mode:'read-only',
-      auto_mode:'complete',seat_configs:['a','b'].map(handle => ({handle, label:handle, provider:'claude',
+      auto_mode:'complete',auto_max_rounds:0,seat_configs:['a','b'].map(handle => ({handle, label:handle, provider:'claude',
         enabled:true, access_mode:'read-only', model:'test'}))};
     const events = [1,2].map(seq => ({seq, room_id:'r', author_seat:'user', kind:'system_note',
       content:'Historical pause ' + seq, metadata:{autopilot:true, autopilot_event:'stop_andon',
@@ -319,7 +328,8 @@ def test_browser_job_acceptance_and_optional_resume_are_separate_confirmed_actio
           ...(n===0 && i===1 ? {due_at:now-120,check_status:'active'} : {}),
           ...(n===1 && i===1 ? {resume_digest:token, resume_targets:['a','b']} : {})};
       });
-      return {room,rooms:[room],events,runs:[],locale:'en',work_items:items,
+      return {room,rooms:[room],events,runs:[],locale:'en',work_items:items,effective_seat_policies:Object.fromEntries(
+          ['a','b'].map(h=>[h,{effective_access_mode:'read-only',blocked:false,enforceable:true}])),
         work_blockers:{job:2-n,review:n<2?1:0,observing:n===0?1:0,running:n===0?1:0},state_version:token+n};
     };
     await page.route('**/*', async route => {
@@ -347,18 +357,17 @@ def test_browser_job_acceptance_and_optional_resume_are_separate_confirmed_actio
     assert.equal(await card.locator('.work-resume').count(),0);
     assert.match(await card.locator('.work-status').innerText(),/Review and accept/);
     assert.match(await card.innerText(),/Technical review provides evidence/);
-    assert.match(await card.locator('option[value=completed]').textContent(),/Accept only/);
-    await card.locator('[name=work_state]').selectOption('completed');
-    await card.locator('[type=submit]').click();
+    assert.equal(await card.locator('select:visible,textarea:visible').count(),0);
+    await card.locator('.work-accept').click();
     const body = page.locator('.confirm-body');
     assert.match(await body.innerText(),/Latest evidence <img src=x> 0/);
     assert.match(await body.innerText(),/No model call/);
     await page.keyboard.press('Escape');
     assert.equal(actions.length,0);
-    await card.locator('[type=submit]').click();
+    await card.locator('.work-accept').click();
     await confirm();
     const resume = card.locator('.work-resume');
-    await card.locator('summary').click();
+    await card.locator(':scope > summary').click();
     await resume.waitFor();
     assert.equal(await resume.getAttribute('type'),'button');
     assert.equal(actions.length,1);
@@ -366,20 +375,17 @@ def test_browser_job_acceptance_and_optional_resume_are_separate_confirmed_actio
     assert.equal(actions[0].work_item_id,'first');
     assert.equal(actions[0].work_state,'completed');
     assert.equal('work_resume_digest' in actions[0],false);
-    await card.locator('[name=work_state]').selectOption('failed');
-    assert.ok(await resume.isDisabled());
-    await card.locator('[name=work_state]').selectOption('');
-    await card.locator('[name=work_detail]').fill('Verified');
+    assert.equal(await card.locator('select:visible,textarea:visible').count(),0);
     const previous = await resume.elementHandle();
     await resume.click();
     token = 'fresh';
     await page.waitForFunction(el => !el.isConnected, previous);
     await confirm();
-    await card.locator('[role=alert]').filter({hasText:'Work changed'}).waitFor();
+    await page.locator('.work-dialog [role=alert]').filter({hasText:'Work changed'}).waitFor();
     await resume.click();
     assert.equal(actions.length,1);
-    for (const fact of ['last','Rev. 4','ref-1','Check 1','Latest evidence <img src=x> 1','Verified','@a, @b','credits'])
-      assert.ok((await body.innerText()).includes(fact),fact);
+    for (const fact of ['last','Rev. 4','ref-1','Check 1','Latest evidence <img src=x> 1','@a','@b','Read-Only','credits','∞'])
+      assert.ok((await page.locator('.confirm-dialog').innerText()).includes(fact),fact);
     assert.equal(await page.locator('.confirm-body img').count(),0);
     await page.keyboard.press('Escape');
     assert.equal(actions.length,1);
@@ -390,7 +396,7 @@ def test_browser_job_acceptance_and_optional_resume_are_separate_confirmed_actio
     const {client_request_id, ...payload} = actions[1];
     assert.ok(client_request_id);
     assert.deepEqual(payload,{action:'work_update',room_id:'r',work_item_id:'last',work_revision:4,
-      work_state:'completed',work_detail:'Verified',work_resume_digest:'fresh'});
+      work_state:'completed',work_detail:'',work_resume_digest:'fresh'});
     """)
 
 
@@ -429,7 +435,7 @@ def test_browser_last_review_round_trips_through_the_real_transport(tmp_path, mo
             _browser(r"""
             await page.goto(url);
             await page.locator('.autopilot-paused .work-team').click();
-            const body=await page.locator('.confirm-body').innerText();
+            const body=await page.locator('.confirm-dialog').innerText();
             for (const text of ['@codex','@pi','Export film','credits']) assert.ok(body.includes(text));
             await confirm();
             await page.waitForFunction(() => document.querySelectorAll('.autopilot-paused').length === 2);
@@ -461,9 +467,9 @@ def test_browser_last_review_round_trips_through_the_real_transport(tmp_path, mo
         """) + r"""
         const next=page.locator('[data-work-state=review]');
         await next.waitFor();
-        if (!await next.evaluate(el => el.open)) await next.locator('summary').click();
+        if (!await next.evaluate(el => el.open)) await next.locator(':scope > summary').click();
         await next.locator('.work-resume').click();
-        const body=page.locator('.confirm-body');
+        const body=page.locator('.confirm-dialog');
         assert.match(await body.innerText(),/Checked all frames/);
         assert.match(await body.innerText(),/@codex/);
         await confirm();
@@ -491,7 +497,7 @@ def test_browser_mixed_pause_and_deliberate_round(action):
     const html = fs.readFileSync(file, 'utf8');
     const now = Math.floor(Date.now()/1000);
     const room = {room_id:'r',title:'Test',layout:'stream',workspace_path:'',default_access_mode:'read-only',
-      auto_mode:'complete',seat_configs:['a','b'].map(handle => ({handle,label:handle,provider:'codex',
+      auto_mode:'complete',auto_max_rounds:30,seat_configs:['a','b'].map(handle => ({handle,label:handle,provider:'codex',
         enabled:true,access_mode:handle==='a'?'full-access':'read-only',model:'test'}))};
     const events = [1,2].map(seq => ({seq,room_id:'r',author_seat:'user',kind:'system_note',
       content:'Pause '+seq,metadata:{autopilot:true,autopilot_event:'stop_andon',reason_code:'work_pending'}}));
@@ -502,11 +508,13 @@ def test_browser_mixed_pause_and_deliberate_round(action):
     const snap = () => {
       const rows = ['review','running','waiting','draft'].map((status,i) => ({
         room_id:'r',item_id:'item'+i,kind:i===3?'request':'job',state:status,source:'user',target:i===2?'b':'a',
-        created_at:now-5000,updated_at:now-3600,revision:i+1,reference:'ref-'+i,summary:'Export '+i,detail:'Latest '+i,
+        created_at:now-5000,updated_at:now-3600,revision:i+1,reference:'ref-'+i,summary:'Export '+i,detail:'Latest '+i+' Evidence'.repeat(190),
         due_at:i===2 ? now+3 : now-120,allowed_next:i===0?['completed']:['cancelled'],
         ...(i===3?{draft_seen_seq:27}:i===1?{check_status:'completed'}:{})}));
       const review = {digest:(state===1?'a':'b').repeat(64),pause_seq:2,items:['item1','item2'],targets:['a','b']};
-      return {room,rooms:[room],events,runs:[],locale:'en',work_items:rows,work_open:4,
+      return {room,rooms:[room],events,runs:[],locale:'en',work_items:rows,work_open:3,
+        effective_seat_policies:{a:{effective_access_mode:'read-only',blocked:false,enforceable:true},
+          b:{effective_access_mode:'full-access',blocked:false,enforceable:true}},
         work_blockers:{job:3,review:1,observing:2,running:1,waiting:1}, state_version:String(state),
         ...(state===3?{}:{work_review:review,work_team:{...review,digest:(state===1?'c':'d').repeat(64),
           items:['item0','item1','item2']}})};
@@ -532,7 +540,13 @@ def test_browser_mixed_pause_and_deliberate_round(action):
     assert.ok(await pause.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
     assert.equal(await page.locator('.autopilot-paused .work-team:visible').count(),1);
     await pause.locator(selector).click();
-    const approval=page.locator('.confirm-body');
+    const approval=page.locator('.confirm-dialog');
+    const scope=approval.locator('.confirm-scope');
+    assert.match(await scope.innerText(),/@a.*Read-Only/);
+    assert.match(await scope.innerText(),/@b.*Full Access/);
+    if(team) assert.match(await scope.innerText(),/30/);
+    else assert.doesNotMatch(await scope.innerText(),/30/);
+    assert.ok(await approval.locator('.confirm-body').evaluate(el=>el.scrollHeight>el.clientHeight));
     for(const text of ['@a','@b','2','Full Access','Read-Only','Export 1','ref-2','Latest 2','credits','Autopilot'])
       assert.ok((await approval.innerText()).includes(text),text);
     if (team) {
@@ -545,7 +559,8 @@ def test_browser_mixed_pause_and_deliberate_round(action):
     await pause.locator('[data-pause-action=work]').click();
     const dlg=page.locator('.work-dialog');
     const held=dlg.locator('[data-work-state=draft]');
-    assert.match(await held.innerText(),/Earlier draft.*27/);
+    assert.equal(await held.isVisible(),false);
+    assert.ok(await dlg.locator('.work-team').evaluate(el=>el===document.activeElement));
     assert.equal(await held.locator('option[value=pending]').count(),0);
     assert.doesNotMatch(await dlg.locator('[data-work-state=review] .work-time').innerText(),/Overdue/);
     assert.match(await dlg.locator('[data-work-state=running]').innerText(),/Check · Completed/);
@@ -570,3 +585,80 @@ def test_browser_mixed_pause_and_deliberate_round(action):
     assert.equal(await page.locator('.work-round:visible').count(),0);
     assert.equal(await pause.locator('[data-pause-action=work]:visible').count(),team?0:1);
     """.replace("ROUND_ACTION", action))
+
+
+def test_browser_saved_drafts_only_offer_send_or_discard_and_ignore_delivered_in_count():
+    _browser(r"""
+    const html=fs.readFileSync(file,'utf8');
+    const room={room_id:'r',title:'Drafts',layout:'stream',workspace_path:'',default_access_mode:'read-only',
+      seat_configs:[{handle:'a',label:'a',provider:'claude',enabled:true,access_mode:'read-only',model:'test'}]};
+    const actions=[];
+    const snap=()=>({room,rooms:[room],runs:[],events:[],locale:'en',state_version:String(actions.length),
+      work_items:['first','second','delivered'].map(id=>({
+        room_id:'r',item_id:id,kind:'request',source:'user',target:'a',summary:id,revision:actions.some(a=>a.work_item_id===id)?2:1,
+        created_at:1,updated_at:1,state:actions.find(a=>a.work_item_id===id)?.work_state||'draft',
+        allowed_next:['pending','cancelled','failed'],...(id==='delivered'?{draft_seen_seq:29}:{})}))});
+    await page.route('**/*', async route=>{
+      const req=route.request();
+      if(req.resourceType()==='document')return route.fulfill({contentType:'text/html',body:html});
+      if(!req.url().endsWith('/api/tool'))return route.abort();
+      const {name,arguments:args}=req.postDataJSON();
+      if(name==='concile_app_dispatch')actions.push(args);
+      await route.fulfill({json:{structuredContent:name==='concile_app_catalog'?{providers:{},workspaces:[]}:snap()}});
+    });
+    await open();
+    assert.match(await page.locator('#concile-work-btn').textContent(),/2/);
+    assert.equal(await page.locator('.work-list [data-work-state=draft]').count(),2);
+    assert.equal(await page.locator('.work-archive [data-work-id=delivered] button').count(),0);
+    for (const [id,label] of [['first','Send next turn'],['second','Discard draft']]) {
+      const card=page.locator('[data-work-id='+id+']');
+      await card.locator('summary').click();
+      assert.deepEqual(await card.locator('button').allTextContents(),['Send next turn','Discard draft']);
+      assert.equal(await card.locator('select,textarea').count(),0);
+      await card.getByRole('button',{name:label}).click();
+      await confirm();
+      await page.waitForFunction(id=>document.querySelector('[data-work-id='+id+']').dataset.workState!=='draft',id);
+    }
+    assert.deepEqual(actions.map(a=>[a.work_item_id,a.work_state]),[['first','pending'],['second','cancelled']]);
+    """)
+
+
+def test_browser_work_policy_drift_blocks_dispatch_and_keeps_unsubmitted_evidence():
+    _browser(r"""
+    const html=fs.readFileSync(file,'utf8');
+    const room={room_id:'r',title:'Drift',layout:'stream',workspace_path:'',default_access_mode:'read-only',
+      seat_configs:[{handle:'a',label:'a',provider:'claude',enabled:true,access_mode:'read-only',model:'test'}]};
+    let revision=1;
+    const actions=[];
+    const snap=()=>({room,rooms:[room],runs:[],events:[],locale:'en',state_version:String(revision),
+      effective_seat_policies:{a:{effective_access_mode:revision===1?'read-only':'unavailable',
+        blocked:revision!==1,enforceable:revision===1,reason:revision===1?'':'Policy unavailable'}},
+      work_review:{items:['job'],pause_seq:1,targets:['a'],digest:'f'.repeat(64)},
+      work_items:[{room_id:'r',item_id:'job',kind:'job',source:'user',target:'a',summary:'Render',revision,
+        created_at:1,updated_at:1,state:'running',allowed_next:['running','review']}]});
+    await page.route('**/*', async route=>{
+      const req=route.request();
+      if(req.resourceType()==='document')return route.fulfill({contentType:'text/html',body:html});
+      if(!req.url().endsWith('/api/tool'))return route.abort();
+      const {name,arguments:args}=req.postDataJSON();
+      if(name==='concile_app_dispatch')actions.push(args);
+      await route.fulfill({json:{structuredContent:name==='concile_app_catalog'?{providers:{},workspaces:[]}:snap()}});
+    });
+    await open();
+    const card=page.locator('.work-item');
+    await card.locator('summary').click();
+    await card.locator('[name=work_state]').selectOption('running');
+    const evidence='Version 1 '.repeat(240)+'checksum';
+    await card.locator('textarea').fill(evidence);
+    const start=page.locator('.work-round');
+    await start.click();
+    revision=2;
+    await page.locator('[data-revision="2"]').waitFor({state:'attached'});
+    await confirm();
+    await page.locator('[role=alert]').filter({hasText:'Policy unavailable'}).waitFor();
+    assert.equal(await page.locator('.work-draft p').textContent(),evidence);
+    assert.equal(await card.locator('textarea').inputValue(),'');
+    await start.click();
+    assert.equal(await page.locator('.confirm-dialog').count(),0);
+    assert.equal(actions.length,0);
+    """)
