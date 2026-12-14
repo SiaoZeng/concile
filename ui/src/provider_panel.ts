@@ -70,9 +70,6 @@ export function clampMaxRounds(raw: unknown): number {
   return n === 0 ? 0 : Math.max(1, Math.min(MAX_AUTO_MAX_ROUNDS, n));
 }
 
-const roomMaxRounds = (room: { auto_max_rounds?: number; auto_mode?: string }): number =>
-  clampMaxRounds(room.auto_max_rounds) || (room.auto_mode === 'group' ? DEFAULT_AUTO_MAX_ROUNDS : 0);
-
 // ------------------------------------------------------------ provider instances (plan A.1 / A.2, tasks 3I / 3K)
 
 /** Mirrors `concile/providers/env.py` (`SECRET_NAME_RE`, `ENV_NAME_RE`, `parse_ref`); the server stays authoritative. */
@@ -790,7 +787,7 @@ export function updateProviderPanel(): void {
     mcpProfile: room.mcp_profile || 'lean',
     autoMode: room.auto_mode,
     autoCompact: room.auto_compact !== false,
-    autoMaxRounds: roomMaxRounds(room),
+    autoMaxRounds: clampMaxRounds(room.auto_max_rounds),
     policies: ST.effectiveSeatPolicies,
     catLoaded: Boolean(ST.catalog),
     catRev: ST.catalog?.catalogRevision || '',
@@ -865,12 +862,12 @@ export function updateProviderPanel(): void {
       void H.dispatch({ action: 'update_room', room_id: curRoom.room_id, auto_compact: nextVal }).catch(H.handleActionError);
     };
 
-    const curMaxRounds = roomMaxRounds(room);
+    const curMaxRounds = clampMaxRounds(room.auto_max_rounds);
     const rSel = mk('select', 'effort-quick-sel');
     const group = room.auto_mode === 'group';
     rSel.title = t(group ? 'provider.groupRounds' : 'provider.autoRoundsTitle');
     rSel.setAttribute('aria-label', rSel.title);
-    const roundChoices = group ? [1, 3, 6, ...AUTO_ROUND_CHOICES.slice(1)] : [...AUTO_ROUND_CHOICES];
+    const roundChoices = group ? [1, 3, 6, ...AUTO_ROUND_CHOICES] : [...AUTO_ROUND_CHOICES];
     if (!roundChoices.includes(curMaxRounds)) roundChoices.push(curMaxRounds);
     // Unlimited (0) first, then the caps in ascending order.
     roundChoices.sort((a, b) => a - b);
@@ -884,7 +881,7 @@ export function updateProviderPanel(): void {
     rSel.onchange = () => {
       const curRoom = ST.currentRoom;
       const nextR = clampMaxRounds(rSel.value);
-      if (!curRoom || nextR === roomMaxRounds(curRoom)) return;
+      if (!curRoom || nextR === clampMaxRounds(curRoom.auto_max_rounds)) return;
       H.optimisticRoomPatch(curRoom.room_id, { auto_max_rounds: nextR });
       void H.dispatch({ action: 'update_room', room_id: curRoom.room_id, auto_max_rounds: nextR }).catch(H.handleActionError);
     };

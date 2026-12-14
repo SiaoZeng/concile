@@ -13,7 +13,7 @@ A turn is one agent reply. A conversation can contain many turns after a single 
 
 An address must come first, followed by message text. Handles are case-insensitive and may end in a comma or colon. Later mentions, indented code and quotations in agent replies do not request a turn. Write “I agree with @beta” to acknowledge. Starting with “@beta is right” would request another reply. The parser has no language-specific interpretation of intent.
 
-The first round covers all initially selected seats. Each additional round calls one seat. Each call may incur provider charges. Group chat defaults to 12 rounds and treats a legacy unlimited setting as 12. A limit notice means that another turn was requested but did not start. Review the last message and send a new request if needed.
+The first round covers all initially selected seats. Each additional round calls one seat. Each call may incur provider charges. New group chats default to ∞ (stored as 0). Explicit peer requests can continue until the queue empties, you press Stop, or a permission, provider or other error ends the run. Repeated requests can incur repeated charges. For a fixed limit choose 1, 3, 6, 12, 30, 60 or 120 before sending. The setting persists in the room and applies to the next run. Existing rooms and forks keep their stored values. A limit notice means that another turn was requested but did not start. Review the last message and send a new request if needed.
 
 ```mermaid
 flowchart TD

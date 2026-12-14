@@ -39,7 +39,7 @@ def test_browser_group_preview_limit_switch_and_literal_evidence():
     const preview = page.locator('.route-preview');
     assert.equal(await mode.inputValue(), 'group');
     assert.equal(await mode.locator('option:checked').textContent(), 'Group chat');
-    assert.match(await preview.textContent(), /cost/);
+    assert.match(await preview.textContent(), /∞.*cost/);
     assert.equal(await box.getAttribute('aria-describedby'), await preview.getAttribute('id'));
     assert.ok(await preview.getAttribute('id'));
     assert.match(await page.locator('.msg-card .md-root').first().textContent(), /CONCILE_STATUS/);
@@ -59,8 +59,8 @@ def test_browser_group_preview_limit_switch_and_literal_evidence():
     if (!(await page.locator('.seat-cfg-card').count())) await page.locator('.header-right .btn').click();
     assert.equal(await page.locator('.room-runtime-bar .seg').count(), 1);
     const cap = page.locator('.room-runtime-bar select');
-    assert.equal(await cap.inputValue(), '12');
-    assert.equal(await cap.locator('option[value="0"]').count(), 0);
+    assert.equal(await cap.inputValue(), '0');
+    assert.match(await cap.locator('option:checked').textContent(), /∞/);
     assert.equal(await cap.locator('option[value="1"]').count(), 1);
     await mode.selectOption('off');
     await box.fill('Manual @beta');
@@ -128,6 +128,20 @@ def test_browser_group_routes_across_agents_then_recovers_from_bad_input(tmp_pat
         assert.equal(await mode.inputValue(), 'off');
         await page.getByTitle('New Concile chat').click();
         await page.waitForFunction(() => document.querySelector('.auto-quick-sel')?.value === 'group');
+        // Creating a conversation collapses settings. Reloading opens them by default.
+        await page.locator('.header-right .btn').click();
+        const rounds = page.locator('.room-runtime-bar select');
+        assert.equal(await rounds.inputValue(), '0');
+        for (const value of [3, 0]) {
+          const written = page.waitForResponse(r => r.url().endsWith('/api/tool') &&
+            r.request().postDataJSON().arguments?.auto_max_rounds === value);
+          await rounds.selectOption(String(value));
+          assert.ok((await written).ok());
+          await page.waitForFunction(v => document.querySelector('.route-preview')?.textContent.includes('Round limit ' + v), value || '∞');
+          await page.reload();
+          assert.equal(await mode.inputValue(), 'group');
+          assert.equal(await rounds.inputValue(), String(value));
+        }
         for (const [locale,label] of [['de','Gruppenchat'],['zh-TW','群組對話']]) {
           await page.locator('.lang-select').selectOption(locale);
           await page.waitForFunction(l => document.querySelector('.auto-quick-sel option:checked')?.textContent === l,label);
