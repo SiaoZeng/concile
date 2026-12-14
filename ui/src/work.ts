@@ -100,11 +100,18 @@ function alertLine() {
   return line;
 }
 
-// Only the server can offer a paid status round. Bind its consent to the exact pause and jobs.
+// Both paid actions require separate server-bound consent for the exact pause, scope and jobs.
 export function syncReview(host: HTMLElement, seq?: number) {
+  syncRound(host, seq, false);
+  syncRound(host, seq, true);
+}
+
+function syncRound(host: HTMLElement, seq: number | undefined, team: boolean) {
   const room = ST.currentRoom;
-  const offer = ST.workReview;
-  const prev = host.querySelector<HTMLButtonElement>('.work-round');
+  const key = team ? 'workTeam' : 'workReview';
+  const offer = ST[key];
+  const cls = team ? 'work-team' : 'work-round';
+  const prev = host.querySelector<HTMLButtonElement>('.' + cls);
   const jobs = ST.workItems.filter(w => offer?.items?.includes(w.item_id));
   if (!room || !offer || !/^[a-f0-9]{64}$/.test(offer.digest) || (seq != null && offer.pause_seq !== seq)
       || !jobs.length || jobs.length !== offer.items.length || !offer.targets?.length || hasRunningRun()) {
@@ -112,8 +119,8 @@ export function syncReview(host: HTMLElement, seq?: number) {
     return;
   }
   if (prev?.dataset.version === offer.digest) return;
-  const title = t('work.ask') + ' × ' + jobs.length;
-  const btn = mk('button', 'btn work-round', title);
+  const title = team ? t('work.team') : t('work.ask') + ' × ' + jobs.length;
+  const btn = mk('button', 'btn ' + cls, title);
   btn.dataset.version = offer.digest;
   btn.setAttribute('aria-haspopup', 'dialog');
   btn.onclick = async () => {
@@ -124,17 +131,19 @@ export function syncReview(host: HTMLElement, seq?: number) {
       const cfg = room.seat_configs.find(c => c.handle === h);
       return seat(h) + ' · ' + accessLabel(cfg?.provider || '', cfg?.access_mode || room.default_access_mode);
     });
-    const body = [t('work.askHint'), ...targets, ...jobs.map(w =>
+    const body = [t(team ? 'work.teamHint' : 'work.askHint'), ...targets, ...jobs.map(w =>
       [revision(w), route(w), t(states[w.state]), date(w.updated_at), w.reference, w.summary, w.detail].filter(Boolean).join('\n')
     )].join('\n\n');
     if (!await confirmDialog({title, body, confirmLabel:title})) return;
     if (ST.currentRoom?.room_id !== room.room_id || !host.isConnected) return;
     try {
-      if (!btn.isConnected || ST.workReview?.digest !== offer.digest || hasRunningRun()) throw new Error(t('work.stale'));
+      if (!btn.isConnected || ST[key]?.digest !== offer.digest || hasRunningRun()) throw new Error(t('work.stale'));
       btn.disabled = true;
       if (status) status.textContent = '';
-      await H.dispatch({ action: 'work_review', room_id: room.room_id, work_review_digest: offer.digest });
-      if (status) status.textContent = t('work.sent');
+      await H.dispatch(team
+        ? { action: 'work_team', room_id: room.room_id, work_team_digest: offer.digest }
+        : { action: 'work_review', room_id: room.room_id, work_review_digest: offer.digest });
+      if (status) status.textContent = t(team ? 'work.started' : 'work.sent');
     } catch (e) {
       if (error?.isConnected) error.textContent = e instanceof Error ? e.message : String(e);
       else H.handleActionError(e);
@@ -249,7 +258,7 @@ function itemCard(w: WorkItem, jobs: WorkItem[]) {
   const resume = review && typeof w.resume_digest === 'string' && w.resume_digest.trim() &&
     Array.isArray(targets) && targets.length && targets.every(id => typeof id === 'string' && id.trim())
     ? mk('button', 'btn work-resume', t('work.resume')) : null;
-  if (review) card.append(mk('p', undefined, t('work.evidence') + (resume ? '' : ' ' + t('work.manual'))));
+  if (review) card.append(mk('p', undefined, t('work.evidence') + (resume || ST.workTeam ? '' : ' ' + t('work.manual'))));
 
   const ids = { work_item_id: w.item_id, work_revision: w.revision };
   const context = [revision(w), route(w), w.reference, w.summary].filter(Boolean).join('\n');
@@ -443,7 +452,7 @@ export function openWork(focusReview = false): void {
         for (const w of items()) {
           if (ended(w)) closed++;
           const key = JSON.stringify([w.revision, w.kind === 'job' ? refs : '', w.dependency_state, w.match_id,
-            w.draft_seen_seq, w.resume_digest, w.resume_targets, w.check_eligible, w.check_now_eligible, w.check_status, w.allowed_next]);
+            !!ST.workTeam, w.draft_seen_seq, w.resume_digest, w.resume_targets, w.check_eligible, w.check_now_eligible, w.check_status, w.allowed_next]);
           put(w.item_id, key, () => itemCard(w, jobs), ended(w) ? archive : list);
         }
         for (const [id, card] of cards) if (!next.has(id)) card.remove();
@@ -491,7 +500,7 @@ export function openWork(focusReview = false): void {
       };
       more.onclick = () => void load(pages + 1, false);
       const stop = store.subscribe(s => JSON.stringify([s.currentRoom?.room_id, seats(), s.workDrafts,
-        s.workReview, hasRunningRun(), s.workItems, s.workStamp, s.workTotal]), () => {
+        s.workReview, s.workTeam, hasRunningRun(), s.workItems, s.workStamp, s.workTotal]), () => {
         if (ST.currentRoom?.room_id === roomId && pages) void load(pages, true);
         else render();
       });

@@ -1,6 +1,6 @@
 # Review der Aufgabenoberfläche
 
-Stand 14. Dezember 2026 · [Bedienung](LANGZEITAUFTRAEGE.md) · [Ablauffälle](../tests/formal/work_panel.json) · [Entscheidungsregel](../tests/formal/WorkGate.lean)
+Stand 15. Dezember 2026 · [Bedienung](LANGZEITAUFTRAEGE.md) · [Ablauffälle](../tests/formal/work_panel.json) · [Entscheidungsregel](../tests/formal/WorkGate.lean)
 
 **Wozu?** Wer nach einer langen Pause zurückkehrt, muss erkennen können, ob ein Auftrag offen ist, ob eine Prüfung läuft und welche Aktion neue Arbeit auslöst. Eine bloße Wiederholung der Frage kann den zugrunde liegenden Zustand unverändert lassen. Ein offener Auftrag ist zugleich kein Nachweis dafür, dass ein externer Prozess noch läuft.
 
@@ -148,7 +148,15 @@ uv run --python 3.9 --no-project --with pytest pytest -q tests/test_work_{roles,
 
 **Welche Wege wurden verglichen?** Ein Zeitgeber hat keine Kenntnis des externen Ergebnisses und eine pauschale Wiederaufnahme kann mehrere kostenpflichtige Turns erzeugen. Eine einzige, bewusst freigegebene Statusrunde an die zuständigen Seats hält Abnahme, Abfrage und Fortsetzung getrennt. Das Signal für die automatische Zustellung zwischen Seats ist die adressierte Meldung. Bei einer reinen Bestätigung endet die Kette.
 
-Der [Ablauf mit neun Bedienfällen](../tests/formal/work_relay.json) zeigt den normalen Weg, einen Konflikt und die Rückkehr aus der Pause.
+### Warum die Pause wiederkehren konnte
+
+Die Gegenprobe am Stand `97b5d94` trennt zwei mögliche Ursachen. Bei einem Zustellfehler fehlt ein Beleg über die letzte adressierte Nachricht. Im untersuchten Verlauf bestätigte der zweite Seat diese Nachricht ausdrücklich und beendete seinen Turn. Die Auswertung der zehnten Runde ergab ein Quorum. Zwei ausstehende Abnahmen und ein laufender Auftrag machten daraus `work_pending`. Weder eine Rundengrenze noch der Entwurf einer älteren Bitte lösten die Pause aus.
+
+Der [Koordinator](../concile/turns/coordinator.py) schützt den Gesamtabschluss. Das [Aufgabenfenster](../concile/work_panel.py) muss zusätzlich zwischen einer einzelnen Statusabfrage und einer neuen autorisierten Teamaufgabe unterscheiden. Der frühere Weg über die letzte Abnahme stand bei drei offenen Aufträgen nie zur Verfügung. Die Statusabfrage adressierte korrekt nur den zuständigen Seat. Tests für beide Einzelaktionen deckten die fehlende Rückkehr zur gemeinsamen Arbeit nicht ab.
+
+Der neue [Teamstart](../concile/work_resume.py) bindet die ursprüngliche Gruppe, Raumrechte, Pause, Aufträge und Revisionen an eine eigene Bestätigung. Der Server prüft die Bindung erneut in der Schreibtransaktion. Nur der erste gültige Start kann die alte Pause verwenden. Separate Belege für andere Seats werden gekürzt und verleihen keine Schreibrechte. Ein neuer Auftrag, ein Stopp oder eine andere Freigabe machen das Angebot ungültig. Ein Zeitgeber allein wäre kein Nachweis für neue Arbeit. Wenn alle Beteiligten direkt wieder fertig sind, bleibt die nächste Runde eine bewusste Entscheidung.
+
+Der [Ablauf mit zwölf Bedienfällen](../tests/formal/work_relay.json) zeigt den normalen Weg, einen Konflikt und die Rückkehr aus der Pause.
 
 ```mermaid
 flowchart TD
@@ -160,22 +168,27 @@ flowchart TD
   s5["Einmalige Rückgabe"]
   s6["Parallele Arbeit"]
   s7["Pause"]
-  s8["Vorgemerkt"]
-  s9["Weiterarbeit"]
-  s10["Zustellung"]
-  s6 -->|"Ergebnis an beschäftigten Seat"| s8
-  s6 -->|"Ergebnis an fertigen Seat"| s10
-  s8 -->|"Empfang bereits belegt"| s2
-  s8 -->|"Andere Antwort kam zuerst"| s10
-  s10 -->|"Reine Bestätigung"| s2
-  s10 -->|"Neuer verbuchter Befund"| s5
+  s8["Team bestätigen"]
+  s9["Vorgemerkt"]
+  s10["Weiterarbeit"]
+  s11["Zustellung"]
+  s6 -->|"Ergebnis an beschäftigten Seat"| s9
+  s6 -->|"Ergebnis an fertigen Seat"| s11
+  s9 -->|"Empfang bereits belegt"| s2
+  s9 -->|"Andere Antwort kam zuerst"| s11
+  s11 -->|"Reine Bestätigung"| s2
+  s11 -->|"Neuer verbuchter Befund"| s5
   s5 -->|"Erneutes done an bisherigen Seat"| s2
-  s10 -->|"Ausdrücklicher Folgeauftrag"| s9
-  s2 -->|"Keine Verpflichtungen"| s9
+  s11 -->|"Ausdrücklicher Folgeauftrag"| s10
+  s2 -->|"Keine Verpflichtungen"| s10
   s2 -->|"Externe Arbeit offen"| s7
   s7 -->|"Aufgaben anzeigen"| s1
   s1 -->|"Schließen"| s7
   s7 -->|"Erinnerung fällig"| s7
+  s7 -->|"Teamarbeit fortsetzen"| s8
+  s1 -->|"Teamarbeit fortsetzen"| s8
+  s8 -->|"Geändert oder abgebrochen"| s7
+  s8 -->|"Team und Kosten bestätigt"| s10
   s7 -->|"Stand abfragen"| s3
   s1 -->|"Stand abfragen"| s3
   s3 -->|"Veraltet oder abgebrochen"| s7
@@ -184,7 +197,7 @@ flowchart TD
   s4 -->|"Prüfbeleg eingegangen"| s1
   s1 -->|"Abnahme mit Restarbeit"| s7
   s1 -->|"Letzten Auftrag abnehmen"| s0
-  s1 -->|"Letzte Abnahme und Fortsetzung bestätigt"| s9
+  s1 -->|"Letzte Abnahme und Fortsetzung bestätigt"| s10
 ```
 
 | Prüfung | Erwartung und Grenze |
@@ -192,12 +205,13 @@ flowchart TD
 | [Empfängerregel](../tests/formal/DoneRelay.lean) | Sieben Beweise und 16 Vergleichsfälle. Die Zahl noch möglicher Schritte sinkt pro Pfad bei festem Teilnehmerkreis. Das Modell umfasst weder Provider noch den ganzen Koordinator. |
 | [Asynchrone Übergabe](../tests/test_done_relay.py) | Beide Reihenfolgen, gleichzeitige Antworten, dritter Seat, echte neue Arbeit, bereits bestätigter Empfang und Abbruch. Ein verbuchtes Ergebnis bleibt auch bei identischer Begründung von einer bloßen Bestätigung unterscheidbar. Weitere Revisionsnummern allein setzen den Stillstandszähler nicht zurück. Eine Folge aus Bestätigungen endet. |
 | [Früherer Entwurf](../tests/test_work_drafts.py) | Vollständige Projektion, richtige Richtung, identischer Ursprung und Abschluss der finalen Zustellbitte müssen zusammenpassen. Der Server prüft erneut beim Freigeben. Bei unsicherem Empfang bleibt eine menschliche Entscheidung möglich. |
+| [Teamstart](../tests/test_work_team.py) | Die ursprüngliche Gruppe kann unabhängige Aufgaben übernehmen. Die Bestätigung einer Statusabfrage reicht dafür nicht aus. Auftragsrevisionen und Freigaben bleiben erhalten. Wenn alle wieder fertig sind, wartet die neue Pause auf eine neue Entscheidung. |
 | [Statusabfrage](../tests/test_work_review_round.py) | Die Prüfsumme bindet Raum, Zugriffe, Teilnehmer, Auftragsrevisionen und Pause. Zwei gleichzeitige Freigaben starten zusammen eine Runde. Veraltete Daten dürfen keine Frage hinterlassen. Die ursprünglichen Teilnehmer bleiben für eine spätere Fortsetzung erhalten. |
 | [Bedienung](../tests/test_concile_ui_work.py) | Browser mit 390 Pixel Breite, echte HTTP-Schnittstelle und simulierte Provider. Zähler berücksichtigen den ganzen Raum. Hinweise zu Terminen auf der Karte beziehen sich auf die erste Seite. Kein externer Prozess wird per Uhrzeit als erfolgreich eingestuft. |
 
 ```sh
 lean +leanprover/lean4:v4.36.0 --run tests/formal/DoneRelay.lean | cmp - tests/fixtures/done_relay.txt
-uv run --python 3.9 --no-project --with pytest pytest -q tests/test_done_relay.py tests/test_work_{drafts,review_round,wakes}.py tests/test_concile_ui_work.py
+uv run --python 3.9 --no-project --with pytest pytest -q tests/test_done_relay.py tests/test_work_{drafts,review_round,team,wakes}.py tests/test_concile_ui_work.py
 ```
 
 **Betrieb und Rücknahme.** Die Änderung verwendet Schema 10 und benötigt keine Umschreibung alter Sitzungen. Bereits beendete Runden werden nicht rückwirkend gestartet. Vor einer Rücknahme Aufrufe auslaufen lassen, unbestätigte Anfragen abgleichen und UI und Worker gemeinsam auf die vorige Schema-10-Fassung zurücksetzen.

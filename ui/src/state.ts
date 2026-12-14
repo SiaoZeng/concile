@@ -52,6 +52,7 @@ export interface AppState {
   roomAttachments: AttachmentRecord[];
   workItems: WorkItem[];
   workReview: WorkReview | null;
+  workTeam: WorkReview | null;
   workOpen: number;
   workBlockers: Record<string, number> | null;
   workTotal: number;
@@ -81,6 +82,7 @@ export const store = new Store<AppState>({
   roomAttachments: [],
   workItems: [],
   workReview: null,
+  workTeam: null,
   workOpen: -1,
   workBlockers: null,
   workTotal: 0,

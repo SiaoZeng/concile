@@ -495,7 +495,7 @@ export function syncAutopilotPauseCards(): void {
         if (Number.isFinite(next)) dueTimer = window.setTimeout(syncAutopilotPauseCards, Math.min(2e9, next + 10));
       }
       text.textContent = !isActive ? text.dataset.original : !parts.length ? t('work.cleared')
-        : t('work.halt') + ' · ' + parts.join(' · ') + (observing ? '\n' + t('work.watch') : '');
+        : t('work.halt') + ' · ' + parts.join(' · ') + (observing ? '\n' + t(ST.workTeam ? 'work.idle' : 'work.watch') : '');
     }
     if (btn.dataset.pauseAction === 'continue') {
       btn.disabled = !isActive || busy;

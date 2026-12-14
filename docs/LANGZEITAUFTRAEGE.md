@@ -22,6 +22,14 @@ Für eine Entscheidung sind Fassung und bei Zustimmung oder Ablehnung eine Begr�
 | Letzter geprüfter Auftrag in einer passenden Pause | **Abnehmen und fortsetzen** wählen, Beteiligte und mögliche Kosten prüfen und bestätigen. | Die Abnahme startet eine neue Autopilot-Sitzung im selben Chat mit den ursprünglichen Adressaten. Die Rundengrenze gilt erneut. |
 | Keine Fortsetzungsoption | Andere offene Aufgaben und Entscheidungen prüfen. Nach der Abnahme bei Bedarf eine gezielte Nachricht im Chat senden. | Eine veraltete oder unklare Pause erteilt keine Freigabe für einen neuen Turn. |
 
+### Wer soll als Nächstes arbeiten?
+
+Wenn alle Beteiligten ihre aktuelle Arbeit beendet haben, pausiert der Autopilot bei offenen Aufträgen. Die Pause beendet keinen externen Prozess. Ein bloßer Termin oder der Abschluss eines externen Prozesses startet keinen neuen Chat.
+
+**Teamarbeit fortsetzen** auf der gelben Karte oder oben unter **Aufgaben** startet nach Bestätigung eine neue Autopilot-Sitzung mit den ursprünglichen Adressaten. Das ist sinnvoll, wenn noch unabhängige Arbeit oder eine Gegenprüfung möglich ist. Die Beteiligten erhalten Auszüge der aufgeführten Aufträge. Ein Auszug allein berechtigt zu keiner Statusänderung. Ausstehende Abnahmen bleiben offen. Die Raumrechte gelten weiter, die Rundengrenze beginnt erneut und mehrere Runden können Kosten auslösen. Die Aufforderung, laufende Arbeit unangetastet zu lassen, ist eine Anweisung an die Beteiligten. Die Rechte ihrer Werkzeuge bleiben unverändert.
+
+Die Aktion benötigt mindestens zwei ursprüngliche Teilnehmer, mindestens einen laufenden oder wartenden Auftrag und höchstens zwölf offene Aufträge einschließlich Abnahmen. Alle müssen bereit sein und im ursprünglichen Teilnehmerkreis liegen. Offene Bitten, Entscheidungen, fremde Prüfaufträge oder eine neuere Unterhaltung verhindern einen Start. Bei einer Änderung während der Bestätigung zuerst neu laden. Sind nur noch Abnahmen offen, prüfe die Belege einzeln. Wenn keine unabhängige Arbeit möglich ist, warte auf neue Belege. Das vermeidet eine erneute Pause nach einer kostenpflichtigen Runde.
+
 **Stand abfragen** bündelt bis zu zwölf laufende oder wartende Aufträge in einer Chatrunde. Ein Seat mit zwei Aufträgen erhält einen Turn. Die Zahl auf dem Knopf zählt Aufträge. Im Dialog stehen die betroffenen Aufträge, die zuständigen Seats, ihre Raumrechte und der Kostenhinweis. Die Antwort erscheint im Chat. Die zuständigen Seats können neue Befunde an den passenden Revisionen festhalten. Die menschliche Abnahme und der Autopilot bleiben davon unberührt.
 
 Die Statusrunde verwendet die normalen Berechtigungen der ausgewählten Seats. Die Anweisung beschränkt die Aufgabe auf vorhandene Belege und untersagt Neustarts. Für technisch erzwungenen Lesezugriff gibt es separat **Jetzt einmal prüfen** bei geeigneten Seats. Eine fällige Erinnerung löst weder die eine noch die andere Aktion aus.
