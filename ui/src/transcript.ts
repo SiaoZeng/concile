@@ -1,4 +1,4 @@
-import { openWork } from './work';
+import { openWork, syncReview } from './work';
 import { turnUsage } from './costs';
 import { localizedSeatStatus, t } from './i18n';
 import { escapeHtml, renderMarkdownHtml } from './markdown';
@@ -54,8 +54,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
     if (ev.metadata?.queued_guidance) {
       const u = mk('div', 'user-msg queued-note');
       const meta = mk('div', 'user-msg-meta');
-      const tag = document.createElement('strong');
-      tag.textContent = t('msg.queuedNoteTag');
+      const tag = mk('strong', undefined, t('msg.queuedNoteTag'));
       const recips = Array.isArray(ev.target_seats) && ev.target_seats.length
         ? ev.target_seats.map((h) => `@${h}`).join(', ')
         : '';
@@ -130,15 +129,14 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
       note.dataset.pauseSeq = String(ev.seq);
       note.dataset.pauseRoom = eventRoomId;
       note.dataset.pauseReason = reasonCode;
-      const txt = document.createElement('span');
-      txt.textContent = ev.display_content ?? ev.content;
+      const txt = mk('span', undefined, ev.display_content ?? ev.content);
       note.appendChild(txt);
       if (reasonCode === 'work_pending') {
         // Even legacy notes with resumable=true must never submit a generic prompt.
         const work = mk('button', 'btn autopilot-pause-btn', t('work.view'));
         work.dataset.pauseAction = 'work';
         work.setAttribute('aria-haspopup', 'dialog');
-        work.onclick = () => { if (ST.currentRoom?.room_id === eventRoomId) openWork(); };
+        work.onclick = () => { if (ST.currentRoom?.room_id === eventRoomId) openWork(true); };
         note.append(work);
       } else if (reasonCode === 'need_human') {
         const replyBtn = mk('button', 'btn btn-primary autopilot-pause-btn', t('autopilot.replyBtn'));
@@ -216,7 +214,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
 
   const apMeta = ev.metadata?.autopilot && typeof ev.metadata.autopilot === 'object' ? ev.metadata.autopilot : null;
   if (apMeta?.status) {
-    const apPill = document.createElement('span');
+    const apPill = mk('span');
     const st = String(apMeta.status);
     apPill.className = `pill${st === 'need_human' || st === 'discuss' ? ' warn' : ''}`;
     const icon = st === 'done' ? '✓' : st === 'discuss' || st === 'handoff' ? '💬' : st === 'need_human' ? '⚠' : '↻';
@@ -260,8 +258,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
 
   if (ev.metadata?.thinking) {
     const det = mk('details', 'thinking-box');
-    const sum = document.createElement('summary');
-    sum.textContent = t('msg.showThinking');
+    const sum = mk('summary', undefined, t('msg.showThinking'));
     const tc = mk('div', 'thinking-content');
     const thinkText = String(ev.metadata.thinking);
     let loaded = false;
@@ -388,8 +385,7 @@ export function appendCommittedEvents(newEvents: ConcileEvent[], room: Room): vo
     if (room.layout === 'split' && ev.round_id && ev.author_seat !== 'user' && ev.kind !== 'system_note') {
       let grid = S.lastSplitRoundId === ev.round_id ? S.splitGridsByRound.get(ev.round_id) : undefined;
       if (!grid) {
-        grid = document.createElement('div');
-        grid.className = 'split-grid';
+        grid = mk('div', 'split-grid');
         S.splitGridsByRound.set(ev.round_id, grid);
         S.lastSplitRoundId = ev.round_id;
         frag.appendChild(grid);
@@ -414,7 +410,9 @@ export function appendCommittedEvents(newEvents: ConcileEvent[], room: Room): vo
   syncAutopilotPauseCards();
 }
 
+let dueTimer: number | undefined;
 export function syncAutopilotPauseCards(): void {
+  window.clearTimeout(dueTimer);
   if (!D.elHistoryZone) return;
   const nodes = D.elHistoryZone.querySelectorAll<HTMLElement>('.sys-note.autopilot-paused[data-pause-seq]');
   if (nodes.length === 0) return;
@@ -446,8 +444,9 @@ export function syncAutopilotPauseCards(): void {
     latestPauseSeq >= 0 &&
     S.allEvents.some((ev) => {
       if (ev.seq <= latestPauseSeq) return false;
-      // A read-only observation adds evidence to the pause without resuming the conversation.
-      if (workPause && ev.metadata?.work_check_id) return false;
+      // Read-only checks and scoped chat reports add evidence without resuming Autopilot.
+      if (workPause && (ev.metadata?.work_check_id ||
+        (ev.metadata?.work_review_round && ev.metadata.work_pause_seq === latestPauseSeq))) return false;
       if (ev.metadata?.autopilot_event === 'stop_done') return true;
       const slashMeta = ev.metadata?.slash;
       const slashName = typeof slashMeta === 'string' ? slashMeta : slashMeta?.name;
@@ -469,7 +468,9 @@ export function syncAutopilotPauseCards(): void {
     const btn = note.querySelector<HTMLButtonElement>('.autopilot-pause-btn');
     if (!btn) continue;
     btn.style.display = isActive ? '' : 'none';
-    if (btn.dataset.pauseAction === 'work' && ST.workBlockers) {
+    if (btn.dataset.pauseAction === 'work') {
+      syncReview(note, isActive ? seq : -1);
+      if (!ST.workBlockers) continue;
       const text = note.querySelector('span')!;
       if (!text.dataset.original) text.dataset.original = text.textContent || '';
       const counts = ST.workBlockers;
@@ -477,10 +478,22 @@ export function syncAutopilotPauseCards(): void {
       const observing = counts.observing || 0;
       const other = counts.job - review - observing;
       const parts = [review && t('work.needs') + ' × ' + review,
-        observing && t('work.job') + ' × ' + observing + ' (' + t('work.running') + '/' + t('work.waiting') + ')',
+        counts.running && t('work.running') + ' × ' + counts.running,
+        counts.waiting && t('work.waiting') + ' × ' + counts.waiting,
+        observing && !counts.running && !counts.waiting && t('work.job') + ' × ' + observing,
         other && t('work.job') + ' × ' + other,
         counts.request && t('work.request') + ' × ' + counts.request,
         counts.decision && t('work.decision') + ' × ' + counts.decision].filter(Boolean);
+      if (isActive && observing) {
+        const jobs = ST.workItems.filter(w => w.kind === 'job' && ['running', 'waiting'].includes(w.state));
+        const scheduled = jobs.filter(w => w.check_status === 'active').length;
+        if (scheduled) parts.push(t('work.checkStatus', { state: t('work.scheduled') }) + ' × ' + scheduled);
+        const due = jobs.filter(w => w.due_at && !w.check_status).map(w => w.due_at! * 1000 - Date.now());
+        const overdue = due.filter(ms => ms <= 0).length;
+        if (overdue) parts.push(t('work.overdue') + ' × ' + overdue);
+        const next = Math.min(...due.filter(ms => ms > 0));
+        if (Number.isFinite(next)) dueTimer = window.setTimeout(syncAutopilotPauseCards, Math.min(2e9, next + 10));
+      }
       text.textContent = !isActive ? text.dataset.original : !parts.length ? t('work.cleared')
         : t('work.halt') + ' · ' + parts.join(' · ') + (observing ? '\n' + t('work.watch') : '');
     }
@@ -503,8 +516,7 @@ export function resetHistoryDOM(): void {
 export function addPendingUserBubble(text: string): HTMLElement {
   const u = mk('div', 'user-msg pending');
   const meta = mk('div', 'user-msg-meta');
-  const who = document.createElement('strong');
-  who.textContent = t('msg.you');
+  const who = mk('strong', undefined, t('msg.you'));
   const st = mk('span', 'pending-label', t('msg.pendingSending'));
   meta.append(who, st);
   const body = mk('div', 'md-root', text.length > 4000 ? `${text.slice(0, 4000)}…` : text);

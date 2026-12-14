@@ -22,11 +22,23 @@ Für eine Entscheidung sind Fassung und bei Zustimmung oder Ablehnung eine Begr�
 | Letzter geprüfter Auftrag in einer passenden Pause | **Abnehmen und fortsetzen** wählen, Beteiligte und mögliche Kosten prüfen und bestätigen. | Die Abnahme startet eine neue Autopilot-Sitzung im selben Chat mit den ursprünglichen Adressaten. Die Rundengrenze gilt erneut. |
 | Keine Fortsetzungsoption | Andere offene Aufgaben und Entscheidungen prüfen. Nach der Abnahme bei Bedarf eine gezielte Nachricht im Chat senden. | Eine veraltete oder unklare Pause erteilt keine Freigabe für einen neuen Turn. |
 
+**Stand abfragen** bündelt bis zu zwölf laufende oder wartende Aufträge in einer Chatrunde. Ein Seat mit zwei Aufträgen erhält einen Turn. Die Zahl auf dem Knopf zählt Aufträge. Im Dialog stehen die betroffenen Aufträge, die zuständigen Seats, ihre Raumrechte und der Kostenhinweis. Die Antwort erscheint im Chat. Die zuständigen Seats können neue Befunde an den passenden Revisionen festhalten. Die menschliche Abnahme und der Autopilot bleiben davon unberührt.
+
+Die Statusrunde verwendet die normalen Berechtigungen der ausgewählten Seats. Die Anweisung beschränkt die Aufgabe auf vorhandene Belege und untersagt Neustarts. Für technisch erzwungenen Lesezugriff gibt es separat **Jetzt einmal prüfen** bei geeigneten Seats. Eine fällige Erinnerung löst weder die eine noch die andere Aktion aus.
+
+Die gemeinsame Anfrage setzt eine aktuelle Arbeitspause ohne aktive Turns, offene Bitten oder ausstehende Entscheidungen voraus. Alle beobachteten Aufträge müssen auf der ersten Seite liegen, ihren zuständigen Seat unter den ursprünglichen Adressaten haben und ohne parallelen Prüfauftrag sein. Bei einem Konflikt aktualisiere die Liste. Eine unabhängige Frage im Chat ist weiterhin möglich.
+
 Eine gezielte Frage kann etwa lauten „Bitte prüft das bereits vorhandene Ergebnis und setzt die offenen Schritte fort. Startet denselben Auftrag nicht erneut.“ Ein Prüfbericht oder ein abgelaufener Termin löst keine Fortsetzung aus. Bei einem fehlgeschlagenen oder unklaren Start zuerst die Historie und den Auftragsstatus neu laden.
 
 Stehen zwei Meldungen für denselben externen Versuch, öffne den überzähligen Auftrag. Wähle **Derselbe Versuch wie** und den zu behaltenden Auftrag aus. Gleiche Ausführungsdienst, Instanz und Eingabeversion ab. Eine Prozess-ID allein genügt dafür nicht. Prüfe beide Einträge vor der Bestätigung. Die doppelte Beobachtung wird mit Verweis abgelegt und ihr ausstehender Prüftermin entwertet. Der externe Vorgang bleibt unverändert. Eine belegte Ressource, Abhängigkeiten, eine bereits übernommene Prüfung oder veraltete Revisionen können die Zuordnung verhindern. Kläre diese Fälle einzeln.
 
 Nach einer endgültig abgelehnten Voraussetzung bleiben abhängige Einträge sichtbar. Beende deren Beobachtung und lege die Arbeit bei Bedarf mit einer gültigen Voraussetzung neu an. Die neue Fassung braucht eine eigene Freigabe.
+
+### Was passiert bei gleichzeitigem Abschluss?
+
+Ein adressiertes `done to=@peer` meldet ein Ergebnis. Der Abschluss des Empfängers belegt noch keine Zustellung. Bei einem beschäftigten Seat merkt Concile das Ergebnis vor. Bei einem bereits fertigen Seat kann es einen Folgeturn auslösen. Eine reine Bestätigung kommt ohne erneute Adressierung aus. Ein neu erfasster Auftrag, ein Statuswechsel oder ein neuer Prüfbeleg darf auf demselben Weg einmal zurück. Für eine neue Aufgabe verwende `handoff` oder eine strukturierte Bitte. Stop, menschliche Freigaben und Rundengrenzen bleiben wirksam.
+
+Ein früherer Entwurf kann zusammen mit einer späteren Übergabe in derselben Antwort stehen. Ist die **ganze** Nachricht beim Empfänger belegt und die zugehörige reine Zustellbitte abgeschlossen, zeigt der Entwurf die Empfangsnummer. Verwirf ihn oder lege bei weiterem Bedarf eine neue Bitte an. Eine eigenständige fachliche Erledigung lässt sich aus dem Empfang allein nicht ableiten.
 
 ### Doppelte Meldung oder alter Stand?
 

@@ -246,7 +246,7 @@ export function updateHeader(): void {
   work.id = 'concile-work-btn';
   work.dataset.room = room.room_id;
   work.setAttribute('aria-haspopup', 'dialog');
-  work.onclick = openWork;
+  work.onclick = () => openWork();
   if (count) work.append(mk('span', undefined, String(count)));
   headerRight.append(accSeg, laySeg, cfgBtn, work, costsBtn, bell, langSel);
   D.elHeader.append(toggleSide, titleInput, wsWrap, headerRight);

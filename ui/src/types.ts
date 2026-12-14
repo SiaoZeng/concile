@@ -289,6 +289,7 @@ export type WorkState = 'draft' | 'pending' | 'forwarded' | 'acknowledged' | 'ru
   'review' | 'blocked' | 'completed' | 'cancelled' | 'failed';
 
 export interface WorkItem {
+  draft_seen_seq?: number;
   resume_digest?: string;
   resume_targets?: string[];
   match_id?: string;
@@ -327,7 +328,15 @@ export interface WorkDraft {
   signal: string;
 }
 
+export interface WorkReview {
+  digest: string;
+  targets: string[];
+  items: string[];
+  pause_seq: number;
+}
+
 export interface Snapshot {
+  work_review?: WorkReview | null;
   work_items?: WorkItem[];
   work_open?: number;
   work_blockers?: Record<string, number>;

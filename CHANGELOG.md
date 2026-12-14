@@ -6,6 +6,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ## [Unreleased]
 
 ### Added
+- **Ask for status** sends one confirmed chat round to the seats responsible for running or waiting jobs. The pause card separates recorded states, reminders, scheduled checks and outstanding human reviews.
 - **Accept and resume** can continue a chat with its original participants when the last job is ready for human acceptance. Acceptance alone stays silent. A stale confirmation cannot start another run.
 - Open jobs now flag possible duplicate observations across pages and show time since the last record. A new note can refresh a running or waiting job without changing its status. Explicit one-off read-only checks also support jobs without a future reminder.
 - [Room work](docs/LANGZEITAUFTRAEGE.md) persists requests, job references, dependencies, decisions and resource reservations across restarts. A user can authorize a single, isolated read-only status check on an eligible seat. Schema 9 adds room work without inferring tasks from history.
@@ -22,6 +23,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **A provider usage limit parks only the limited seat:** until now one seat hitting its quota paused the whole Autopilot session, although the other seats could have gone on. The coordinator now parks the limited seat (no further wave, wake or handoff, not counted for the quorum; note "… is parked; the other seats continue") and wakes it once its reset time has passed. An unknown or already past reset time keeps it parked for the session, so a stale reset never wakes it into the same limit again. The session pauses with `usage_limit` (resumable) only when no other seat is left, or when the others reach the quorum while one is parked.
 
 ### Fixed
+- Explicitly addressed results now reach available peers regardless of completion order. A plain receipt cannot bounce back. A recorded job change can return once on the same path.
+- Earlier drafts show delivery evidence and cannot be released again when the recipient received the full source and completed the matching final delivery request.
 - Seats see only their own permitted work transitions. Rejected reports now explain the reason in the transcript and the responsible seat’s next normal turn. A new technical review can update evidence while human acceptance remains pending.
 - The active pause card distinguishes work last reported running or waiting from jobs ready for acceptance. Narrow panels start with the sidebar collapsed so the work action stays accessible.
 - Stop during ACP process startup now retires the new child before initialization if the connection was still being registered. The next turn can start normally.

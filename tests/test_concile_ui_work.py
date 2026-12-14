@@ -211,7 +211,7 @@ def test_old_wait_note_opens_work_without_a_turn_and_reconciles_two_observations
     await page.goto(url);
     const btn = page.locator('[data-pause-action=work]');
     await btn.waitFor();
-    await page.locator('.autopilot-paused').filter({hasText:'Job × 2'}).waitFor();
+    await page.locator('.autopilot-paused').filter({hasText:'Waiting × 2'}).waitFor();
     assert.equal(await page.locator('[data-pause-action=continue]').count(), 0);
     assert.match(await page.locator('#concile-work-btn').textContent(), /103/);
     await btn.press('Enter');
@@ -236,7 +236,7 @@ def test_old_wait_note_opens_work_without_a_turn_and_reconciles_two_observations
     await page.locator('[data-work-state=cancelled]').waitFor({state:'attached'});
     assert.equal(await page.locator('.work-match').count(),0);
     await page.keyboard.press('Escape');
-    await page.locator('.autopilot-paused').filter({hasText:'Job × 1'}).waitFor();
+    await page.locator('.autopilot-paused').filter({hasText:'Waiting × 1'}).waitFor();
     await btn.press('Enter');
     await page.locator('.work-dialog').waitFor();
     """, url=f"{base}/#cap={cap}", secret=cap)
@@ -306,10 +306,11 @@ def test_browser_job_acceptance_and_optional_resume_are_separate_confirmed_actio
         return {room_id:'r', item_id, kind:'job', state, source:'user', target:'a', created_at:now, updated_at:now,
           revision:3+i, reference:'ref-'+i, summary:'Check '+i, detail:'Latest evidence <img src=x> '+i,
           allowed_next:state==='review' ? ['failed','completed'] : [],
+          ...(n===0 && i===1 ? {due_at:now-120,check_status:'active'} : {}),
           ...(n===1 && i===1 ? {resume_digest:token, resume_targets:['a','b']} : {})};
       });
       return {room,rooms:[room],events,runs:[],locale:'en',work_items:items,
-        work_blockers:{job:2-n,review:n<2?1:0,observing:n===0?1:0},state_version:token+n};
+        work_blockers:{job:2-n,review:n<2?1:0,observing:n===0?1:0,running:n===0?1:0},state_version:token+n};
     };
     await page.route('**/*', async route => {
       const req = route.request();
@@ -323,14 +324,16 @@ def test_browser_job_acceptance_and_optional_resume_are_separate_confirmed_actio
     const note = page.locator('.autopilot-paused').last();
     await note.waitFor();
     assert.match(await note.textContent(),/Review and accept × 1/);
-    assert.match(await note.textContent(),/Autopilot paused.*Job × 1.*Running\/Waiting/);
-    assert.match(await note.innerText(),/External work may continue.*in chat/);
+    assert.match(await note.textContent(),/Autopilot paused.*Running × 1/);
+    assert.match(await note.innerText(),/Last report only.*in chat/);
+    assert.match(await note.innerText(),/Check · Scheduled × 1/);
+    assert.doesNotMatch(await note.innerText(),/Overdue/);
     assert.equal(await note.locator('button').innerText(),'View work list');
     assert.match(await page.locator('.autopilot-paused').first().textContent(),/Historical pause 1/);
     assert.equal(await page.locator('[data-pause-action=work]:visible').count(),1);
     await note.locator('[data-pause-action=work]').click();
     const card = page.locator('[data-work-state=review]');
-    await card.locator('summary').click();
+    assert.ok(await card.evaluate(el=>el.open && el.querySelector('summary')===document.activeElement));
     assert.equal(await card.locator('.work-resume').count(),0);
     assert.match(await card.locator('.work-status').innerText(),/Review and accept/);
     assert.match(await card.innerText(),/Technical review provides evidence/);
@@ -381,7 +384,8 @@ def test_browser_job_acceptance_and_optional_resume_are_separate_confirmed_actio
     """)
 
 
-def test_browser_last_review_round_trips_through_the_real_transport(tmp_path, monkeypatch):
+@pytest.mark.parametrize("group", [False, True], ids=["manual", "status-round"])
+def test_browser_last_review_round_trips_through_the_real_transport(tmp_path, monkeypatch, group):
     """A digest must survive MCP/HTTP redaction and reach the atomic admission guard unchanged."""
     import test_concile_ui_e2e as ui
     from concile.dispatch_models import SendRequest
@@ -407,15 +411,26 @@ def test_browser_last_review_round_trips_through_the_real_transport(tmp_path, mo
         result = orch.send_message(SendRequest(room_id=rid, prompt="Inspect output", wait_seconds=15))
         assert result["autopilot"]["stop_reason"] == "work_pending"
         assert len(providers["codex"].calls) == 1
+        if group:
+            report = dict(item_id=job["item_id"], revision=1, state="review", detail="Checked all frames")
+            providers["codex"].script("reply", text="CONCILE_WORK " + json.dumps(report) + "\n" + DONE.splitlines()[-1])
         cap = srv.session_manager.mint_capability()["capability"]
         _browser(r"""
         await page.goto(url);
-        await page.locator('[data-pause-action=work]').click();
+        const view = page.locator('[data-pause-action=work]');
+        """ + (r"""
+        await page.locator('.autopilot-paused .work-round').click();
+        await confirm();
+        await page.locator('.autopilot-paused').filter({hasText:'Review and accept × 1'}).waitFor();
+        await view.click();
+        """ if group else r"""
+        await view.click();
         const card=page.locator('[data-work-state=running]');
         await card.locator('summary').click();
         await card.locator('[name=work_state]').selectOption('review');
         await card.locator('[name=work_detail]').fill('Checked all frames');
         await card.locator('[type=submit]').click();
+        """) + r"""
         const next=page.locator('[data-work-state=review]');
         await next.waitFor();
         if (!await next.evaluate(el => el.open)) await next.locator('summary').click();
@@ -427,8 +442,11 @@ def test_browser_last_review_round_trips_through_the_real_transport(tmp_path, mo
         await page.locator('[data-work-state=completed]').waitFor({state:'attached'});
         """, url=base + "/#cap=" + cap, secret=cap)
         runs = log.list_runs(rid)
-        assert len(runs) == 2 and all(_finish(orch, r["run_id"]) == "completed" for r in runs)
-        assert len(providers["codex"].calls) == 2
+        expected = 3 if group else 2
+        assert len(runs) == expected and all(_finish(orch, r["run_id"]) == "completed" for r in runs)
+        marked = [e["kind"] for e in log.list_events(rid) if e["metadata"].get("work_review_round")]
+        assert marked == (["question", "proposal"] if group else [])
+        assert len(providers["codex"].calls) == expected
         assert "Checked all frames" in providers["codex"].calls[-1]["prompt"]
         assert log.get_work_item(rid, job["item_id"])["state"] == "completed"
     finally:
@@ -437,3 +455,80 @@ def test_browser_last_review_round_trips_through_the_real_transport(tmp_path, mo
         thread.join(3)
         orch.close()
         log.close()
+
+
+def test_browser_mixed_pause_age_receipt_and_one_deliberate_status_round():
+    _browser(r"""
+    const html = fs.readFileSync(file, 'utf8');
+    const now = Math.floor(Date.now()/1000);
+    const room = {room_id:'r',title:'Test',layout:'stream',workspace_path:'',default_access_mode:'read-only',
+      auto_mode:'complete',seat_configs:['a','b'].map(handle => ({handle,label:handle,provider:'codex',
+        enabled:true,access_mode:handle==='a'?'full-access':'read-only',model:'test'}))};
+    const events = [1,2].map(seq => ({seq,room_id:'r',author_seat:'user',kind:'system_note',
+      content:'Pause '+seq,metadata:{autopilot:true,autopilot_event:'stop_andon',reason_code:'work_pending'}}));
+    const actions = [];
+    let state = 1;
+    const snap = () => {
+      const rows = ['review','running','waiting','draft'].map((status,i) => ({
+        room_id:'r',item_id:'item'+i,kind:i===3?'request':'job',state:status,source:'user',target:i===2?'b':'a',
+        created_at:now-5000,updated_at:now-3600,revision:i+1,reference:'ref-'+i,summary:'Export '+i,detail:'Latest '+i,
+        due_at:i===2 ? now+3 : now-120,allowed_next:i===0?['completed']:['cancelled'],
+        ...(i===3?{draft_seen_seq:27}:i===1?{check_status:'completed'}:{})}));
+      const review = {digest:(state===1?'a':'b').repeat(64),pause_seq:2,items:['item1','item2'],targets:['a','b']};
+      return {room,rooms:[room],events,runs:[],locale:'en',work_items:rows,work_open:4,
+        work_blockers:{job:3,review:1,observing:2,running:1,waiting:1}, state_version:String(state),
+        ...(state===3?{}:{work_review:review})};
+    };
+    await page.route('**/*', async route => {
+      const req=route.request();
+      if(req.resourceType()==='document')return route.fulfill({contentType:'text/html',body:html});
+      if(!req.url().endsWith('/api/tool'))return route.abort();
+      const {name,arguments:args}=req.postDataJSON();
+      if(name==='concile_app_dispatch'){
+        actions.push(args);
+        state=3;
+        events.push({room_id:'r',seq:3,author_seat:'user',kind:'question',target_seats:['a','b'],
+          metadata:{work_review_round:true,work_pause_seq:2},content:'Request status'});
+      }
+      await route.fulfill({json:{structuredContent:name==='concile_app_catalog'?{providers:{},workspaces:[]}:snap()}});
+    });
+    await page.goto(url);
+    const pause=page.locator('.autopilot-paused').last();
+    await pause.waitFor();
+    assert.match(await pause.innerText(),/Review and accept × 1.*Running × 1.*Waiting × 1/);
+    assert.equal(await page.locator('.autopilot-paused .work-round:visible').count(),1);
+    assert.ok(await pause.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    await pause.locator('.work-round').click();
+    const approval=page.locator('.confirm-body');
+    for(const text of ['@a','@b','2','Full Access','Read-Only','Export 1','ref-2','Latest 2','credits','Autopilot'])
+      assert.ok((await approval.innerText()).includes(text),text);
+    assert.doesNotMatch(await approval.innerText(),/Export 0/);
+    await page.keyboard.press('Escape');
+    assert.equal(actions.length,0);
+    await pause.locator('[data-pause-action=work]').click();
+    const dlg=page.locator('.work-dialog');
+    const held=dlg.locator('[data-work-state=draft]');
+    assert.match(await held.innerText(),/Earlier draft.*27/);
+    assert.equal(await held.locator('option[value=pending]').count(),0);
+    assert.doesNotMatch(await dlg.locator('[data-work-state=review] .work-time').innerText(),/Overdue/);
+    assert.match(await dlg.locator('[data-work-state=running]').innerText(),/Check · Completed/);
+    await dlg.locator('[data-work-state=waiting] .work-time').filter({hasText:'Overdue'}).waitFor();
+    assert.match(await pause.innerText(),/Overdue.*1/);
+    await dlg.locator('.work-round').click();
+    state=2;
+    await page.waitForFunction(()=>document.querySelector('.work-dialog .work-round').dataset.version==='b'.repeat(64));
+    await confirm();
+    await dlg.locator('[role=alert]').filter({hasText:'Work changed'}).waitFor();
+    assert.equal(actions.length,0);
+    await dlg.locator('.work-round').click();
+    await confirm();
+    await pause.locator('.work-round').waitFor({state:'hidden'});
+    await dlg.locator('[role=status]').filter({hasText:'Status requested'}).waitFor();
+    assert.equal(await dlg.locator('[role=alert]:visible').count(),0);
+    assert.equal(actions.length,1);
+    const {client_request_id, ...payload}=actions[0];
+    assert.ok(client_request_id);
+    assert.deepEqual(payload,{action:'work_review',room_id:'r',work_review_digest:'b'.repeat(64)});
+    assert.equal(await page.locator('.work-round:visible').count(),0);
+    assert.equal(await pause.locator('[data-pause-action=work]:visible').count(),1);
+    """)
