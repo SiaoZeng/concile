@@ -1,0 +1,31 @@
+{
+  "start": "Pause",
+  "goals": ["Abgenommen", "Fortgesetzt"],
+  "edges": [
+    ["Pause", "Aufgaben anzeigen", "Auftragsliste"],
+    ["Auftragsliste", "Schließen", "Pause"],
+    ["Auftragsliste", "Status ungeklärt", "Beobachtung"],
+    ["Beobachtung", "Neue Frage im Chat", "Fortgesetzt"],
+    ["Beobachtung", "Beleg zur Prüfung", "Abnahme offen"],
+    ["Beobachtung", "Unzulässige Meldung", "Rückmeldung"],
+    ["Rückmeldung", "Nächster regulärer Turn", "Beobachtung"],
+    ["Auftragsliste", "Prüfbeleg vorhanden", "Abnahme offen"],
+    ["Abnahme offen", "Aktualisierter Prüfbeleg", "Abnahme offen"],
+    ["Abnahme offen", "Nur abnehmen", "Abgenommen"],
+    ["Abnahme offen", "Letzte Abnahme und Fortsetzung wählen", "Bestätigung"],
+    ["Bestätigung", "Abbrechen", "Abnahme offen"],
+    ["Bestätigung", "Konflikt oder neuere Aktivität", "Auftragsliste"],
+    ["Bestätigung", "Freigabe und Start angenommen", "Fortgesetzt"],
+    ["Abgenommen", "Neue Frage im Chat", "Fortgesetzt"]
+  ],
+  "cases": [
+    [["Aufgaben anzeigen", "Schließen", "Aufgaben anzeigen"], "Auftragsliste"],
+    [["Aufgaben anzeigen", "Status ungeklärt", "Unzulässige Meldung", "Nächster regulärer Turn", "Beleg zur Prüfung"], "Abnahme offen"],
+    [["Aufgaben anzeigen", "Status ungeklärt", "Neue Frage im Chat"], "Fortgesetzt"],
+    [["Aufgaben anzeigen", "Prüfbeleg vorhanden", "Aktualisierter Prüfbeleg", "Nur abnehmen"], "Abgenommen"],
+    [["Aufgaben anzeigen", "Prüfbeleg vorhanden", "Letzte Abnahme und Fortsetzung wählen", "Abbrechen"], "Abnahme offen"],
+    [["Aufgaben anzeigen", "Prüfbeleg vorhanden", "Letzte Abnahme und Fortsetzung wählen", "Konflikt oder neuere Aktivität"], "Auftragsliste"],
+    [["Aufgaben anzeigen", "Prüfbeleg vorhanden", "Letzte Abnahme und Fortsetzung wählen", "Freigabe und Start angenommen"], "Fortgesetzt"],
+    [["Aufgaben anzeigen", "Prüfbeleg vorhanden", "Nur abnehmen", "Neue Frage im Chat"], "Fortgesetzt"]
+  ]
+}

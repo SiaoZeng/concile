@@ -5,6 +5,7 @@ import time
 from typing import Any, Dict, List
 
 from concile.i18n import keyed_error
+from concile.work_resume import resume_offer
 from concile.work_references import annotate_matches
 from concile.ledger_work import TERMINAL_WORK_STATES, WorkItemError, _as_item, _get, _ROOM, _SELECT, blocker_counts
 
@@ -30,13 +31,31 @@ def read_panel(log: Any, rid: str, page: int, candidates: List[Dict[str, Any]]) 
                 return {"work_total": 0, "work_stamp": 0, "work_blockers": {}, "work_open": 0, "work_page": page,
                         "work_items": [], "work_drafts": candidates}
             counts = blocker_counts(conn, rid)
+            if counts["job"]:
+                review, observing = conn.execute(
+                    """SELECT COUNT(CASE WHEN w.state='review' AND (w.depends_on IS NULL OR parent.state='completed')
+                                         THEN 1 END),
+                              COUNT(CASE WHEN w.state IN ('running','waiting') THEN 1 END)
+                       FROM work_items w LEFT JOIN work_items parent
+                         ON parent.item_id=w.depends_on AND parent.room_id=w.room_id
+                       WHERE w.room_id=? AND w.kind='job'""", (rid,)
+                ).fetchone()
+                if review:
+                    counts["review"] = review
+                if observing:
+                    counts["observing"] = observing
             rows = conn.execute(_SELECT + """WHERE w.room_id=?
                 ORDER BY w.state IN ('completed','failed','cancelled'), w.state='draft',
-                         w.kind!='decision', w.kind!='job', w.created_at DESC, w.rowid DESC
+                         w.kind!='decision', w.kind!='job', w.state!='review', w.created_at DESC, w.rowid DESC
                 LIMIT ? OFFSET ?""", (rid, _PAGE_SIZE, _PAGE_SIZE * page)).fetchall()
             items = [_as_item(row) for row in rows]
             if counts["job"] > 1:
                 annotate_matches(conn, rid, items)
+            elif counts.get("review") and not counts["decision"] and not counts["request"]:
+                for item in items:
+                    if item["kind"] == "job" and item["state"] == "review":
+                        item.update(resume_offer(conn, log, rid, item))
+                        break
             drafts = [d for d in candidates if not conn.execute(
                 "SELECT 1 FROM work_items WHERE room_id=? AND origin=?", (rid, d["draft_id"])
             ).fetchone()]

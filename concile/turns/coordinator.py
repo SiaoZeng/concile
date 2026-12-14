@@ -1252,7 +1252,9 @@ class AutopilotCoordinator:
             "autopilot": True, "autopilot_event": decision["action"], "reason_code": decision["reason_code"],
             "auto_mode": self.auto_mode, "round": self.state.round, "workspace_scan_capped": ws_cap,
             "resumable": decision["action"] == "stop_andon" and decision["reason_code"] not in ("auto_off", "need_human", "work_pending"),
-            **({"work_blockers": decision["work_blockers"]} if "work_blockers" in decision else {}),
+            **({"work_blockers": decision["work_blockers"],
+                "work_question_id": (self.root.ctx.question_ev or {}).get("event_id", "")}
+               if "work_blockers" in decision else {}),
             **({"stop_report": decision["stop_report"]} if decision.get("stop_report") else {}),
             # A usage-limit stop with a known reset time (`ProviderFailure.reset_at`, plan 5D).
             **({"reset_at": decision["reset_at"]} if decision.get("reset_at") is not None else {}),

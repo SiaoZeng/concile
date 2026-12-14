@@ -200,6 +200,7 @@ class SeatTurnState:
     proj: Dict[str, Any] = field(default_factory=dict)
     projected_seqs: List[int] = field(default_factory=list)
     work_revisions: Dict[str, int] = field(default_factory=dict)
+    work_feedback_seq: int = 0
     queued_notes: List[Dict[str, Any]] = field(default_factory=list)
     ap_instruction: str = ""
     caps: Any = None
@@ -1006,6 +1007,7 @@ class SeatTurn:
         if not (st.sidecar or w.is_btw_slash or req.parsed_slash or req.workflow_prompt is not None or w.command_entry):
             inbox = work_context(host.log, w.room_id, st.handle)
             st.work_revisions = inbox.get("revisions", {})
+            st.work_feedback_seq = inbox.get("feedback_seq", 0)
             instructions = [inbox.get("text"), WORK_INSTRUCTION if st.ap_instruction else "", st.ap_instruction]
             st.ap_instruction = "\n".join(p for p in instructions if p)
         st.proj = host.log.build_projection(
@@ -1096,6 +1098,9 @@ class SeatTurn:
         digest_lines: List[str] = []
         for rev in host.log.list_events(w.room_id, limit=200)[-14:]:
             if q_ev_id and str(rev.get("event_id") or "") == q_ev_id:
+                continue
+            meta = rev.get("metadata") or {}
+            if meta.get("work_rejections") or meta.get("work_review"):
                 continue
             author = str(rev.get("author_seat") or "user")
             txt_snip = redact_text(str(rev.get("content") or "").strip())
@@ -1535,7 +1540,7 @@ class SeatTurn:
         work = []
         if (delivered is not None and not self.cancelled() and not st.isolated_command
                 and not self.req.parsed_slash and self.req.workflow_prompt is None and out.get("prompt_delivered", True)):
-            if w.autopilot_active or st.work_revisions:
+            if w.autopilot_active or st.work_revisions or st.work_feedback_seq:
                 # For a clipped response the adapter checked code fences before truncation.
                 if out.get("status_fields") != {}:
                     work = record_reply(host.log, w.room_id, st.handle, w.all_enabled_handles, ev, st.work_revisions,
@@ -1610,6 +1615,11 @@ class SeatTurn:
         diff_payload = out.get("diff") if out.get("diff") else None
         rate_limits_payload = out.get("rate_limits") if isinstance(out.get("rate_limits"), dict) else None
         ranges = self._history_receipt(bool(out.get("prompt_delivered", True))).get("projected_ranges")
+        work_delivered = delivered is not None and out.get("prompt_delivered", True)
+        feedback = {}
+        if st.work_feedback_seq:
+            feedback = ({"work_feedback_seq": st.work_feedback_seq} if work_delivered
+                        else {"work_feedback_pending": True})
         return self.host.log.append_event(
             w.room_id,
             author_seat=st.handle, guard=self._assert_fences,
@@ -1632,8 +1642,8 @@ class SeatTurn:
                 "transport": transport,
                 "duration_ms": elapsed_ms,
                 **({"delivered_seqs": delivered} if delivered is not None else {}),
-                **({"work_projection": dict(st.work_revisions)} if st.work_revisions
-                   and delivered is not None and out.get("prompt_delivered", True) else {}),
+                **({"work_projection": dict(st.work_revisions)} if st.work_revisions and work_delivered else {}),
+                **feedback,
                 **({"slash": slash.name} if slash else {}),
                 **({"work_check_id": w.work_check_id} if st.observation else {}),
                 **({"btw_sidecar": True} if not st.observation and (st.sidecar or out.get("btw_sidecar")) else {}),

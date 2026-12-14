@@ -12,7 +12,17 @@ Für eine Entscheidung sind Fassung und bei Zustimmung oder Ablehnung eine Begr�
 
 ### Wenn der Autopilot auf Arbeit wartet
 
-**Aufgaben** öffnet die Liste ohne Modellaufruf. Das gilt auch für frühere Pausenkarten. Die aktive Karte nennt die aktuellen Blocker. Der Zähler oben umfasst zusätzlich noch unbestätigte Entwürfe und weitergeleitete Hinweise. Eine unabhängige neue Frage bleibt möglich. Das Klären des letzten Blockers sendet keine Nachricht. Eine ausdrücklich angeforderte menschliche Entscheidung behält Vorrang.
+**Aufgaben anzeigen** öffnet die Liste ohne Modellaufruf. Die gelbe Karte erklärt, warum die Seats pausieren. Nur die aktive Pause zeigt die aktuellen Blocker. Der Zähler oben umfasst zusätzlich Entwürfe und weitergeleitete Hinweise.
+
+| Was sehe ich? | Was mache ich? | Was passiert? |
+|---|---|---|
+| Läuft oder wartet | Den letzten Beleg und die externe Ausführung prüfen. Bei Bedarf im Chat gezielt nach dem Ergebnis fragen. | Externe Arbeit kann weiterlaufen. Die Liste zeigt den zuletzt erfassten Zustand. Eine neue Nachricht startet einen Turn. |
+| Ergebnis liegt vor | Den Prüfbeleg zum selben Versuch unter **Status erfassen** mit `review` festhalten oder vom zuständigen Seat prüfen lassen. | Die technische Prüfung bleibt bis zur menschlichen Abnahme offen. |
+| Zur Abnahme bereit | Beleg prüfen und **Nur abnehmen** speichern. | Der Auftrag wird abgeschlossen. Ein leeres Notizfeld erhält den bisherigen Beleg. Es erfolgt kein Modellaufruf. |
+| Letzter geprüfter Auftrag in einer passenden Pause | **Abnehmen und fortsetzen** wählen, Beteiligte und mögliche Kosten prüfen und bestätigen. | Die Abnahme startet eine neue Autopilot-Sitzung im selben Chat mit den ursprünglichen Adressaten. Die Rundengrenze gilt erneut. |
+| Keine Fortsetzungsoption | Andere offene Aufgaben und Entscheidungen prüfen. Nach der Abnahme bei Bedarf eine gezielte Nachricht im Chat senden. | Eine veraltete oder unklare Pause erteilt keine Freigabe für einen neuen Turn. |
+
+Eine gezielte Frage kann etwa lauten „Bitte prüft das bereits vorhandene Ergebnis und setzt die offenen Schritte fort. Startet denselben Auftrag nicht erneut.“ Ein Prüfbericht oder ein abgelaufener Termin löst keine Fortsetzung aus. Bei einem fehlgeschlagenen oder unklaren Start zuerst die Historie und den Auftragsstatus neu laden.
 
 Stehen zwei Meldungen für denselben externen Versuch, öffne den überzähligen Auftrag. Wähle **Derselbe Versuch wie** und den zu behaltenden Auftrag aus. Gleiche Ausführungsdienst, Instanz und Eingabeversion ab. Eine Prozess-ID allein genügt dafür nicht. Prüfe beide Einträge vor der Bestätigung. Die doppelte Beobachtung wird mit Verweis abgelegt und ihr ausstehender Prüftermin entwertet. Der externe Vorgang bleibt unverändert. Eine belegte Ressource, Abhängigkeiten, eine bereits übernommene Prüfung oder veraltete Revisionen können die Zuordnung verhindern. Kläre diese Fälle einzeln.
 
@@ -60,6 +70,8 @@ CONCILE_WORK {"kind":"request","to":"@review","summary":"Review the inputs","ref
 ```
 
 `after` bezeichnet Sekunden bis zur Fälligkeit. Für eine Freigabe verwendet der Seat `kind=decision` mit Referenz und `status=need_human`. Ein Empfänger meldet mit `item_id`, der erhaltenen `revision`, `state` und `detail` einen belegten Zustandswechsel. Ein Seat darf einen Auftrag zur Prüfung vorlegen. Der Abschluss des Auftrags bleibt in der Hand des Nutzers.
+
+Im Kontext eines Seats enthält `allowed_next` nur die für diesen Seat zulässigen Ziele. Eine leere Liste erlaubt keine Änderung. In `review` kann der zuständige Seat mit einer neuen Beobachtung und der aktuellen Revision erneut `review` melden. Unveränderte Belege, falsche Revisionen und unzulässige Zustandswechsel werden abgewiesen. Die Fehlermeldung erscheint im Chat und im nächsten regulären Turn des Absenders. Sie erzeugt keinen eigenen Aufruf.
 
 ## Wann endet ein Turn?
 

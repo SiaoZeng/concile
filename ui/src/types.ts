@@ -289,6 +289,8 @@ export type WorkState = 'draft' | 'pending' | 'forwarded' | 'acknowledged' | 'ru
   'review' | 'blocked' | 'completed' | 'cancelled' | 'failed';
 
 export interface WorkItem {
+  resume_digest?: string;
+  resume_targets?: string[];
   match_id?: string;
   match_reason?: 'reference' | 'location';
   check_now_eligible?: boolean;
