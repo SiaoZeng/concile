@@ -289,6 +289,9 @@ export type WorkState = 'draft' | 'pending' | 'forwarded' | 'acknowledged' | 'ru
   'review' | 'blocked' | 'completed' | 'cancelled' | 'failed';
 
 export interface WorkItem {
+  match_id?: string;
+  match_reason?: 'reference' | 'location';
+  check_now_eligible?: boolean;
   duplicate_of?: string;
   dependency_state?: string;
   forward_claimed?: boolean;

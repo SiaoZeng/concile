@@ -56,3 +56,33 @@ Lean 4 ist nur zur erneuten Beweisprüfung erforderlich. Die gespeicherte Tabell
 **Offene UX-Probe.** Einer Testperson drei Fälle zeigen — nur Erinnerung, genehmigte Prüfung und abgelehnte Voraussetzung. Vor dem ersten Klick nach erwartetem Modellaufruf, verantwortlicher Person und nächstem Schritt fragen. Danach die tatsächliche Wirkung vergleichen. Die technische Prüfung ersetzt diese Beobachtung nicht.
 
 **Rücknahme.** Schema 10 ist für ältere Worker zu neu. Bei einer Störung neue Aufrufe anhalten, laufende Effekte abgleichen und den aktuellen Stand sichern. Bevorzugt mit kompatiblem Code korrigieren. Eine Rücksicherung auf Schema 9 erfordert einen zuvor geprüften Sicherungsstand und Abgleich sämtlicher seitdem eingetretenen Änderungen. Niemals allein wegen eines fehlenden Empfangsnachweises erneut senden.
+
+## Gegenprobe für mehrere Beobachtungen
+
+Wer in den Raum zurückkehrt, braucht eine Antwort auf zwei getrennte Fragen. Gehören die Aufträge zum selben Versuch? Wie aktuell ist der letzte Beleg? Automatisches Zusammenführen würde bei einer wiederverwendeten Referenz einen echten Auftrag verbergen. Automatisches Abfragen könnte Modellkosten verursachen. Deshalb sind Vergleich, Prüfanfrage und Statusänderung eigenständige Handlungen.
+
+```mermaid
+flowchart TD
+  O["Offene Aufträge"] --> M{"Passende Referenz im Raum?"}
+  M -->|Ja| V["Vorschlag mit Vergleichs-ID"]
+  M -->|Nein| S["Letzten Eintrag ansehen"]
+  V -->|Anderer Versuch oder unklar| S
+  V -->|Gleicher Versuch bestätigt| R{"Beide Revisionen gültig und Zuordnung erlaubt?"}
+  R -->|Nein| O
+  R -->|Ja| S
+  S -->|Neue Information, Zustand unverändert| N["Neue Notiz zur gleichen Phase"]
+  S -->|Quelle unbekannt| Q{"Einzelprüfung zulässig und bestätigt?"}
+  Q -->|Nein| S
+  Q -->|Ja| C{"Revision, Zeitpunkt, Zugriff und Raum weiterhin gültig?"}
+  C -->|Nein| S
+  C -->|Ja| B["Bericht prüfen"]
+  B -->|Unklar| S
+  B -->|Neue Beobachtung| N
+  S -->|Ausführung beendet| A["Zur Abnahme"]
+  N --> O
+  A -->|Ergebnis akzeptiert| F["Abgeschlossen"]
+```
+
+[Referenz- und Protokolltests](../tests/test_work_observations.py) prüfen konkurrierende Prozessangaben, getrennte Räume, mehrere Seiten und veraltete Revisionen. [Prüftermine](../tests/test_work_checks.py) decken verspätete und veränderte Freigaben ab. [Browserproben](../tests/test_concile_ui_work.py) prüfen die sichtbare Begründung, eine neue Notiz und Abbrechen vor dem Modellaufruf. Eine echte fachliche Abnahme bleibt Sache des Nutzers.
+
+Diese Ergänzung verwendet weiterhin Schema 10. Vor einer Rücknahme ausstehende Sofortprüfungen abgleichen und die zugehörigen Aufrufe auslaufen lassen. UI und Worker gemeinsam auf den vorherigen Stand zurücksetzen. Bereits erfasste Beobachtungen bleiben im bestehenden Auftragsformat lesbar.

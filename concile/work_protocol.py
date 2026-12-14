@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Sequence
 
 from concile.autopilot import parse_seat_signal
@@ -138,6 +139,7 @@ def work_context(log: Any, room_id: str, seat: str) -> Dict[str, Any]:
     """A bounded inbox independent of the history cursor. No automatic read receipts."""
     selected: Dict[str, Any] = {}
     lines = []
+    projected_job = False
     remaining = 6500
     for r in log.work_inbox(room_id, seat):
         if len(lines) == 12:
@@ -146,6 +148,8 @@ def work_context(log: Any, room_id: str, seat: str) -> Dict[str, Any]:
         entry.update(reference=r["reference"], summary=r["summary"] if r["kind"] == "decision" else keep_ends(r["summary"], 800),
                      detail=r["detail"] if r["kind"] == "decision" else keep_ends(r["detail"], 512),
                      allowed_next=r["allowed_next"])
+        if r["kind"] == "job":
+            entry["recorded_at_utc"] = datetime.fromtimestamp(r["updated_at"], timezone.utc).isoformat(timespec="seconds")
         if r["depends_on"]:
             parent = log.get_work_item(room_id, r["depends_on"])
             if not parent or parent["state"] != "completed":
@@ -158,6 +162,7 @@ def work_context(log: Any, room_id: str, seat: str) -> Dict[str, Any]:
             line = json.dumps(dict(item_id=r["item_id"], kind=r["kind"], state=r["state"], omitted=True))
         elif len(line) <= remaining:
             selected[r["item_id"]] = r["revision"]
+            projected_job |= r["kind"] == "job"
         if len(line) <= remaining:
             lines.append(line)
             remaining -= len(line) + 1
@@ -170,6 +175,12 @@ def work_context(log: Any, room_id: str, seat: str) -> Dict[str, Any]:
         'CONCILE_WORK {"item_id":"wi_...","revision":1,"state":"acknowledged","detail":"evidence"}\n'
         "Use completed for resolved requests, review for finished jobs. Only a human may approve decisions.\n"
     )
+    if projected_job:
+        instruction += (
+            "Job states are last recorded observations. Verify current evidence before any retry. "
+            "Reuse your existing job ID. Report the same state only for new evidence, never just elapsed time. "
+            "Do not start another attempt or infer success from silence.\n"
+        )
     if len(lines) > len(selected):
         instruction += "Do not act on omitted items. Ask for their full details first.\n"
     return {"text": instruction + "\n".join(lines), "revisions": selected}

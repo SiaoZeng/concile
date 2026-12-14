@@ -6,6 +6,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ## [Unreleased]
 
 ### Added
+- Open jobs now flag possible duplicate observations across pages and show time since the last record. A new note can refresh a running or waiting job without changing its status. Explicit one-off read-only checks also support jobs without a future reminder.
 - [Room work](docs/LANGZEITAUFTRAEGE.md) persists requests, job references, dependencies, decisions and resource reservations across restarts. A user can authorize a single, isolated read-only status check on an eligible seat. Schema 9 adds room work without inferring tasks from history.
 - Live previews and confirmed requests are separate. Explicit directed continuation can reach an occupied peer, while the sender proceeds independently. ACP flushes trailing output and reports quiet time with active tool state.
 - [Context and usage](docs/compaction-report.md) distinguish the latest context sample, cumulative thread counters and per-turn input, cache and output. Missing breakdowns remain unknown.

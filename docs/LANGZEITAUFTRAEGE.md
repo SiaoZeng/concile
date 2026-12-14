@@ -18,6 +18,22 @@ Stehen zwei Meldungen für denselben externen Versuch, öffne den überzähligen
 
 Nach einer endgültig abgelehnten Voraussetzung bleiben abhängige Einträge sichtbar. Beende deren Beobachtung und lege die Arbeit bei Bedarf mit einer gültigen Voraussetzung neu an. Die neue Fassung braucht eine eigene Freigabe.
 
+### Doppelte Meldung oder alter Stand?
+
+Die Liste vergleicht offene Aufträge im selben Raum über alle Seiten. Sie markiert übereinstimmende Referenzen mit Namensraum, URLs und UUIDs sowie denselben Host und Pfad. Beispielsweise passen `farm:/export/take-9/log` und `farm:pid-752:/export/take-9/log` zusammen. Die Großschreibung des Hosts ist unerheblich. Pfad, Parameter und Fassung bleiben erhalten. Unterschiedliche angegebene Prozessnummern schließen einen solchen Vorschlag aus. Ein identischer Titel, eine bloße Zahl oder eine PID allein reichen nicht. Die Referenz wird weder geöffnet noch als Befehl ausgeführt.
+
+**Mögliches Duplikat** nennt den Grund und einen Vergleichseintrag. Lade bei Bedarf weitere Einträge. Prüfe die tatsächliche Ausführung vor der Zuordnung, denn auch ein wiederverwendeter Pfad kann zwei Versuche bezeichnen. Nach dem Verknüpfen bleibt der gewählte Eintrag mit seiner bisherigen Notiz erhalten. Prüfe daher auch, welcher Eintrag die aussagekräftigeren Belege hat. Zwei Meldungen für verschiedene Versuche dürfen getrennt bleiben.
+
+**Letzter Eintrag** bezeichnet den Zeitpunkt der gespeicherten Meldung. Bei einem Export kann die neu gemeldete Bildnummer den Fortschritt belegen, bei einer Freigabe der datierte Eingang einer neuen Rückmeldung. Der Zeitablauf allein sagt nichts über das Ergebnis aus.
+
+| Beobachtung | Handlung in der englischen Oberfläche |
+|---|---|
+| Neue Information, weiterhin aktiv oder wartend | Unter **Record status** den Eintrag **New evidence** mit dem bisherigen Status wählen, eine neue Notiz eintragen und speichern. Eine ausstehende Prüfung bleibt geschützt. |
+| Ausführung beendet, Abnahme offen | **In review** wählen und Ergebnis samt Referenz dokumentieren. Erst nach der Abnahme **Completed** setzen. |
+| Unklarer Zustand ohne künftigen Termin | Quelle prüfen oder, wenn verfügbar, **Check once now** bestätigen. Bei fehlender Sicht auf die Quelle bleibt der Ausgang offen. |
+
+**Jetzt einmal prüfen** setzt eine aktive Zeitplanung, einen geeigneten, technisch auf Lesezugriff begrenzten Seat und eine freie Prüfung für diese Revision voraus. Die Aktion kann Modellkosten verursachen. Sie legt nach Bestätigung genau einen Prüftermin zum aktuellen Zeitpunkt an. Die Zeitplanung überspringt verpasste Soforttermine. Nach fünf Minuten darf eine ausstehende Sofortfreigabe keinen Aufruf mehr starten. Der Bericht erscheint im Chat. Die Prüfung ändert den Auftragsstatus nicht. Eine spätere Änderung der Revision macht die Freigabe ungültig. Ein künftiger Termin wird nie eigenmächtig vorgezogen.
+
 ### Welche Nachricht erreicht wen?
 
 - Ein explizites `continue to=@peer` lässt den Autor weiterarbeiten und kann die Bitte bereits im selben Durchgang an einen laufenden Seat senden. `discuss` und `handoff` behalten ihre Warte- und Rundengrenzen. Die Zustellung hängt von den Fähigkeiten des Adapters ab.

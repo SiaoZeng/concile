@@ -355,3 +355,61 @@ def test_rewind_retires_claims_without_recreating_history(tmp_path, monkeypatch,
                                      "writing_note": "policy_blocked"}[phase]
         assert history["finished_at"] is not None
         assert "Discarded stage" not in str(history)
+
+
+@pytest.mark.parametrize("state,due", [("waiting", None), ("running", None), ("waiting", 1)])
+def test_explicit_check_now_no_implicit_grant_and_no_replay(tmp_path, state, due):
+    from concile.work_checks import schedule_check
+
+    with _session(tmp_path) as orch:
+        job = _job(orch, tmp_path, due_at=due, state=state)
+        rid, iid = job["room_id"], job["item_id"]
+        item, = orch.get_snapshot(rid)["work_items"]
+        assert item["check_now_eligible"] and not item["check_eligible"]
+        with pytest.raises(WorkItemError):
+            _schedule(orch, job)
+        assert not orch.scheduler.list_schedules()
+        sched = schedule_check(orch, rid, iid, 1, immediate=True)
+        with pytest.raises(WorkItemError):
+            schedule_check(orch, rid, iid, 1, immediate=True)
+        result, = orch.scheduler.tick(now=sched["next_run_at"] + 1)
+        assert result["dispatched"] and _finish(orch, result["run_id"]) == "completed"
+        assert len(orch.claude.prompts) == 1
+        assert not orch.scheduler.tick(now=time.time() + 999)
+        assert orch.log.get_work_item(rid, iid) == job
+
+
+def test_no_silent_rescheduling_or_invalidating_a_pending_observation(tmp_path):
+    from concile.work_checks import schedule_check
+
+    with _session(tmp_path) as orch:
+        job = _job(orch, tmp_path, state="waiting")
+        rid, iid = job["room_id"], job["item_id"]
+        with pytest.raises(WorkItemError):
+            schedule_check(orch, rid, iid, 1, immediate=True)
+        scheduled = _schedule(orch, job)
+        with pytest.raises(WorkItemError):
+            orch.log.transition_work_item(rid, iid, revision=1, state="waiting", detail="Same queue")
+        assert orch.scheduler.get_schedule(scheduled["schedule_id"])["status"] == "active"
+
+
+@pytest.mark.parametrize("change", ["expired", "different_slot", "write_access", "withdrawn"])
+def test_immediate_grant_cannot_be_reused_after_change(tmp_path, change, monkeypatch):
+    from concile import work_checks
+
+    with _session(tmp_path) as orch:
+        job = _job(orch, tmp_path, due_at=None, state="running")
+        rid, iid = job["room_id"], job["item_id"]
+        sched = work_checks.schedule_check(orch, rid, iid, 1, immediate=True)
+        now = sched["next_run_at"]
+        if change == "expired":
+            monkeypatch.setattr(time, "time", lambda: now + 301)
+        elif change == "different_slot":
+            with orch.log._write() as c:
+                c.execute("UPDATE schedules SET next_run_at=? WHERE schedule_id=?", (now - 1, sched["schedule_id"]))
+        elif change == "write_access":
+            orch.log.ensure_room(room_id=rid, seat_configs=[{**CFG, "access_mode": "full-access"}])
+        else:
+            orch.log.transition_work_item(rid, iid, revision=1, state="review", detail="Reviewed")
+        assert not any(result["dispatched"] for result in orch.scheduler.tick(now=now + 1))
+        assert not orch.log.list_runs(rid) and not orch.claude.prompts

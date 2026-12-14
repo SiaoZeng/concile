@@ -5,6 +5,7 @@ import time
 from typing import Any, Dict, List
 
 from concile.i18n import keyed_error
+from concile.work_references import annotate_matches
 from concile.ledger_work import TERMINAL_WORK_STATES, WorkItemError, _as_item, _get, _ROOM, _SELECT, blocker_counts
 
 _PAGE_SIZE = 100
@@ -33,13 +34,16 @@ def read_panel(log: Any, rid: str, page: int, candidates: List[Dict[str, Any]]) 
                 ORDER BY w.state IN ('completed','failed','cancelled'), w.state='draft',
                          w.kind!='decision', w.kind!='job', w.created_at DESC, w.rowid DESC
                 LIMIT ? OFFSET ?""", (rid, _PAGE_SIZE, _PAGE_SIZE * page)).fetchall()
+            items = [_as_item(row) for row in rows]
+            if counts["job"] > 1:
+                annotate_matches(conn, rid, items)
             drafts = [d for d in candidates if not conn.execute(
                 "SELECT 1 FROM work_items WHERE room_id=? AND origin=?", (rid, d["draft_id"])
             ).fetchone()]
         finally:
             conn.rollback()
     return {"work_blockers": counts, "work_total": total, "work_stamp": stamp, "work_open": opened,
-            "work_items": [_as_item(row) for row in rows], "work_drafts": drafts}
+            "work_items": items, "work_drafts": drafts}
 
 
 def reconcile_job(log: Any, rid: str, duplicate: str, revision: int, canonical: str, other_revision: int) -> None:

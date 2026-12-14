@@ -49,9 +49,7 @@ export function updateHeader(): void {
     focused.dataset.room === room.room_id && D.elHeader.contains(focused);
   D.elHeader.innerHTML = '';
 
-  const toggleSide = document.createElement('button');
-  toggleSide.className = 'icon-btn';
-  toggleSide.textContent = S.sidebarOpen ? '◧' : '☰';
+  const toggleSide = mk('button', 'icon-btn', S.sidebarOpen ? '◧' : '☰');
   toggleSide.title = t('header.toggleSidebar');
   toggleSide.onclick = () => {
     S.sidebarOpen = !S.sidebarOpen;
@@ -59,8 +57,7 @@ export function updateHeader(): void {
     updateHeader();
   };
 
-  const titleInput = document.createElement('input');
-  titleInput.className = 'title-input';
+  const titleInput = mk('input', 'title-input');
   titleInput.value = room.title;
   titleInput.title = t('header.editTitle');
   titleInput.onblur = () => {
@@ -78,10 +75,9 @@ export function updateHeader(): void {
     }
   };
 
-  const wsWrap = document.createElement('div');
-  wsWrap.className = 'ws-picker';
+  const wsWrap = mk('div', 'ws-picker');
   if (S.customWsEditing) {
-    const wsInp = document.createElement('input');
+    const wsInp = mk('input');
     wsInp.placeholder = t('header.wsPlaceholder');
     wsInp.value = S.customWsDraft;
     wsInp.oninput = () => { S.customWsDraft = wsInp.value; };
@@ -106,15 +102,9 @@ export function updateHeader(): void {
         cancelWs();
       }
     };
-    const okBtn = document.createElement('button');
-    okBtn.type = 'button';
-    okBtn.className = 'btn';
-    okBtn.textContent = t('header.ok');
+    const okBtn = mk('button', 'btn', t('header.ok'));
     okBtn.onclick = commitWs;
-    const cancelBtn = document.createElement('button');
-    cancelBtn.type = 'button';
-    cancelBtn.className = 'icon-btn';
-    cancelBtn.textContent = '×';
+    const cancelBtn = mk('button', 'icon-btn', '×');
     cancelBtn.setAttribute('aria-label', t('interaction.cancelBtn'));
     cancelBtn.title = t('interaction.cancelBtn');
     cancelBtn.onclick = cancelWs;
@@ -126,25 +116,19 @@ export function updateHeader(): void {
       }
     });
   } else {
-    const wsSel = document.createElement('select');
-    const noneOpt = document.createElement('option');
-    noneOpt.value = '';
-    noneOpt.textContent = t('header.chooseProject');
-    wsSel.appendChild(noneOpt);
+    const wsSel = mk('select');
+    wsSel.add(new Option(t('header.chooseProject'), ''));
 
     const choices = new Set<string>(ST.catalog?.workspaces || []);
     if (room.workspace_path) choices.add(room.workspace_path);
     for (const p of choices) {
-      const opt = document.createElement('option');
+      const opt = mk('option');
       opt.value = p;
       opt.textContent = `📁 ${p.split('/').slice(-2).join('/')}`;
       if (p === room.workspace_path) opt.selected = true;
       wsSel.appendChild(opt);
     }
-    const customOpt = document.createElement('option');
-    customOpt.value = '__custom__';
-    customOpt.textContent = t('header.customPath');
-    wsSel.appendChild(customOpt);
+    wsSel.add(new Option(t('header.customPath'), '__custom__'));
 
     wsSel.onchange = () => {
       if (wsSel.value === '__custom__') {
@@ -158,11 +142,9 @@ export function updateHeader(): void {
     wsWrap.appendChild(wsSel);
   }
 
-  const headerRight = document.createElement('div');
-  headerRight.className = 'header-right';
+  const headerRight = mk('div', 'header-right');
 
-  const accSeg = document.createElement('div');
-  accSeg.className = 'seg';
+  const accSeg = mk('div', 'seg');
   accSeg.title = t('header.accessAllTitle');
   accSeg.setAttribute('role', 'group');
   accSeg.setAttribute('aria-label', t('header.accessAllTitle'));
@@ -171,8 +153,7 @@ export function updateHeader(): void {
     ['workspace-edit', t('header.accessEdit'), false],
     ['full-access', t('header.accessFull'), true],
   ] as const) {
-    const b = document.createElement('button');
-    b.type = 'button';
+    const b = mk('button');
     const isCur = room.default_access_mode === id || (id === 'full-access' && room.default_access_mode === 'turbo');
     b.className = `${isCur ? 'active' : ''} ${danger ? 'danger' : ''}`;
     b.textContent = lbl;
@@ -200,16 +181,14 @@ export function updateHeader(): void {
     accSeg.appendChild(b);
   }
 
-  const laySeg = document.createElement('div');
-  laySeg.className = 'seg';
+  const laySeg = mk('div', 'seg');
   laySeg.setAttribute('role', 'group');
   laySeg.setAttribute('aria-label', t('a11y.layout'));
   for (const [id, lbl] of [
     ['stream', t('header.layoutStream')],
     ['split', t('header.layoutSplit')],
   ] as const) {
-    const b = document.createElement('button');
-    b.type = 'button';
+    const b = mk('button');
     b.className = room.layout === id ? 'active' : '';
     b.setAttribute('aria-pressed', String(room.layout === id));
     b.textContent = lbl;
@@ -219,9 +198,7 @@ export function updateHeader(): void {
     laySeg.appendChild(b);
   }
 
-  const cfgBtn = document.createElement('button');
-  cfgBtn.className = 'btn';
-  cfgBtn.textContent = S.showConfigPanel ? t('header.providersOpen') : t('header.providersClosed');
+  const cfgBtn = mk('button', 'btn', S.showConfigPanel ? t('header.providersOpen') : t('header.providersClosed'));
   cfgBtn.onclick = () => {
     S.showConfigPanel = !S.showConfigPanel;
     updateHeader();
@@ -229,13 +206,12 @@ export function updateHeader(): void {
     if (S.showConfigPanel) void H.fetchCatalog(false);
   };
 
-  const langSel = document.createElement('select');
-  langSel.className = 'lang-select';
+  const langSel = mk('select', 'lang-select');
   langSel.title = t('header.languageTitle');
   langSel.setAttribute('aria-label', t('header.languageTitle'));
   const curLoc = getLocale();
   for (const optDef of LOCALE_OPTIONS) {
-    const opt = document.createElement('option');
+    const opt = mk('option');
     opt.value = optDef.id;
     opt.textContent = `🌐 ${optDef.shortLabel}`;
     opt.title = optDef.label;

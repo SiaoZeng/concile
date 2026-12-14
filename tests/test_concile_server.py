@@ -936,3 +936,32 @@ def test_seat_replacement_requires_separate_access_change(tmp_path):
     finally:
         orch.close()
         log.close()
+
+
+def test_explicit_work_check_now_is_typed_and_journaled_once(tmp_path):
+    log = EventLog(tmp_path / "check-now.db")
+    orch = ConcileOrchestrator(event_log=log, claude=_FakeClaude())
+    srv = concile_server.ConcileServer(orch)
+    try:
+        rid = log.create_room(workspace_path=str(tmp_path), seat_configs=[
+            {"handle": "observer", "provider": "claude", "access_mode": "read-only", "enabled": True},
+        ])["room_id"]
+        job = log.put_work_item(rid, kind="job", source="user", target="observer", state="running",
+                                reference="queue:export-2", origin="check", summary="Export")
+
+        def check(value, request):
+            args = {"action": "work_check", "room_id": rid, "work_item_id": job["item_id"],
+                    "work_revision": 1, "work_check_now": value, "client_request_id": request}
+            return srv.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "concile_app_dispatch", "arguments": args}})
+
+        check("true", "invalid-now")
+        check(False, "no-grant")
+        assert not orch.scheduler.list_schedules()
+        for _ in range(2):
+            assert not check(True, "once-now")["result"].get("isError")
+        scheduled, = orch.scheduler.list_schedules()
+        assert scheduled["budget"]["immediate_at"] == scheduled["next_run_at"]
+    finally:
+        orch.close()
+        log.close()
