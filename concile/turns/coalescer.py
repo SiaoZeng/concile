@@ -46,7 +46,8 @@ from concile.ledger_common import (
     rejected_transition,
 )
 from concile.log import RateLimiter, get_logger
-from concile.redaction import normalize_seat_handle, redact_nested, redact_text, truncate_text
+from concile.redaction import normalize_seat_handle, redact_nested, redact_text
+from concile.reply_text import keep_ends
 from concile.turns.seat_items import (
     CHECKPOINT_FIELDS,
     CHECKPOINT_KIND,
@@ -300,6 +301,12 @@ class SeatCoalescer:
         """
         handle = normalize_seat_handle(seat_handle)
         clean_patch = dict(patch or {})
+        # Keep late progress and handoffs visible after the stream exceeds its display
+        # budget. Redact before cutting a value away from its key, outside the shared lock.
+        for key, limit in _ITEM_LIMITS.items():
+            value = clean_patch.get(key)
+            if isinstance(value, str) and len(value) > limit:
+                clean_patch[key] = keep_ends(redact_text(value), limit)
         clean_patch["updated_at"] = time.time()
         coalesce = is_streaming_patch(patch or {}) and not checkpoint
         req_status = str(only_if_status or "").strip().lower()
@@ -345,9 +352,6 @@ class SeatCoalescer:
     @staticmethod
     def _apply_locked(entry: _LiveRun, handle: str, cur: Dict[str, Any], patch: Dict[str, Any]) -> None:
         for key, value in patch.items():
-            limit = _ITEM_LIMITS.get(key)
-            if limit is not None and isinstance(value, str):
-                value = truncate_text(value, limit)
             if key in cur and cur[key] == value:
                 continue
             # Progress is a live observation. Keep it out of persisted status and the streaming write path.

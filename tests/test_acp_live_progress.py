@@ -139,3 +139,37 @@ def test_quiet_status_reaches_live_seat_without_faking_progress(tmp_path, monkey
     finally:
         client.close()
         log.close()
+
+
+def test_overflow_keeps_redacted_tail_in_preview_and_interrupted_checkpoint(tmp_path):
+    import secrets
+    from contextlib import closing
+
+    from concile.db_schema import MAX_ADAPTER_RESPONSE_CHARS
+    from concile.work_protocol import directions
+
+    turn, host = _turn()
+    with closing(EventLog(tmp_path / "turn.db")) as log:
+        host.log = log
+        config = [{"handle": "seat", "provider": "acp", "enabled": True, "access_mode": "read-only"}]
+        room = log.create_room(workspace_path=str(tmp_path), seat_configs=config)
+        run = turn.w.run_id
+        log.create_run(room_id=room["room_id"], run_id=run, round_id="rnd_1", mode="chat",
+                       prompt_preview="", seat_configs=room["seat_configs"])
+        log.coalescer.update_seat(run, "seat", {"status": "running"})
+        start = "Original goal\n"
+        marker = '\n[CONCILE_STATUS status=handoff to=@review reason="Review latest result"]'
+        sample = secrets.token_hex(32)
+        # If slicing precedes redaction, a suffix of the value would lose its credential key.
+        tail = (MAX_ADAPTER_RESPONSE_CHARS - 48) // 2
+        raw = start + ("a" * 90000) + "\npassword=" + sample + "\n" + ("b" * (tail - 33 - len(marker))) + marker
+        turn._on_delta(raw, raw)
+        live = log.coalescer.live_states(run)["seat"]["partial_text"]
+        assert len(live) <= MAX_ADAPTER_RESPONSE_CHARS
+        assert live.startswith(start) and live.endswith(marker)
+        assert "truncated" in live and sample[-24:] not in live
+        draft, = directions(live, run, "seat", ["seat", "review"])
+        assert draft["final"] and draft["target"] == "review"
+        log.coalescer.update_seat(run, "seat", {"status": "cancelled"}, checkpoint=True)
+        ev, = log.list_events(room["room_id"])
+        assert ev["metadata"]["partial_checkpoint"] and ev["content"] == live
