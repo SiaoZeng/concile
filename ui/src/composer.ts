@@ -1,3 +1,4 @@
+import type { Room } from './types';
 import { getLocale, t } from './i18n';
 import { canAttachComposerQueuedNote, D, editDraft, getBusySeats, H, pruneStoppingRoom, reportDraftError, roomDraft, S, ST } from './state';
 import {
@@ -244,7 +245,11 @@ export function updateRoutePreview(): void {
         ? t('composer.routeBusySuffix', { busy: busyTargets.join(', ') })
         : '';
   const until = !activeSlash && !statusSuffix && ST.currentRoom.auto_mode === 'complete';
-  const nextText = `${base}${singleSeatHint}${goalSerialHint}${statusSuffix}` + (until ? ' · ' + t('composer.untilHint') : '');
+  const { job = 0, request = 0, decision = 0 } = ST.workBlockers || {};
+  const n = job + request + decision;
+  const nextText = `${base}${singleSeatHint}${goalSerialHint}${statusSuffix}`
+    + (until ? ' · ' + t('composer.untilHint') : '')
+    + (until && n ? ' · ' + t('composer.untilWork', { n }) : '');
   const tone = isUnmatchedMention || isSerialGoalWarn ? 'warn' : allTargetsQueued || willLiveSteer ? 'info' : 'normal';
   const cacheKey = `${tone}|${nextText}`;
   if (cacheKey !== S.lastRoutePreviewText) {
@@ -310,7 +315,12 @@ export function clampMaxRounds(raw: unknown): number {
   return n === 0 ? 0 : Math.max(1, Math.min(MAX_AUTO_MAX_ROUNDS, n));
 }
 
-function nextRunSelect(room: NonNullable<typeof ST.currentRoom>) {
+function saveNextRun(room_id: string, patch: { auto_max_rounds: number } | { auto_mode: NonNullable<Room['auto_mode']> }) {
+  H.optimisticRoomPatch(room_id, patch);
+  void H.dispatch({ action: 'update_room', room_id, ...patch }).catch(H.handleActionError);
+}
+
+function nextRunSelect(room: Room) {
   const curMaxRounds = clampMaxRounds(room.auto_max_rounds);
   const rSel = mk('select', 'effort-quick-sel rounds-quick-sel');
   const group = room.auto_mode === 'group';
@@ -331,8 +341,7 @@ function nextRunSelect(room: NonNullable<typeof ST.currentRoom>) {
     const curRoom = ST.currentRoom;
     const nextR = clampMaxRounds(rSel.value);
     if (curRoom?.room_id !== room.room_id || nextR === clampMaxRounds(curRoom.auto_max_rounds)) return;
-    H.optimisticRoomPatch(curRoom.room_id, { auto_max_rounds: nextR });
-    void H.dispatch({ action: 'update_room', room_id: curRoom.room_id, auto_max_rounds: nextR }).catch(H.handleActionError);
+    saveNextRun(curRoom.room_id, { auto_max_rounds: nextR });
   };
   return rSel;
 }
@@ -491,8 +500,7 @@ export function updateMentionBar(): void {
       const curRoom = ST.currentRoom;
       const nextAuto = autoSel.value as typeof curAuto;
       if (curRoom?.room_id !== room.room_id || (curRoom.auto_mode || 'off') === nextAuto) return;
-      H.optimisticRoomPatch(curRoom.room_id, { auto_mode: nextAuto });
-      void H.dispatch({ action: 'update_room', room_id: curRoom.room_id, auto_mode: nextAuto }).catch(H.handleActionError);
+      saveNextRun(curRoom.room_id, { auto_mode: nextAuto });
     };
     D.elMentionBar.appendChild(autoSel);
     if (curAuto !== 'off') D.elMentionBar.appendChild(nextRunSelect(room));

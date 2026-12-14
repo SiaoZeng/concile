@@ -217,7 +217,7 @@ def test_browser_work_decision_reference_and_tracking_only(tmp_path, monkeypatch
 def test_old_wait_note_opens_work_without_a_turn_and_reconciles_two_observations(tmp_path, monkeypatch):
     srv, orch, log, httpd, thread, base = _start_isolated_http_server(tmp_path, monkeypatch)
     try:
-        room = log.create_room(title="Wait", workspace_path=str(tmp_path / "workspace"))
+        room = log.create_room(title="Wait", auto_mode="complete", workspace_path=str(tmp_path / "workspace"))
         rid = room["room_id"]
         log.append_event(rid, author_seat="user", kind="system_note", content="Work is pending.",
                          metadata={"autopilot": True, "autopilot_event": "stop_andon",

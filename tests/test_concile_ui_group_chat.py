@@ -183,3 +183,44 @@ def test_browser_group_routes_across_agents_then_recovers_from_bad_input(tmp_pat
         thread.join(timeout=3)
         orch.close()
         log.close()
+
+
+def test_until_done_work_pause_becomes_history_when_switching_to_group():
+    _browser(r"""
+    const room = {room_id:'r', title:'Chat', layout:'stream', workspace_path:'',default_access_mode:'read-only',
+      auto_mode:'complete', auto_max_rounds:0, seat_configs:[{handle:'a', label:'a', provider:'claude',
+        enabled:true, access_mode:'read-only', model:'test'}]};
+    const events = [{seq:1,room_id:'r',kind:'system_note',author_seat:'user',content:'Prior work pause',
+      metadata:{autopilot:true,auto_mode:'complete',autopilot_event:'stop_andon',reason_code:'work_pending'}}];
+    const actions = [];
+    await page.route('**/*', async route => {
+      const req = route.request();
+      if (req.resourceType()==='document') return route.fulfill({contentType:'text/html',body:fs.readFileSync(file,'utf8')});
+      if (!req.url().endsWith('/api/tool')) return route.abort();
+      const {name,arguments:args} = req.postDataJSON();
+      if (name==='concile_app_catalog') return route.fulfill({json:{structuredContent:{providers:{},workspaces:[]}}});
+      if (name==='concile_app_dispatch') {
+        actions.push(args.action);
+        room.auto_mode=args.auto_mode;
+      }
+      return route.fulfill({json:{structuredContent:{room,rooms:[room],events,runs:[],locale:'en',
+        work_blockers:{job:1,waiting:1,observing:1,request:2,decision:1},work_open:5,state_version:room.auto_mode}}});
+    });
+    await page.goto(url);
+    const preview=page.locator('.route-preview');
+    const note=page.locator('.autopilot-paused');
+    const mode=page.locator('.auto-quick-sel');
+    await note.waitFor();
+    assert.match(await preview.textContent(), /Autopilot.*paid follow-ups.*4/);
+    assert.match(await note.innerText(), /Autopilot paused/);
+    await mode.selectOption('group');
+    await page.waitForFunction(()=>document.querySelector('.route-preview')?.textContent.includes('Round limit'));
+    assert.doesNotMatch(await preview.textContent(), /Autopilot/);
+    assert.equal(await note.innerText(), 'Prior work pause');
+    assert.ok(await note.evaluate(el=>el.classList.contains('superseded')));
+    assert.equal(await note.locator('button:visible').count(), 0);
+    await mode.selectOption('complete');
+    await note.locator('button:visible').waitFor();
+    assert.match(await preview.textContent(), /Autopilot.*paid follow-ups.*4/);
+    assert.deepEqual(actions, ['update_room','update_room']);
+    """)

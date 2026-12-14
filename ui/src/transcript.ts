@@ -464,11 +464,11 @@ export function syncAutopilotPauseCards(): void {
 
   for (const note of Array.from(nodes)) {
     const seq = Number(note.dataset.pauseSeq || -1);
-    const isActive = seq === latestPauseSeq && !hasNewerActivity;
+    const isActive = seq === latestPauseSeq && !hasNewerActivity && ST.currentRoom?.auto_mode !== 'group';
     note.classList.toggle('superseded', !isActive);
     const btn = note.querySelector<HTMLButtonElement>('.autopilot-pause-btn');
     if (!btn) continue;
-    btn.style.display = isActive && !(btn.dataset.pauseAction === 'continue' && ST.currentRoom?.auto_mode === 'group') ? '' : 'none';
+    btn.style.display = isActive ? '' : 'none';
     if (btn.dataset.pauseAction === 'work') {
       syncReview(note, isActive ? seq : -1);
       if (!ST.workBlockers) continue;
