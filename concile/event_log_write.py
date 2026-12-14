@@ -32,9 +32,10 @@ _INSERT_EVENT = (
 )
 
 
-def clean_event_content(content: Any) -> str:
-    """The stored form of an event text: redacted, then capped at `MAX_EVENT_CHARS` (idempotent)."""
-    return truncate_text(redact_text(str(content if content is not None else "")), MAX_EVENT_CHARS)
+def clean_event_content(content: Any, kind: str = "") -> str:
+    """Keep actual conversation sources intact. Bound generated notes and checkpoints."""
+    clean = redact_text(str(content if content is not None else ""))
+    return clean if kind in ("question", "proposal", "critique") else truncate_text(clean, MAX_EVENT_CHARS)
 
 
 def new_event_id() -> str:
@@ -68,7 +69,7 @@ def insert_event(
         author_seat,
         kind,
         json.dumps(list(target_seats)),
-        clean_event_content(content),
+        clean_event_content(content, kind),
         json.dumps(redact_nested(dict(metadata or {})), ensure_ascii=False),
         created_at,
     ))
@@ -89,14 +90,14 @@ def reredact_event_rows(conn: sqlite3.Connection) -> Dict[str, int]:
     scanned = 0
     content_updates: List[Tuple[str, int]] = []
     metadata_updates: List[Tuple[str, int]] = []
-    cursor = conn.execute("SELECT seq, content, metadata_json FROM events ORDER BY seq")
+    cursor = conn.execute("SELECT seq, content, metadata_json, kind FROM events ORDER BY seq")
     while True:
         batch = cursor.fetchmany(_REREDACT_BATCH)
         if not batch:
             break
-        for seq, content, metadata_json in batch:
+        for seq, content, metadata_json, kind in batch:
             scanned += 1
-            cleaned = clean_event_content(content)
+            cleaned = clean_event_content(content, kind)
             if cleaned != content:
                 content_updates.append((cleaned, int(seq)))
             try:

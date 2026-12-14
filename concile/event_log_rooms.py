@@ -837,7 +837,7 @@ class EventLogRoomsMixin:
         if clean_kind not in VALID_EVENT_KINDS:
             raise ValueError(f"Invalid event kind {kind!r}. Valid: {sorted(VALID_EVENT_KINDS)}")
         clean_round = (validate_id(round_id, "round_id") or "") if round_id else ""
-        clean_content = clean_event_content(str(content or "").strip())
+        clean_content = clean_event_content(str(content or "").strip(), clean_kind)
         if not clean_content:
             raise ValueError("Event `content` must be non-empty.")
 

@@ -134,3 +134,17 @@ def test_single_target_must_not_expand_and_reviews_alone_do_not_restart(parked):
     job = next(w for w in snap(h)["work_items"] if w["state"] == "running")
     h.log.transition_work_item(h.room_id, job["item_id"], revision=job["revision"], state="review")
     assert not snap(h).get("work_team")
+
+
+def test_team_never_silently_skips_a_confirmed_revision(parked):
+    from concile.ledger_work import WorkItemError
+    from concile.work_resume import peer_context
+
+    h = parked
+    job = next(w for w in snap(h)["work_items"] if w["state"] == "running")
+    versions = {job["item_id"]: job["revision"]}
+    with pytest.raises(WorkItemError):
+        peer_context(h.log, h.room_id, "pi", versions, {})
+    h.log.transition_work_item(h.room_id, job["item_id"], revision=job["revision"], state="review", detail="Changed")
+    with pytest.raises(WorkItemError):
+        peer_context(h.log, h.room_id, "codex", versions, {})

@@ -173,7 +173,7 @@ def test_rewind_and_delete_do_not_leave_replayable_orphan_work(board):
 
 @pytest.mark.parametrize("invalid", [
     {"target": "other-seat"}, {"source": "wrong-seat"}, {"origin": ""}, {"origin": "token=secretvalue"},
-    {"summary": " "}, {"summary": "x" * 2001}, {"state": "completed"}, {"kind": "execute"},
+    {"summary": " "}, {"summary": "x\x00"}, {"state": "completed"}, {"kind": "execute"},
     {"source": "@USER", "delivery_only": True}, {"delivery_only": "false"}, {"kind": "job", "delivery_only": True},
     {"due_at": float("nan")}, {"due_at": -1}, {"due_at": True}, {"due_at": float("inf")},
 ])

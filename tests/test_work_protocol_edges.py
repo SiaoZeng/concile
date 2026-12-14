@@ -1,4 +1,5 @@
 """One user-visible request per action, and no authority from examples or stale previews."""
+import json
 from contextlib import closing
 from types import SimpleNamespace
 
@@ -7,7 +8,6 @@ import pytest
 from concile.autopilot import parse_seat_signal
 from concile.event_log import EventLog
 from concile.ledger_work import WorkItemError
-from concile.reply_text import bounded_reply
 from concile.turns.peer import requests_from
 from concile.work_protocol import confirm_draft, directions, drafts, record_reply, work_context
 
@@ -69,9 +69,8 @@ def test_real_report_after_longer_closing_fence_is_visible(board):
 
 def test_omitted_opening_fence_cannot_activate_clipped_example(board):
     text = "x" * 61000 + "\n~~~~\n" + "y" * 61000 + "\n" + REPORT + "\n" + MARKER
-    out = bounded_reply(text)
-    signal = parse_seat_signal(out["response"], handle="codex", enabled_handles=SEATS,
-                               mode="chat", control_fields=out["status_fields"])
+    signal = parse_seat_signal(text, handle="codex", enabled_handles=SEATS, mode="chat")
+    assert not directions(text, "run_1", "codex", SEATS)
     assert not signal["explicit"] and not signal["to"]
 
 
@@ -138,25 +137,43 @@ def test_blocked_items_do_not_displace_decisions_and_requests(board):
     assert result["revisions"] == {request: 1, decision: 1}
 
 
-def test_ready_backlog_rotates_across_turns_without_forging_delivery(board):
+def test_ready_backlog_projects_together_without_forging_delivery(board):
     log, room = board
     rid = room["room_id"]
     ready = {_request(board, f"r{i}") for i in range(16)}
-    seen = set()
-    for _ in range(16):
-        result = work_context(log, rid, "antigravity")
-        assert len(result["revisions"]) <= 12
-        seen.update(result["revisions"])
-        log.append_event(rid, kind="proposal", author_seat="antigravity", content=DONE)
-    assert seen == ready
+    result = work_context(log, rid, "antigravity")
+    assert set(result["revisions"]) == ready
     assert all(log.get_work_item(rid, i)["state"] == "pending" for i in ready)
 
 
-def test_oversized_decision_stays_visible_without_a_receipt(board):
+def test_escaped_decision_is_projected_fully_and_read_only(board):
     log, room = board
     rid = room["room_id"]
     decision = _request(board, "d1", kind="decision", target="user", reference="v1", summary="\x01" * 2000)
     request = _request(board, "r1")
     result = work_context(log, rid, "antigravity")
-    assert result["revisions"] == {request: 1}
-    assert decision in result["text"] and "omitted" in result["text"]
+    assert result["revisions"] == {request: 1, decision: 1}
+    line = next(line for line in result["text"].splitlines() if decision in line)
+    assert r"\u0001" * 2000 in line and '"allowed_next":[]' in line
+
+
+def test_long_structured_request_is_forwarded_once_with_exact_fields(board):
+    summary = "  begin\r\n" + "x" * 4100 + "\tconstraint\n" + "y" * 4100 + "\n"
+    ref = "  reference/" * 70
+    report = dict(kind="request", to="@antigravity", summary=summary, reference=ref)
+    items, peers = _record(board, "CONCILE_WORK " + json.dumps(report) + "\n" + MARKER)
+    item, = items
+    peer, = peers
+    assert item["summary"] == summary and item["reference"] == ref
+    assert peer.item_id == item["item_id"] and summary in peer.text and ref in peer.text
+
+
+def test_cropped_stream_cannot_authorize_incomplete_draft():
+    from concile.work_markers import drafts
+    from concile.reply_text import keep_ends
+
+    seat = {"status": "streaming", "partial_text": keep_ends("Start" * 130 + "\n" + MARKER, 400)}
+    runs = [{"run_id": "run_large", "status": "running", "seat_states": {"codex": seat}}]
+    assert drafts(runs, SEATS, []) == []
+    seat["partial_text"] = MARKER
+    assert drafts(runs, SEATS, [])

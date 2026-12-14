@@ -49,10 +49,13 @@ def test_source_seen_after_final_request_closes_keeps_draft_but_prevents_stale_r
     assert "pending" in log.get_work_item(rid, draft["item_id"])["allowed_next"]
     _complete(board, last)
     assert not log.has_open_obligations(rid)
+    assert read_panel(log, rid, 0, [])["work_open"] == 0
+    assert read_panel(log, rid, 0, [])["work_items"][0]["allowed_next"] == []
+    assert "cancelled" in log.get_work_item(rid, draft["item_id"])["allowed_next"]
     for item in [log.get_work_item(rid, draft["item_id"]), log.list_work_items(rid)[0],
                  read_panel(log, rid, 0, [])["work_items"][0]]:
         assert item["state"] == "draft" and item["draft_seen_seq"] == receipt["seq"]
-        assert "pending" not in item["allowed_next"] and "cancelled" in item["allowed_next"]
+        assert "pending" not in item["allowed_next"]
     with pytest.raises(WorkItemError):
         log.transition_work_item(rid, draft["item_id"], revision=1, state="pending")
     assert not log.work_inbox(rid, "antigravity")
@@ -94,6 +97,7 @@ def test_receipt_outside_page_and_after_reopen(board):
         log.put_work_item(rid, kind="request", source="user", target="codex", summary="Check", origin=f"ui:{n}")
     with closing(EventLog(log.db_path)) as reopened:
         panel = read_panel(reopened, rid, 1, [])
+        assert panel["work_open"] == read_panel(reopened, rid, 0, [])["work_open"] == 100
         row = next(i for i in panel["work_items"] if i["item_id"] == draft["item_id"])
         assert row["draft_seen_seq"] == receipt["seq"] and "pending" not in row["allowed_next"]
 

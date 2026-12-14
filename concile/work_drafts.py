@@ -50,7 +50,10 @@ def annotate_drafts(conn: sqlite3.Connection, rid: str, items: list[dict[str, An
             drafts.setdefault(w["origin_seq"], []).append(w)
     if not drafts:
         return
-    pairs = _pairs(conn, rid, drafts)
+    pairs = {}
+    origins = list(drafts)
+    for start in range(0, len(origins), 900):  # SQLite 3.31 and earlier allow 999 parameters.
+        pairs.update(_pairs(conn, rid, {seq: drafts[seq] for seq in origins[start:start + 900]}))
     if not pairs:
         return
     # One chronological scan for all visible draft origins. A partial range, water mark,

@@ -1058,7 +1058,7 @@ class PiRpcClient:
                 "effort": self._current_thinking,
                 "thinking_level": self._current_thinking,
                 "thinking": partials["partial_thinking"],
-                "response": partials["partial_text"],
+                "response": redact_text(tracker.final_text()),
                 "stop_reason": tracker.stop_reason or "stop",
                 "usage": tracker.usage.as_dict(),
                 "cost": tracker.usage.cost(),

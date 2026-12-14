@@ -45,7 +45,6 @@ from concile.redaction import (
     truncate_text,
     validate_cli_token,
 )
-from concile.reply_text import bounded_reply
 
 logger = get_logger(__name__)
 _LOG_LIMITER = RateLimiter(30.0)
@@ -666,8 +665,7 @@ class _ClaudeStream:
         final = "\n\n".join(filter(None, self._results)) if len(self._results) > 1 or not self._error else ""
         combined_text = final or "".join(self._text).strip() or "\n\n".join(self._messages).strip()
         combined_thinking = "".join(self._thoughts).strip()
-        reply = bounded_reply(combined_text)
-        partial = reply["response"]
+        partial = redact_text(combined_text)
         thinking = truncate_text(redact_text(combined_thinking), 16_000) if combined_thinking else ""
         if combined_text:
             self._call(self._on_delta, "final on_delta", combined_text, "")
@@ -709,7 +707,7 @@ class _ClaudeStream:
             "model": self.model,
             "effort": effort,
             "thinking": thinking,
-            **reply,
+            "response": partial,
             "usage": usage,
             "cost_usd": self._cost,
         }

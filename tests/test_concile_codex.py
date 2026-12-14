@@ -1003,7 +1003,7 @@ def test_codex_uses_correlated_final_answer(variant):
         return
     out = run()
     if variant == "overflow":
-        assert len(out["response"]) <= 120000
+        assert "z" * 121000 in out["response"]
         signal = parse_seat_signal(out["response"], handle="a", enabled_handles=["a"], mode="chat")
         assert signal["explicit"] and signal["status"] == "need_human"
     else:

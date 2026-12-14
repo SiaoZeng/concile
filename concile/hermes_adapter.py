@@ -881,5 +881,5 @@ class _HermesStream:
             "model": self.model,
             "effort": effort,
             "thinking": thinking,
-            "response": partial,
+            "response": redact_text(combined_text),
         }

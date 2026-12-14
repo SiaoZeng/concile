@@ -88,6 +88,23 @@ def states : List State :=
   [.draft, .pending, .forwarded, .acknowledged, .running, .waiting, .review, .blocked,
    .completed, .failed, .cancelled]
 
+-- The input has already passed authorization, revision and validation checks.
+def evidence (kind : Kind) (dst : State) (previous incoming : String) : String :=
+  match kind, dst, incoming with
+  | .job, .completed, _ => previous
+  | _, _, "" => previous
+  | _, _, _ => incoming
+
+theorem acceptance_preserves_record (old note : String) :
+    evidence .job .completed old note = old := by rfl
+
+theorem empty_preserves_record (kind : Kind) (dst : State) (old : String) :
+    evidence kind dst old "" = old := by cases kind <;> cases dst <;> rfl
+
+theorem decision_uses_reason (old reason : String) (given : reason ≠ "") :
+    evidence .decision .completed old reason = reason := by
+  simp [evidence]
+
 -- One row per kind and source. Each word lists destination bits in the order above.
 def vectors : IO Unit := do
   for kind in [Kind.request, .job, .decision] do
@@ -100,6 +117,11 @@ def vectors : IO Unit := do
               words := words.push (String.ofList (states.map fun dst =>
                 if allowed kind src dst role dep available pending then '1' else '0'))
       IO.println (String.intercalate " " words.toList)
+
+  -- After the action matrix, one line per kind in destination order.
+  for kind in [Kind.request, .job, .decision] do
+    IO.println (String.intercalate " " (states.flatMap fun dst =>
+      ["", "new"].map fun input => evidence kind dst "old" input))
 
 end WorkRoles
 

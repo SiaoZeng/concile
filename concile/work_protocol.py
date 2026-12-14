@@ -14,7 +14,6 @@ from concile.autopilot import parse_seat_signal
 from concile.i18n import keyed_error
 from concile.ledger_work import WorkItemError
 from concile.log import get_logger
-from concile.reply_text import keep_ends
 from concile.work_feedback import pending_feedback, record_rejections, record_review
 from concile.work_markers import directions, drafts, final_marker, reports_from
 from concile.work_roles import agent_actions
@@ -33,37 +32,28 @@ WORK_INSTRUCTION = (
 )
 
 
+def work_record(log: Any, rid: str, item: Mapping[str, Any], *, seat: str = "") -> str:
+    """Render protected ledger values unchanged. Without an assignee this is a read-only observation."""
+    entry = {k: item[k] for k in ("item_id", "revision", "kind", "source", "target", "state", "depends_on",
+                                  "due_at", "reference", "summary", "detail")}
+    entry["allowed_next"] = agent_actions(item, seat)
+    if item["kind"] == "job":
+        recorded = datetime.fromtimestamp(item["updated_at"], timezone.utc)
+        entry["recorded_at_utc"] = recorded.isoformat(timespec="seconds")
+    if item["depends_on"]:
+        parent = log.get_work_item(rid, item["depends_on"])
+        if not parent or parent["state"] != "completed":
+            raise keyed_error(WorkItemError, "ledger.work.dependency")
+        entry["prerequisite"] = {k: parent[k] for k in ("item_id", "kind", "revision", "state", "reference",
+                                                        "summary", "detail")}
+    return json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+
+
 def work_context(log: Any, room_id: str, seat: str) -> Dict[str, Any]:
-    """A bounded inbox independent of the history cursor. No automatic read receipts."""
-    selected: Dict[str, Any] = {}
-    lines = []
-    projected_job = False
-    remaining = 6500
-    for r in log.work_inbox(room_id, seat):
-        if len(lines) == 12:
-            break
-        entry = {k: r[k] for k in ("item_id", "revision", "kind", "source", "target", "state", "depends_on", "due_at")}
-        entry.update(reference=r["reference"], summary=r["summary"] if r["kind"] == "decision" else keep_ends(r["summary"], 800),
-                     detail=r["detail"] if r["kind"] == "decision" else keep_ends(r["detail"], 512),
-                     allowed_next=agent_actions(r, seat))
-        if r["kind"] == "job":
-            entry["recorded_at_utc"] = datetime.fromtimestamp(r["updated_at"], timezone.utc).isoformat(timespec="seconds")
-        if r["depends_on"]:
-            parent = log.get_work_item(room_id, r["depends_on"])
-            if not parent or parent["state"] != "completed":
-                continue
-            entry["prerequisite"] = {k: parent[k] for k in ("state", "reference", "detail", "revision")}
-        line = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
-        if len(line) > 6500:
-            # A pointer to an oversized approval or prerequisite does not authorize
-            # any status update and must never yield a false projection receipt.
-            line = json.dumps(dict(item_id=r["item_id"], kind=r["kind"], state=r["state"], omitted=True))
-        elif len(line) <= remaining:
-            selected[r["item_id"]] = r["revision"]
-            projected_job |= r["kind"] == "job"
-        if len(line) <= remaining:
-            lines.append(line)
-            remaining -= len(line) + 1
+    """Project all eligible work independently of the history cursor. No automatic read receipts."""
+    items = log.work_inbox(room_id, seat)
+    lines = [work_record(log, room_id, item, seat=seat) for item in items]
+    selected = {item["item_id"]: item["revision"] for item in items}
     seq, feedback = pending_feedback(log, room_id, seat)
     context = {"text": feedback, "feedback_seq": seq, "revisions": {}} if feedback else {}
     if not lines:
@@ -76,15 +66,13 @@ def work_context(log: Any, room_id: str, seat: str) -> Dict[str, Any]:
         'CONCILE_WORK {"item_id":"wi_...","revision":1,"state":"<allowed state>","detail":"<new evidence>"}\n'
         "Use completed only for resolved requests. Only a human may approve decisions.\n"
     )
-    if projected_job:
+    if any(item["kind"] == "job" for item in items):
         instruction += (
             "Job states are last recorded observations. Verify current evidence before any retry. "
             "Reuse your existing job ID. Submit technical evidence with review. Only a human can close a job. "
             "Repeat a state (including review) only for new evidence, never just elapsed time. "
             "Do not start another attempt or infer success from silence.\n"
         )
-    if len(lines) > len(selected):
-        instruction += "Do not act on omitted items. Ask for their full details first.\n"
     context.update(text=(feedback + "\n" if feedback else "") + instruction + "\n".join(lines), revisions=selected)
     return context
 
@@ -115,7 +103,7 @@ def _update(log: Any, room_id: str, source: str, event: Mapping[str, Any],
 def record_reply(log: Any, room_id: str, source: str, enabled: Sequence[str], event: Mapping[str, Any],
                  revisions: Mapping[str, int], *, autopilot: bool, reply: str,
                  changed_jobs: Optional[List[str]] = None) -> List[Dict[str, Any]]:
-    """Accept bounded declarations from the author. Never let another seat sign off human decisions."""
+    """Accept explicit declarations from the author. Never let another seat sign off human decisions."""
     text = str(event["content"])
     meta = event.get("metadata") or {}
     if (event.get("author_seat") != source or event.get("room_id") != room_id
