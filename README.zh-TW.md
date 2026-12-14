@@ -5,7 +5,7 @@
 **獨立多模型 AI 群組協作聊天室與共識工作區**  
 支援 **Google Antigravity**、**ChatGPT / Codex Desktop**、**Claude Desktop** 與 **Hermes Desktop / CLI**
 
-[![版本](https://img.shields.io/badge/版本-1.4.0-1A73E8)](#)
+[![版本](https://img.shields.io/badge/版本-1.4.1-1A73E8)](#)
 [![授權: MIT](https://img.shields.io/badge/授權-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20純標準函式庫-3776AB)](#)
 [![協定](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
@@ -26,7 +26,7 @@
 
 **Concile** 讓你能在同一個同步群組對話視窗中，同時操作 **Antigravity**、**ChatGPT / Codex**、**Claude Code**、**Pi Coding Agent**、**OpenCode (ACP)**、**Antigravity / Hermes ACP**、**Hermes Agent**、你自己的 **ACP Agent** 與 **OpenAI 相容 HTTP 端點**（本機或遠端），共同針對本機專案工作區協作與達成共識。
 
-- **新聊天室預設使用群組對話。** 一般訊息會讓所有已啟用的席位依序回答，所有人都能閱讀對話。訊息開頭使用完整的 `@名稱` 即可指定先回答的席位。代理可在回覆開頭指定一個席位接續回答。文中的提及和 `@user` 都不會觸發其他代理。每次呼叫都可能產生費用，預設上限為十二輪，包含首輪。單輪請選手動模式，平行審查請用 `/discuss`。既有聊天室保留原模式。
+- **新聊天室預設使用群組對話。** 一般訊息會讓所有已啟用的席位依序回答，所有人都能閱讀對話。訊息開頭使用完整的 `@名稱` 即可指定先回答的席位。代理可在回覆開頭指定一個席位接續回答。文中的提及和 `@user` 都不會觸發其他代理。每次呼叫都可能產生費用，新群組對話預設不限輪數（∞）。傳送前可設定輪數上限，進行中可按「停止」結束接續呼叫。單輪請選手動模式，平行審查請用 `/discuss`。既有聊天室保留原模式。
 - **單層防遞迴與精簡 MCP 模式（Lean / Full MCPs）：** `concile` MCP 僅存在於宿主層（`CONCILE_CHILD_SEAT=1` 阻止子席次遞迴啟動 Concile 伺服器），聊天室預設啟用 `Lean MCPs`（可一鍵切換為 `Full MCPs`），並內建聊天室一鍵 Effort 切換與 `/compact` 上下文使用率徽章。
 - **跨宿主即時同步：** 所有桌面宿主共用一份本機 SQLite WAL 資料庫（`~/.concile/concile.db`，首次啟動時自動建立全新空白資料庫），並透過單一擁有者、使用者私有的 Worker（`~/.concile/run/worker.sock`，權限 `0700`/`0600`）連線。
 - **零外部 Python 執行期相依套件：** 後端完全以 **Python 3.9+ 標準函式庫** 運作，並內附預先編譯完成的單檔零連線 UI（`ui/dist/concile.html`，`509.5 KiB`，完全符合 `default-src 'none'` CSP）。

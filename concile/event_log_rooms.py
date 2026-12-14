@@ -13,14 +13,13 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
 from concile.context_coverage import merge_receipts, remap_receipts, reserve_gap, rewind_coverage
 from concile.db_schema import (
-    DEFAULT_AUTO_MAX_ROUNDS,
+    UNLIMITED_AUTO_MAX_ROUNDS,
     VALID_ACCESS_MODES,
     VALID_AUTO_MODES,
     VALID_LAYOUTS,
     VALID_MCP_PROFILES,
     clamp_auto_max_rounds,
     default_seat_configs,
-    parse_auto_max_rounds,
     sanitize_seat_configs,
 )
 from concile.event_log_write import clean_event_content, insert_event
@@ -503,7 +502,6 @@ class EventLogRoomsMixin:
         clean_auto_mode = str(auto_mode).strip().lower() if auto_mode is not None else None
         if clean_auto_mode not in VALID_AUTO_MODES:
             clean_auto_mode = None
-        clean_auto_rounds = parse_auto_max_rounds(auto_max_rounds)
         clean_cfgs = sanitize_seat_configs(seat_configs) if seat_configs is not None else None
 
         with self._write() as conn:
@@ -619,7 +617,7 @@ class EventLogRoomsMixin:
                 new_serial = bool(serial_writers) if serial_writers is not None else bool(room.get("serial_writers", False))
                 new_mcp = clean_mcp or str(room.get("mcp_profile") or "lean")
                 new_auto_mode = clean_auto_mode or str(room.get("auto_mode") or "off")
-                new_auto_rounds = clean_auto_rounds if clean_auto_rounds is not None else clamp_auto_max_rounds(room.get("auto_max_rounds"))
+                new_auto_rounds = clamp_auto_max_rounds(auto_max_rounds, room["auto_max_rounds"])
                 new_auto_compact = bool(auto_compact) if auto_compact is not None else bool(room.get("auto_compact", True))
                 conn.execute(
                     """
@@ -655,6 +653,8 @@ class EventLogRoomsMixin:
             final_ws = ws or ""
             final_title = clean_title or (Path(final_ws).name if final_ws else t("room.default_title", self._get_meta_conn(conn, "ui_locale") or None))
             final_access = clean_access or "full-access"
+            new_auto_mode = clean_auto_mode or ("group" if auto_mode is None else "off")
+            unlimited = new_auto_mode == "group" and auto_max_rounds is None
             if clean_cfgs is not None:
                 final_cfgs = clean_cfgs
             else:
@@ -686,8 +686,8 @@ class EventLogRoomsMixin:
                     final_access,
                     1 if bool(serial_writers) else 0,
                     clean_mcp or "lean",
-                    clean_auto_mode or ("group" if auto_mode is None else "off"),
-                    clean_auto_rounds if clean_auto_rounds is not None else DEFAULT_AUTO_MAX_ROUNDS,
+                    new_auto_mode,
+                    UNLIMITED_AUTO_MAX_ROUNDS if unlimited else clamp_auto_max_rounds(auto_max_rounds),
                     1 if (True if auto_compact is None else bool(auto_compact)) else 0,
                     now,
                     now,
@@ -707,7 +707,7 @@ class EventLogRoomsMixin:
         serial_writers: bool = False,
         mcp_profile: str = "lean",
         auto_mode: str = "group",
-        auto_max_rounds: int = DEFAULT_AUTO_MAX_ROUNDS,
+        auto_max_rounds: Optional[int] = None,
         auto_compact: bool = True,
     ) -> Dict[str, Any]:
         new_rid = f"room_{uuid.uuid4().hex[:8]}"

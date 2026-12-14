@@ -66,7 +66,7 @@ class GroupChat:
                 return reason
         if not self.queue.pending:
             return "idle"
-        if wave.round_num >= self.max_rounds:
+        if self.max_rounds and wave.round_num >= self.max_rounds:
             return "max_rounds"
         handle = next(iter(self.queue.pending))
         inputs = tuple(self.queue.pending.pop(handle))

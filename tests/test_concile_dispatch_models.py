@@ -136,7 +136,7 @@ def test_missing_required_fields_keep_their_precise_messages_and_null_means_abse
     stop = parse_request("stop_run", {"run_id": None, "seat_handle": "pi", "targets": None})
     assert stop.run_id is None and stop.seat_handles == ["pi"]
     room = parse_request("create_room", {"auto_max_rounds": None, "layout": None, "serial_writers": None})
-    assert (room.auto_max_rounds, room.layout, room.serial_writers) == (12, "stream", False)
+    assert (room.auto_max_rounds, room.layout, room.serial_writers) == (None, "stream", False)
 
 
 def test_action_checks_and_refusals_never_echo_secret_values():

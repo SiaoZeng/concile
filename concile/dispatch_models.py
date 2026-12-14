@@ -149,7 +149,7 @@ class CreateRoomRequest(DispatchRequest):
     serial_writers: bool = False
     mcp_profile: str = field(default="lean", metadata=_meta(**_MCP_PROFILE))
     auto_mode: str = field(default="group", metadata=_meta(**_AUTO_MODE))
-    auto_max_rounds: int = field(default=12, metadata=_meta(**_AUTO_MAX_ROUNDS))
+    auto_max_rounds: Optional[int] = field(default=None, metadata=_meta(**_AUTO_MAX_ROUNDS))
     auto_compact: bool = True
 
 

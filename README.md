@@ -5,7 +5,7 @@
 **Standalone Multi-Provider AI Group Chat & Consensus Workspace**  
 for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and **Hermes Desktop / CLI**
 
-[![Version](https://img.shields.io/badge/version-1.4.0-1A73E8)](#)
+[![Version](https://img.shields.io/badge/version-1.4.1-1A73E8)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-3776AB)](#)
 [![Protocol](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
@@ -26,7 +26,7 @@ for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and
 
 **Concile** lets you run **Antigravity**, **ChatGPT / Codex**, **Claude Code**, **Pi Coding Agent**, **OpenCode (ACP)**, **Antigravity/Hermes ACP**, **Hermes Agent**, your own **ACP agents** and **OpenAI-compatible HTTP endpoints** (local or remote) side by side inside a single synchronized group-chat room on your local workspace.
 
-- **Group chat is the default for new rooms.** A plain message gives each enabled seat a turn in order. Everyone can read the shared history. Start with an exact `@handle` to select the first speaker. An agent can request another reply with one leading address. Later mentions and `@user` never start another agent. Each call can cost credits. The default limit is 12 rounds including the opening round. Use Manual for a single round or `/discuss` for parallel peer review. Existing rooms keep their mode.
+- **Group chat is the default for new rooms.** A plain message gives each enabled seat a turn in order. Everyone can read the shared history. Start with an exact `@handle` to select the first speaker. An agent can request another reply with one leading address. Later mentions and `@user` never start another agent. Each call can cost credits. New group chats default to ∞. Select a round limit before sending or use Stop to end a chain of calls. Use Manual for a single round or `/discuss` for parallel peer review. Existing rooms keep their mode.
 - **Single-Layer Anti-Recursion & Lean MCP Diet:** `concile` MCP lives strictly on the host layer (`CONCILE_CHILD_SEAT=1` prevents child seats from spawning recursive Concile servers), and rooms default to `Lean MCPs` (toggleable to `Full MCPs` per room) with quick room-wide Effort & `/compact` controls.
 - **Shared Cross-Host State:** All desktop hosts share one local SQLite WAL database (`~/.concile/concile.db`, created empty on first launch) through a user-private single-owner worker (`~/.concile/run/worker.sock`, `0700`/`0600`).
 - **Zero External Python Runtime Dependencies:** Runs cleanly on pure **Python 3.9+ stdlib** and ships a pre-built, single-file, zero-network UI (`ui/dist/concile.html`, `509.5 KiB`, strict CSP `default-src 'none'`).

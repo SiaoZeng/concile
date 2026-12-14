@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from concile.autopilot import clamp_auto_max_rounds, normalize_auto_mode
-from concile.db_schema import DEFAULT_AUTO_MAX_ROUNDS
 from concile.turns.group import user_targets
 from concile.orchestrator_common import _MENTION_RE, parse_mentions
 from concile.redaction import normalize_seat_handle
@@ -374,7 +373,7 @@ def _plan_autopilot(state: RoundState, cmd: SendCommand, workflow_cmd: bool, ser
     max_rounds = clamp_auto_max_rounds(
         cmd.autopilot_max_rounds if cmd.autopilot_max_rounds is not None else state.room_auto_max_rounds)
     if _group_chat(state, cmd, workflow_cmd):
-        return AutopilotPlan(mode=mode, active=True, max_rounds=max_rounds or DEFAULT_AUTO_MAX_ROUNDS,
+        return AutopilotPlan(mode=mode, active=True, max_rounds=max_rounds,
                              session=SESSION_CONTINUE if cmd.continues_autopilot else SESSION_START, rolling=False)
     if cmd.continues_autopilot:
         session = SESSION_CONTINUE

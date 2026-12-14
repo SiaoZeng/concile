@@ -6,7 +6,7 @@ from test_concile_characterization import Harness
 
 @pytest.fixture
 def group(tmp_path, monkeypatch):
-    h = Harness(tmp_path, monkeypatch, auto_mode="group")
+    h = Harness(tmp_path, monkeypatch, auto_mode="group", auto_max_rounds=0)
     try:
         yield h
     finally:
@@ -15,10 +15,16 @@ def group(tmp_path, monkeypatch):
 
 def test_new_default_and_existing_mode(group):
     log = group.log
-    assert log.create_room()["auto_mode"] == "group"
+    for room in (log.create_room(), log.ensure_room(room_id="room_fresh")):
+        assert (room["auto_mode"], room["auto_max_rounds"]) == ("group", 0)
+    assert log.create_room(auto_max_rounds=False)["auto_max_rounds"] == 12
     for mode in ("off", "complete", "consensus", "group"):
         room = log.create_room(auto_mode=mode)
+        assert room["auto_max_rounds"] == (0 if mode == "group" else 12)
         assert log.ensure_room(room_id=room["room_id"], title="Renamed")["auto_mode"] == mode
+    capped = log.create_room(auto_max_rounds=12)
+    assert log.ensure_room(room_id=capped["room_id"], title="Renamed")["auto_max_rounds"] == 12
+    assert log.fork_room(capped["room_id"])["auto_max_rounds"] == 12
     assert log.create_room(auto_mode="typo")["auto_mode"] == "off"
 
 
@@ -92,15 +98,25 @@ def test_unrelated_work_stays_read_only_and_cannot_pause_group(group):
     assert h.orch.get_snapshot(h.room_id)["work_total"] == 1
 
 
-@pytest.mark.parametrize("cap, expected", [(0, 12), (2, 2)])
-def test_cycle_bound_and_recovery_by_normal_message(group, cap, expected):
+def test_unlimited_group_follows_explicit_requests_past_twelve_then_stops(group):
+    for _ in range(6):
+        group.providers["codex"].script(text="@pi Check")
+        group.providers["pi"].script(text="@codex Next")
+    group.providers["codex"].script(text="Finished")
+    out = group.finish(group.send_async("@codex Start"))["autopilot"]
+    assert (out["max_rounds"], out["rounds"], out["stop_reason"]) == (0, 13, "idle")
+    assert sum(len(p.calls) for p in group.providers.values()) == 13
+
+
+@pytest.mark.parametrize("cap", [1, 2, 12])
+def test_cycle_bound_and_recovery_by_normal_message(group, cap):
     h = group
     h.log.ensure_room(room_id=h.room_id, auto_max_rounds=cap)
     h.providers["codex"].default_text = "@pi Danke"
     h.providers["pi"].default_text = "@codex Gern"
     out = h.finish(h.send_async("@codex Start"))
     assert out["autopilot"]["stop_reason"] == "max_rounds"
-    assert sum(len(p.calls) for p in h.providers.values()) == expected
+    assert sum(len(p.calls) for p in h.providers.values()) == cap
     h.providers["pi"].script(text="OK")
     assert h.finish(h.send_async("@pi New question"))["autopilot"]["stop_reason"] == "idle"
 

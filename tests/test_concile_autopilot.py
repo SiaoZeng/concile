@@ -63,7 +63,7 @@ def test_room_autopilot_and_autocompact_settings_persist_and_fork(tmp_path: Path
             default_access_mode="full-access",
         )
         assert room["auto_mode"] == "group"
-        assert room["auto_max_rounds"] == 12
+        assert room["auto_max_rounds"] == 0
         assert room["auto_compact"] is True
 
         updated = log.ensure_room(

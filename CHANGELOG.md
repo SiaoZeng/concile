@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [1.4.1] — 2026-12-15
+
+### Changed
+- New group chats default to unlimited rounds (∞). The composer shows the current limit. Choose a finite limit before sending to bound repeated peer calls. Existing room settings are preserved, including a stored zero which now permits unlimited group rounds.
+
 ## [1.4.0] — 2026-12-15
 
 ### Changed
