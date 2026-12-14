@@ -64,6 +64,8 @@ def test_team_resumes_original_scope_after_status_without_acceptance_or_loop(par
     for _ in range(2):
         assert not dispatch(h, current).get("isError")
     finish(h, "team")
+    # A streaming wave can settle before the coordinator commits the new pause.
+    h.gates.wait_passed("note:work_pending#2")
     after = snap(h)
     assert len(h.log.list_runs(h.room_id)) == 3
     assert len(h.providers["pi"].calls) == 3 and len(h.providers["codex"].calls) == 2
