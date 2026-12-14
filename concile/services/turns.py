@@ -25,7 +25,7 @@ from concile.autopilot import (
     with_compact_baseline,
     with_compact_failure_cooldown,
 )
-from concile.dispatch_models import SendRequest
+from concile.dispatch_models import SendRequest, WorkReviewRequest
 from concile.event_log_rooms import RoomNotFoundError
 from concile.execution_ledger import (
     LeaseConflictError,
@@ -883,7 +883,10 @@ class TurnService:
             cfg["handle"]: self.instances.seat_access_policy(cfg, seat_scopes[cfg["handle"]][1], locale=locale)
             for cfg in targets}
         plan = self._plan_wave(spec, seat_scopes, target_policies)
-        if spec.work_resume and (plan.autopilot.session != SESSION_START or plan.question != "question"):
+        if isinstance(spec.work_resume, WorkReviewRequest):
+            if plan.autopilot.active or plan.question != "question":
+                self._reject_send(spec.request, WorkItemError(t("work.review_denied", locale)))
+        elif spec.work_resume and (plan.autopilot.session != SESSION_START or plan.question != "question"):
             self._reject_send(spec.request, WorkItemError(t("work.resume_denied", locale)))
         self._start_goals(spec)
         active_goal_id = spec.active_goal["goal_id"] if spec.active_goal else ""

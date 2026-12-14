@@ -89,6 +89,7 @@ from concile.turns.plan import (
     plan_btw_access,
     queued_turn_coalescible,
 )
+from concile.work_resume import review_context
 from concile.work_protocol import WORK_INSTRUCTION, confirm_projection, record_reply, work_context
 from concile.workspace_evidence import capture_workspace_anchor, compare_anchors, detect_git_root
 
@@ -1005,7 +1006,9 @@ class SeatTurn:
                 st.queued_notes.append(q_item)
         st.ap_instruction = self._autopilot_instruction()
         if not (st.sidecar or w.is_btw_slash or req.parsed_slash or req.workflow_prompt is not None or w.command_entry):
-            inbox = work_context(host.log, w.room_id, st.handle)
+            meta = (w.question_ev or {}).get("metadata", {})
+            inbox = (review_context(host.log, w.room_id, st.handle, meta["review_jobs"])
+                     if meta.get("work_review_round") else work_context(host.log, w.room_id, st.handle))
             st.work_revisions = inbox.get("revisions", {})
             st.work_feedback_seq = inbox.get("feedback_seq", 0)
             instructions = [inbox.get("text"), WORK_INSTRUCTION if st.ap_instruction else "", st.ap_instruction]
@@ -1538,13 +1541,14 @@ class SeatTurn:
             self._acknowledge(ev, usage, delivered, new_tid=new_tid, transport=transport,
                               receipt=self._history_receipt(bool(out.get("prompt_delivered", True))))
         work = []
+        changed_jobs: List[str] = []
         if (delivered is not None and not self.cancelled() and not st.isolated_command
                 and not self.req.parsed_slash and self.req.workflow_prompt is None and out.get("prompt_delivered", True)):
             if w.autopilot_active or st.work_revisions or st.work_feedback_seq:
                 # For a clipped response the adapter checked code fences before truncation.
                 if out.get("status_fields") != {}:
                     work = record_reply(host.log, w.room_id, st.handle, w.all_enabled_handles, ev, st.work_revisions,
-                                        autopilot=w.autopilot_active, reply=resp_text)
+                                        autopilot=w.autopilot_active, reply=resp_text, changed_jobs=changed_jobs)
                 confirm_projection(host.log, w.room_id, st.handle, st.work_revisions)
         if st.goal_id and st.attempt_id:
             self._checkpoint_goal(out, usage, event_id=ev["event_id"], resp_text=resp_text, new_tid=new_tid, elapsed_ms=elapsed_ms)
@@ -1570,6 +1574,7 @@ class SeatTurn:
             "text": resp_text,
             "event": ev,
             **({"work_items": work} if work else {}),
+            **({"work_changed": True} if changed_jobs else {}),
             **({"signal": seat_signal} if seat_signal is not None else {}),
             # A Stop reached the seat, which still delivered its answer: the answer is kept, the state stays
             # `completed`, and the Autopilot stop report lists the seat apart from the stopped ones (E-6).
@@ -1616,6 +1621,7 @@ class SeatTurn:
         rate_limits_payload = out.get("rate_limits") if isinstance(out.get("rate_limits"), dict) else None
         ranges = self._history_receipt(bool(out.get("prompt_delivered", True))).get("projected_ranges")
         work_delivered = delivered is not None and out.get("prompt_delivered", True)
+        question = (w.question_ev or {}).get("metadata", {})
         feedback = {}
         if st.work_feedback_seq:
             feedback = ({"work_feedback_seq": st.work_feedback_seq} if work_delivered
@@ -1644,6 +1650,8 @@ class SeatTurn:
                 **({"delivered_seqs": delivered} if delivered is not None else {}),
                 **({"work_projection": dict(st.work_revisions)} if st.work_revisions and work_delivered else {}),
                 **feedback,
+                **({"work_review_round": True, "work_pause_seq": question["work_pause_seq"]}
+                   if question.get("work_review_round") else {}),
                 **({"slash": slash.name} if slash else {}),
                 **({"work_check_id": w.work_check_id} if st.observation else {}),
                 **({"btw_sidecar": True} if not st.observation and (st.sidecar or out.get("btw_sidecar")) else {}),
