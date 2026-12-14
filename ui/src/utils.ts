@@ -133,6 +133,13 @@ export function formatTime(ts: number): string {
   }
 }
 
+/** Running counters in the live view and work dialog keep ticking during unchanged long polls. */
+export function formatElapsed(seconds: number): string {
+  const n = Math.max(0, Math.floor(seconds));
+  const hours = n >= 3600 ? t('time.hour', { n: Math.floor(n / 3600) }) + ' ' : '';
+  return hours + t('time.min', { n: Math.floor(n / 60) % 60 }) + ' ' + t('work.seconds', { n: n % 60 });
+}
+
 export function formatRelativeAge(ts: number): string {
   if (!ts) return '';
   const diffSec = Math.max(0, Math.floor(Date.now() / 1000 - ts));

@@ -2,7 +2,7 @@ import { getLocale, localizedSeatStatus, t } from './i18n';
 import { escapeHtml, StreamingMarkdownView } from './markdown';
 import { D, editDraft, H, pruneStoppingRoom, reportDraftError, S, ST } from './state';
 import type { LiveCardRefs, Room, SeatRunState } from './types';
-import { announce, providerBadgeMeta, providerClass, seatSupportsLiveSteer, showToast, stripModelPath } from './utils';
+import { announce, formatElapsed, providerBadgeMeta, providerClass, seatSupportsLiveSteer, showToast, stripModelPath } from './utils';
 
 function rescueDraftToComposer(roomId: string, handle: string, draft: string): void {
   const clean = draft.trim();
@@ -231,7 +231,7 @@ function updateProgress(refs: LiveCardRefs, handle: string, runId: string, st: S
   refs.progressEl.hidden = true;
   if (hide) return;
   const text = st.partial_text || '';
-  if (!refs.repeatedMarker && text !== refs.lastText && (text.match(/^\s*`?\[CONCILE_STATUS\s+[^\]\n]+\]/gm)?.length || 0) >= 2) {
+  if (!refs.repeatedMarker && text !== refs.lastText && (text.match(/^[ \t]*`?\[CONCILE_STATUS\s+status\s*=/gim)?.length || 0) >= 2) {
     refs.repeatedMarker = true;
   }
   const peer = S.allEvents.slice().reverse().find(e => e.metadata?.autopilot_event === 'peer_request'
@@ -242,7 +242,13 @@ function updateProgress(refs: LiveCardRefs, handle: string, runId: string, st: S
     const now = Date.now() / 1000;
     const age = (at: number) => Math.max(0, Math.floor(now - at));
     const facts: string[] = [];
+    // Quiet notices arrive once. Render the clock from the original time even on unchanged polls.
+    if (st.quiet_since) {
+      const duration = formatElapsed(age(st.quiet_since));
+      facts.push(t(st.quiet_tool ? 'work.quietTool' : 'work.quiet', { duration }));
+    }
     if (refs.repeatedMarker) facts.push(t('ctx.repeat'));
+    if (ST.workDrafts.some(d => d.run_id === runId && d.source === handle)) facts.push(t('work.unsent'));
     if (peer) {
       const m = peer.metadata;
       facts.push(t('ctx.wait', { source: m.source_seat, seat: handle, age: age(source?.created_at || peer.created_at) }),
@@ -252,7 +258,7 @@ function updateProgress(refs: LiveCardRefs, handle: string, runId: string, st: S
     if (st.last_progress_at) facts.push(t('ctx.progress', { age: age(st.last_progress_at) }));
     refs.progressEl.textContent = facts.join(' · ');
     refs.progressEl.hidden = !facts.length;
-    if (peer || st.last_progress_at) refs.progressTimer = window.setTimeout(tick, 1000);
+    if (peer || st.last_progress_at || st.quiet_since) refs.progressTimer = window.setTimeout(tick, 1000);
   }
   tick();
 }
@@ -339,7 +345,7 @@ export function reconcileLiveZone(room: Room): void {
 
     updateProgress(refs, handle, runId, st, isStopping || !isActive);
 
-    const act = st.activity || '';
+    const act = st.quiet_since ? '' : st.activity || '';
     if (act !== refs.lastActivity) {
       refs.lastActivity = act;
       if (act) {

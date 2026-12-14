@@ -18,6 +18,8 @@ export interface UsageRow {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  missingSplit?: boolean;
+  missingTotal?: boolean;
   costUsd: number;
   /** Replies whose provider reported no cost (their cost is unknown, not zero). */
   unpricedTurns: number;
@@ -41,9 +43,18 @@ const num = (v: unknown): number => {
   return Number.isFinite(n) && n > 0 ? n : 0;
 };
 
-function addTo(row: UsageRow, usage: Record<string, unknown>, cost: number | null): void {
+/** Thread counters and the last context sample must never be charged as a turn. */
+export function turnUsage(raw: Record<string, any>): Record<string, any> {
+  return raw.token_scope === 'thread' ? { ...raw.turn_usage, total_tokens: raw.turn_tokens } : raw;
+}
+
+function addTo(row: UsageRow, raw: Record<string, unknown>, cost: number | null): void {
   row.turns += 1;
-  if (usage.token_scope === 'thread') usage = {total_tokens: usage.turn_tokens};
+  const usage = turnUsage(raw);
+  if (raw.token_scope === 'thread') {
+    if (usage.input_tokens == null || usage.output_tokens == null) row.missingSplit = true;
+    if (usage.total_tokens == null) row.missingTotal = true;
+  }
   const input = num(usage.input_tokens);
   const output = num(usage.output_tokens);
   row.inputTokens += input;
@@ -106,8 +117,10 @@ function usageTable(rows: UsageRow[], total: UsageRow, keyHeader: string, keyLab
     const cost = row.turns === row.unpricedTurns ? '—' : formatUsd(row.costUsd);
     const costCell = mk('td', 'num', row.unpricedTurns && row.turns !== row.unpricedTurns ? `${cost}*` : cost);
     if (row.unpricedTurns) costCell.title = t('costs.unpriced', { count: row.unpricedTurns });
-    tr.append(th, mk('td', 'num', nf.format(row.turns)), mk('td', 'num', nf.format(row.inputTokens)),
-      mk('td', 'num', nf.format(row.outputTokens)), mk('td', 'num', nf.format(row.totalTokens)), costCell);
+    const cell = (n: number, partial?: boolean) =>
+      mk('td', 'num', partial ? n ? `≥${nf.format(n)}` : '—' : nf.format(n));
+    tr.append(th, cell(row.turns), cell(row.inputTokens, row.missingSplit),
+      cell(row.outputTokens, row.missingSplit), cell(row.totalTokens, row.missingTotal), costCell);
     return tr;
   };
   for (const row of rows) body.appendChild(line(row, keyLabel(row.key)));

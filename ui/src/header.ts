@@ -1,6 +1,7 @@
 import { getLocale, LOCALE_OPTIONS, normalizeLocale, setLocale, t, type Locale } from './i18n';
 import { D, H, S, ST } from './state';
 import { openCostDashboard } from './costs';
+import { openWork, openWorkCount } from './work';
 import { browserNotificationsOn, toggleBrowserNotifications } from './notify';
 import { confirmDialog, mk } from './utils';
 
@@ -37,6 +38,7 @@ export function updateHeader(): void {
     customWsEditing: S.customWsEditing,
     wsCount: ST.catalog?.workspaces?.length || 0,
     bell: browserNotificationsOn(),
+    work: openWorkCount(),
   });
   if (key === S.lastHeaderKey) return;
   S.lastHeaderKey = key;
@@ -259,7 +261,13 @@ export function updateHeader(): void {
   costsBtn.setAttribute('aria-haspopup', 'dialog');
   costsBtn.onclick = openCostDashboard;
 
-  headerRight.append(accSeg, laySeg, cfgBtn, costsBtn, bell, langSel);
+  const count = openWorkCount();
+  const work = mk('button', 'work-btn', t('work.open'));
+  work.id = 'concile-work-btn';
+  work.setAttribute('aria-haspopup', 'dialog');
+  work.onclick = openWork;
+  if (count) work.append(mk('span', undefined, String(count)));
+  headerRight.append(accSeg, laySeg, cfgBtn, work, costsBtn, bell, langSel);
   D.elHeader.append(toggleSide, titleInput, wsWrap, headerRight);
 }
 

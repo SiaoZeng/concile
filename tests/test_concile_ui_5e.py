@@ -248,6 +248,43 @@ assert.equal(s.eventsScanned, events.length);
 """)
 
 
+def test_thread_token_usage_distinguishes_input_cache_and_context():
+    _run("export { turnUsage, aggregateUsage } from './src/costs.ts';"
+         "export { tokenHint } from './src/transcript.ts';"
+         "export { setLocale } from './src/i18n.ts';"
+         "export { summarizeSeatContext } from './src/composer.ts';", r"""
+ui.setLocale('en', false);
+const raw = { token_scope: 'thread', total_tokens: 70000000, input_tokens: 0, output_tokens: 0,
+  last: { totalTokens: 550000 }, turn_tokens: 116,
+  turn_usage: { input_tokens: 110, output_tokens: 6, cache_read_tokens: 99 } };
+const reply = usage => ({ author_seat: 'x', kind: 'proposal', metadata: { run_id: 'run', usage } });
+const summary = ui.aggregateUsage([reply(raw)]);
+for (const row of [summary.bySeat[0], summary.byInstance[0], summary.total]) {
+  assert.equal(row.inputTokens, 110);
+  assert.equal(row.outputTokens, 6);
+  assert.equal(row.totalTokens, 116);
+  assert.ok(!row.missingSplit && !row.missingTotal);
+}
+const turn = ui.turnUsage(raw);
+assert.equal(ui.tokenHint(turn.input_tokens, turn.output_tokens, turn.cache_read_tokens),
+  'in 110 / out 6 tok\nInput includes 99 cached and 11 uncached tokens');
+assert.equal(ui.tokenHint(110, 6), 'in 110 / out 6 tok');
+assert.equal(ui.tokenHint(110, 6, 111), 'in 110 / out 6 tok');
+const legacy = { ...raw, turn_usage: undefined };
+assert.deepEqual(ui.turnUsage(legacy), { total_tokens: 116 });
+const mixed = ui.aggregateUsage([reply(raw), reply(legacy)]).total;
+assert.equal(mixed.inputTokens, 110);
+assert.equal(mixed.totalTokens, 232);
+assert.equal(mixed.missingSplit, true);
+assert.equal(ui.aggregateUsage([reply({ ...legacy, turn_tokens: null })]).total.missingTotal, true);
+assert.equal(ui.summarizeSeatContext(raw, 1000000).label, 'Context 550k/1.0M · 55%');
+assert.equal(ui.summarizeSeatContext(raw, 0).label, 'Context 550k');
+assert.equal(ui.summarizeSeatContext({ ...raw, last: null }, 0), null);
+ui.setLocale('de', false);
+assert.equal(ui.summarizeSeatContext(raw, 0).label, 'Kontext 550k');
+""")
+
+
 _FAKE_DOM = r"""
 class El {
   constructor(tag) { Object.assign(this, { tagName: tag.toUpperCase(), children: [], attrs: {}, _t: '', className: '', id: '', type: '' }); }

@@ -259,18 +259,22 @@ function formatCompactTokens(n: number): string {
   return String(Math.round(n));
 }
 
-function summarizeSeatContext(usage: Record<string, any> | undefined, ctxWin: number): { label: string; level: 'ok' | 'warn' | 'danger' } | null {
+export function summarizeSeatContext(usage: Record<string, any> | undefined, ctxWin: number): { label: string; level: 'ok' | 'warn' | 'danger' } | null {
   if (!usage || typeof usage !== 'object') return null;
+  const context = (value: string) => t('composer.context', { value });
   const lastObj = usage.last && typeof usage.last === 'object' ? usage.last : null;
   const lastTok = Number(lastObj?.totalTokens ?? lastObj?.inputTokens ?? 0);
   if (ctxWin > 0 && lastTok <= 0) {
     const prefix = lastObj?.compacted ? t('composer.ctxCompacted') : '–';
-    return { label: `${prefix} / ${formatCompactTokens(ctxWin)}`, level: 'ok' };
+    return { label: context(`${prefix} / ${formatCompactTokens(ctxWin)}`), level: 'ok' };
   }
   if (ctxWin > 0 && lastTok > 0) {
     const pct = Math.min(999, Math.round((lastTok / ctxWin) * 100));
     const level = pct >= 80 ? 'danger' : pct >= 65 ? 'warn' : 'ok';
-    return { label: `${formatCompactTokens(lastTok)}/${formatCompactTokens(ctxWin)} · ${pct}%`, level };
+    return { label: context(`${formatCompactTokens(lastTok)}/${formatCompactTokens(ctxWin)} · ${pct}%`), level };
+  }
+  if (usage.token_scope === 'thread') {
+    return lastTok > 0 ? { label: context(formatCompactTokens(lastTok)), level: 'ok' } : null;
   }
   const totalTok = Number(usage.total_tokens ?? usage.totalTokens ?? 0);
   const cacheTok = Number(usage.cache_read_tokens ?? 0);

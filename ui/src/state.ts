@@ -15,6 +15,8 @@ import type {
   SeatConfig,
   SeatSessionRecord,
   SlashCommandSpec,
+  WorkDraft,
+  WorkItem,
   WorkflowRecord,
   WorktreePatchPreview,
   WorktreeRecord,
@@ -47,6 +49,8 @@ export interface AppState {
   pendingInteractions: PendingInteraction[];
   workspaceRecoveryInteractions: PendingInteraction[];
   roomAttachments: AttachmentRecord[];
+  workItems: WorkItem[];
+  workDrafts: WorkDraft[];
   roomWorkflows: WorkflowRecord[];
   roomWorktrees: WorktreeRecord[];
   worktreePatchPreview: WorktreePatchPreview | null;
@@ -69,6 +73,8 @@ export const store = new Store<AppState>({
   pendingInteractions: [],
   workspaceRecoveryInteractions: [],
   roomAttachments: [],
+  workItems: [],
+  workDrafts: [],
   roomWorkflows: [],
   roomWorktrees: [],
   worktreePatchPreview: null,
