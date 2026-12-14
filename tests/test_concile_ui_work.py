@@ -56,6 +56,8 @@ def test_browser_unconfirmed_draft_live_clocks_and_explicit_forward():
     const state = {status:'streaming',provider:'claude',quiet_since:now-900,quiet_tool:true,
       activity:'stale message',partial_text:'[CONCILE_STATUS status=handoff to=@b]\n[CONCILE_STATUS status=discuss to=@b'};
     const actions = [];
+    let releaseCatalog;
+    const catalogReady = new Promise(resolve => { releaseCatalog = resolve; });
     const snap = () => ({room, rooms:[room], events:[], runs:[], locale:'en', work_drafts:actions.length ? [] : [draft],
       work_items:actions.length ? [{...draft, item_id:'wi_1', revision:1, kind:'request', state:'forwarded',
         room_id:'r', created_at:now-300, updated_at:now, allowed_next:['cancelled'], due_at:now-60}] : [],
@@ -66,9 +68,22 @@ def test_browser_unconfirmed_draft_live_clocks_and_explicit_forward():
       if (!req.url().endsWith('/api/tool')) return route.abort();
       const {name,arguments:args} = req.postDataJSON();
       if (name==='concile_app_dispatch') actions.push(args);
-      return route.fulfill({json:{structuredContent:name==='concile_app_catalog'? {} : snap()}});
+      if (name === 'concile_app_catalog') {
+        await catalogReady;
+        return route.fulfill({json:{structuredContent:{providers:{},workspaces:[]}}});
+      }
+      return route.fulfill({json:{structuredContent:snap()}});
     });
-    await open();
+    await page.goto(url);
+    // Keyboard input can straddle the asynchronous catalog refresh on first open.
+    const button = page.locator('#concile-work-btn');
+    await button.focus();
+    const old = await button.elementHandle();
+    releaseCatalog();
+    await page.waitForFunction(node => !node.isConnected, old);
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'concile-work-btn');
+    await page.keyboard.press('Enter');
+    await page.locator('.work-dialog').waitFor();
     const live = page.locator('.peer-progress');
     await live.filter({hasText:'Repeated status'}).waitFor();
     assert.match(await live.textContent(),/15m/);

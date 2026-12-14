@@ -17,6 +17,12 @@ Für eine Entscheidung sind Fassung und bei Zustimmung oder Ablehnung eine Begr�
 - Pro Antwort berücksichtigt Concile die letzten 64 adressierten Empfänger und höchstens 16 strukturierte Meldungen. Im Aufgabenfenster stehen die 100 neuesten Einträge mit offenen Einträgen zuerst. Der nächste normale Turn erhält bis zu zwölf relevante Datensätze innerhalb von 6.500 Zeichen. Eine versuchte Live-Zustellung darf nicht automatisch wiederholt werden. Weiterleitung und ausdrückliche Empfangsbestätigung sind getrennte Zustände.
 - In der Live-Ansicht ist das Alter der letzten Rückmeldung von der Dauer des Turns zu unterscheiden. Auch bei einem offenen Werkzeug kann der Text länger unverändert bleiben. Eine Ruhephase beweist weder einen Absturz noch die Fertigstellung.
 
+### Welche Texte werden gekürzt?
+
+Der Live-Text hat ein Budget von 120.000 Zeichen, ein separater Denkstream von 16.000. Bei Überlänge bleiben nach der Bereinigung jeweils Anfang und Ende sichtbar. Auch der gespeicherte Zwischenstand kann daher eine Lücke enthalten. Die native Sitzung eines Providers enthält gegebenenfalls weitere Werkzeugausgaben und interne Daten.
+
+Davon unabhängig verteilt Concile beim nächsten Prompt das Kontextbudget auf mehrere Nachrichten. Standardmäßig sind es 120.000 Zeichen insgesamt, davon höchstens 80.000 für die neueste Nachricht. Die tatsächlich übermittelten Ausschnitte hängen vom übrigen Kontext ab. Für einen eigenen Zwischenstand im selben nachgewiesenen Provider-Thread genügt ein kurzer Auszug.
+
 ### Protokoll für Seats
 
 Jede unabhängige Meldung belegt eine Zeile unmittelbar vor dem Abschluss. Ein Beispiel für eine weiterlaufende Berechnung und eine parallele Prüfung folgt.
