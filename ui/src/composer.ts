@@ -5,6 +5,7 @@ import {
   decodeHtmlEntities,
   detectActiveSlash,
   formatBytes,
+  mk,
   parseLeadingSlashQuery,
   providerBadgeMeta,
   resolvePreviewTargets,
@@ -147,7 +148,8 @@ export function updateRoutePreview(): void {
   const raw = D.elComposerTa.value;
   const activeSlash = detectActiveSlash(raw);
   const isGoal = activeSlash?.cmd === 'goal';
-  const { targets, isMention } = resolvePreviewTargets(raw, ST.currentRoom.seat_configs, activeSlash?.cmd);
+  const group = !activeSlash && ST.currentRoom.auto_mode === 'group';
+  const { targets, isMention } = resolvePreviewTargets(raw, ST.currentRoom.seat_configs, activeSlash?.cmd, group);
   const names = targets.map((t) => `@${t.handle}`).join(', ') || t('composer.noOneActive');
   const busy = getBusySeats();
   const busyTargets = targets.filter((t) => busy.has(t.handle)).map((t) => `@${t.handle}`);
@@ -169,7 +171,9 @@ export function updateRoutePreview(): void {
     }
   }
   const isUnmatchedMention = isMention && targets.length === 0;
-  const base = isMention
+  const base = group
+    ? (isUnmatchedMention ? t('composer.groupInvalid') : t('composer.groupHint', { names }))
+    : isMention
     ? `${isUnmatchedMention ? '⚠ ' : ''}${t('composer.routeTargeted', { slashTag, names })}`
     : t('composer.routeGroup', { slashTag, names });
   const matchedSlash = activeSlash
@@ -331,10 +335,7 @@ export function updateMentionBar(): void {
     updateRoutePreview();
   };
 
-  const slashChip = document.createElement('button');
-  slashChip.type = 'button';
-  slashChip.className = 'mention-chip slash-chip';
-  slashChip.textContent = t('composer.commandsChip');
+  const slashChip = mk('button', 'mention-chip slash-chip', t('composer.commandsChip'));
   slashChip.title = t('composer.commandsTitle');
   slashChip.onclick = () => {
     if (S.slashPopupOpen) {
@@ -355,29 +356,21 @@ export function updateMentionBar(): void {
   };
   D.elMentionBar.appendChild(slashChip);
 
-  const attachChip = document.createElement('button');
-  attachChip.type = 'button';
-  attachChip.className = 'mention-chip attach-chip';
-  attachChip.textContent = t('composer.attachChip');
+  const attachChip = mk('button', 'mention-chip attach-chip', t('composer.attachChip'));
   attachChip.title = t('composer.attachTitle');
   attachChip.onclick = () => D.elAttachInput.click();
   D.elMentionBar.appendChild(attachChip);
 
-  const allChip = document.createElement('button');
-  allChip.type = 'button';
-  allChip.className = 'mention-chip';
-  allChip.textContent = t('composer.allChip');
+  const allChip = mk('button', 'mention-chip', t('composer.allChip'));
   allChip.onclick = () => {
-    editDraft(D.elComposerTa.value.replace(/^(@[A-Za-z0-9\u4e00-\u9fff._-]+\s+)+/, ''));
+    editDraft(D.elComposerTa.value.replace(/^\s*(@[A-Za-z0-9\u4e00-\u9fff._-]+[:,]?(?:\s+|$))+/, ''));
     D.elComposerTa.focus();
     updateRoutePreview();
   };
   D.elMentionBar.appendChild(allChip);
 
   for (const cfg of room.seat_configs) {
-    const chip = document.createElement('button');
-    chip.type = 'button';
-    chip.className = 'mention-chip';
+    const chip = mk('button', 'mention-chip');
     if (!cfg.enabled) chip.style.opacity = '0.5';
     const tag = shortModelTag(cfg);
     const hRaw = cfg.handle.toLowerCase();
@@ -411,14 +404,14 @@ export function updateMentionBar(): void {
     effSel.title = t('composer.effortTitle');
     effSel.setAttribute('aria-label', t('composer.effortTitle'));
     if (!commonEffort) {
-      const mixedOpt = document.createElement('option');
+      const mixedOpt = mk('option');
       mixedOpt.value = '';
       mixedOpt.textContent = `⚡ ${t('composer.effortMixed')}`;
       mixedOpt.selected = true;
       effSel.appendChild(mixedOpt);
     }
     for (const lvl of effortLevels) {
-      const opt = document.createElement('option');
+      const opt = mk('option');
       opt.value = lvl;
       opt.textContent = `⚡ ${lvl}`;
       if (lvl === commonEffort) opt.selected = true;
@@ -434,19 +427,19 @@ export function updateMentionBar(): void {
     D.elMentionBar.appendChild(effSel);
   }
 
-  // Room-wide Autopilot selector (rendered only when worker supports auto_mode)
+  // Only show the conversation mode when the server provides it.
   if (room.auto_mode !== undefined) {
-    const curAuto = room.auto_mode === 'consensus' || room.auto_mode === 'complete' ? room.auto_mode : 'off';
-    const autoSel = document.createElement('select');
-    autoSel.className = `effort-quick-sel auto-quick-sel${curAuto !== 'off' ? ' auto-active' : ''}`;
+    const curAuto = room.auto_mode;
+    const autoSel = mk('select', `effort-quick-sel auto-quick-sel${curAuto !== 'off' ? ' auto-active' : ''}`);
     autoSel.title = t('composer.autoTitle');
     autoSel.setAttribute('aria-label', t('composer.autoTitle'));
     for (const [val, labelKey] of [
+      ['group', 'composer.autoGroup'],
       ['off', 'composer.autoOff'],
       ['consensus', 'composer.autoConsensus'],
       ['complete', 'composer.autoComplete'],
     ] as const) {
-      const opt = document.createElement('option');
+      const opt = mk('option');
       opt.value = val;
       opt.textContent = t(labelKey);
       if (val === curAuto) opt.selected = true;
@@ -454,7 +447,7 @@ export function updateMentionBar(): void {
     }
     autoSel.onchange = () => {
       const curRoom = ST.currentRoom;
-      const nextAuto = autoSel.value as 'off' | 'consensus' | 'complete';
+      const nextAuto = autoSel.value as typeof curAuto;
       if (!curRoom || (curRoom.auto_mode || 'off') === nextAuto) return;
       H.optimisticRoomPatch(curRoom.room_id, { auto_mode: nextAuto });
       void H.dispatch({ action: 'update_room', room_id: curRoom.room_id, auto_mode: nextAuto }).catch(H.handleActionError);
@@ -545,9 +538,9 @@ export function updateComposerActions(): void {
   if (!ST.currentRoom) return;
   const isRunning = ST.activeRuns.some((r) => r.status === 'running');
   pruneStoppingRoom(ST.currentRoom.room_id);
-  const hasEvents = S.allEvents.length > 0;
+  const canDiscuss = S.allEvents.length > 0 && ST.currentRoom.auto_mode !== 'group';
   const stopping = S.stoppingRooms.has(ST.currentRoom.room_id);
-  const key = `${getLocale()}:${S.dispatching}:${isRunning}:${hasEvents}:${ST.currentRoom.room_id}:${stopping}`;
+  const key = `${getLocale()}:${S.dispatching}:${isRunning}:${canDiscuss}:${ST.currentRoom.room_id}:${stopping}`;
   if (key === S.lastActionKey) return;
   S.lastActionKey = key;
   H.syncAutopilotPauseCards?.();
@@ -569,7 +562,7 @@ export function updateComposerActions(): void {
     stopBtn.disabled = stopping;
     stopBtn.onclick = () => void H.requestStop(roomId);
     D.elComposerActions.appendChild(stopBtn);
-  } else if (hasEvents) {
+  } else if (canDiscuss) {
     const discBtn = document.createElement('button');
     discBtn.className = 'btn';
     discBtn.title = t('composer.discussTitle');

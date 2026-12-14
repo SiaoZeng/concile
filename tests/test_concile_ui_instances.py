@@ -603,7 +603,7 @@ def test_browser_instance_ui_list_secret_refs_and_seat_choice(tmp_path: Path, mo
                  time.time(), time.time()))
         orch.instances.reload_provider_instances()
         room = log.create_room(
-            title="Instance UI Room", auto_max_rounds=20,
+            title="Instance UI Room", auto_mode="complete", auto_max_rounds=20,
             workspace_path=str(tmp_path / "workspace"),
             seat_configs=[
                 {"handle": "neon", "label": "Neon", "provider": "antigravity", "model": "gemini-4-neon",

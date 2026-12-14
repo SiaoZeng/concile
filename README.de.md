@@ -5,7 +5,7 @@
 **Eigenständiger Multi-Provider-KI-Gruppenchat & Konsens-Arbeitsbereich**  
 für **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop** und **Hermes Desktop / CLI**
 
-[![Version](https://img.shields.io/badge/Version-1.3.2-1A73E8)](#)
+[![Version](https://img.shields.io/badge/Version-1.4.0-1A73E8)](#)
 [![Lizenz: MIT](https://img.shields.io/badge/Lizenz-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20nur%20Stdlib-3776AB)](#)
 [![Protokoll](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
@@ -26,7 +26,7 @@ für **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop** und
 
 Mit **Concile** arbeitest du mit **Antigravity**, **ChatGPT / Codex**, **Claude Code**, **Pi Coding Agent**, **OpenCode (ACP)**, **Antigravity-/Hermes-ACP**, **Hermes Agent**, eigenen **ACP-Agents** und **OpenAI-kompatiblen HTTP-Endpunkten** (lokal oder entfernt) gleichzeitig in einem gemeinsamen, synchronisierten Gruppenchat direkt auf deinem lokalen Projektverzeichnis.
 
-- **Echter paralleler Multi-Seat-Konsens:** Eine Nachricht oder ein Slash-Befehl startet alle aktivierten Seats **standardmäßig parallel** (pro Raum optional auf `Serial` umschaltbar) — jeder Seat sieht den gemeinsamen Verlauf, reagiert auf `@seat` oder führt strukturierte `/discuss`-Peer-Diskussionen mit Widerspruchserkennung.
+- **Neue Räume starten im Gruppenchat.** Auf eine normale Nachricht antworten alle aktiven Agenten nacheinander. Alle können mitlesen. Ein exakter `@Name` am Anfang wählt den ersten Sprecher. Ein Agent kann mit genau einer führenden Adresse um eine weitere Antwort bitten. Spätere Erwähnungen und `@user` starten keinen Agenten. Jeder Aufruf kann Kosten verursachen. Standardmäßig sind es höchstens zwölf Runden einschließlich der ersten. Für eine einzelne Runde gibt es den manuellen Modus, für parallele Gegenprüfungen `/discuss`. Bestehende Räume behalten ihren Modus.
 - **Single-Layer Anti-Recursion & Lean MCP-Diät:** `concile` MCP läuft ausschließlich auf der Host-Ebene (`CONCILE_CHILD_SEAT=1` verhindert rekursive Child-Server), und Räume starten im schnellen `Lean MCPs`-Profil (pro Raum auf `Full MCPs` umschaltbar) inkl. 1-Klick-Effort-Wahl & `/compact`-Kontextanzeige.
 - **Host-übergreifend synchronisiert:** Alle Desktop-Clients teilen sich eine lokale SQLite-WAL-Datenbank (`~/.concile/concile.db`, wird beim ersten Start sauber neu angelegt) über einen langlebigen, benutzerprivaten Worker (`~/.concile/run/worker.sock`, Rechte `0700`/`0600`).
 - **Keine externen Python-Laufzeitabhängigkeiten:** Läuft vollständig auf der **Python 3.9+ Standardbibliothek** und liefert ein vorgebautes, netzwerkfreies Single-File-UI-Bundle (`ui/dist/concile.html`, `509.5 KiB`, strikte CSP `default-src 'none'`).

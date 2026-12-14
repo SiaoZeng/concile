@@ -1077,9 +1077,10 @@ function signalAndWait(trigger, ack, timeoutMs = 8000) {
   );
 
   // Room runtime bar: Lean/Full MCP + Auto-Compact toggle
-  await page.locator('.room-runtime-bar .seg').nth(1).locator('button').nth(1).click();
+  const mcp = page.locator('.room-runtime-bar .seg').last().locator('button').nth(1);
+  await mcp.click();
   await page.waitForFunction(
-    () => document.querySelectorAll('.room-runtime-bar .seg')[1]?.querySelectorAll('button')[1]?.classList.contains('active'),
+    () => Array.from(document.querySelectorAll('.room-runtime-bar .seg')).pop()?.querySelectorAll('button')[1]?.classList.contains('active'),
     undefined,
     { timeout: 4000 },
   );

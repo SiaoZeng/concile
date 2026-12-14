@@ -205,7 +205,7 @@ function updateProgress(refs: LiveCardRefs, handle: string, runId: string, st: S
   refs.progressEl.hidden = true;
   if (hide) return;
   const text = st.partial_text || '';
-  if (!refs.repeatedMarker && text !== refs.lastText && (text.match(/^[ \t]*`?\[CONCILE_STATUS\s+status\s*=/gim)?.length || 0) >= 2) {
+  if (ST.currentRoom?.auto_mode !== 'group' && !refs.repeatedMarker && text !== refs.lastText && (text.match(/^[ \t]*`?\[CONCILE_STATUS\s+status\s*=/gim)?.length || 0) >= 2) {
     refs.repeatedMarker = true;
   }
   const peer = S.allEvents.slice().reverse().find(e => e.metadata?.autopilot_event === 'peer_request'

@@ -152,7 +152,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
           }
         };
         note.appendChild(replyBtn);
-      } else if (ev.metadata?.resumable !== false) {
+      } else if (pauseAutoMode !== 'group' && ev.metadata?.resumable !== false) {
         const isPrimary = reasonCode === 'stagnation' || reasonCode === 'max_rounds' || reasonCode === 'seat_timeout';
         const contBtn = mk('button', `btn${isPrimary ? ' btn-primary' : ''} autopilot-pause-btn`, t('autopilot.continueBtn'));
         contBtn.dataset.pauseAction = 'continue';
@@ -170,8 +170,8 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
       }
       return note;
     }
-    const note = mk('div', 'sys-note', ev.content);
-    return note;
+    return mk('div', ev.metadata?.auto_mode === 'group' ? 'sys-note group-notice' : 'sys-note',
+      ev.display_content ?? ev.content);
   }
 
   const cfg = seatByHandle.get(ev.author_seat);
@@ -224,7 +224,8 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
     head.appendChild(apPill);
   }
 
-  const strippedContent = ev.content.replace(/\s*`?\[CONCILE_STATUS\s+[^\]]+\]`?\s*$/i, '').trimEnd();
+  const strippedContent = ev.metadata?.auto_mode === 'group' ? ev.content :
+    ev.content.replace(/\s*`?\[CONCILE_STATUS\s+[^\]]+\]`?\s*$/i, '').trimEnd();
 
   if ((ev.kind === 'proposal' || ev.kind === 'critique') && ev.author_seat !== 'user') {
     const decBtn = mk('button', 'msg-decision-btn', t('msg.recordDecisionBtn'));
@@ -467,7 +468,7 @@ export function syncAutopilotPauseCards(): void {
     note.classList.toggle('superseded', !isActive);
     const btn = note.querySelector<HTMLButtonElement>('.autopilot-pause-btn');
     if (!btn) continue;
-    btn.style.display = isActive ? '' : 'none';
+    btn.style.display = isActive && !(btn.dataset.pauseAction === 'continue' && ST.currentRoom?.auto_mode === 'group') ? '' : 'none';
     if (btn.dataset.pauseAction === 'work') {
       syncReview(note, isActive ? seq : -1);
       if (!ST.workBlockers) continue;

@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [1.4.0] — 2026-12-15
+
+### Changed
+- New rooms use sequential group chat with explicit peer turns. The initial speakers see previous replies, addressed requests travel in full, and a finite round limit bounds automatic calls. Existing rooms retain their mode.
+- Group chat keeps work records read-only. A completed reply ends its chain without a status footer or a room-wide check for pending work. The composer explains shared visibility, possible additional calls and manual mode.
+
 ### Added
 - **Resume teamwork** starts a separate, explicitly confirmed Autopilot session from a job pause. It preserves pending acceptance, revalidates the original team and shares full protected job records for independent review.
 - **Ask for status** sends one confirmed chat round to the seats responsible for running or waiting jobs. The pause card separates recorded states, reminders, scheduled checks and outstanding human reviews.

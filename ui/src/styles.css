@@ -1415,6 +1415,7 @@ html, body {
   padding: 4px 11px;
 }
 
+.sys-note.group-notice,
 .sys-note.autopilot-paused {
   display: flex;
   align-items: center;
@@ -1980,6 +1981,7 @@ html, body {
 }
 
 .route-preview {
+  overflow-wrap: anywhere;
   margin-left: auto;
   font-size: 11.5px;
   color: var(--color-text-secondary);
