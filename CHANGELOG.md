@@ -6,6 +6,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ## [Unreleased]
 
 ### Added
+- [Room work](docs/LANGZEITAUFTRAEGE.md) persists requests, job references, dependencies, decisions and resource reservations across restarts. A user can authorize a single, isolated read-only status check on an eligible seat. Schema 9 adds room work without inferring tasks from history.
+- Live previews and confirmed requests are separate. Explicit directed continuation can reach an occupied peer, while the sender proceeds independently. ACP flushes trailing output and reports quiet time with active tool state.
+- [Context and usage](docs/compaction-report.md) distinguish the latest context sample, cumulative thread counters and per-turn input, cache and output. Missing breakdowns remain unknown.
 - Codex and Antigravity instances support [per-model context settings](docs/compaction-strategies.md). The composer shows the last window reported by the provider, including after compaction.
 - Codex instances support [hybrid, provider-managed and Concile-managed context compaction](docs/compaction-strategies.md). The [read-only report](docs/compaction-report.md) compares attempt frequency and duration. The live seat shows compaction, state checks and native goal activity.
 

@@ -155,6 +155,18 @@ class AutopilotService:
             coordinator.start_wave(wave)
         return wave
 
+    def notify_confirmed_work(self, room_id: str, run_id: str, item_id: str) -> None:
+        """Only a user confirmation can wake an idle peer before the source turn ends."""
+        with self._runs.lock:
+            session = next((s for s in self.sessions_locked(room_id) if run_id in s.run_ids), None)
+            if not session or session.cancel_ev.is_set() or session.superseded_ev.is_set():
+                return
+            wake = session.wakeup_cb
+            if wake:
+                session.confirmed_work[item_id] = run_id
+        if wake:
+            wake()
+
     def wake_sessions(self) -> None:
         """Re-enter every coordinator of this process (`wakeup_cb`), e.g. when the worker starts to drain."""
         with self._runs.lock:

@@ -106,6 +106,7 @@ def _turn(*, provider: str = NATIVE_PROVIDER, slash: str = "", instance: Any = N
     log = _Log(stop_directives)
     host = SimpleNamespace(log=log, ledger=_Calls(), _owner_id="owner-1", instances=InstanceService)
     w = SimpleNamespace(
+        work_check_id="",
         room_id="room_1", run_id="run_1", round_id="rnd_1", mode="chat", run_locale="en", autopilot_active=False,
         all_enabled_handles=["seat"], ap_round=0, ap_max_rounds=0, active_workflow_id="",
         question_ev={"seq": question_seq, "event_id": "ev_q"}, confirmed_resume_revision=None,

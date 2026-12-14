@@ -45,6 +45,7 @@ __all__ = [
     "ProviderDriver",
     "ProviderEvent",
     "ProviderFailure",
+    "QuietActivity",
     "RuntimeRequest",
     "RuntimeRequestResolved",
     "SeatRef",
@@ -309,6 +310,24 @@ class TextSnapshot:
     item_id: str
     text: str
     reasoning: bool = False
+
+
+class QuietActivity(str):
+    """A localized status label plus a clock anchor for live displays.
+
+    Adapter callbacks accept plain strings. Keep those consumers compatible while
+    carrying the structured data through ToolActivity without parsing translated text.
+    A zero timestamp clears the previous warning.
+    """
+
+    since: float
+    tool: bool
+
+    def __new__(cls, label: str, *, since: float = 0.0, tool: bool = False) -> QuietActivity:
+        activity = super().__new__(cls, label)
+        activity.since = since
+        activity.tool = tool
+        return activity
 
 
 @dataclass(frozen=True)

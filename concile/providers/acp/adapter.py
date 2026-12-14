@@ -56,6 +56,7 @@ from concile.providers.acp.policy import (
     tool_call_of,
 )
 from concile.providers.acp.wire import ACP_PROTOCOL_VERSION
+from concile.providers.base import QuietActivity
 from concile.providers.drivers import ACP_FLAVORS
 from concile.providers.pool import GROUP_ACP, Lease, PoolBinding, SessionBusyError, SessionPool
 from concile.providers.transport.rpc_connection import (
@@ -173,6 +174,30 @@ class _PromptSlot:
         self.sent = threading.Event()  # set once the frame was enqueued (or failed to be)
 
 
+class _SnapshotStream:
+    """One ordered stream. An unchanged tick costs O(1), even with a long history."""
+
+    def __init__(self, callback: Optional[DeltaCallback], interval: float, name: str) -> None:
+        self.callback = callback
+        self.interval = interval
+        self.name = name
+        self.parts: List[str] = []
+        self.published = 0
+        self.next_at = 0.0
+
+    def publish(self, now: float, *, force: bool = False) -> None:
+        if self.callback is None or self.published == len(self.parts) or (not force and now < self.next_at):
+            return
+        chunk = "".join(self.parts[self.published:])
+        self.published = len(self.parts)
+        self.next_at = now + self.interval
+        try:
+            self.callback("".join(self.parts), chunk)
+        except Exception:
+            if _LOG_LIMITER.allow(f"ACP {self.name} callback failed"):
+                logger.debug("ACP %s callback failed", self.name, exc_info=True)
+
+
 class _AcpTurnTracker:
     """Output, activity and bridge state of one turn (or of one post-settle continuation)."""
 
@@ -194,14 +219,14 @@ class _AcpTurnTracker:
         self.access_mode = access_mode
         self.workspace_path = workspace_path
         self.permission_timeout = max(0.05, float(permission_timeout))
-        self.on_delta = on_delta
-        self.on_thinking = on_thinking
+        self._progress_lock = threading.RLock()
+        self._answer = _SnapshotStream(on_delta, 0.1, "on_delta")
+        self._reasoning = _SnapshotStream(on_thinking, 0.15, "on_thinking")
+        self._quiet = False
         self.on_status = on_status
         self.on_context_delivered = on_context_delivered
         self.on_permission_request = on_permission_request
         self.on_commands_updated = on_commands_updated
-        self.deltas: List[str] = []
-        self.thinking_deltas: List[str] = []
         self.tool_calls: List[Dict[str, Any]] = []
         self.permission_events: List[Dict[str, Any]] = []
         self.elicitation_events: List[Dict[str, Any]] = []
@@ -213,10 +238,6 @@ class _AcpTurnTracker:
         self.cancelled: bool = False
         self.cancel_event = threading.Event()
         self.delivered_emitted: bool = False
-        self._last_delta_cb: float = 0.0
-        self._last_think_cb: float = 0.0
-        self._last_emitted_text: str = ""
-        self._last_emitted_thinking: str = ""
         self.last_activity: float = time.monotonic()
         self.origin: Optional[JsonRpcConnection] = None  # the connection the turn / continuation runs on
         self._slot_lock = threading.Lock()
@@ -237,7 +258,23 @@ class _AcpTurnTracker:
                 self._slot = previous
 
     def touch(self) -> None:
-        self.last_activity = time.monotonic()
+        with self._progress_lock:
+            self.last_activity = time.monotonic()
+            self._clear_quiet()
+
+    def _clear_quiet(self) -> None:
+        if self._quiet:
+            self._quiet = False
+            self.status(QuietActivity(""))
+
+    def warn_quiet(self, label: str, last: float, tools: bool) -> None:
+        with self._progress_lock:
+            # Progress may have arrived since the waiter sampled the deadline.
+            if self.last_activity != last or self._quiet:
+                return
+            self._quiet = True
+            since = time.time() - (time.monotonic() - last)
+            self.status(QuietActivity(label, since=since, tool=tools))
 
     def has_active_tools(self) -> bool:
         return any(str(tc.get("status") or "").strip().lower() not in wire.TERMINAL_TOOL_STATUSES for tc in list(self.tool_calls))
@@ -249,44 +286,27 @@ class _AcpTurnTracker:
         if self.on_context_delivered is not None:
             self.on_context_delivered()
 
-    def _emit(self, callback: Optional[DeltaCallback], full: str, chunk: str, what: str) -> None:
-        if callback is None:
-            return
-        try:
-            callback(full, chunk)
-        except Exception:
-            if _LOG_LIMITER.allow(f"ACP {what} callback failed"):
-                logger.debug("ACP %s callback failed", what, exc_info=True)
-
     def append_delta(self, delta: str) -> None:
-        if not delta:
-            return
-        self.deltas.append(delta)
-        now = time.monotonic()
-        if self.on_delta is not None and now - self._last_delta_cb >= 0.1:
-            self._last_delta_cb = now
-            self._last_emitted_text = "".join(self.deltas)
-            self._emit(self.on_delta, self._last_emitted_text, delta, "on_delta")
+        if delta:
+            with self._progress_lock:
+                self._answer.parts.append(delta)
+                self._answer.publish(time.monotonic())
 
     def append_thinking(self, delta: str) -> None:
-        if not delta:
-            return
-        self.thinking_deltas.append(delta)
-        now = time.monotonic()
-        if self.on_thinking is not None and now - self._last_think_cb >= 0.15:
-            self._last_think_cb = now
-            self._last_emitted_thinking = "".join(self.thinking_deltas)
-            self._emit(self.on_thinking, self._last_emitted_thinking, delta, "on_thinking")
+        if delta:
+            with self._progress_lock:
+                self._reasoning.parts.append(delta)
+                self._reasoning.publish(time.monotonic())
 
-    def flush_callbacks(self) -> None:
-        full_text = "".join(self.deltas)
-        if full_text and full_text != self._last_emitted_text:
-            self._last_emitted_text = full_text
-            self._emit(self.on_delta, full_text, "", "final on_delta")
-        full_think = "".join(self.thinking_deltas)
-        if full_think and full_think != self._last_emitted_thinking:
-            self._last_emitted_thinking = full_think
-            self._emit(self.on_thinking, full_think, "", "final on_thinking")
+    def flush_callbacks(self, *, final: bool = True) -> None:
+        # The existing prompt waiter supplies the trailing tick, including while a
+        # tool is silent. No timer can survive a cancelled or superseded turn.
+        with self._progress_lock:
+            now = time.monotonic()
+            self._answer.publish(now, force=final)
+            self._reasoning.publish(now, force=final)
+            if final:
+                self._clear_quiet()
 
     def status(self, text: str) -> None:
         if self.on_status is None:
@@ -298,10 +318,10 @@ class _AcpTurnTracker:
                 logger.debug("ACP status callback failed", exc_info=True)
 
     def final_text(self) -> str:
-        return "".join(self.deltas).strip()
+        return "".join(self._answer.parts).strip()
 
     def final_thinking(self) -> str:
-        return "".join(self.thinking_deltas).strip()
+        return "".join(self._reasoning.parts).strip()
 
     def redacted_reply(self) -> Tuple[Dict[str, Any], str]:
         thinking = self.final_thinking()
@@ -1330,6 +1350,7 @@ class AcpClient:
                                 pending.response_received, pending.exception() is not None)
                     return pending
                 continue  # a steering prompt replaced this one before it settled: wait on the new one
+            tracker.flush_callbacks(final=False)
             now, last = time.monotonic(), tracker.last_activity
             tools = tracker.has_active_tools()
             t_kind, t_lim, ext_info = deadline.check(now, last, active_work=tools)
@@ -1351,9 +1372,9 @@ class AcpClient:
                 warned_at = last
                 logger.info("ACP prompt quiet trace=%d received=%s idle=%ds tools=%s",
                             pending.trace_id, pending.response_received, int(now - last), tools)
-                tracker.status(t("provider.quiet_tool" if tools else "provider.quiet", locale,
-                                 provider=f"ACP ({self._provider_id})",
-                                 minutes=max(1, int((now - last) / 60))))
+                label = t("provider.quiet_tool" if tools else "provider.quiet", locale,
+                          provider=f"ACP ({self._provider_id})", minutes=max(1, int((now - last) / 60)))
+                tracker.warn_quiet(label, last, tools)
             elif not quiet and ext_info is not None:
                 tracker.status(ProgressDeadline.format_extension(f"ACP ({self._provider_id})", ext_info))
 

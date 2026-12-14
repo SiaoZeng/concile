@@ -1,0 +1,176 @@
+"""Exercise work requests, decisions and time-based live feedback in the shipped UI."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+
+import pytest
+
+from test_concile_ui_e2e import DIST_HTML, NODE_BIN, _find_playwright_module_path, _start_isolated_http_server
+
+
+def _browser(script, *, url="http://concile.invalid/", secret=""):
+    pw = _find_playwright_module_path()
+    if not pw or not NODE_BIN:
+        pytest.skip("Playwright/Node not installed in this environment")
+    driver = r"""
+const assert = require('node:assert/strict');
+const { chromium } = require(process.argv[1]);
+const fs = require('node:fs');
+const {url, file} = JSON.parse(fs.readFileSync(0, 'utf8'));
+(async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({viewport: {width: 390, height: 810}});
+    const errors = [];
+    page.on('pageerror', err => errors.push(err.message));
+    page.setDefaultTimeout(6000);
+    const open = async () => {
+      await page.goto(url);
+      await page.locator('#concile-work-btn').press('Enter');
+      await page.locator('.work-dialog').waitFor();
+    };
+    const confirm = () => page.locator('.confirm-actions button[value=confirm]').click();
+""" + script + r"""
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+})().catch(err => { console.error(err.message); process.exitCode = 1; });
+"""
+    proc = subprocess.run([NODE_BIN, "-e", driver, pw], text=True, capture_output=True, timeout=44,
+                          input=json.dumps({"file": str(DIST_HTML), "url": url}))
+    if proc.returncode and "Executable doesn't exist" in proc.stderr:
+        pytest.skip("Chromium not installed")
+    if proc.returncode:
+        pytest.fail((proc.stderr.replace(secret, "[redacted]") if secret else proc.stderr)[:780])
+
+
+def test_browser_unconfirmed_draft_live_clocks_and_explicit_forward():
+    _browser(r"""
+    const html = fs.readFileSync(file,'utf8');
+    const now = Math.floor(Date.now()/1000);
+    const room = {room_id:'r',title:'A',layout:'stream',workspace_path:'',default_access_mode:'read-only',
+      auto_mode:'complete',seat_configs:['a','b'].map(handle => ({handle, label:handle, provider:'claude',
+        enabled:true, access_mode:'read-only', model:'test'}))};
+    const draft = {draft_id:'d1',run_id:'run',source:'a',target:'b',signal:'handoff',summary:'Check <img src=x> edit'};
+    const state = {status:'streaming',provider:'claude',quiet_since:now-900,quiet_tool:true,
+      activity:'stale message',partial_text:'[CONCILE_STATUS status=handoff to=@b]\n[CONCILE_STATUS status=discuss to=@b'};
+    const actions = [];
+    const snap = () => ({room, rooms:[room], events:[], runs:[], locale:'en', work_drafts:actions.length ? [] : [draft],
+      work_items:actions.length ? [{...draft, item_id:'wi_1', revision:1, kind:'request', state:'forwarded',
+        room_id:'r', created_at:now-300, updated_at:now, allowed_next:['cancelled'], due_at:now-60}] : [],
+      active_runs:[{run_id:'run',status:'running',seat_states:{a:state}}]});
+    await page.route('**/*', async route => {
+      const req = route.request();
+      if (req.resourceType()==='document') return route.fulfill({contentType:'text/html',body:html});
+      if (!req.url().endsWith('/api/tool')) return route.abort();
+      const {name,arguments:args} = req.postDataJSON();
+      if (name==='concile_app_dispatch') actions.push(args);
+      return route.fulfill({json:{structuredContent:name==='concile_app_catalog'? {} : snap()}});
+    });
+    await open();
+    const live = page.locator('.peer-progress');
+    await live.filter({hasText:'Repeated status'}).waitFor();
+    assert.match(await live.textContent(),/15m/);
+    assert.match(await live.textContent(),/Unsent request/);
+    assert.equal(await page.locator('.activity-line:visible').filter({hasText:'stale message'}).count(),0);
+    const forward = page.locator('.work-draft button');
+    await forward.click();
+    assert.equal(await page.locator('.work-dialog img, .confirm-dialog img').count(),0);
+    await page.keyboard.press('Escape');
+    assert.equal(actions.length,0);
+    await forward.click();
+    await confirm();
+    await page.locator('[data-work-state=forwarded]').waitFor();
+    assert.equal(actions.length,1);
+    assert.equal(actions[0].action,'work_forward');
+    assert.equal(actions[0].work_draft_id,'d1');
+    assert.equal(actions[0].room_id,'r');
+    assert.ok(actions[0].client_request_id);
+    assert.equal(await page.locator('.work-draft').count(),0);
+    await page.locator('.work-time').filter({hasText:'Overdue'}).waitFor();
+    const time = await page.locator('.work-time').textContent();
+    await page.waitForFunction(prev => document.querySelector('.work-time').textContent !== prev, time);
+    assert.ok(await page.locator('.modal-body').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => document.activeElement?.id==='concile-work-btn');
+    """)
+
+
+def test_browser_work_decision_reference_and_tracking_only(tmp_path, monkeypatch):
+    srv, orch, log, httpd, thread, base = _start_isolated_http_server(tmp_path, monkeypatch)
+    try:
+        room = log.create_room(title="Work", workspace_path=str(tmp_path / "workspace"),
+                               seat_configs=[{"handle": "a", "provider": "claude", "model": "test",
+                                              "enabled": True, "access_mode": "read-only"}])
+        cap = srv.session_manager.mint_capability()["capability"]
+        _browser(r"""
+    await open();
+    async function create(kind, summary) {
+      const section = page.locator('.work-create');
+      await section.locator('summary').click();
+      await section.locator('[name=work_kind]').selectOption(kind);
+      await section.locator('[name=work_summary]').fill(summary);
+      await section.locator('[name=work_reference]').fill('v3.4');
+      if (kind === 'job') {
+        const local = new Date(Date.now()+43200000);
+        const due = new Date(local.getTime()-local.getTimezoneOffset()*60000).toISOString().slice(0,16);
+        await section.locator('[name=work_due_at]').fill(due);
+        await section.locator('[name=work_target]').selectOption('a');
+        await section.locator('[name=work_resource]').fill('studio');
+        await section.locator('[name=work_depends_on]').selectOption({index:1});
+      }
+      await section.locator('[type=submit]').click();
+      const item = page.locator('.work-item').filter({hasText:summary});
+      await item.waitFor();
+      await item.locator('summary').click();
+      return item;
+    }
+    const decision = await create('decision','Approve the preview');
+    const reason = 'Confirmed '.repeat(24) + 'Verified both versions now';
+    assert.equal(reason.length,266);
+    await decision.locator('[name=work_detail]').fill(reason);
+    await decision.locator('[name=work_state]').selectOption('completed');
+    await decision.locator('[type=submit]').click();
+    const body = page.locator('.confirm-body');
+    await body.filter({hasText:'v3.4'}).waitFor();
+    assert.ok((await body.textContent()).includes('Approve the preview'));
+    await confirm();
+    const completed = page.locator('[data-work-state=completed]');
+    await completed.waitFor({state:'attached'});
+    assert.equal(await completed.locator('p').textContent(),reason);
+    const job = await create('job','Render an image');
+    assert.equal(await job.locator('option[value=completed]').count(),0);
+    await job.locator('[name=work_detail]').fill('Still editing this note');
+    const check = job.locator('.work-check');
+    await check.click();
+    await body.filter({hasText:'read-only'}).waitFor();
+    assert.ok((await body.textContent()).includes('@a'));
+    await page.keyboard.press('Escape');
+    await check.click();
+    await confirm();
+    await job.filter({hasText:'Scheduled'}).waitFor();
+    assert.equal(await check.count(),0);
+    assert.equal(await job.locator('[name=work_detail]').inputValue(),'Still editing this note');
+    await job.locator('[name=work_state]').selectOption('cancelled');
+    await job.locator('[type=submit]').click();
+    await body.filter({hasText:'external'}).waitFor();
+    await confirm();
+    await page.locator('[data-work-state=cancelled]').waitFor({state:'attached'});
+    """, url=base + "/#cap=" + cap, secret=cap)
+        items = {r['kind']: r for r in log.list_work_items(room["room_id"])}
+        assert items["decision"]["state"] == "completed"
+        assert items["decision"]["detail"] == "Confirmed " * 24 + "Verified both versions now"
+        assert items["decision"]["target"] == "user"
+        assert items["job"]["state"] == "cancelled"
+        assert items["job"]["depends_on"] == items["decision"]["item_id"]
+        assert items["job"]["resource"] == "studio"
+        schedules = orch.scheduler.list_schedules(room_id=room["room_id"])
+        assert len(schedules) == 1 and schedules[0]["kind"] == "once"
+        assert not log.list_runs(room["room_id"])
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=3)
+        orch.close()
+        log.close()

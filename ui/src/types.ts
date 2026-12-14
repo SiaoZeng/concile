@@ -142,6 +142,8 @@ export interface SeatRunState {
   partial_text?: string;
   partial_thinking?: string;
   activity?: string;
+  quiet_since?: number;
+  quiet_tool?: boolean;
   last_progress_at?: number;
   queued_note_mode?: 'both' | 'inline' | '';
   transport?: string;
@@ -283,7 +285,43 @@ export interface GoalSummary {
   status: string;
 }
 
+export type WorkState = 'draft' | 'pending' | 'forwarded' | 'acknowledged' | 'running' | 'waiting' |
+  'review' | 'blocked' | 'completed' | 'cancelled' | 'failed';
+
+export interface WorkItem {
+  room_id: string;
+  item_id: string;
+  kind: 'request' | 'job' | 'decision';
+  source: string;
+  target: string;
+  summary: string;
+  origin: string;
+  reference: string;
+  resource: string;
+  depends_on: string;
+  due_at?: number | null;
+  state: WorkState;
+  revision: number;
+  detail: string;
+  allowed_next: WorkState[];
+  check_eligible?: boolean;
+  check_status?: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface WorkDraft {
+  draft_id: string;
+  run_id: string;
+  source: string;
+  target: string;
+  summary: string;
+  signal: string;
+}
+
 export interface Snapshot {
+  work_items?: WorkItem[];
+  work_drafts?: WorkDraft[];
   incremental?: boolean;
   after_seq?: number;
   room: Room;

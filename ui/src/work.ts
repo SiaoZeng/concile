@@ -1,0 +1,316 @@
+/** One room's durable work and unconfirmed directions. Only explicit actions dispatch. */
+import { getLocale, t } from './i18n';
+import { H, ST, store } from './state';
+import type { WorkDraft, WorkItem, WorkState } from './types';
+import { confirmDialog, formatElapsed, mk, openModal } from './utils';
+
+const states = {
+  draft: 'work.held', pending: 'work.pending', forwarded: 'work.forwarded', acknowledged: 'work.acknowledged',
+  running: 'work.running', waiting: 'work.waiting', blocked: 'work.blocked', review: 'work.review',
+  completed: 'work.completed', failed: 'work.failed', cancelled: 'work.cancelled',
+} as const;
+const kinds = { request: 'work.request', job: 'work.job', decision: 'work.decision' } as const;
+function checkLabel(status: string): string {
+  switch (status) {
+    case 'active': return t('work.scheduled');
+    case 'claimed': return t('work.claimed');
+    case 'paused': return t('work.paused');
+    case 'completed': return t('work.completed');
+    case 'expired': return t('work.expired');
+    case 'dispatching': return t('work.dispatching');
+    case 'budget_limited': return t('work.budget');
+    case 'policy_blocked': return t('work.policy');
+    case 'needs_reconcile': return t('work.reconcile');
+    case 'cancelled': return t('work.cancelled');
+    default: return status;
+  }
+}
+
+const ended = (w: WorkItem) => ['completed', 'failed', 'cancelled'].includes(w.state);
+const seat = (id: string) => id === 'user' ? t('msg.you') : '@' + id;
+const route = (w: WorkItem | WorkDraft) => seat(w.source) + ' → ' + seat(w.target);
+const seats = () => ST.currentRoom?.seat_configs.filter(c => c.enabled).map(c => c.handle) ?? [];
+const date = (seconds: number) => new Date(seconds * 1000).toLocaleString(getLocale());
+const revision = (w: WorkItem) => w.item_id + ' · ' + t('work.revision', { n: w.revision });
+
+export function openWorkCount(): number {
+  return ST.workDrafts.length + ST.workItems.filter(w => !ended(w)).length;
+}
+
+function label(w: WorkItem, state: WorkState, action = false): string {
+  if (action && w.state === 'draft' && state === 'pending') return t('work.release');
+  if (action && state === 'cancelled') return t('work.untrack');
+  if (w.kind === 'decision') {
+    if (state === 'completed') return t(action ? 'interaction.approveBtn' : 'work.approved');
+    if (state === 'failed') return t(action ? 'interaction.denyBtn' : 'work.denied');
+  }
+  return t(states[state]);
+}
+
+function field(name: string, text: string, control: HTMLElement): HTMLLabelElement {
+  const wrapper = mk('label', 'work-field', text);
+  control.setAttribute('name', name);
+  wrapper.append(control);
+  return wrapper;
+}
+
+function options(select: HTMLSelectElement, values: string[], name: (id: string) => string) {
+  const before = select.value;
+  select.replaceChildren(...values.map(id => new Option(name(id), id)));
+  if (values.includes(before)) select.value = before;
+}
+
+function input(max: number): HTMLInputElement {
+  const el = mk('input');
+  el.maxLength = max;
+  return el;
+}
+
+function saveButton(label: string) {
+  const btn = mk('button', 'btn btn-primary', label);
+  btn.type = 'submit';
+  return btn;
+}
+
+// Confirms use the exact revision/draft on the card. A concurrent update cannot retarget a click.
+async function submit(btn: HTMLButtonElement, room: string, args: Record<string, unknown>, body?: string, title = btn.textContent || '') {
+  if (btn.disabled) return false;
+  const card = btn.closest<HTMLElement>('.work-item,.work-draft,.work-create')!;
+  const error = card.querySelector<HTMLElement>('[role=alert]')!;
+  error.textContent = '';
+  try {
+    if (body && !await confirmDialog({ title, body, confirmLabel: title })) return false;
+    if (!card.closest('dialog[open]') || ST.currentRoom?.room_id !== room) return false;
+    btn.disabled = true;
+    await H.dispatch({ ...args, room_id: room });
+    return true;
+  } catch (err) {
+    if (error.isConnected) error.textContent = err instanceof Error ? err.message : String(err);
+    else if (ST.currentRoom?.room_id === room) H.handleActionError(err);
+    return false;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function alertLine() {
+  const line = mk('div', 'work-error');
+  line.setAttribute('role', 'alert');
+  return line;
+}
+
+function createForm(room: string, body: HTMLElement) {
+  const create = mk('details', 'work-create');
+  const form = mk('form', 'work-form');
+  const kind = mk('select');
+  for (const [id, key] of Object.entries(kinds)) kind.add(new Option(t(key), id));
+  const target = mk('select');
+  const summary = mk('textarea');
+  summary.maxLength = 2000;
+  summary.required = true;
+  const reference = input(512);
+  const resource = input(128);
+  const due = mk('input');
+  due.type = 'datetime-local';
+  const dependency = mk('select');
+  const save = saveButton(t('work.add'));
+  const info = mk('div', 'work-meta', t('work.checkInfo'));
+  const fields = (reset = false) => {
+    const decision = kind.value === 'decision';
+    info.hidden = kind.value !== 'job';
+    target.disabled = decision;
+    reference.required = decision;
+    const targets = decision ? ['user'] : kind.value === 'job' ? ['user', ...seats()] : seats();
+    // An unrelated poll must never silently reassign a pending request.
+    const missing = !reset && target.options.length && !targets.includes(target.value);
+    options(target, targets, seat);
+    if (missing) target.selectedIndex = -1;
+    target.required = true;
+    const ids = ['', ...ST.workItems.map(w => w.item_id)];
+    if (dependency.value && !ids.includes(dependency.value)) ids.push(dependency.value);
+    options(dependency, ids, id => {
+      const item = ST.workItems.find(w => w.item_id === id);
+      return item ? id + ' · ' + item.summary.slice(0, 60) : id || '—';
+    });
+  };
+  kind.onchange = () => fields(true);
+  form.append(field('work_kind', t('work.kind'), kind), field('work_target', t('work.target'), target),
+    field('work_summary', t('work.summary'), summary), field('work_reference', t('work.reference'), reference),
+    field('work_due_at', t('work.due'), due), field('work_depends_on', t('work.depends'), dependency),
+    field('work_resource', t('work.resource'), resource), save);
+  form.onsubmit = async e => {
+    e.preventDefault();
+    if (await submit(save, room, {
+      action: 'work_create', work_kind: kind.value, work_target: target.value, work_summary: summary.value.trim(),
+      work_reference: reference.value.trim(), work_resource: resource.value.trim(), work_depends_on: dependency.value,
+      ...(due.value ? { work_due_at: new Date(due.value).getTime() / 1000 } : {}),
+    })) {
+      form.reset();
+      fields(true);
+      create.open = false;
+      create.querySelector('summary')?.focus();
+    }
+  };
+  create.append(mk('summary', undefined, t('work.add')), form, info, alertLine());
+  body.append(create);
+  return fields;
+}
+
+function draftCard(room: string, draft: WorkDraft) {
+  const card = mk('div', 'work-draft');
+  const forward = mk('button', 'btn', t('work.forward'));
+  const title = route(draft) + ' · ' + draft.signal;
+  forward.onclick = () => void submit(forward, room, { action: 'work_forward', work_draft_id: draft.draft_id },
+    [title, draft.summary, t('work.draft')].join('\n'));
+  card.append(mk('strong', undefined, title), mk('div', 'work-meta', t('work.draft')),
+    mk('p', undefined, draft.summary), forward, alertLine());
+  return card;
+}
+
+function itemCard(w: WorkItem) {
+  const card = mk('details', 'work-item');
+  card.dataset.workState = w.state;
+  card.dataset.workId = w.item_id;
+  card.dataset.revision = String(w.revision);
+  const head = mk('summary');
+  head.append(mk('span', 'work-status', label(w, w.state)), mk('strong', undefined, t(kinds[w.kind])),
+    mk('span', 'work-meta', route(w)), mk('span', 'work-summary', w.summary), mk('span', 'work-time'));
+  const meta = [revision(w), w.reference && t('work.reference') + ' · ' + w.reference,
+    w.depends_on && t('work.depends') + ' · ' + w.depends_on, w.resource && t('work.resource') + ' · ' + w.resource];
+  card.append(head, mk('div', 'work-meta', meta.filter(Boolean).join(' · ')));
+  if (w.detail) card.append(mk('p', undefined, w.detail));
+  if (w.check_status) card.append(mk('div', 'work-meta', t('work.checkStatus', { state: checkLabel(w.check_status) })));
+  if (ended(w) || !w.allowed_next?.length) return card;
+
+  const ids = { work_item_id: w.item_id, work_revision: w.revision };
+  const context = [revision(w), route(w), w.reference, w.summary].filter(Boolean).join('\n');
+  const form = mk('form', 'work-form');
+  const state = mk('select');
+  state.add(new Option('—', ''));
+  state.required = true;
+  for (const next of w.allowed_next) state.add(new Option(label(w, next, true), next));
+  const detail = mk('textarea');
+  detail.maxLength = 2000;
+  state.onchange = () => { detail.required = w.kind === 'decision' && ['completed', 'failed'].includes(state.value); };
+  const save = saveButton(t('instance.save'));
+  form.append(field('work_state', t('work.update'), state), field('work_detail', t('work.detail'), detail), save);
+  form.onsubmit = e => {
+    e.preventDefault();
+    const next = state.value as WorkState;
+    const reason = detail.value.trim();
+    const confirm = next === 'cancelled' ? t('work.external') : w.state === 'draft' ? t('work.release') : w.kind === 'decision' ? reason : '';
+    if (detail.required && !reason) {
+      detail.value = '';
+      detail.reportValidity();
+      return;
+    }
+    void submit(save, w.room_id, { action: 'work_update', ...ids, work_state: next, work_detail: reason },
+      confirm ? context + '\n' + confirm : undefined, label(w, next, true));
+  };
+  // The server checks the seat's effective policy. Never infer eligibility from a provider or mode label.
+  if (w.check_eligible && !w.check_status && w.due_at && w.due_at > Date.now() / 1000) {
+    const check = mk('button', 'btn work-check', t('work.check'));
+    const hint = t('work.checkHint', { seat: w.target, at: date(w.due_at) });
+    check.onclick = () => void submit(check, w.room_id, { action: 'work_check', ...ids }, context + '\n' + hint);
+    card.append(check);
+  }
+  card.append(form, alertLine());
+  return card;
+}
+
+function updateTime(card: HTMLElement, w: WorkItem) {
+  const time = card.querySelector<HTMLElement>('.work-time')!;
+  const now = Date.now() / 1000;
+  const past = Boolean(!ended(w) && w.due_at && now >= w.due_at);
+  const parts = [t('work.changed', { at: date(w.updated_at) })];
+  if (!ended(w)) parts.push(t('work.age', { duration: formatElapsed(now - w.created_at) }));
+  if (w.due_at) parts.push(t(past ? 'work.overdue' : 'work.due') + ' · ' + date(w.due_at));
+  time.classList.toggle('past', past);
+  time.textContent = parts.join(' · ');
+  if (past) card.querySelector('.work-check')?.remove();
+}
+
+/** Reconcile by identity, keeping each unchanged card and in-progress edit intact through long polls. */
+export function openWork(): void {
+  const room = ST.currentRoom;
+  if (!room) return;
+  const roomId = room.room_id;
+  let dispose: () => void;
+  const dlg = openModal({
+    title: t('work.open') + ' · ' + room.title, className: 'work-dialog',
+    build(body, close) {
+      body.append(mk('div', 'work-meta', t('work.external')));
+      const refreshFields = createForm(roomId, body);
+      const list = mk('div', 'work-list');
+      const archive = mk('details', 'work-archive');
+      const summary = mk('summary');
+      archive.append(summary);
+      const empty = mk('p', 'work-meta', t('work.empty'));
+      body.append(list, empty, archive);
+      let cards = new Map<string, HTMLElement>();
+      const tick = () => {
+        for (const w of ST.workItems) {
+          const card = cards.get(w.item_id);
+          if (card && (!ended(w) || archive.open)) updateTime(card, w);
+        }
+      };
+      const render = () => {
+        if (ST.currentRoom?.room_id !== roomId) { close(); return; }
+        refreshFields();
+        const next = new Map<string, HTMLElement>();
+        const previous = new Map<HTMLElement, HTMLElement>();
+        const put = (key: string, version: string, factory: () => HTMLElement, container: HTMLElement = list) => {
+          const prev = cards.get(key);
+          let card = prev;
+          if (!card || card.dataset.version !== version) {
+            card = factory();
+            card.dataset.version = version;
+            if (prev && prev.parentElement === container) {
+              const focused = prev.contains(document.activeElement);
+              let restore = card.querySelector<HTMLElement>('summary');
+              if (card instanceof HTMLDetailsElement && prev instanceof HTMLDetailsElement) {
+                card.open = prev.open;
+                // A check can become due or a dependency resolve while the user types a note.
+                if (prev.dataset.revision === card.dataset.revision) {
+                  for (const el of card.querySelectorAll<HTMLSelectElement | HTMLTextAreaElement>('[name]')) {
+                    const before = prev.querySelector<HTMLSelectElement | HTMLTextAreaElement>(`[name="${el.name}"]`);
+                    if (!before) continue;
+                    el.value = before.value;
+                    if (el instanceof HTMLSelectElement) el.dispatchEvent(new Event('change'));
+                    if (before === document.activeElement) restore = el;
+                  }
+                }
+              }
+              prev.replaceWith(card);
+              if (focused) restore?.focus();
+            } else {
+              prev?.remove();
+              const after = previous.get(container) || (container === archive ? summary : null);
+              container.insertBefore(card, after ? after.nextSibling : container.firstChild);
+            }
+          }
+          previous.set(container, card);
+          next.set(key, card);
+        };
+        for (const draft of [...ST.workDrafts].reverse()) put(draft.draft_id, draft.draft_id, () => draftCard(roomId, draft));
+        let closed = 0;
+        for (const w of ST.workItems) {
+          if (ended(w)) closed++;
+          const key = [w.revision, w.check_eligible, w.check_status, ...(w.allowed_next || [])].join('.');
+          put(w.item_id, key, () => itemCard(w), ended(w) ? archive : list);
+        }
+        for (const [id, card] of cards) if (!next.has(id)) card.remove();
+        cards = next;
+        empty.hidden = cards.size > closed;
+        archive.hidden = !closed;
+        summary.textContent = t('work.history', { n: closed });
+        tick();
+      };
+      render();
+      const stop = store.subscribe(s => JSON.stringify([s.currentRoom?.room_id, seats(), s.workDrafts, s.workItems]), render);
+      const timer = window.setInterval(tick, 1000);
+      dispose = () => { stop(); window.clearInterval(timer); };
+    },
+  });
+  dlg.addEventListener('close', () => dispose(), { once: true });
+}

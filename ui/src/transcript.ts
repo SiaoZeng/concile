@@ -1,8 +1,17 @@
+import { turnUsage } from './costs';
 import { localizedSeatStatus, t } from './i18n';
 import { escapeHtml, renderMarkdownHtml } from './markdown';
 import { D, H, hasRunningRun, S, ST, updateEmptyStateFlag } from './state';
 import type { ConcileEvent, Room, SeatConfig } from './types';
 import { accessLabel, formatTime, providerBadgeMeta, providerClass, showToast, stripModelPath } from './utils';
+
+export function tokenHint(input: number, output: number, cached?: number): string {
+  const hint = t('telemetry.inOutTokens', { in: input.toLocaleString(), out: output.toLocaleString() });
+  if (cached == null || !Number.isSafeInteger(cached) || cached < 0 || cached > input) return hint;
+  return hint + '\n' + t('telemetry.cache', {
+    cached: cached.toLocaleString(), fresh: (input - cached).toLocaleString(),
+  });
+}
 
 function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatConfig>): HTMLElement {
   if (ev.author_seat === 'user' && ev.kind === 'question') {
@@ -349,7 +358,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
   if (metaObj.transport) pill(String(metaObj.transport));
   if (metaObj.usage?.cost_uncertain) pill(t('ctx.uncertain'));
   const rawUsage = metaObj.usage && typeof metaObj.usage === 'object' ? metaObj.usage : null;
-  const usageObj = rawUsage?.token_scope === 'thread' ? {total_tokens: rawUsage.turn_tokens} : rawUsage;
+  const usageObj = rawUsage && turnUsage(rawUsage);
   if (usageObj) {
     const inTok = Number(usageObj.input_tokens ?? usageObj.inputTokens ?? 0);
     const outTok = Number(usageObj.output_tokens ?? usageObj.outputTokens ?? 0);
@@ -362,7 +371,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
           ? t('telemetry.tokens', { count: totalTok.toLocaleString() })
           : t('telemetry.inOutTokens', { in: inTok.toLocaleString(), out: outTok.toLocaleString() });
       if (inTok > 0 || outTok > 0) {
-        tp.title = t('telemetry.inOutTokens', { in: inTok.toLocaleString(), out: outTok.toLocaleString() });
+        tp.title = tokenHint(inTok, outTok, rawUsage.token_scope === 'thread' ? usageObj.cache_read_tokens : undefined);
       }
       telemetryPills.push(tp);
     }

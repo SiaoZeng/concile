@@ -223,6 +223,51 @@ class ConfirmGoalRequest(DispatchRequest):
 
 
 @dataclass(frozen=True)
+class WorkCreateRequest(DispatchRequest):
+    work_kind: str = field(default="", metadata=_meta(enum=["job", "request", "decision"]))
+    work_summary: str = ""
+    work_target: str = ""
+    work_reference: str = ""
+    work_due_at: Optional[float] = None
+    work_depends_on: str = ""
+    work_resource: str = ""
+
+    def check(self) -> None:
+        if self.work_kind not in ("job", "request", "decision") or not self.work_summary.strip() or not self.work_target:
+            raise DispatchInputError(t("ledger.work.invalid"))
+
+
+@dataclass(frozen=True)
+class WorkCheckRequest(DispatchRequest):
+    work_item_id: str = ""
+    work_revision: int = 0
+
+    def check(self) -> None:
+        if not self.work_item_id or self.work_revision < 1:
+            raise DispatchInputError(t("ledger.work.invalid"))
+
+
+@dataclass(frozen=True)
+class WorkUpdateRequest(WorkCheckRequest):
+    work_state: str = ""
+    work_detail: str = ""
+
+    def check(self) -> None:
+        super().check()
+        if not self.work_state or self.work_state == "forwarded":
+            raise DispatchInputError(t("ledger.work.invalid"))
+
+
+@dataclass(frozen=True)
+class WorkForwardRequest(DispatchRequest):
+    work_draft_id: str = ""
+
+    def check(self) -> None:
+        if not self.work_draft_id:
+            raise DispatchInputError(t("ledger.work.invalid"))
+
+
+@dataclass(frozen=True)
 class RequestContextGapRequest(DispatchRequest):
     seat_handle: str = ""
     seq: int = 0
@@ -579,6 +624,10 @@ REQUEST_TYPES: Dict[str, Type[DispatchRequest]] = {
     "fork_room": ForkRoomRequest,
     "copy_room": CopyRoomRequest,
     "confirm_goal": ConfirmGoalRequest,
+    "work_create": WorkCreateRequest,
+    "work_update": WorkUpdateRequest,
+    "work_forward": WorkForwardRequest,
+    "work_check": WorkCheckRequest,
     "request_context_gap": RequestContextGapRequest,
     "update_seats": UpdateSeatsRequest,
     "set_access_all": SetAccessAllRequest,
@@ -786,6 +835,7 @@ class SendRequest:
     wait_seconds: int = 0
     client_request_id: Optional[str] = None
     scheduled_limits: Optional[Dict[str, float]] = None
+    work_check_id: str = ""
     confirmed_resume_revision: Optional[int] = None
     reserved_request: Optional[Tuple[str, str]] = None
     workflow_id: str = ""

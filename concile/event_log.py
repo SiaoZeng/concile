@@ -29,6 +29,7 @@ from concile.db_schema import (  # noqa: F401 (re-exported)
 )
 from concile.event_log_rooms import EventLogRoomsMixin
 from concile.event_log_runs import EventLogRunsMixin
+from concile.ledger_work import LedgerWorkMixin
 from concile.turns.coalescer import SeatCoalescer
 
 _BUSY_TIMEOUT_S = 15.0
@@ -37,7 +38,7 @@ _FLUSHER_JOIN_TIMEOUT_S = 2.0
 logger = get_logger(__name__)
 
 
-class EventLog(EventLogRoomsMixin, EventLogRunsMixin):
+class EventLog(EventLogRoomsMixin, EventLogRunsMixin, LedgerWorkMixin):
     """Thread-safe SQLite-backed canonical group-chat event log with connection pool & buffered streaming."""
 
     def __init__(self, db_path: Optional[Path] = None) -> None:

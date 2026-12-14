@@ -2,6 +2,55 @@
  "description": "Task 4E compatibility corpus of `concile_app_dispatch` payloads: every payload the test suite sent through the pre-4E server (captured at the validator, `source: tests`) and one payload per UI call site in ui/src (`source: ui/...`). `legacy_validated` is the pre-4E validator's verdict.",
  "entries": [
   {
+   "source": "ui/src/work.ts#work_create",
+   "action": "work_create",
+   "args": {
+    "action": "work_create",
+    "room_id": "room_001",
+    "work_kind": "job",
+    "work_summary": "Review the output",
+    "work_target": "alpha"
+   },
+   "legacy_validated": false,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/work.ts#work_update",
+   "action": "work_update",
+   "args": {
+    "action": "work_update",
+    "room_id": "room_001",
+    "work_item_id": "wi_ab",
+    "work_revision": 1,
+    "work_state": "running"
+   },
+   "legacy_validated": false,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/work.ts#work_forward",
+   "action": "work_forward",
+   "args": {
+    "action": "work_forward",
+    "room_id": "room_001",
+    "work_draft_id": "work_123"
+   },
+   "legacy_validated": false,
+   "expect": "accept"
+  },
+  {
+   "source": "ui/src/work.ts#work_check",
+   "action": "work_check",
+   "args": {
+    "action": "work_check",
+    "room_id": "room_001",
+    "work_item_id": "wi_ab",
+    "work_revision": 1
+   },
+   "legacy_validated": false,
+   "expect": "accept"
+  },
+  {
    "source": "ui/src/composer.ts#request_context_gap",
    "action": "request_context_gap",
    "args": {

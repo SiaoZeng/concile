@@ -19,6 +19,7 @@ from concile.db_schema import migrate_database, schema_signature
 from concile.event_log import EventLog
 from concile.ledger_common import GLOBAL_REQUEST_SCOPE
 from concile.migrations_007_search import SEARCH_TABLE_DDL, SEARCH_TRIGGERS, fts5_supported
+from concile.migrations_009_work_items import WORK_CHECK_TRIGGERS
 from concile.orchestrator import ConcileOrchestrator
 from concile.search import (
     HIGHLIGHT_CLOSE,
@@ -70,7 +71,7 @@ def test_fresh_database_has_the_index_and_its_triggers(log):
         assert conn.execute("PRAGMA user_version").fetchone()[0] == db_schema.latest_schema_version()
         assert conn.execute("SELECT sql FROM sqlite_master WHERE name = 'events_fts'").fetchone()[0] == SEARCH_TABLE_DDL
         triggers = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").fetchall())
-    assert triggers == dict(SEARCH_TRIGGERS)
+    assert triggers == {**dict(SEARCH_TRIGGERS), **WORK_CHECK_TRIGGERS}
 
 
 def _v006_database(tmp_path: Path, monkeypatch) -> Path:
@@ -98,7 +99,7 @@ def test_migration_007_upgrades_a_v006_database_and_backfills_redacted_text(tmp_
                   for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
     result = migrate_database(db)
-    assert (result.from_version, result.to_version, result.applied) == (6, 8, (7, 8))
+    assert (result.from_version, result.to_version, result.applied) == (6, 9, (7, 8, 9))
     assert result.backup_path is not None and result.backup_path.exists()
     with closing(sqlite3.connect(db)) as conn:
         after = {table: conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
@@ -108,7 +109,7 @@ def test_migration_007_upgrades_a_v006_database_and_backfills_redacted_text(tmp_
         assert indexed == {row[0] for row in conn.execute("SELECT seq FROM events")} and len(indexed) == 3
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         signature = schema_signature(conn)
-    assert after == before  # no data row changed or appeared
+    assert after == {**before, "work_items": 0}  # schema 9 adds an empty table, no data rows
     fresh = tmp_path / "fresh" / "concile.db"
     with closing(EventLog(fresh)):
         pass
@@ -129,7 +130,7 @@ def test_without_fts5_migration_completes_search_is_unavailable_and_the_index_fo
     with monkeypatch.context() as patch:
         patch.setattr(migrations_007_search, "fts5_supported", lambda: False)
         patch.setattr(search, "fts5_supported", lambda: False)
-        assert migrate_database(db).applied == (7, 8)
+        assert migrate_database(db).applied == (7, 8, 9)
         with closing(EventLog(db)) as log:
             with log._read() as conn:
                 assert conn.execute("PRAGMA user_version").fetchone()[0] == db_schema.latest_schema_version()

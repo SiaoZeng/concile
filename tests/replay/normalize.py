@@ -16,7 +16,7 @@ from typing import Any, Dict, Iterable, List, Optional
 GOLDEN_DIR = Path(__file__).resolve().parent / "golden"
 UPDATE_ENV = "CONCILE_UPDATE_GOLDEN"
 
-_ID_RE = re.compile(r"\b(run|rnd|evt|room|int|att|goal|wf|lease|req|proc|ses|step)_[0-9a-f]{6,}\b")
+_ID_RE = re.compile(r"\b(run|rnd|evt|room|int|att|goal|wf|lease|req|proc|ses|step|wi)_[0-9a-f]{6,}\b")
 _TIME_KEYS = frozenset({
     "created_at", "updated_at", "completed_at", "started_at", "finished_at", "resolved_at", "expires_at",
     "heartbeat_at", "ts", "timestamp", "duration_ms", "elapsed_ms", "deadline", "last_activity",

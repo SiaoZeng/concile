@@ -16,6 +16,7 @@ import time
 from typing import Any, Dict, List, Mapping, Optional
 
 from concile.autopilot import legacy_pause_display
+from concile.work_protocol import drafts
 from concile.catalog_service import CatalogDiscoveryCache, discover_workspaces
 from concile.event_log_rooms import RoomNotFoundError
 from concile.i18n import resolve_locale, t
@@ -590,7 +591,24 @@ class CatalogService:
         eff_loc = resolve_locale(stored=stored_locale)
         effective_policies = {cfg["handle"]: self._scopes.room_seat_policy(room, cfg, eff_loc)
                               for cfg in room.get("seat_configs") or []}
+        schedules = self.scheduler.list_schedules(room_id=rid)
+        work = self.log.list_work_items(rid)
+        if work:
+            from concile.work_checks import check_eligible, check_id, check_statuses
+
+            statuses = check_statuses(self.log, rid, work)
+            for item in work:
+                sid = check_id(item)
+                if sid in statuses:
+                    item["check_status"] = statuses[sid]
+                item["check_eligible"] = (
+                    sid not in statuses and self.scheduler.is_enabled() and not room["archived"]
+                    and item["target"] in room["active_seats"]
+                    and check_eligible(item, effective_policies.get(item["target"], {}))
+                )
         return {
+            "work_items": work,
+            "work_drafts": drafts(running_runs, room["active_seats"], work),
             "incremental": after > 0,
             "after_seq": after,
             "locale": stored_locale,
@@ -606,7 +624,7 @@ class CatalogService:
             "workflows": self.workflows.list_workflows(rid, limit=20),
             "worktrees": self.worktrees.list_worktrees(rid, lightweight=True),
             "attachments": self.attachments.list_attachments(rid),
-            "schedules": self.scheduler.list_schedules(room_id=rid),
+            "schedules": schedules,
             "events": events,
             "runs": runs,
             "active_run": running_runs[-1] if running_runs else None,

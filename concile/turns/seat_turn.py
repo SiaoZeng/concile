@@ -62,7 +62,7 @@ from concile.ledger_common import (
 )
 from concile.log import get_logger
 from concile.providers import registry
-from concile.providers.base import ProviderFailure, SeatRef, TurnCallbacks, TurnInput, run_turn
+from concile.providers.base import ProviderFailure, QuietActivity, SeatRef, TurnCallbacks, TurnInput, run_turn
 from concile.providers.drivers import DRIVER_SPECS, EXEC_RESUME_SEND_METHOD, ROOM_FORK_PENDING_TRANSPORT
 from concile.providers.failure import classify_failure
 from concile.providers.registry import Instance
@@ -89,6 +89,7 @@ from concile.turns.plan import (
     plan_btw_access,
     queued_turn_coalescible,
 )
+from concile.work_protocol import WORK_INSTRUCTION, confirm_projection, record_reply, work_context
 from concile.workspace_evidence import capture_workspace_anchor, compare_anchors, detect_git_root
 
 logger = get_logger(__name__)
@@ -189,6 +190,7 @@ class SeatTurnState:
     ticket: Optional[Tuple[float, int]] = None
     lock_acquired: bool = False
     sidecar: bool = False  # `/btw` to a busy seat: stateless, read-only, no seat lease
+    observation: bool = False  # One leased, stateless read-only check. Never reuse or advance a session.
     btw_fork: bool = False  # `/btw` to an idle seat: an ephemeral fork of its session
     claim: Optional[SeatTurnClaim] = None
     control_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -197,6 +199,7 @@ class SeatTurnState:
     # prompt projection (I7: `projected_seqs` are exactly the event seqs this turn's prompt carries)
     proj: Dict[str, Any] = field(default_factory=dict)
     projected_seqs: List[int] = field(default_factory=list)
+    work_revisions: Dict[str, int] = field(default_factory=dict)
     queued_notes: List[Dict[str, Any]] = field(default_factory=list)
     ap_instruction: str = ""
     caps: Any = None
@@ -220,6 +223,10 @@ class SeatTurnState:
     total_tokens: int = 0
     cost_usd: float = 0.0
     result: Optional[Dict[str, Any]] = None
+
+    @property
+    def ephemeral(self) -> bool:
+        return self.observation or self.sidecar or self.btw_fork
 
 
 @dataclass
@@ -341,6 +348,24 @@ def goal_outcome(out: Dict[str, Any], *, native: bool, has_reply: bool) -> Tuple
     return "blocked", True
 
 
+def _thread_counts(sample: Dict[str, Any]) -> Optional[Dict[str, int]]:
+    """Read a coherent cumulative breakdown. 'last' describes just the latest context."""
+    total = sample.get("total")
+    if sample.get("token_scope") != "thread" or not isinstance(total, dict):
+        return None
+    counts = {"input_tokens": total.get("inputTokens"), "output_tokens": total.get("outputTokens")}
+    if "cachedInputTokens" in total:
+        counts["cache_read_tokens"] = total["cachedInputTokens"]
+    if any(type(n) is not int or n < 0 for n in counts.values()):
+        return None
+    # Cache hits are part of input, reasoning is already included in output.
+    if counts.get("cache_read_tokens", 0) > counts["input_tokens"]:
+        return None
+    if counts["input_tokens"] + counts["output_tokens"] != sample["total_tokens"]:
+        return None
+    return counts
+
+
 def normalize_counters(raw: Dict[str, Any], previous: Dict[str, Any], same_session: bool,
                        cost: Any) -> Tuple[Dict[str, Any], Optional[float]]:
     """Convert cumulative samples to deltas within one confirmed session only."""
@@ -364,8 +389,15 @@ def normalize_counters(raw: Dict[str, Any], previous: Dict[str, Any], same_sessi
     if sample.get("token_scope") == "thread":
         total = sample.get("total_tokens")
         prior = previous.get("total_tokens") if same_session else 0
-        if type(total) is int and type(prior) is int and total >= prior:
+        sample.pop("turn_usage", None)
+        if type(total) is int and type(prior) is int and total >= prior >= 0:
             sample["turn_tokens"] = total - prior
+            current = _thread_counts(sample)
+            baseline = _thread_counts(previous) if same_session else dict.fromkeys(current or {}, 0)
+            if current and baseline:
+                delta = {k: n - baseline[k] for k, n in current.items() if k in baseline}
+                if min(delta.values()) >= 0 and delta.get("cache_read_tokens", 0) <= delta["input_tokens"]:
+                    sample["turn_usage"] = delta
         else:
             sample["turn_tokens"] = None
     return sample, amount
@@ -706,7 +738,7 @@ class SeatTurn:
             attempt_id=attempt["attempt_id"] if attempt else "", before_anchor=w.seat_before_anchors.get(handle),
             timeout_s=timeout_s, idle_s=idle_s, max_timeout_s=max_timeout,
             progress_timeout=max_timeout is not None and (max_timeout == 0 or max_timeout > timeout_s),
-            cancel_ev=w.seat_cancel_evs.get(handle) or w.cancel_ev,
+            cancel_ev=w.seat_cancel_evs.get(handle) or w.cancel_ev, observation=bool(w.work_check_id),
         )
 
     def _try_seat_lock(self) -> None:
@@ -959,6 +991,11 @@ class SeatTurn:
         with w.serial_lock:
             w.unstarted_seats.discard(st.handle)
             extra_queued_notes = list(w.pending_guidance.pop(st.handle, ()))
+        if st.observation:
+            # Keep the normal seat lease. Project only the signed-off question. No history or native session.
+            st.proj = {"text": w.prompt}
+            st.caps = host.instances.seat_caps(self.cfg)
+            return
         for q_item in list(req.queued_notes or ()) + extra_queued_notes:
             pub_ev = q_item.get("published")
             if pub_ev is not None:
@@ -966,6 +1003,11 @@ class SeatTurn:
             if not q_item.get("failed"):
                 st.queued_notes.append(q_item)
         st.ap_instruction = self._autopilot_instruction()
+        if not (st.sidecar or w.is_btw_slash or req.parsed_slash or req.workflow_prompt is not None or w.command_entry):
+            inbox = work_context(host.log, w.room_id, st.handle)
+            st.work_revisions = inbox.get("revisions", {})
+            instructions = [inbox.get("text"), WORK_INSTRUCTION if st.ap_instruction else "", st.ap_instruction]
+            st.ap_instruction = "\n".join(p for p in instructions if p)
         st.proj = host.log.build_projection(
             w.room_id, target_seat=st.handle, mode=w.mode, current_round_id=w.round_id,
             prompt_override=w.ap_prompt_override, extra_instruction=st.ap_instruction,
@@ -1116,7 +1158,7 @@ class SeatTurn:
             if fresh["anchor_hash"] != st.goal["checkpoint"]["workspace_anchor_hash"]:
                 raise StaleInteractionError(t("goal.resume_workspace_drift", w.run_locale))
         with use_locale(w.run_locale):
-            if (st.thread_id and not st.sidecar and not st.btw_fork and not st.goal_id and req.workflow_prompt is None
+            if (st.thread_id and not st.ephemeral and not st.goal_id and req.workflow_prompt is None
                     and not (req.parsed_slash and req.parsed_slash.name in _NO_AUTO_COMPACT_SLASH)):
                 self.host.maybe_auto_compact_seat(
                     room=w.room, cfg=self.cfg, sess=st.session, ext_tid=st.thread_id, run_id=w.run_id,
@@ -1127,7 +1169,7 @@ class SeatTurn:
             try:
                 return self._invoke(st.proj["text"], st.thread_id or None)
             except SessionResumeError:
-                if (st.mutating_sent or st.goal_id or st.isolated_command or st.sidecar or st.btw_fork
+                if (st.mutating_sent or st.goal_id or st.isolated_command or st.ephemeral
                         or st.session.get("transport") == ROOM_FORK_PENDING_TRANSPORT):
                     raise
                 return self._retry_with_full_history()
@@ -1173,6 +1215,8 @@ class SeatTurn:
             attempt = retry.attempt
 
     def _retry_policy(self) -> Optional[RetryPolicy]:
+        if self.st.observation:
+            return None
         inst = self.st.instance
         if not isinstance(inst, Instance) or inst.spec.driver not in DRIVER_SPECS:
             return None
@@ -1209,6 +1253,12 @@ class SeatTurn:
 
     def _invoke_once(self, prompt_text: str, tid: Optional[str]) -> Dict[str, Any]:
         st, w, host, req = self.st, self.w, self.host, self.req
+        if w.work_check_id:
+            from concile.work_checks import verify_check
+
+            with host.log._read() as conn:
+                verify_check(conn, host.log, host.instances, w.work_check_id, w.room_id, w.run_id,
+                             w.prompt, targets=w.targets, admitted=True)
         if w.scheduled_limits is not None and not dispatch_policy_current(host, w, st.handle):
             raise ValueError(t("scheduler.policy", w.run_locale))
         if not dispatch_policy_current(host, w, st.handle):
@@ -1223,7 +1273,7 @@ class SeatTurn:
             inst.capabilities, self.cfg, w.room, st.goal, slash_payload=req.slash_payload,
             command_entry=w.command_entry, parsed_slash=req.parsed_slash, scheduled_limits=w.scheduled_limits,
             workflow_usd=req.workflow_usd, workflow_schema=req.workflow_schema, workflow_prompt=req.workflow_prompt,
-            access_mode=st.access_mode, fork_pending=fork_pending and not tid, btw_sidecar=st.sidecar,
+            access_mode=st.access_mode, fork_pending=fork_pending and not tid, btw_sidecar=st.sidecar or st.observation,
             btw_fork=st.btw_fork, native_slash=st.native_slash, on_mutating_send=self._on_mutating_send,
             on_goal_event=self._on_goal_event if st.goal_id or (
                 w.room.get("worktree_enabled") and not w.room.get("primary_writer")) else None,
@@ -1244,7 +1294,7 @@ class SeatTurn:
             attachments=tuple(w.attachment_inputs), timeout_s=st.timeout_s, idle_timeout_s=st.idle_s,
             max_timeout_s=st.max_timeout_s if st.progress_timeout else None,
             mcp_profile=str(w.room.get("mcp_profile") or "lean"),
-            interactive_requests=host.instances.approvals_enabled,
+            interactive_requests=host.instances.approvals_enabled and not st.observation,
             interaction_ttl_s=host.interactions.ttl_seconds,
             extras=registry.turn_extras(inst, session.caps, facts),
             cancellation_requested=self.cancelled, guard_quiet_prompt=w.guard_quiet_prompt,
@@ -1295,7 +1345,8 @@ class SeatTurn:
             self.w.run_id, self.st.handle, {"status": "streaming", "partial_thinking": full_think})
 
     def _on_provider_activity(self, activity: str) -> None:
-        self.st.trace.tool_activity = True
+        if not isinstance(activity, QuietActivity):
+            self.st.trace.tool_activity = True
         self._on_status(activity)
 
     def _on_status(self, activity: str) -> None:
@@ -1303,6 +1354,15 @@ class SeatTurn:
         if st.finished.is_set():
             return
         now_s = time.monotonic()
+        if isinstance(activity, QuietActivity):
+            # A quiet transition is local telemetry, not evidence of tool progress.
+            # Both the warning and its reset bypass ordinary label throttling.
+            st.status_text = str(activity)
+            st.status_ts = now_s
+            self.host.log.coalescer.update_seat(self.w.run_id, st.handle, {
+                "activity": str(activity), "quiet_since": activity.since, "quiet_tool": activity.tool,
+            })
+            return
         if activity == st.status_text and (now_s - st.status_ts) < 1.0:
             return
         is_rich = activity.startswith("Step #") or activity in (
@@ -1337,8 +1397,8 @@ class SeatTurn:
             raise ValueError("Provider returned an empty session identity.")
         if clean_tid != st.trace.native_session_id:
             st.trace.new_session = True
-        if st.sidecar or st.btw_fork:
-            # A stateless `/btw` sidecar or an ephemeral fork MUST NOT overwrite the canonical seat session.
+        if st.ephemeral:
+            # A stateless observation, sidecar or ephemeral fork must not overwrite the canonical seat session.
             host.log.coalescer.update_seat(w.run_id, st.handle, {"transport": bound_transport})
             return
         if st.session.get("transport") == ROOM_FORK_PENDING_TRANSPORT and clean_tid == st.session.get("parent_thread_id"):
@@ -1355,7 +1415,7 @@ class SeatTurn:
 
     def _history_receipt(self, delivered: bool = True) -> Dict[str, Any]:
         st = self.st
-        if (not delivered or st.isolated_command or st.sidecar or st.btw_fork
+        if (not delivered or st.isolated_command or st.ephemeral
                 or self.req.workflow_prompt is not None):
             return {}
         ranges = st.proj.get("projected_ranges") or []
@@ -1367,7 +1427,7 @@ class SeatTurn:
         st = self.st
         if st.context_delivered:
             return
-        if st.sidecar or st.btw_fork:
+        if st.ephemeral:
             st.context_delivered = True
             return
         receipt = self._history_receipt()
@@ -1449,8 +1509,8 @@ class SeatTurn:
         if (native_compaction(self.req.parsed_slash, st.provider, st.instance)
                 and not registry.compact_confirmed(st.instance, out)):
             raise keyed_error(TurnExecutionError, registry.COMPACT_UNCONFIRMED)
-        new_tid = "" if st.sidecar else (st.thread_id if st.btw_fork else str(out.get("thread_id") or st.thread_id))
-        if (not st.sidecar and not st.btw_fork and new_tid
+        new_tid = "" if st.sidecar or st.observation else (st.thread_id if st.btw_fork else str(out.get("thread_id") or st.thread_id))
+        if (not st.ephemeral and new_tid
                 and (st.leases.session_lease is None or st.leases.session_lease["external_thread_id"] != new_tid)):
             self._bind_run_session(new_tid)
         transport = str(out.get("transport") or st.provider)
@@ -1464,7 +1524,7 @@ class SeatTurn:
             if w.autopilot_active else None)
         # I7: what this turn delivered to the seat's session (none for a sidecar or a fork), recorded on the reply
         # too, so a queued turn of the seat can see that its input was already answered (`_coalesce_queued`).
-        delivered = None if st.sidecar or st.btw_fork else delivered_seqs(
+        delivered = None if st.ephemeral else delivered_seqs(
             st.projected_seqs, w.question_ev, bool(out.get("prompt_delivered", True)))
         ev = self._append_reply(out, usage, resp_text=resp_text, resp_model=resp_model, thinking_text=thinking_text,
                                 transport=transport, elapsed_ms=elapsed_ms, seat_signal=seat_signal,
@@ -1472,6 +1532,13 @@ class SeatTurn:
         if delivered is not None:
             self._acknowledge(ev, usage, delivered, new_tid=new_tid, transport=transport,
                               receipt=self._history_receipt(bool(out.get("prompt_delivered", True))))
+        work = []
+        if (delivered is not None and not self.cancelled() and not st.isolated_command
+                and not self.req.parsed_slash and self.req.workflow_prompt is None and out.get("prompt_delivered", True)):
+            if w.autopilot_active or st.work_revisions:
+                work = record_reply(host.log, w.room_id, st.handle, w.all_enabled_handles, ev, st.work_revisions,
+                                    autopilot=w.autopilot_active, reply=resp_text)
+                confirm_projection(host.log, w.room_id, st.handle, st.work_revisions)
         if st.goal_id and st.attempt_id:
             self._checkpoint_goal(out, usage, event_id=ev["event_id"], resp_text=resp_text, new_tid=new_tid, elapsed_ms=elapsed_ms)
         st.finished.set()
@@ -1495,6 +1562,7 @@ class SeatTurn:
             "status": "completed",
             "text": resp_text,
             "event": ev,
+            **({"work_items": work} if work else {}),
             **({"signal": seat_signal} if seat_signal is not None else {}),
             # A Stop reached the seat, which still delivered its answer: the answer is kept, the state stays
             # `completed`, and the Autopilot stop report lists the seat apart from the stopped ones (E-6).
@@ -1511,7 +1579,7 @@ class SeatTurn:
         prior = st.session.get("last_usage") or {}
         same = bool(st.session.get("external_thread_id") and
                     st.session["external_thread_id"] == (out.get("thread_id") or st.thread_id)
-                    and not st.btw_fork and not st.sidecar)
+                    and not st.ephemeral)
         usage_raw, cost_raw = normalize_counters(usage_raw, prior, same, cost_raw if cost_raw is not None
                                                  else usage_raw.get("cost_usd"))
         st.cost_usd = cost_raw or 0.0
@@ -1563,7 +1631,8 @@ class SeatTurn:
                 "duration_ms": elapsed_ms,
                 **({"delivered_seqs": delivered} if delivered is not None else {}),
                 **({"slash": slash.name} if slash else {}),
-                **({"btw_sidecar": True} if st.sidecar or out.get("btw_sidecar") else {}),
+                **({"work_check_id": w.work_check_id} if st.observation else {}),
+                **({"btw_sidecar": True} if not st.observation and (st.sidecar or out.get("btw_sidecar")) else {}),
                 **({"btw_fork": True} if st.btw_fork and not out.get("btw_sidecar") else {}),
                 **({"goal_id": st.goal_id} if st.goal_id else {}),
                 **({"workflow_id": w.active_workflow_id} if w.active_workflow_id else {}),
@@ -1649,7 +1718,7 @@ class SeatTurn:
                 usage = self._measure_usage({"usage": err.usage, "thread_id": err.thread_id})
                 if any(key in err.usage for key in ("cost_scope", "cost_usd", "token_scope")):
                     err.usage = usage.telemetry
-                if "session_cost_usd" in err.usage and not st.sidecar and not st.btw_fork:
+                if "session_cost_usd" in err.usage and not st.ephemeral:
                     bound = host.log.get_seat_session(w.room_id, st.handle) or {}
                     if err.thread_id and bound.get("external_thread_id") == err.thread_id:
                         host.log.update_seat_session_meta(

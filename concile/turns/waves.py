@@ -101,6 +101,7 @@ class AutopilotSession:
     run_id: str = ""
     run_ids: Set[str] = field(default_factory=set)
     wakeup_cb: Optional[Callable[[], None]] = None  # re-enters the coordinator (stop, supersession, close)
+    confirmed_work: Dict[str, str] = field(default_factory=dict)  # work item -> source run
     rolling_multi_writer: bool = False  # parallel writers of a rolling session share the workspace
     late_continuations: Dict[str, List[str]] = field(default_factory=dict)  # receiving seat -> late sources
 
@@ -130,6 +131,7 @@ class WaveSpec:
     active_goal: Optional[Dict[str, Any]] = None
     durable_goal_run: bool = False
     scheduled_limits: Optional[Dict[str, float]] = None
+    work_check_id: str = ""
     confirmed_resume_revision: Optional[int] = None
     workflow_verify_only: bool = False
     # Autopilot continuation (set by the coordinator)
@@ -201,6 +203,7 @@ class WaveContext:
     ap_max_rounds: int
     ap_session: Optional[AutopilotSession]
     all_enabled_handles: List[str]
+    work_check_id: str = ""
     guard_quiet_prompt: bool = False
     ap_in_flight: Tuple[str, ...] = ()
     ap_late_results: Tuple[str, ...] = ()
