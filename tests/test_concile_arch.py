@@ -76,6 +76,7 @@ OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
 PURE_MODULE_BUDGETS: Dict[str, int] = {
     "concile/turns/plan.py": 150,
     "concile/turns/peer.py": 150,
+    "concile/turns/done_relay.py": 150,
     "concile/work_gate.py": 150,
     "concile/work_roles.py": 150,
 }

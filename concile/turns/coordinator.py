@@ -61,6 +61,7 @@ from concile.log import get_logger
 from concile.orchestrator_common import detect_dissent
 from concile.services.runtime import OrchestratorClosedError
 from concile.redaction import redact_text
+from concile.turns.done_relay import DoneRelay
 from concile.turns.effects import RoomDeletionRejected
 from concile.turns.peer import PeerRequest, PeerWait, requests_from, work_message
 from concile.work_gate import WorkGate
@@ -138,10 +139,11 @@ class Progress(NamedTuple):
     ws_changed: bool = False
     scan_capped: bool = False
     artifact_changed: bool = False
+    work_changed: bool = False
 
     def merge(self, other: "Progress") -> "Progress":
         return Progress(self.ws_changed or other.ws_changed, self.scan_capped or other.scan_capped,
-                        self.artifact_changed or other.artifact_changed)
+                        self.artifact_changed or other.artifact_changed, self.work_changed or other.work_changed)
 
 
 class SeatCompletion(NamedTuple):
@@ -222,6 +224,8 @@ class CoordinatorState:
     hint_emitted: bool = False
     pending_wakes: List[str] = field(default_factory=list)
     deferred_wakes: Dict[str, DeferredWake] = field(default_factory=dict)
+    pending_relays: Dict[str, DoneRelay] = field(default_factory=dict)
+    active_relays: Dict[Tuple[str, str], DoneRelay] = field(default_factory=dict)
     parked: Dict[str, Optional[float]] = field(default_factory=dict)  # usage-limited seats -> reset time
     pending_discuss: bool = False
     pending_handoff_notes: Dict[str, List[str]] = field(default_factory=dict)
@@ -568,10 +572,16 @@ class AutopilotCoordinator:
         # `auto_mode=off` is honored only where the session would continue (`_advance`): the running round is
         # still evaluated and its terminal note (need_human, quorum, seat_error, ...) shown (E-7).
         self._filter_participants(live_room)
+        # Settle earlier causes before merging any new ones in this batch.
+        for completion in batch:
+            self._recheck_wake(completion)
+        batch = [self._route_result(c) for c in batch]
         late_arrivals_now, batch_wave_rids = self._absorb(batch, inflight_turns)
         cur_results = [c.result for c in batch]
         cur_dissent = detect_dissent(cur_results, locale=self.locale)
         progress = self._measure(cur_results, live_room).merge(st.deferred)
+        if any(res.get("reported_result") for res in cur_results):
+            progress = progress._replace(work_changed=True)
         user_stopped = self._user_stopped()
         if not user_stopped and self.session.superseded_ev.is_set():
             if inflight_now:
@@ -633,7 +643,7 @@ class AutopilotCoordinator:
             dissent=cur_dissent, workspace_changed=progress.ws_changed, no_progress_streak=st.no_progress_streak,
             prev_stance_key=st.stance_key, phase=st.phase_mode, user_cancelled=user_stopped,
             shutting_down=self.host.shutting_down(), locale=self.locale, workspace_scan_capped=progress.scan_capped,
-            artifact_changed=progress.artifact_changed, prev_progress_sig=st.progress_sig,
+            artifact_changed=progress.artifact_changed, work_changed=progress.work_changed, prev_progress_sig=st.progress_sig,
             seen_progress_sigs=st.history.signatures(),
         )
         # In-flight seats, pending wakes, late results and sync peers exist only in rolling sessions; a synchronous
@@ -665,6 +675,8 @@ class AutopilotCoordinator:
         st.no_progress_streak = decision["no_progress_streak"]
         st.stance_key = decision["stance_key"]
         st.pending_wakes = list(decision.get("pending_wakes") or ())
+        retained = set(st.pending_wakes).union(decision.get("next_targets", ()))
+        st.pending_relays = {h: relay for h, relay in st.pending_relays.items() if h in retained}
         st.pending_discuss = bool(decision.get("pending_discuss", False))
         next_sig = str(decision.get("progress_sig") or "")
         # A phase switch alone must not erase evidence of a repeating cycle on uncapped runs.
@@ -802,9 +814,11 @@ class AutopilotCoordinator:
         st.deferred = Progress()
         serial_inline = bool(pol.stream_seats and live_serial_now and decision["next_mode"] == "chat"
                              and len(next_targets) > 1 and not live_inflight)
+        relays = {h: st.pending_relays.pop(h) for h in next_targets if h in st.pending_relays}
+        receipts = {h: relay for h, relay in relays.items() if relay.seen}
         launch = WaveLaunch(
             mode=decision["next_mode"], targets=tuple(next_targets), round_num=st.round + 1, round_id=next_round_id,
-            prompt_override=self._prompt_override(decision, wave_handoff_hints),
+            prompt_override=self._prompt_override(decision, wave_handoff_hints, bool(receipts)),
             in_flight=tuple(live_inflight.keys()), late_results=tuple(wave_late_sources),
             serial_writers=live_serial_now,  # the setting this decision saw (stream / serial inline)
             stream=pol.stream_seats and not serial_inline,
@@ -814,13 +828,14 @@ class AutopilotCoordinator:
         except Exception as exc:
             logger.warning("autopilot: launching the next wave failed", exc_info=True)
             return self._launch_failed(exc, next_targets)
+        st.active_relays.update({(h, wave.run_id): relay for h, relay in receipts.items()})
         st.round += 1
         st.phase_mode = decision["next_mode"]
         st.final_run_id = wave.run_id
         self._hook(Transition.LAUNCH, run_id=wave.run_id, targets=list(next_targets), kind=wave.kind.value)
         return True
 
-    def _prompt_override(self, decision: RoundDecision, handoff_hints: Sequence[str]) -> str:
+    def _prompt_override(self, decision: RoundDecision, handoff_hints: Sequence[str], receipts: bool) -> str:
         nxt = f"Autopilot Round {self.state.round + 1}/{round_cap_label(self.max_rounds)}"
         if decision["reason_code"] == "peer_wait_expired":
             text = (f"{nxt}: Your peer has not finished. The discussion is still pending. Take one independent "
@@ -831,6 +846,10 @@ class AutopilotCoordinator:
             text = f"{nxt}: Resolve the open peer question, blocker, or disagreement above."
         else:
             text = f"{nxt}: Continue implementing, testing, and verifying the next concrete step."
+        if receipts:
+            text += (" Review the addressed result without repeating completed work. Use plain status=done "
+                     "for acknowledgements. For a new assignment or finding requiring a response, use "
+                     "status=handoff to=@peer or a structured request.")
         if handoff_hints:
             text += " Deferred peer handoff: " + "; ".join(handoff_hints[:3])
         return text
@@ -1043,6 +1062,37 @@ class AutopilotCoordinator:
                 return
         st.pending_wakes.remove(target)
         st.pending_handoff_notes.pop(target, None)
+        st.pending_relays.pop(target, None)
+
+    def _route_result(self, completion: SeatCompletion) -> SeatCompletion:
+        """Filter only the routing copy. A seat's stored answer remains intact for the next projection."""
+        st = self.state
+        sender, result, run_id, _ = completion
+        path = st.active_relays.pop((sender, run_id), DoneRelay())
+        if not result.get("ok"):
+            return completion
+        signal = result_signal({**result, "handle": sender}, mention_universe=st.room_enabled, phase=st.phase_mode)
+        items = result.get("work_items") or ()
+        targets = signal.get("to") or ()
+        for item in items:
+            if item["kind"] == "request":
+                st.pending_relays[item["target"]] = DoneRelay()
+        if signal["status"] != "done" or not signal.get("explicit"):
+            if signal["status"] in ("handoff", "continue", "discuss"):
+                for target in targets:
+                    st.pending_relays[target] = DoneRelay()
+            return completion
+        changed = bool(result.get("work_changed") or any(item["kind"] == "job" for item in items))
+        announced = []
+        for target in targets:
+            relay = path.follow(sender, target, changed)
+            if relay is None or target not in st.room_enabled:
+                continue
+            pending = st.pending_relays.get(target)
+            st.pending_relays[target] = pending.merge(relay) if pending else relay
+            announced.append(target)
+        return completion._replace(result={**result, "signal": {**signal, "to": announced},
+                                           "reported_result": changed and bool(announced)})
 
     def _absorb(self, batch: Sequence[SeatCompletion], inflight_turns: Dict[str, str]) -> Tuple[List[str], Set[str]]:
         """Record handoffs to running seats and late results of rolled-past seats; return (late seats, wave ids)."""
@@ -1050,7 +1100,6 @@ class AutopilotCoordinator:
         late_arrivals_now: List[str] = []
         batch_wave_rids: Set[str] = set()
         for completion in batch:
-            self._recheck_wake(completion)
             seat_h, seat_res, w_rid, _round = completion
             batch_wave_rids.add(w_rid)
             if seat_res.get("ok"):
