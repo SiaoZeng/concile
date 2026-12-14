@@ -545,6 +545,7 @@ const legacySecret = process.argv[6];
   const rounds = page.getByRole('combobox', { name: /next Autopilot run/ });
   assert.equal(await rounds.inputValue(), '20');
   assert.match(await page.locator('.route-preview').textContent(), /paid follow-ups/);
+  assert.doesNotMatch(await page.locator('.route-preview').textContent(), /Group chat/);
   assert.equal(await page.locator('.auto-quick-sel').inputValue(), 'complete');
   const choices = () => rounds.locator('option').evaluateAll((os) => os.map((o) => o.value));
   assert.deepEqual(await choices(), ['0', '3', '6', '12', '20', '30', '60', '120']);
