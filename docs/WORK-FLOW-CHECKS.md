@@ -1,0 +1,58 @@
+# Review der Aufgabenoberfläche
+
+Stand 14. Dezember 2026 · [Bedienung](LANGZEITAUFTRAEGE.md) · [Ablauffälle](../tests/formal/work_panel.json) · [Entscheidungsregel](../tests/formal/WorkGate.lean)
+
+**Wozu?** Wer nach einer langen Pause zurückkehrt, muss erkennen können, ob ein Auftrag offen ist, ob eine Prüfung läuft und welche Aktion neue Arbeit auslöst. Eine bloße Wiederholung der Frage kann den zugrunde liegenden Zustand unverändert lassen. Ein offener Auftrag ist zugleich kein Nachweis dafür, dass ein externer Prozess noch läuft.
+
+**Welche Alternative?** Eine reine Textänderung ließ die falsche Aktion bestehen. Eine zeitgesteuerte Wiederholung hätte ohne neue Information Modellkosten erzeugt. Die Wartekarte öffnet daher ausschließlich den aktuellen Aufgabenstand. Die ausdrücklich genehmigte einmalige Prüfung hat einen eigenen Ablauf.
+
+## Zustände der Wartekarte
+
+Der Graph bildet den betrachteten Ausschnitt der Bedienung ab. „Frei“ bedeutet, dass keine erfasste Verpflichtung mehr blockiert. Die Bestätigung einer doppelten Meldung setzt die fachliche Prüfung durch den Menschen voraus.
+
+```mermaid
+flowchart TD
+  s0["Aufgaben"]
+  s1["Beendet"]
+  s2["Bestätigung"]
+  s3["Frei"]
+  s4["Neu lesen"]
+  s5["Warten"]
+  s6["Weiterarbeiten"]
+  s5 -->|"Aufgaben öffnen"| s0
+  s0 -->|"Schließen bei offenen Punkten"| s5
+  s0 -->|"Zuordnung prüfen"| s2
+  s2 -->|"Abbrechen"| s0
+  s2 -->|"Revision veraltet"| s4
+  s4 -->|"Aktueller Stand"| s0
+  s2 -->|"Beide Revisionen gültig"| s0
+  s0 -->|"Letzter Blocker geklärt"| s3
+  s3 -->|"Neue Frage"| s6
+  s3 -->|"Keine weitere Aufgabe"| s1
+  s5 -->|"Unabhängige neue Frage"| s6
+```
+
+## Welcher Nachweis trägt welche Aussage?
+
+| Fragestellung | Gegenprobe | Grenze |
+|---|---|---|
+| Löst die Karte Arbeit aus? | [Browser mit isoliertem Server](../tests/test_concile_ui_work.py) öffnet eine frühere Karte zweimal, lädt weitere Einträge, verwirft und bestätigt eine Zuordnung. Keine Frage und kein Turn. | Ein alter, bereits geladener Client muss die neue Oberfläche laden. Ein gewöhnlicher Chattext bleibt eine neue Frage. |
+| Kann ein Raum zu früh schließen? | [Koordinator](../tests/test_work_flow.py) prüft eine Bitte außerhalb der Teilnehmergruppe, parallele Arbeit und zwei offene Aufträge. | Verpflichtungen gelten derzeit raumweit. Automatisches Zusammenführen nach Text, PID oder vermutetem Ziel ist ausgeschlossen. |
+| Stimmen Übergabe und tatsächlicher Empfang überein? | [Aufrufgründe](../tests/test_work_wakes.py) und [Antwortprotokoll](../tests/test_work_protocol_edges.py) unterscheiden Einreihen, Weiterleitung, Projektion und Erledigung. | Ein externer Dienst kann bereits aktiv sein, bevor seine Bestätigung vorliegt. |
+| Wann darf eine Freigabe wirken? | Vor dem Schreiben Lauf, Abbruch und Vorschau erneut prüfen. Gezielten Stopp nach dem Schreiben vor dem eingereihten Versand nachstellen. | Ein bereits begonnener externer Effekt lässt sich durch diese Prüfung nicht zurückholen. |
+| Wie werden Abhängigkeiten und alte Termine behandelt? | [Ledger](../tests/test_work_ledger.py), [Prüftermine](../tests/test_work_checks.py) und [Migration](../tests/test_concile_migrations.py) mit veralteten Versionen, Ablehnung, Zurückspulen und übernommenen Terminen testen. | Bei unklarem Ausgang bleibt die Historie zur Klärung erhalten. |
+
+## Reproduzierbare Regelprüfung
+
+Die [Python-Regel](../concile/work_gate.py) prüft den Abschluss und Kandidaten für einen manuell freigegebenen Aufruf. Die normalen Turn- und Berechtigungsprüfungen bleiben zusätzlich wirksam. Der Test vergleicht alle 1.024 Eingaben mit der gespeicherten Lean-Ausgabe. Die Bitreihenfolge steht in beiden Datentypen. Eine neue Ausgabe erst nach Prüfung des fachlichen Unterschieds übernehmen.
+
+```sh
+lean +leanprover/lean4:v4.36.0 --run tests/formal/WorkGate.lean | cmp - tests/fixtures/work_gate.txt
+uv run --python 3.9 --no-project --with pytest pytest tests/test_work_flow.py tests/test_work_wakes.py tests/test_work_protocol_edges.py tests/test_concile_ui_work.py -q
+```
+
+Lean 4 ist nur zur erneuten Beweisprüfung erforderlich. Die gespeicherte Tabelle und die Tests laufen ohne Lean. Ein Beweis über Eingabewerte prüft weder die korrekte Erhebung dieser Werte noch die zeitliche Reihenfolge konkurrierender Schreibzugriffe. Darum bleiben die Ablauf- und Browserprüfungen eigenständig.
+
+**Offene UX-Probe.** Einer Testperson drei Fälle zeigen — nur Erinnerung, genehmigte Prüfung und abgelehnte Voraussetzung. Vor dem ersten Klick nach erwartetem Modellaufruf, verantwortlicher Person und nächstem Schritt fragen. Danach die tatsächliche Wirkung vergleichen. Die technische Prüfung ersetzt diese Beobachtung nicht.
+
+**Rücknahme.** Schema 10 ist für ältere Worker zu neu. Bei einer Störung neue Aufrufe anhalten, laufende Effekte abgleichen und den aktuellen Stand sichern. Bevorzugt mit kompatiblem Code korrigieren. Eine Rücksicherung auf Schema 9 erfordert einen zuvor geprüften Sicherungsstand und Abgleich sämtlicher seitdem eingetretenen Änderungen. Niemals allein wegen eines fehlenden Empfangsnachweises erneut senden.

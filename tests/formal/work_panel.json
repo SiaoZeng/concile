@@ -1,0 +1,26 @@
+{
+  "start": "Warten",
+  "goals": ["Weiterarbeiten", "Beendet"],
+  "edges": [
+    ["Warten", "Aufgaben öffnen", "Aufgaben"],
+    ["Aufgaben", "Schließen bei offenen Punkten", "Warten"],
+    ["Aufgaben", "Zuordnung prüfen", "Bestätigung"],
+    ["Bestätigung", "Abbrechen", "Aufgaben"],
+    ["Bestätigung", "Revision veraltet", "Neu lesen"],
+    ["Neu lesen", "Aktueller Stand", "Aufgaben"],
+    ["Bestätigung", "Beide Revisionen gültig", "Aufgaben"],
+    ["Aufgaben", "Letzter Blocker geklärt", "Frei"],
+    ["Frei", "Neue Frage", "Weiterarbeiten"],
+    ["Frei", "Keine weitere Aufgabe", "Beendet"],
+    ["Warten", "Unabhängige neue Frage", "Weiterarbeiten"]
+  ],
+  "cases": [
+    [["Aufgaben öffnen", "Schließen bei offenen Punkten", "Aufgaben öffnen"], "Aufgaben"],
+    [["Aufgaben öffnen", "Zuordnung prüfen", "Revision veraltet", "Aktueller Stand"], "Aufgaben"],
+    [["Aufgaben öffnen", "Zuordnung prüfen", "Abbrechen"], "Aufgaben"],
+    [["Aufgaben öffnen", "Zuordnung prüfen", "Beide Revisionen gültig", "Schließen bei offenen Punkten"], "Warten"],
+    [["Aufgaben öffnen", "Letzter Blocker geklärt", "Neue Frage"], "Weiterarbeiten"],
+    [["Aufgaben öffnen", "Letzter Blocker geklärt", "Keine weitere Aufgabe"], "Beendet"],
+    [["Unabhängige neue Frage"], "Weiterarbeiten"]
+  ]
+}

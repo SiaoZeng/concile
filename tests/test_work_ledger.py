@@ -174,6 +174,7 @@ def test_rewind_and_delete_do_not_leave_replayable_orphan_work(board):
 @pytest.mark.parametrize("invalid", [
     {"target": "other-seat"}, {"source": "wrong-seat"}, {"origin": ""}, {"origin": "token=secretvalue"},
     {"summary": " "}, {"summary": "x" * 2001}, {"state": "completed"}, {"kind": "execute"},
+    {"source": "@USER", "delivery_only": True}, {"delivery_only": "false"}, {"kind": "job", "delivery_only": True},
     {"due_at": float("nan")}, {"due_at": -1}, {"due_at": True}, {"due_at": float("inf")},
 ])
 def test_bad_input_fails_without_writing_or_exposing_values(board, invalid):
@@ -195,11 +196,15 @@ def test_closed_history_does_not_bury_open_work(board):
     assert visible[0] == first and visible[1]["origin"] == "c"
 
 
-def test_obligations_are_unbounded_room_local_and_exclude_requests(board):
+def test_obligations_are_room_local_and_exclude_drafts(board):
     log, rid = board
     other = log.create_room()["room_id"]
-    _request(log, rid)
+    _request(log, rid, state="draft", origin="draft")
     assert not log.has_open_obligations(rid)
+    request = _request(log, rid)
+    assert log.work_blockers(rid) == {"job": 0, "decision": 0, "request": 1}
+    assert log.has_open_obligations(rid)
+    _update(log, request, "completed")
     job = _request(log, rid, kind="job")
     assert log.has_open_obligations(rid)
     assert not log.has_open_obligations(other)
@@ -221,7 +226,7 @@ def test_unicode_surrogates_rejected_before_persistence(board):
 
 
 def test_unversioned_rebuild_preserves_inbound_check_triggers(tmp_path):
-    from concile.migrations_009_work_items import WORK_CHECK_TRIGGERS
+    from concile.migrations_010_work_lifecycle import WORK_CHECK_TRIGGERS
 
     db = tmp_path / "legacy.db"
     with closing(EventLog(db)) as log:
@@ -235,3 +240,57 @@ def test_unversioned_rebuild_preserves_inbound_check_triggers(tmp_path):
             triggers = dict(conn.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name='work_items'"))
             assert triggers == WORK_CHECK_TRIGGERS
             assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "failed"])
+def test_impossible_dependencies_are_rejected_and_existing_descendants_are_visible(board, outcome):
+    from concile.ledger_work import WorkItemError
+
+    log, rid = board
+    choice = _request(log, rid, kind="decision", target="user", reference="v1")
+    job = _request(log, rid, kind="job", depends_on=choice["item_id"])
+    child = _request(log, rid, depends_on=job["item_id"])
+    _update(log, choice, outcome, detail="Declined")
+    for i, original in enumerate((choice, job, child)):
+        with pytest.raises(WorkItemError):
+            _request(log, rid, origin=f"late{i}", depends_on=original["item_id"])
+    for original in (job, child):
+        item = log.get_work_item(rid, original["item_id"])
+        assert item["state"] == "blocked"
+        assert item["dependency_state"] == outcome
+        assert item["allowed_next"] == ["cancelled", "failed"]
+        assert item["revision"] > original["revision"]
+        with pytest.raises(WorkItemError):
+            _update(log, original, "cancelled")
+        with pytest.raises(WorkItemError):
+            _update(log, item, "pending")
+    assert log.work_blockers(rid) == {"job": 1, "decision": 0, "request": 1}
+    new = _request(log, rid, kind="decision", target="user", reference="v2", origin="next")
+    retry = _request(log, rid, kind="job", depends_on=new["item_id"], origin="new_attempt")
+    assert "running" not in retry["allowed_next"]
+    _update(log, new, "completed", detail="Approved v2")
+    assert "running" in log.get_work_item(rid, retry["item_id"])["allowed_next"]
+    assert log.get_work_item(rid, job["item_id"])["state"] == "blocked"
+
+
+def test_obligations_include_forwarded_requests_outside_projection_window(board):
+    log, rid = board
+    first = _request(log, rid)
+    claimed = log.claim_work_forward(rid, first["item_id"], revision=1)
+    _update(log, claimed, "forwarded")
+    for i in range(101):
+        _request(log, rid, origin=f"held{i}", state="draft")
+    assert all(item["state"] == "draft" for item in log.list_work_items(rid))
+    assert log.work_blockers(rid) == {"job": 0, "decision": 0, "request": 1}
+
+
+def test_status_only_delivery_stops_blocking_after_forwarding(board):
+    log, rid = board
+    status = _request(log, rid, origin="work_123", delivery_only=True)
+    assert log.has_open_obligations(rid)
+    claimed = log.claim_work_forward(rid, status["item_id"], revision=status["revision"])
+    assert log.has_open_obligations(rid)
+    delivered = _update(log, claimed, "forwarded")
+    assert not log.has_open_obligations(rid)
+    _update(log, delivered, "running")
+    assert log.has_open_obligations(rid)

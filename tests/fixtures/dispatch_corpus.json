@@ -28,6 +28,20 @@
    "expect": "accept"
   },
   {
+   "source": "ui/src/work.ts#work_link",
+   "action": "work_link",
+   "args": {
+    "action": "work_link",
+    "room_id": "room_001",
+    "work_item_id": "wi_ab",
+    "work_revision": 1,
+    "work_duplicate_of": "wi_cd",
+    "work_other_revision": 2
+   },
+   "legacy_validated": false,
+   "expect": "accept"
+  },
+  {
    "source": "ui/src/work.ts#work_forward",
    "action": "work_forward",
    "args": {

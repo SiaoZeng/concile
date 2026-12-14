@@ -50,6 +50,10 @@ export interface AppState {
   workspaceRecoveryInteractions: PendingInteraction[];
   roomAttachments: AttachmentRecord[];
   workItems: WorkItem[];
+  workOpen: number;
+  workBlockers: Record<string, number> | null;
+  workTotal: number;
+  workStamp: number;
   workDrafts: WorkDraft[];
   roomWorkflows: WorkflowRecord[];
   roomWorktrees: WorktreeRecord[];
@@ -74,6 +78,10 @@ export const store = new Store<AppState>({
   workspaceRecoveryInteractions: [],
   roomAttachments: [],
   workItems: [],
+  workOpen: -1,
+  workBlockers: null,
+  workTotal: 0,
+  workStamp: 0,
   workDrafts: [],
   roomWorkflows: [],
   roomWorktrees: [],

@@ -1235,7 +1235,8 @@ class AcpClient:
         if steering == "prompt" and tracker is not None:
             self._send_prompt(clean_sid, tracker, text)
             tracker.touch()
-            return {"ok": True, "session_id": clean_sid, "steered": True}
+            # send_request enqueues a frame. The active prompt may be cancelled before a remote reply.
+            return {"ok": True, "session_id": clean_sid, "steered": True, "steering_evidence": "queued"}
         res = self._request(ACP_STEERING_METHOD, {"sessionId": clean_sid, "prompt": [{"type": "text", "text": redact_text(text)}]},
                             timeout=20.0)
         outcome = str(res.get("outcome") or "")

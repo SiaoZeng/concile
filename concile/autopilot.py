@@ -29,7 +29,7 @@ from concile.providers.base import Capabilities
 from concile.providers.context_policy import ContextProfile
 from concile.providers.drivers import default_capabilities
 from concile.redaction import redact_text
-from concile.reply_text import keep_ends, status_fields
+from concile.reply_text import control_text, keep_ends, status_fields
 
 logger = get_logger(__name__)
 
@@ -248,8 +248,9 @@ def parse_seat_signal(
                     **({"reset_at": float(reset_at)} if reset_at is not None else {})}
         return {"status": "error", "to": [], "reason": error[:200], "explicit": False}
 
-    raw_text = str(text or "")
-    fields = status_fields(raw_text) if control_fields is None else control_fields
+    raw_text = control_text(str(text or ""))
+    footer = _TRAILING_STATUS_TAG_RE.fullmatch(raw_text.rstrip().rpartition("\n")[2])
+    fields = status_fields(footer.group()) if footer and control_fields is None else control_fields
     if fields:
         raw_status = fields.get("status", "").lower()
         norm_status = _STATUS_ALIASES.get(raw_status, "")
@@ -268,7 +269,9 @@ def parse_seat_signal(
             }
 
     # Deterministic heuristic fallback when a provider omits the machine footer.
-    tail = raw_text[-1400:]
+    # If the adapter rejected a clipped control block, a mention inside that
+    # same block must not become an implicit request through fallback parsing.
+    tail = "" if control_fields == {} and footer else raw_text[-1400:]
     by_lower = {h.lower(): h for h in enabled_handles}
     mentioned_peers: List[str] = []
     for m in _MENTION_RE.finditer(tail):
@@ -375,6 +378,7 @@ _Mode = Literal["chat", "discuss"]
 
 
 class _DecisionExtras(TypedDict, total=False):
+    work_blockers: Dict[str, int]
     pending_discuss: bool
     progress_sig: str
     workspace_scan_capped: bool

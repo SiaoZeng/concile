@@ -289,6 +289,9 @@ export type WorkState = 'draft' | 'pending' | 'forwarded' | 'acknowledged' | 'ru
   'review' | 'blocked' | 'completed' | 'cancelled' | 'failed';
 
 export interface WorkItem {
+  duplicate_of?: string;
+  dependency_state?: string;
+  forward_claimed?: boolean;
   room_id: string;
   item_id: string;
   kind: 'request' | 'job' | 'decision';
@@ -321,6 +324,10 @@ export interface WorkDraft {
 
 export interface Snapshot {
   work_items?: WorkItem[];
+  work_open?: number;
+  work_blockers?: Record<string, number>;
+  work_total?: number;
+  work_stamp?: number;
   work_drafts?: WorkDraft[];
   incremental?: boolean;
   after_seq?: number;

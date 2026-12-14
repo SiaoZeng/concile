@@ -15,7 +15,7 @@ from concile.autopilot import parse_seat_signal
 from concile.ledger_work import WorkItemError
 from concile.log import get_logger
 from concile.redaction import redact_text
-from concile.reply_text import keep_ends, status_fields
+from concile.reply_text import control_lines, keep_ends, status_fields
 
 logger = get_logger(__name__)
 _STATUS = re.compile(r'^`?\[CONCILE_STATUS\s+[^\]\n]+\]`?', re.I)
@@ -41,40 +41,45 @@ def _digest(*parts: Any) -> str:
 def directions(text: str, run_id: str, source: str, enabled: Sequence[str]) -> List[Dict[str, Any]]:
     """Preserve individual addressed markers, even if another response immediately follows a bracket."""
     found: List[Dict[str, Any]] = []
-    fence = ""
-    start = offset = 0
+    section = start = offset = 0
     end = len(text.rstrip())
-    for line in text.splitlines(keepends=True):
+    for line, visible in control_lines(text):
         here = offset
         offset += len(line)
+        if not visible:
+            continue
         stripped = line.strip()
-        if stripped.startswith(("```", "~~~")):
-            if not fence:
-                fence = stripped[:3]
-            elif stripped.startswith(fence):
-                fence = ""
-            continue
-        if fence or line.startswith(("    ", "\t")):
-            continue
         marker = _STATUS.match(stripped)
         if not marker:
             continue
         fields = status_fields(marker.group())
         signal = parse_seat_signal(marker.group(), handle=source, enabled_handles=enabled, mode="chat")
-        body = "\n".join(s for s in text[start:here].splitlines() if not s.startswith("CONCILE_WORK ")).strip()
+        section += 1
+        block = text[start:here]
+        body = "\n".join(s for s in block.splitlines() if not s.startswith("CONCILE_WORK ")).strip()
         start = here + line.index(marker.group()) + marker.end()
         if not fields.get("to") or not signal["explicit"] or signal["status"] not in ("continue", "handoff", "discuss"):
             continue
         reason = fields.get("reason", "")
         summary = redact_text((reason + "\n" + body).strip())
-        if not summary:
-            continue
+        # The marker routes the first structured request per addressee. All further
+        # requests remain independent, including requests sent to the same seat.
+        reports = _reports(block + marker.group())
         for target in signal["to"]:
             if target == source:
                 continue
-            found.append(dict(draft_id=_digest(run_id, source, target, here, marker.group(), summary), run_id=run_id,
-                              source=source, target=target, signal=signal["status"],
-                              summary=keep_ends(summary, 2000), final=start == end))
+            index = next((i for i, r in enumerate(reports) if _addresses(r, target)), None)
+            report = reports[index] if index is not None else {}
+            description = redact_text(report["summary"].strip()) if report else summary
+            reference = redact_text(report.get("reference", "").strip())
+            if not description:
+                continue
+            # Stable over trimming of the stream, distinct across repeated identical
+            # sections. Changed text or reference invalidates prior human approval.
+            key = _digest(run_id, source, target, section, marker.group(), description, reference)
+            found.append(dict(draft_id=key, run_id=run_id, source=source, target=target, signal=signal["status"],
+                              summary=keep_ends(description, 2000), final=start == end, reference=reference,
+                              report_index=index))
     return found[-_MAX_DIRECTIONS:]
 
 
@@ -86,7 +91,7 @@ def drafts(runs: Sequence[Mapping[str, Any]], enabled: Sequence[str],
         if run.get("status") != "running" or run.get("cancel_requested"):
             continue
         for source, seat in run.get("seat_states", {}).items():
-            if source not in enabled or seat.get("status") != "streaming":
+            if source not in enabled or source in run.get("cancel_seats", ()) or seat.get("status") != "streaming":
                 continue
             for item in directions(seat.get("partial_text") or "", run["run_id"], source, enabled):
                 if item["draft_id"] not in known:
@@ -96,18 +101,20 @@ def drafts(runs: Sequence[Mapping[str, Any]], enabled: Sequence[str],
 
 def final_marker(text: str) -> str:
     """Only a standalone terminal line outside code can authorize a new report or live forwarding."""
-    lines = text.rstrip().splitlines()
-    if not lines or lines[-1].startswith(("    ", "\t")) or not _STATUS.fullmatch(lines[-1].strip()):
-        return ""
-    fence = ""
-    for line in lines[:-1]:
-        line = line.strip()
-        if line.startswith(("~~~", chr(96) * 3)):
-            if not fence:
-                fence = line[:3]
-            elif line.startswith(fence):
-                fence = ""
-    return "" if fence else lines[-1].strip()
+    last = ""
+    for line, visible in control_lines(text.rstrip()):
+        last = line.strip() if visible else ""
+    return last if _STATUS.fullmatch(last) else ""
+
+
+def _addresses(report: Mapping[str, Any], target: str) -> bool:
+    """Only a valid independent request may own the final routing marker."""
+    name, summary, ref = report.get("to"), report.get("summary"), report.get("reference", "")
+    return ("item_id" not in report and report.get("kind") == "request" and report.get("after") is None
+            and isinstance(name, str) and name.lstrip("@") == target
+            and isinstance(summary, str) and bool(summary.strip()) and len(summary) <= 2000
+            and isinstance(ref, str) and len(ref) <= 512 and "\x00" not in summary + ref
+            and not re.search(r"[\ud800-\udfff]", summary + ref))
 
 
 def _reports(text: str) -> List[Dict[str, Any]]:
@@ -129,14 +136,12 @@ def _reports(text: str) -> List[Dict[str, Any]]:
 
 def work_context(log: Any, room_id: str, seat: str) -> Dict[str, Any]:
     """A bounded inbox independent of the history cursor. No automatic read receipts."""
-    records = log.list_work_items(room_id, limit=500)
-    rows = [r for r in records if r["state"] != "draft" and r["allowed_next"] and (seat in (r["target"], r["source"]) or r["kind"] == "decision")]
-    rows.sort(key=lambda r: (r["target"] != seat, r["state"] != "pending", r["kind"] != "decision"))
-    # Return the outcome to the author even if a decision closed between two turns.
-    rows.extend([r for r in records if r["kind"] == "decision" and r["source"] == seat and not r["allowed_next"]][:2])
     selected: Dict[str, Any] = {}
     lines = []
-    for r in rows[:12]:
+    remaining = 6500
+    for r in log.work_inbox(room_id, seat):
+        if len(lines) == 12:
+            break
         entry = {k: r[k] for k in ("item_id", "revision", "kind", "source", "target", "state", "depends_on", "due_at")}
         entry.update(reference=r["reference"], summary=r["summary"] if r["kind"] == "decision" else keep_ends(r["summary"], 800),
                      detail=r["detail"] if r["kind"] == "decision" else keep_ends(r["detail"], 512),
@@ -147,10 +152,15 @@ def work_context(log: Any, room_id: str, seat: str) -> Dict[str, Any]:
                 continue
             entry["prerequisite"] = {k: parent[k] for k in ("state", "reference", "detail", "revision")}
         line = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
-        if sum(map(len, lines)) + len(line) > 6500:
-            continue
-        lines.append(line)
-        selected[r["item_id"]] = r["revision"]
+        if len(line) > 6500:
+            # A pointer to an oversized approval or prerequisite does not authorize
+            # any status update and must never yield a false projection receipt.
+            line = json.dumps(dict(item_id=r["item_id"], kind=r["kind"], state=r["state"], omitted=True))
+        elif len(line) <= remaining:
+            selected[r["item_id"]] = r["revision"]
+        if len(line) <= remaining:
+            lines.append(line)
+            remaining -= len(line) + 1
     if not lines:
         return {}
     instruction = (
@@ -160,6 +170,8 @@ def work_context(log: Any, room_id: str, seat: str) -> Dict[str, Any]:
         'CONCILE_WORK {"item_id":"wi_...","revision":1,"state":"acknowledged","detail":"evidence"}\n'
         "Use completed for resolved requests, review for finished jobs. Only a human may approve decisions.\n"
     )
+    if len(lines) > len(selected):
+        instruction += "Do not act on omitted items. Ask for their full details first.\n"
     return {"text": instruction + "\n".join(lines), "revisions": selected}
 
 
@@ -175,20 +187,27 @@ def record_reply(log: Any, room_id: str, source: str, enabled: Sequence[str], ev
     if not marker or not final_marker(text) or not parse_seat_signal(marker, handle=source, enabled_handles=enabled, mode="chat")["explicit"]:
         return []
     items = []
+    routed = set()
     if autopilot:
-        for direction in directions(text, meta["run_id"], source, enabled):
+        for direction in directions(reply, meta["run_id"], source, enabled):
             # A completed stream can contain several apparent replies. Keep earlier
             # directions for human review without injecting them into another seat's inbox.
             try:
+                index = direction["report_index"]
                 item = log.put_work_item(room_id, kind="request", source=source, target=direction["target"],
                                          state="pending" if direction["final"] else "draft",
                                          summary=direction["summary"], origin=direction["draft_id"],
-                                         origin_seq=event["seq"])
+                                         origin_seq=event["seq"], reference=direction["reference"],
+                                         delivery_only=index is None)
                 if direction["final"]:
-                    items.append(dict(item, signal=direction["signal"], final=True))
+                    if index is not None:
+                        routed.add(index)
+                    items.append(dict(item, signal=direction["signal"], final=True, structured=index is not None))
             except WorkItemError:
                 logger.info("Work request rejected after the room changed", exc_info=True)
-    for i, report in enumerate(_reports(text)):
+    for i, report in enumerate(_reports(reply)):
+        if i in routed:
+            continue
         try:
             if "item_id" in report:
                 iid, revision, state = report["item_id"], report.get("revision"), report.get("state")
@@ -241,8 +260,19 @@ def confirm_draft(orch: Any, room: Mapping[str, Any], draft_id: str) -> None:
     candidate = next((d for d in drafts(runs, room["active_seats"], []) if d["draft_id"] == draft_id), None)
     if not candidate:
         raise keyed_error(WorkItemError, "ledger.work.stale")
+
+    def guard(conn: Any) -> None:
+        # Serialize with cancellation and finish_run. Read live buffered deltas too,
+        # since SQLite may be one flush behind the preview shown in the UI.
+        row = conn.execute("SELECT * FROM runs WHERE run_id=? AND room_id=? AND status='running'",
+                           (candidate["run_id"], rid)).fetchone()
+        if row is None or not any(d["draft_id"] == draft_id for d in
+                                  drafts(orch.log._runs_from_rows(conn, [row]), room["active_seats"], [])):
+            raise keyed_error(WorkItemError, "ledger.work.stale")
+
     item = orch.log.put_work_item(rid, kind="request", source=candidate["source"], target=candidate["target"],
-                                  summary=candidate["summary"], origin=draft_id, require_new=True)
+                                  summary=candidate["summary"], origin=draft_id, require_new=True, guard=guard,
+                                  reference=candidate["reference"], delivery_only=candidate["report_index"] is None)
     orch.autopilot.notify_confirmed_work(rid, candidate["run_id"], item["item_id"])
 
 

@@ -179,6 +179,7 @@ def test_typed_views_reproduce_the_legacy_normalization():
 # The smallest payload each action accepts (its required fields and action checks satisfied).
 _MINIMAL: Dict[str, Dict[str, Any]] = {
     "work_create": {"work_kind": "job", "work_summary": "Review the output", "work_target": "alpha"},
+    "work_link": {"work_item_id": "wi_ab", "work_revision": 1, "work_duplicate_of": "wi_cd", "work_other_revision": 2},
     "work_update": {"work_item_id": "wi_ab", "work_revision": 1, "work_state": "running"},
     "work_forward": {"work_draft_id": "work_123"},
     "work_check": {"work_item_id": "wi_ab", "work_revision": 1},

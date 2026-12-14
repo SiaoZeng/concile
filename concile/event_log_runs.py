@@ -135,6 +135,8 @@ class EventLogRunsMixin:
                 "status": row["status"],
                 "prompt_preview": row["prompt_preview"],
                 "seat_states": states,
+                **({"cancel_requested": True} if row["cancel_requested"] else {}),
+                **({"cancel_seats": json.loads(row["cancel_seats_json"])} if row["cancel_seats_json"] != "[]" else {}),
                 "dissent": json.loads(row["dissent_json"] or "{}"),
                 "goal_id": row["goal_id"] if "goal_id" in keys else "",
                 "attempt_id": row["attempt_id"] if "attempt_id" in keys else "",
@@ -574,7 +576,7 @@ class EventLogRunsMixin:
                 if direct is None and row["kind"] in ("proposal", "critique") and row["author_seat"] != seat:
                     signal = json.loads(row["metadata_json"] or "{}").get("autopilot")
                     if (isinstance(signal, dict) and signal.get("explicit") is True
-                            and signal.get("status") in ("discuss", "handoff")
+                            and signal.get("status") in ("discuss", "handoff", "done", "continue")
                             and isinstance(signal.get("to"), list) and seat in signal["to"]):
                         direct = seq
             if len(first) == capacity and direct is not None and (not has_request or requested is not None):

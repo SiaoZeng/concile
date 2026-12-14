@@ -29,8 +29,9 @@
 - **真正的平行多席次（Parallel Multi-Seat）共識協作：** 發送一次訊息或 Slash 指令，所有已啟用的席次**預設平行執行**（各聊天室可按需切換為 `Serial` 序列模式），共享完整上下文，支援 `@seat` 指定模型與 `/discuss` 同儕討論回合及分歧偵測。
 - **單層防遞迴與精簡 MCP 模式（Lean / Full MCPs）：** `concile` MCP 僅存在於宿主層（`CONCILE_CHILD_SEAT=1` 阻止子席次遞迴啟動 Concile 伺服器），聊天室預設啟用 `Lean MCPs`（可一鍵切換為 `Full MCPs`），並內建聊天室一鍵 Effort 切換與 `/compact` 上下文使用率徽章。
 - **跨宿主即時同步：** 所有桌面宿主共用一份本機 SQLite WAL 資料庫（`~/.concile/concile.db`，首次啟動時自動建立全新空白資料庫），並透過單一擁有者、使用者私有的 Worker（`~/.concile/run/worker.sock`，權限 `0700`/`0600`）連線。
-- **零外部 Python 執行期相依套件：** 後端完全以 **Python 3.9+ 標準函式庫** 運作，並內附預先編譯完成的單檔零連線 UI（`ui/dist/concile.html`，`473.1 KiB`，完全符合 `default-src 'none'` CSP）。
+- **零外部 Python 執行期相依套件：** 後端完全以 **Python 3.9+ 標準函式庫** 運作，並內附預先編譯完成的單檔零連線 UI（`ui/dist/concile.html`，`507.8 KiB`，完全符合 `default-src 'none'` CSP）。
 - **Concile Autopilot 與原生 Auto-Compact：** 提供可選的自主共識／收斂迴圈（`concile/autopilot.py`）與長對話自動壓縮機制。 Codex 預設採用[混合式壓縮](docs/compaction-strategies.md)。Concile 會在傳送待處理訊息前確認對話串狀態，並追蹤執行中的原生目標。 下次自動駕駛可選擇 ∞、12、30、60 或 120 輪。∞ 只取消輪數上限，仍可手動停止，也會偵測進度停滯。
+- 自動駕駛等候工作完成時，可開啟**工作清單**查看聊天室中的工作、請求和待決事項。開啟清單不會呼叫模型。到期時間只用於提醒。請先確認兩筆紀錄屬於同一次外部執行，再連結重複的追蹤紀錄。
 - **模型上下文** — 可依執行個體與模型設定向 Codex 要求的視窗大小、Antigravity ACP 本機預算及[自動壓縮門檻](docs/compaction-strategies.md)。上下文指標顯示供應商上次回報的視窗大小。
 - 互動式 ACP 自動駕駛回合若五分鐘沒有進展就會顯示提示，十五分鐘後暫停。工具執行中或等待核准時不受此限制。設定 `CONCILE_IDLE_TIMEOUT=0` 可允許長時間沒有輸出。
 - 若席位明確要求討論或將工作交給另一輪仍在執行的席位，自動駕駛會在支援時嘗試即時引導。等候 15 分鐘後，系統會提示延遲，或在輪數上限內讓提問的席位先獨立執行一個步驟。原本的回合會繼續執行。設定 `CONCILE_AUTOPILOT_DISCUSS_WAIT_S=0` 可停用這項期限。

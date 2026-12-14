@@ -190,7 +190,7 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
     void H.dispatch(payload)
       .then((res: any) => {
         if (ST.currentRoom?.room_id !== roomId) return;
-        const queuedAck = Boolean(res?.steer?.queued || wasQueued);
+        const queuedAck = Boolean(res?.steer?.queued || wasQueued || res?.steer?.steering_evidence === 'queued');
         showToast(t(queuedAck ? 'msg.queuedNoteAdded' : 'msg.steerSent', { seat: handle }));
       })
       .catch((err) => {

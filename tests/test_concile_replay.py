@@ -555,7 +555,7 @@ def test_agy_native_acp_steers_with_prompt_replay(tmp_path, replay_env, workspac
         adapter.close()
     factory.assert_complete()
     assert "error" not in box, box.get("error")
-    assert steer == {"ok": True, "session_id": "agy_ses_01", "steered": True}
+    assert steer == {"ok": True, "session_id": "agy_ses_01", "steered": True, "steering_evidence": "queued"}
     assert box["result"]["response"] == "Working on tests."
     _assert_lean_launch(tmp_path, factory, workspace)
 

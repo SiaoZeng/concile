@@ -311,3 +311,47 @@ def test_check_visibility_independent_of_schedule_history_window(tmp_path, monke
         ])
         item, = orch.get_snapshot(job["room_id"])["work_items"]
         assert item["check_status"] == sched["status"] and not item["check_eligible"]
+
+
+@pytest.mark.parametrize("phase", ["claimed", "dispatching", "writing_note"])
+def test_rewind_retires_claims_without_recreating_history(tmp_path, monkeypatch, phase):
+    with _session(tmp_path) as orch:
+        log, scheduler = orch.log, orch.scheduler
+        rid = log.ensure_room(workspace_path=str(tmp_path), seat_configs=[CFG])["room_id"]
+        log.append_event(rid, kind="question", author_seat="user", content="Review")
+        job = log.put_work_item(rid, kind="job", source="user", target="observer", origin="ui2",
+                                summary="Discarded stage", due_at=time.time() + 3600)
+        sid = _schedule(orch, job)["schedule_id"]
+        claimed, = scheduler.claim_due_schedules(now=job["due_at"])
+        if phase == "claimed":
+            log.rewind_room_events(rid, 0)
+            assert not scheduler._begin_dispatch(claimed)
+        elif phase == "dispatching":
+            check = scheduler.check_policy_fn
+
+            def rewind_then_check(sched):
+                log.rewind_room_events(rid, 0)
+                return check(sched)
+
+            monkeypatch.setattr(scheduler, "check_policy_fn", rewind_then_check)
+        else:
+            original = log.append_event
+
+            def rewind_then_append(*args, **kwargs):
+                log.rewind_room_events(rid, 0)
+                return original(*args, **kwargs)
+
+            monkeypatch.setattr(scheduler, "check_policy_fn", lambda _: False)
+            monkeypatch.setattr(log, "append_event", rewind_then_append)
+
+        scheduler.tick(now=job["due_at"])
+        assert not scheduler.tick(now=job["due_at"] + 300)
+        assert not scheduler.get_schedule(sid)
+        assert not log.list_events(rid)
+        assert not log.list_work_items(rid)
+        assert not orch.claude.prompts and not log.list_runs(rid)
+        history, = scheduler.list_schedule_runs(sid)
+        assert history["status"] == {"claimed": "cancelled", "dispatching": "needs_reconcile",
+                                     "writing_note": "policy_blocked"}[phase]
+        assert history["finished_at"] is not None
+        assert "Discarded stage" not in str(history)

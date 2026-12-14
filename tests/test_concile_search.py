@@ -19,7 +19,7 @@ from concile.db_schema import migrate_database, schema_signature
 from concile.event_log import EventLog
 from concile.ledger_common import GLOBAL_REQUEST_SCOPE
 from concile.migrations_007_search import SEARCH_TABLE_DDL, SEARCH_TRIGGERS, fts5_supported
-from concile.migrations_009_work_items import WORK_CHECK_TRIGGERS
+from concile.migrations_010_work_lifecycle import WORK_CHECK_TRIGGERS
 from concile.orchestrator import ConcileOrchestrator
 from concile.search import (
     HIGHLIGHT_CLOSE,
@@ -99,7 +99,8 @@ def test_migration_007_upgrades_a_v006_database_and_backfills_redacted_text(tmp_
                   for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
     result = migrate_database(db)
-    assert (result.from_version, result.to_version, result.applied) == (6, 9, (7, 8, 9))
+    latest = db_schema.latest_schema_version()
+    assert (result.from_version, result.to_version, result.applied) == (6, latest, tuple(range(7, latest + 1)))
     assert result.backup_path is not None and result.backup_path.exists()
     with closing(sqlite3.connect(db)) as conn:
         after = {table: conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
@@ -130,7 +131,7 @@ def test_without_fts5_migration_completes_search_is_unavailable_and_the_index_fo
     with monkeypatch.context() as patch:
         patch.setattr(migrations_007_search, "fts5_supported", lambda: False)
         patch.setattr(search, "fts5_supported", lambda: False)
-        assert migrate_database(db).applied == (7, 8, 9)
+        assert migrate_database(db).applied == tuple(range(7, db_schema.latest_schema_version() + 1))
         with closing(EventLog(db)) as log:
             with log._read() as conn:
                 assert conn.execute("PRAGMA user_version").fetchone()[0] == db_schema.latest_schema_version()
