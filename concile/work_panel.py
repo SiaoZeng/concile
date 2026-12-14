@@ -32,7 +32,7 @@ def read_panel(log: Any, rid: str, page: int, candidates: List[Dict[str, Any]]) 
                 return {"work_total": 0, "work_stamp": 0, "work_blockers": {}, "work_open": 0, "work_page": page,
                         "work_items": [], "work_drafts": candidates}
             counts = blocker_counts(conn, rid)
-            offer = None
+            offer = team = None
             if counts["job"]:
                 review, running, waiting = conn.execute(
                     """SELECT COUNT(CASE WHEN w.state='review' AND (w.depends_on IS NULL OR parent.state='completed')
@@ -57,6 +57,9 @@ def read_panel(log: Any, rid: str, page: int, candidates: List[Dict[str, Any]]) 
                 candidate = review_offer(conn, log, rid)
                 if candidate and set(candidate["items"]).issubset(i["item_id"] for i in items):
                     offer = candidate
+                    continuation = review_offer(conn, log, rid, team=True)
+                    if continuation and set(continuation["items"]).issubset(i["item_id"] for i in items):
+                        team = continuation
             if counts["job"] > 1:
                 annotate_matches(conn, rid, items)
             elif counts.get("review") and not counts["decision"] and not counts["request"]:
@@ -69,7 +72,7 @@ def read_panel(log: Any, rid: str, page: int, candidates: List[Dict[str, Any]]) 
             ).fetchone()]
         finally:
             conn.rollback()
-    return {"work_review": offer, "work_blockers": counts, "work_total": total, "work_stamp": stamp, "work_open": opened,
+    return {"work_team": team, "work_review": offer, "work_blockers": counts, "work_total": total, "work_stamp": stamp, "work_open": opened,
             "work_items": items, "work_drafts": drafts}
 
 

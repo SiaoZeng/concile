@@ -603,8 +603,12 @@ class AutopilotCoordinator:
             gate = WorkGate(request=bool(counts["request"]), job=bool(counts["job"]),
                             approval=bool(counts["decision"]), inflight=bool(inflight_now), quorum=True)
             if gate.choose() != "F":
+                # A settled quorum with external jobs is idle. No scheduled check or
+                # approval is implied, and the generic "continue" action cannot own this pause.
+                jobs_only = counts["job"] and not (counts["request"] or counts["decision"])
+                reason = "work.pause_jobs" if jobs_only else "work.pause_pending"
                 decision.update(action="stop_andon", reason_code="work_pending", next_targets=[],
-                                reason_text=t("work.pause_pending", self.locale, **counts))
+                                reason_text=t(reason, self.locale, **counts))
                 decision["work_blockers"] = counts
         # Keep the successful-peer evidence until the last seat's decision. The snapshot
         # is atomic with the batch, even if another seat finished during evaluation.
