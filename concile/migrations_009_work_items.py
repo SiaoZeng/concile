@@ -51,7 +51,7 @@ _INDEXES = {
 
 # Cancel outdated observations in the same commit. The scheduler owns claimed and
 # dispatching rows: they recheck the binding before admission and before provider I/O.
-_TRIGGERS = {
+WORK_CHECK_TRIGGERS = {
     "cancel_work_check": """CREATE TRIGGER cancel_work_check AFTER UPDATE OF revision ON work_items
     WHEN OLD.kind = 'job' AND OLD.revision <> NEW.revision BEGIN
         UPDATE schedules SET status='cancelled', next_run_at=NULL
@@ -68,7 +68,7 @@ _TRIGGERS = {
 
 def migrate_009_work_items(conn: sqlite3.Connection) -> None:
     """Reject a foreign table or weaker constraints, including a conflicting resource index."""
-    for name, ddl in (("work_items", WORK_ITEMS_DDL), *_INDEXES.items(), *_TRIGGERS.items()):
+    for name, ddl in (("work_items", WORK_ITEMS_DDL), *_INDEXES.items(), *WORK_CHECK_TRIGGERS.items()):
         existing = conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (name,)).fetchone()
         if existing is None:
             conn.execute(ddl)

@@ -24,7 +24,7 @@ from concile.migrations_004_provider_instances import migrate_004_provider_insta
 from concile.migrations_005_seat_items import migrate_005_seat_items
 from concile.migrations_006_effects import migrate_006_effects
 from concile.migrations_007_search import disable_unloadable_search_index, migrate_007_search
-from concile.migrations_009_work_items import migrate_009_work_items
+from concile.migrations_009_work_items import WORK_CHECK_TRIGGERS, migrate_009_work_items
 from concile.providers.drivers import INSTANCE_ONLY_DRIVERS
 from concile.providers.instances import seat_instance
 from concile.redaction import normalize_seat_handle, redact_text
@@ -742,6 +742,15 @@ def _rebuild_table(conn: sqlite3.Connection, table: str, ddl: str) -> None:
     after = conn.execute(f"SELECT COUNT(*) FROM {_quote(temp)}").fetchone()[0]
     if before != after:
         raise MigrationError(f"Rebuilding {table} copied {after} of {before} rows.")
+    # A pre-versioned database can already contain work. Its triggers belong to
+    # work_items but reference schedules, so SQLite would reject the temporary gap
+    # during RENAME. Detach only our exact definitions in this same transaction.
+    if table == "schedules":
+        for name, expected in WORK_CHECK_TRIGGERS.items():
+            row = conn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (name,)).fetchone()
+            if row and row[0] == expected:
+                conn.execute(f"DROP TRIGGER {_quote(name)}")
+                dependents.append(expected)
     conn.execute(f"DROP TABLE {_quote(table)}")
     conn.execute(f"ALTER TABLE {_quote(temp)} RENAME TO {_quote(table)}")
     for sql in dependents:

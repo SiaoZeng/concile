@@ -218,3 +218,20 @@ def test_unicode_surrogates_rejected_before_persistence(board):
     with pytest.raises(WorkItemError):
         _request(log, rid, summary="Invalid \ud800")
     assert not log.list_work_items(rid)
+
+
+def test_unversioned_rebuild_preserves_inbound_check_triggers(tmp_path):
+    from concile.migrations_009_work_items import WORK_CHECK_TRIGGERS
+
+    db = tmp_path / "legacy.db"
+    with closing(EventLog(db)) as log:
+        rid = log.create_room(workspace_path=str(tmp_path))["room_id"]
+        request = _request(log, rid)
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("PRAGMA user_version=0")
+    with closing(EventLog(db)) as upgraded:
+        assert upgraded.get_work_item(rid, request["item_id"]) == request
+        with upgraded._read() as conn:
+            triggers = dict(conn.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name='work_items'"))
+            assert triggers == WORK_CHECK_TRIGGERS
+            assert not conn.execute("PRAGMA foreign_key_check").fetchall()
