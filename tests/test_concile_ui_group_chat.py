@@ -128,7 +128,8 @@ def test_browser_group_routes_across_agents_then_recovers_from_bad_input(tmp_pat
         assert.equal(await mode.inputValue(), 'off');
         await page.getByTitle('New Concile chat').click();
         await page.waitForFunction(() => document.querySelector('.auto-quick-sel')?.value === 'group');
-        if (!(await page.locator('.seat-cfg-card').count())) await page.locator('.header-right .btn').click();
+        // Creating a conversation collapses settings. Reloading opens them by default.
+        await page.locator('.header-right .btn').click();
         const rounds = page.locator('.room-runtime-bar select');
         assert.equal(await rounds.inputValue(), '0');
         for (const value of [3, 0]) {
@@ -138,7 +139,7 @@ def test_browser_group_routes_across_agents_then_recovers_from_bad_input(tmp_pat
           assert.ok((await written).ok());
           await page.waitForFunction(v => document.querySelector('.route-preview')?.textContent.includes('Round limit ' + v), value || '∞');
           await page.reload();
-          if (!(await page.locator('.seat-cfg-card').count())) await page.locator('.header-right .btn').click();
+          assert.equal(await mode.inputValue(), 'group');
           assert.equal(await rounds.inputValue(), String(value));
         }
         for (const [locale,label] of [['de','Gruppenchat'],['zh-TW','群組對話']]) {
