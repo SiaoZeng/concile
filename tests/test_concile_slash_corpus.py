@@ -320,7 +320,7 @@ def _execute_layer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str,
     orch = ConcileOrchestrator(event_log=log, **stubs)
     steps: List[Dict[str, Any]] = []
     try:
-        room_id = log.create_room(title="Corpus", workspace_path=workspace, seat_configs=[
+        room_id = log.create_room(title="Corpus", auto_mode="off", workspace_path=workspace, seat_configs=[
             _seat("codex", "codex"), _seat("claude", "claude"), _seat("pi", "pi"),
             _seat("agy", "antigravity", access="turbo")])["room_id"]
         log.append_event(room_id, author_seat="user", kind="question", content="seed question")

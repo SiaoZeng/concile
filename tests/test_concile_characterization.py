@@ -409,7 +409,7 @@ providers = scripted_providers(gates)
 providers["codex"].script("stream_until_cancel")
 log = EventLog(db_path=db)
 orch = ConcileOrchestrator(event_log=log, **providers)
-room = log.create_room(title="Characterization", workspace_path=workspace, seat_configs=json.loads(seats),
+room = log.create_room(title="Characterization", workspace_path=workspace, seat_configs=json.loads(seats), auto_mode=sys.argv[5],
                        default_access_mode="read-only")
 out = orch.send_message(SendRequest(room_id=room["room_id"], prompt="@codex Write a long report", wait_seconds=0))
 gates.wait_passed("codex:streaming")
@@ -419,9 +419,9 @@ threading.Event().wait()
 """
 
 
-def _crashed_owner(tmp_path: Path, workspace: str, db: Path, seats: List[Dict[str, Any]]) -> Dict[str, str]:
+def _crashed_owner(tmp_path: Path, workspace: str, db: Path, seats: List[Dict[str, Any]], mode: str = "off") -> Dict[str, str]:
     env = {**os.environ, "CONCILE_DATA_DIR": str(tmp_path / "data"), "CONCILE_LANG": "en"}
-    child = subprocess.Popen([sys.executable, "-c", _CRASH_CHILD, str(ROOT), str(db), workspace, json.dumps(seats)],
+    child = subprocess.Popen([sys.executable, "-c", _CRASH_CHILD, str(ROOT), str(db), workspace, json.dumps(seats), mode],
                              stdout=subprocess.PIPE, env=env)
     try:
         ready, _, _ = select.select([child.stdout], [], [], 60)

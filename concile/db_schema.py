@@ -83,7 +83,7 @@ VALID_ACCESS_MODES = frozenset({"read-only", "workspace-edit", "full-access", "t
 VALID_LAYOUTS = frozenset({"stream", "split"})
 VALID_CHAT_MODES = frozenset({"chat", "discuss", "blind", "critique", "direct"})
 VALID_MCP_PROFILES = frozenset({"lean", "full"})
-VALID_AUTO_MODES = frozenset({"off", "consensus", "complete"})
+VALID_AUTO_MODES = frozenset({"off", "group", "consensus", "complete"})
 # Autopilot round cap per session. 0 = no round cap: the stagnation, `need_human`, quorum and usage-limit stops
 # still end the session; only the hard round cap is lifted.
 DEFAULT_AUTO_MAX_ROUNDS = 12

@@ -63,7 +63,7 @@ def _room(log: EventLog, tmp_path: Path, seats: List[Dict[str, Any]]) -> str:
     ws = tmp_path / "ws"
     ws.mkdir(exist_ok=True)
     return log.create_room(title="Effects", workspace_path=normalize_workspace_path(str(ws)), seat_configs=seats,
-                           default_access_mode="read-only")["room_id"]
+                           default_access_mode="read-only", auto_mode="off")["room_id"]
 
 
 def _effects(log: EventLog, room_id: str = "") -> List[Dict[str, Any]]:

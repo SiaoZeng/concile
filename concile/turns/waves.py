@@ -88,6 +88,44 @@ class InflightRun:
             cb()
 
 
+@dataclass
+class AutopilotSummary:
+    """The `autopilot` block of the `send_message` response; updated when the session ends."""
+
+    mode: str
+    active: bool
+    rounds: int
+    max_rounds: int
+    stop_reason: str = ""
+    final_run_id: str = ""
+    # `user_stop` only, when a seat finished its answer despite the Stop: {"stopped": [...], "finished": [...]}.
+    stop_report: Optional[Dict[str, List[str]]] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"mode": self.mode, "active": self.active, "rounds": self.rounds,
+                               "max_rounds": self.max_rounds, "stop_reason": self.stop_reason,
+                               "final_run_id": self.final_run_id}
+        if self.stop_report is not None:
+            out["stop_report"] = {key: list(handles) for key, handles in self.stop_report.items()}
+        return out
+
+
+@dataclass(frozen=True)
+class WaveLaunch:
+    """The next wave as the coordinator decided it (`AutopilotService.launch_autopilot_wave`)."""
+
+    mode: str
+    targets: Tuple[str, ...]
+    round_num: int
+    round_id: str
+    prompt_override: str
+    in_flight: Tuple[str, ...]
+    late_results: Tuple[str, ...]
+    serial_writers: Optional[bool]  # None: the room's setting
+    stream: bool
+    group_inputs: Tuple[int, ...] = ()
+
+
 @dataclass(eq=False)
 class AutopilotSession:
     """A running Autopilot session (listed by `AutopilotService` per room); identity semantics.
@@ -138,6 +176,7 @@ class WaveSpec:
     confirmed_resume_revision: Optional[int] = None
     workflow_verify_only: bool = False
     # Autopilot continuation (set by the coordinator)
+    group_inputs: Tuple[int, ...] = ()
     ap_session: Optional[AutopilotSession] = None
     round_id: str = ""
     prompt_override: str = ""
@@ -211,10 +250,23 @@ class WaveContext:
     ap_in_flight: Tuple[str, ...] = ()
     ap_late_results: Tuple[str, ...] = ()
     ap_prompt_override: str = ""
+    group_inputs: Tuple[int, ...] = ()
     deadline_timer: Optional[threading.Timer] = None
     queue_order: int = field(default_factory=lambda: next(_WAVE_ORDER))  # FIFO position of this run's seat turns
     results: List[Dict[str, Any]] = field(default_factory=list)
     res_lock: threading.Lock = field(default_factory=threading.Lock)
+
+    @property
+    def group_chat(self) -> bool:
+        return self.autopilot_active and self.effective_auto_mode == "group"
+
+    def group_sources(self) -> Tuple[int, ...]:
+        if not self.group_chat:
+            return ()
+        with self.res_lock:
+            peers = tuple(r["event"]["seq"] for r in self.results if r.get("ok") and r.get("event")
+                          and not r.get("coalesced_into") and not r.get("undelivered"))
+        return self.group_inputs + peers
 
     @property
     def cancel_ev(self) -> threading.Event:

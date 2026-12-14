@@ -1112,7 +1112,7 @@ def test_e2e_stop_server_paths_orphaned_reap_and_goal_rejection_status(tmp_path)
             {"handle": "antigravity", "provider": "antigravity", "label": "AGY", "model": "antigravity-m1", "effort": "high", "access_mode": "read-only", "enabled": True},
         ]
         # Allow read-only on our blocking stubs
-        room = log.create_room(title="StopRoom", workspace_path=str(tmp_path), seat_configs=seats)
+        room = log.create_room(title="StopRoom", workspace_path=str(tmp_path), seat_configs=seats, auto_mode="off")
         rid = room["room_id"]
 
         # 6h. UI Stop with empty string `run_id=""` MUST cancel the active room run (never silent no-op!).

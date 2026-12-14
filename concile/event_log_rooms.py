@@ -686,7 +686,7 @@ class EventLogRoomsMixin:
                     final_access,
                     1 if bool(serial_writers) else 0,
                     clean_mcp or "lean",
-                    clean_auto_mode or "off",
+                    clean_auto_mode or ("group" if auto_mode is None else "off"),
                     clean_auto_rounds if clean_auto_rounds is not None else DEFAULT_AUTO_MAX_ROUNDS,
                     1 if (True if auto_compact is None else bool(auto_compact)) else 0,
                     now,
@@ -706,7 +706,7 @@ class EventLogRoomsMixin:
         default_access_mode: str = "full-access",
         serial_writers: bool = False,
         mcp_profile: str = "lean",
-        auto_mode: str = "off",
+        auto_mode: str = "group",
         auto_max_rounds: int = DEFAULT_AUTO_MAX_ROUNDS,
         auto_compact: bool = True,
     ) -> Dict[str, Any]:

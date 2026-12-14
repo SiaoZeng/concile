@@ -85,7 +85,7 @@ _SEAT_OUTCOME = {"completed": EffectStatus.DONE.value, "error": EffectStatus.FAI
 # Andon stops that are decisions of the session itself (`max_rounds`, `need_human`, `stagnation`, quorum,
 # `auto_off`), is `done`.
 _AUTOPILOT_CANCELLED = frozenset({"user_stop", "shutdown", "superseded"})
-_AUTOPILOT_FAILED = frozenset({"seat_error", "seat_timeout", "usage_limit"})
+_AUTOPILOT_FAILED = frozenset({"invalid_target", "group_blocked", "seat_error", "seat_timeout", "usage_limit"})
 # `error` of a `room.autopilot` effect whose coordinator failed (it ended after its running seats).
 COORDINATOR_ERROR = "coordinator_error"
 # A seat turn whose combined lease-release/settle transaction failed (C.6) settles its effect and releases its

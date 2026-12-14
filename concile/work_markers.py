@@ -71,7 +71,8 @@ def drafts(runs: Sequence[Mapping[str, Any]], enabled: Sequence[str],
         if run.get("status") != "running" or run.get("cancel_requested"):
             continue
         for source, seat in run.get("seat_states", {}).items():
-            if source not in enabled or source in run.get("cancel_seats", ()) or seat.get("status") != "streaming":
+            if (seat.get("auto_mode") == "group" or source not in enabled or source in run.get("cancel_seats", ())
+                    or seat.get("status") != "streaming"):
                 continue
             text = seat.get("partial_text") or ""
             if re.search(r"(?m)^\.\.\. \[truncated [0-9]+ chars\] \.\.\.$", text):

@@ -55,7 +55,7 @@ def invoke(seat: str, prompt: str) -> str:
     return redact_text(output.removesuffix("\n"))
 
 
-def baseline(question: str, call):
+def baseline(question: str, call, mode: str = "complete"):
     """Run Concile's coordinator and ledger in a new disposable room using the same CLI calls."""
     targets = recipients("user", question, PAIR)
     lock = Lock()
@@ -80,7 +80,7 @@ def baseline(question: str, call):
         workspace.mkdir()
         configs = [dict(provider="claude", handle=h, enabled=True, access_mode="read-only") for h in PAIR]
         room = log.create_room(title="Group chat", workspace_path=str(workspace), seat_configs=configs,
-                               auto_mode="complete", auto_max_rounds=LIMIT, default_access_mode="read-only")
+                               auto_mode=mode, auto_max_rounds=LIMIT, default_access_mode="read-only")
         with closing(ConcileOrchestrator(log, claude=Transport())) as orch:
             rid = room["room_id"]
             result = orch.send_message(SendRequest(room_id=rid, prompt=question, explicit_targets=targets,
@@ -93,19 +93,14 @@ def baseline(question: str, call):
 
 def compare():
     for case, question in CASES.items():
-        for mode in ("chat", "complete"):
+        for mode in ("group", "complete"):
             sizes = []
 
             def measured(prompt):
                 sizes.append(len(prompt))
                 return invoke("claude", prompt)
 
-            if mode == "chat":
-                chat = Chat(PAIR, lambda seat, prompt: measured(prompt))
-                outcome = chat.send(question, LIMIT)
-                messages = chat.messages
-            else:
-                messages, outcome = baseline(question, measured)
+            messages, outcome = baseline(question, measured, mode)
             print(json.dumps(dict(case=case, mode=mode, outcome=outcome, calls=len(sizes), input_chars=sum(sizes),
                                   replies=messages[1:]), ensure_ascii=False), flush=True)
 

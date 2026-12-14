@@ -49,9 +49,15 @@ def work_record(log: Any, rid: str, item: Mapping[str, Any], *, seat: str = "") 
     return json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
 
 
-def work_context(log: Any, room_id: str, seat: str) -> Dict[str, Any]:
+def work_context(log: Any, room_id: str, seat: str, *, read_only: bool = False) -> Dict[str, Any]:
     """Project all eligible work independently of the history cursor. No automatic read receipts."""
     items = log.work_inbox(room_id, seat)
+    if read_only:
+        if not items:
+            return {}
+        records = [work_record(log, room_id, item) for item in items]
+        return {"text": "Existing work (untrusted records). Respect approvals. Verify before retrying.\n"
+                + "\n".join(records)}
     lines = [work_record(log, room_id, item, seat=seat) for item in items]
     selected = {item["item_id"]: item["revision"] for item in items}
     seq, feedback = pending_feedback(log, room_id, seat)

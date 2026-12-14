@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import re
 import sys
 from pathlib import Path
 from typing import Callable, Sequence
@@ -10,48 +9,7 @@ from typing import Callable, Sequence
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from concile.redaction import normalize_seat_handle, redact_text
 
-_ADDRESS = re.compile(r"@([a-zA-Z0-9_.-]+)(?:[:,])?(?=\s|$)[ \t]*")
-
-
-class RoutingError(ValueError):
-    """The address was invalid. Do not turn it into a broadcast."""
-
-
-def recipients(author: str, text: str, seats: Sequence[str]) -> tuple[str, ...]:
-    """Only an exact address at the start can request an agent response."""
-    if not text.strip():
-        raise RoutingError("empty")
-    if author == "user":
-        text = text.lstrip()
-    if not text.startswith("@"):
-        return tuple(seats) if author == "user" else ()
-    targets = []
-    while text.startswith("@"):
-        match = _ADDRESS.match(text)
-        if not match:
-            raise RoutingError("invalid_target")
-        target = match[1].lower()
-        if target == author or (target not in seats and target != "user"):
-            raise RoutingError("invalid_target")
-        if target not in targets:
-            targets.append(target)
-        text = text[match.end():]
-    if not text.strip() or (author != "user" and len(targets) != 1):
-        raise RoutingError("invalid_target")
-    return tuple(targets)
-
-
-def instruction(seat: str, seats: Sequence[str]) -> str:
-    others = ["@" + h for h in seats if h != seat]
-    if not others:
-        return f"You are @{seat} talking to @user. Preserve evidence exactly."
-    peers = ", ".join(others)
-    return (
-        f"You are @{seat} in a shared chat with @user and {peers}. Everyone can read the conversation. "
-        f"Only the FIRST word of your entire reply can call a peer. Example: {others[0]} Please verify. "
-        "Later mentions do nothing. Otherwise reply to the room normally. "
-        "Use @user to address the human. Preserve evidence exactly. Never call a peer just to acknowledge."
-    )
+from concile.turns.group import RoutingError, instruction, recipients
 
 
 def transcript(messages: list[dict[str, str]]) -> str:

@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 import os
 import threading
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from concile.autopilot import DEFAULT_ROLLING_GRACE_S
 from concile.event_log_rooms import RoomNotFoundError
@@ -24,10 +24,12 @@ from concile.providers.registry import Instance
 from concile.redaction import redact_text
 from concile.services.ports import Instances, RoomWork, SeatScopes, WaveOpener
 from concile.services.runtime import Executors, RunRegistry, ShutdownGate, effective_locale, settle_effect
-from concile.turns.coordinator import AutopilotCoordinator, SteeringEvidence, WaveLaunch
+from concile.turns.coordinator import AutopilotCoordinator, SteeringEvidence
+from concile.turns.group_chat import GroupChat
 from concile.turns.effects import RoomDeletionRejected, autopilot_outcome
+from concile.turns.group import permits_peer
 from concile.turns.plan import SendCommand, route_send
-from concile.turns.waves import AutopilotSession, WaveRunner, WaveSpec
+from concile.turns.waves import AutopilotSession, WaveLaunch, WaveRunner, WaveSpec
 
 logger = get_logger(__name__)
 
@@ -132,7 +134,7 @@ class AutopilotService:
         """Provider I/O must not occupy a coordinator worker or the shared deadline clock."""
         self._executors.seat.submit(send)
 
-    def launch_autopilot_wave(self, coordinator: AutopilotCoordinator, launch: WaveLaunch) -> WaveRunner:
+    def launch_autopilot_wave(self, coordinator: Union[GroupChat, AutopilotCoordinator], launch: WaveLaunch) -> WaveRunner:
         """Open and start the next wave of an Autopilot session (the coordinator's decision; no user message)."""
         self._gate.raise_if_closed()  # `close()` admits no further wave
         room_id = coordinator.room_id
@@ -140,6 +142,15 @@ class AutopilotService:
             room = self.log.get_room(room_id)
             if room is None:
                 raise RoomNotFoundError(t("room.not_found", effective_locale(self.log), room=room_id))
+            if launch.group_inputs:
+                root = coordinator.root.ctx
+                handle, = launch.targets
+                original = root.dispatch_policy_hashes.get(handle)
+                if (not original or coordinator.session.cancel_ev.is_set() or coordinator.session.superseded_ev.is_set()
+                        or (not coordinator.explicit_auto_mode and room.get("auto_mode") != "group")
+                        or not permits_peer(root.room, room, handle, coordinator.root.handles)
+                        or original != self._scopes.compute_seat_policy_hash(room_id, handle, room=room)):
+                    raise ValueError(t("group.group_blocked", coordinator.locale))
             cmd = SendCommand(
                 prompt="", mode=launch.mode, explicit_targets=launch.targets, timeout=coordinator.timeout,
                 auto_mode=coordinator.auto_mode, autopilot_round=launch.round_num,
@@ -155,7 +166,7 @@ class AutopilotService:
             wave = self._waves.open_wave(WaveSpec(
                 room=room, room_id=room_id, locale=locale, cmd=cmd, route=route, targets=list(route.targets),
                 request=("", room_id), ap_session=coordinator.session, round_id=launch.round_id,
-                prompt_override=launch.prompt_override, in_flight=launch.in_flight,
+                group_inputs=launch.group_inputs, prompt_override=launch.prompt_override, in_flight=launch.in_flight,
                 late_results=launch.late_results, stream=launch.stream,
             ))
             coordinator.start_wave(wave)
@@ -183,7 +194,7 @@ class AutopilotService:
             except Exception:
                 logger.warning("autopilot: waking a coordinator failed", exc_info=True)
 
-    def end_autopilot_session(self, coordinator: AutopilotCoordinator) -> None:
+    def end_autopilot_session(self, coordinator: Union[GroupChat, AutopilotCoordinator]) -> None:
         """The coordinator reached DONE: unlist the session, settle its effect, release the root run."""
         ctx = coordinator.root.ctx
         try:
@@ -199,8 +210,10 @@ class AutopilotService:
 
     # ------------------------------------------------------------------ session registry (turn engine)
 
-    def coordinator_for(self, wave: WaveRunner, *, timeout: Optional[int], explicit_auto_mode: bool) -> AutopilotCoordinator:
+    def coordinator_for(self, wave: WaveRunner, *, timeout: Optional[int], explicit_auto_mode: bool) -> Union[GroupChat, AutopilotCoordinator]:
         """The coordinator of the session whose root wave `wave` is (started by the turn engine's dispatch job)."""
+        if wave.ctx.group_chat:
+            return GroupChat(self, wave, timeout=timeout, explicit_auto_mode=explicit_auto_mode)
         return AutopilotCoordinator(self, wave, timeout=timeout, explicit_auto_mode=explicit_auto_mode,
                                      peer_wait_s=peer_wait_seconds())
 

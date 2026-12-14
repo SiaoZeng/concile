@@ -180,6 +180,9 @@ def test_sidebar_global_entrypoint_catalog_group_chat_and_neon_mention(tmp_path,
             "params": {"name": "concile_app_dispatch", "arguments": {"action": "update_seats", "room_id": room_id, "seat_configs": seats_opt}},
         })
 
+        assert opened["result"]["structuredContent"]["room"]["auto_mode"] == "group"
+        # Model aliases remain available in manual mode. Group chat requires exact handles.
+        log.ensure_room(room_id=room_id, auto_mode="off")
         # Turn 1: `@Neon` targets ONLY Antigravity (Neon).
         r1 = srv.handle_rpc({
             "jsonrpc": "2.0",
@@ -637,7 +640,7 @@ def test_targeted_stop_cancels_only_selected_seat_including_queue_and_cross_proc
     owner = ConcileOrchestrator(event_log=owner_log, agy=agy, codex=codex, claude=_FakeClaude(), hermes=_FakeHermes())
     peer = ConcileOrchestrator(event_log=peer_log, agy=_FakeAgy(), codex=_FakeCodex(), claude=_FakeClaude(), hermes=_FakeHermes())
     try:
-        room = owner_log.ensure_room(title="Targeted Stop", workspace_path=str(tmp_path))
+        room = owner_log.ensure_room(title="Targeted Stop", workspace_path=str(tmp_path), auto_mode="off")
         rid = room["room_id"]
         seats = [
             dict(
