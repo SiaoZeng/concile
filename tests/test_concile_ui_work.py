@@ -45,7 +45,8 @@ const {url, file} = JSON.parse(fs.readFileSync(0, 'utf8'));
         pytest.fail((proc.stderr.replace(secret, "[redacted]") if secret else proc.stderr)[:780])
 
 
-def test_browser_unconfirmed_draft_live_clocks_and_explicit_forward():
+@pytest.mark.parametrize("focus_id", ["concile-work-btn", "concile-costs-btn"])
+def test_browser_unconfirmed_draft_live_clocks_and_explicit_forward(focus_id):
     _browser(r"""
     const html = fs.readFileSync(file,'utf8');
     const now = Math.floor(Date.now()/1000);
@@ -76,12 +77,21 @@ def test_browser_unconfirmed_draft_live_clocks_and_explicit_forward():
     });
     await page.goto(url);
     // Keyboard input can straddle the asynchronous catalog refresh on first open.
-    const button = page.locator('#concile-work-btn');
+    const focusId = 'FOCUS_ID';
+    const button = page.locator('#' + focusId);
     await button.focus();
+    if (focusId === 'concile-costs-btn') {
+      await page.keyboard.press('Enter');
+      await page.locator('dialog.costs-dialog[open]').waitFor();
+      await page.keyboard.press('Escape');
+      await page.waitForFunction(() => !document.querySelector('dialog.costs-dialog'));
+      assert.equal(await page.evaluate(() => document.activeElement.id), focusId);
+    }
     const old = await button.elementHandle();
     releaseCatalog();
     await page.waitForFunction(node => !node.isConnected, old);
-    assert.equal(await page.evaluate(() => document.activeElement.id), 'concile-work-btn');
+    assert.equal(await page.evaluate(() => document.activeElement.id), focusId);
+    if (focusId !== 'concile-work-btn') await page.locator('#concile-work-btn').focus();
     await page.keyboard.press('Enter');
     await page.locator('.work-dialog').waitFor();
     const live = page.locator('.peer-progress');
@@ -109,7 +119,7 @@ def test_browser_unconfirmed_draft_live_clocks_and_explicit_forward():
     assert.ok(await page.locator('.modal-body').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
     await page.keyboard.press('Escape');
     await page.waitForFunction(() => document.activeElement?.id==='concile-work-btn');
-    """)
+    """.replace("FOCUS_ID", focus_id))
 
 
 def test_browser_work_decision_reference_and_tracking_only(tmp_path, monkeypatch):
