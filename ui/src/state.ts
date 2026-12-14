@@ -188,7 +188,8 @@ export const S = {
   lastRenderedLayout: 'stream' as 'stream' | 'split',
   lastEventSeq: 0,
 
-  sidebarOpen: true,
+  // The 256px sidebar leaves too little room for the transcript in a narrow host panel.
+  sidebarOpen: globalThis.innerWidth >= 640,
   showConfigPanel: true,
   customWsEditing: false,
   customWsDraft: '',

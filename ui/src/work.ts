@@ -32,6 +32,7 @@ function label(w: WorkItem, state: WorkState, action = false): string {
   if (action && state === w.state) return t('work.refresh', { state: t(states[state]) });
   if (action && w.state === 'draft' && state === 'pending') return t('work.release');
   if (action && state === 'cancelled') return t('work.untrack');
+  if (action && w.kind === 'job' && state === 'completed') return t('work.accept');
   if (w.kind === 'decision') {
     if (state === 'completed') return t(action ? 'interaction.approveBtn' : 'work.approved');
     if (state === 'failed') return t(action ? 'interaction.denyBtn' : 'work.denied');
@@ -69,11 +70,18 @@ function saveButton(label: string) {
 async function submit(btn: HTMLButtonElement, room: string, args: Record<string, unknown>, body?: string, title = btn.textContent || '') {
   if (btn.disabled) return false;
   const card = btn.closest<HTMLElement>('.work-item,.work-draft,.work-create')!;
+  const dialog = card.closest('dialog');
   const error = card.querySelector<HTMLElement>('[role=alert]')!;
   error.textContent = '';
   try {
     if (body && !await confirmDialog({ title, body, confirmLabel: title })) return false;
-    if (!card.closest('dialog[open]') || ST.currentRoom?.room_id !== room) return false;
+    if (!dialog?.open || ST.currentRoom?.room_id !== room) return false;
+    if (!dialog.contains(card)) {
+      const current = Array.from(dialog.querySelectorAll<HTMLElement>('.work-item')).find(el => el.dataset.workId === card.dataset.workId);
+      const notice = current?.querySelector<HTMLElement>('[role=alert]');
+      if (notice) notice.textContent = t('work.stale');
+      return false;
+    }
     btn.disabled = true;
     await H.dispatch({ ...args, room_id: room });
     return true;
@@ -173,8 +181,10 @@ function itemCard(w: WorkItem, jobs: WorkItem[]) {
   card.dataset.workState = w.state;
   card.dataset.workId = w.item_id;
   card.dataset.revision = String(w.revision);
+  const review = w.kind === 'job' && w.state === 'review' && w.allowed_next?.includes('completed');
   const head = mk('summary');
-  head.append(mk('span', 'work-status', label(w, w.state)), mk('strong', undefined, t(kinds[w.kind])),
+  head.append(mk('span', 'work-status', review ? t('work.needs') : label(w, w.state)),
+    mk('strong', undefined, t(kinds[w.kind])),
     mk('span', 'work-meta', route(w)), mk('span', 'work-summary', w.summary), mk('span', 'work-time'));
   if (w.match_id) head.append(mk('span', 'work-match',
     t(w.match_reason === 'location' ? 'work.matchLocation' : 'work.matchRef', { id: w.match_id })));
@@ -191,6 +201,13 @@ function itemCard(w: WorkItem, jobs: WorkItem[]) {
   if (broken(w)) card.append(mk('p', 'work-error', t('work.parentFailed')));
   if (w.kind === 'job' && !w.check_status) card.append(mk('div', 'work-meta', t('work.noCheck')));
 
+  if (w.kind === 'job' && ['running', 'waiting'].includes(w.state)) card.append(mk('p', undefined, t('work.watch')));
+  const targets = w.resume_targets;
+  const resume = review && typeof w.resume_token === 'string' && w.resume_token.trim() &&
+    Array.isArray(targets) && targets.length && targets.every(id => typeof id === 'string' && id.trim())
+    ? mk('button', 'btn work-resume', t('work.resume')) : null;
+  if (review) card.append(mk('p', undefined, t('work.evidence') + (resume ? '' : ' ' + t('work.manual'))));
+
   const ids = { work_item_id: w.item_id, work_revision: w.revision };
   const context = [revision(w), route(w), w.reference, w.summary].filter(Boolean).join('\n');
   const form = mk('form', 'work-form');
@@ -201,23 +218,33 @@ function itemCard(w: WorkItem, jobs: WorkItem[]) {
   const detail = mk('textarea');
   detail.maxLength = 2000;
   state.onchange = () => {
+    if (resume) resume.disabled = !!state.value && state.value !== 'completed';
     detail.required = state.value === w.state || (w.kind === 'decision' && ['completed', 'failed'].includes(state.value));
   };
   const save = saveButton(t('instance.save'));
   form.append(field('work_state', t('work.update'), state), field('work_detail', t('work.detail'), detail), save);
-  form.onsubmit = e => {
-    e.preventDefault();
-    const next = state.value as WorkState;
+  const update = (next: WorkState, start?: HTMLButtonElement) => {
     const reason = detail.value.trim();
-    const confirm = next === 'cancelled' ? t('work.external') : w.state === 'draft' ? t('work.release') : w.kind === 'decision' ? reason : '';
     if (detail.required && !reason) {
       detail.value = '';
       detail.reportValidity();
       return;
     }
-    void submit(save, w.room_id, { action: 'work_update', ...ids, work_state: next, work_detail: reason },
-      confirm ? context + '\n' + confirm : undefined, label(w, next, true));
+    let confirm = next === 'cancelled' ? t('work.external') : w.state === 'draft' ? t('work.release')
+      : w.kind === 'decision' ? reason : '';
+    if (w.kind === 'job' && next === 'completed') {
+      const effect = start ? t('work.resumeHint', { seats: targets!.map(seat).join(', ') }) : t('work.only');
+      confirm = [w.detail, reason && t('msg.you') + ' · ' + reason, effect].filter(Boolean).join('\n');
+    }
+    void submit(start || save, w.room_id, { action: 'work_update', ...ids, work_state: next, work_detail: reason,
+      ...(start ? { work_resume_token: w.resume_token } : {}) },
+      confirm ? context + '\n' + confirm : undefined, start ? t('work.resume') : label(w, next, true));
   };
+  form.onsubmit = e => { e.preventDefault(); update(state.value as WorkState); };
+  if (resume) {
+    resume.onclick = () => update('completed', resume);
+    form.append(resume);
+  }
   // The server checks the seat's effective policy. Never infer eligibility from a provider or mode label.
   if (!w.check_status && (w.check_now_eligible || (w.check_eligible && w.due_at))) {
     const check = mk('button', 'btn work-check', t(w.check_now_eligible ? 'work.now' : 'work.check'));
@@ -249,7 +276,6 @@ function itemCard(w: WorkItem, jobs: WorkItem[]) {
       if (!alternatives.hidden) select.focus();
     };
     const link = mk('button', 'btn work-link', t('work.untrack'));
-    link.type = 'button';
     link.onclick = () => {
       const other = jobs.find(j => j.item_id === select.value);
       if (other) void submit(link, w.room_id, { action: 'work_link', ...ids,
@@ -304,6 +330,7 @@ export function openWork(): void {
       const error = alertLine();
       body.append(list, empty, archive, more, error);
       let cards = new Map<string, HTMLElement>();
+      const versions = new WeakMap<HTMLElement, string>();
       const tick = () => {
         for (const w of items()) {
           const card = cards.get(w.item_id);
@@ -321,9 +348,9 @@ export function openWork(): void {
         const put = (key: string, version: string, factory: () => HTMLElement, container: HTMLElement = list) => {
           const prev = cards.get(key);
           let card = prev;
-          if (!card || card.dataset.version !== version) {
+          if (!card || versions.get(card) !== version) {
             card = factory();
-            card.dataset.version = version;
+            versions.set(card, version);
             if (prev && prev.parentElement === container) {
               const focused = prev.contains(document.activeElement);
               let restore = card.querySelector<HTMLElement>('summary');
@@ -359,8 +386,8 @@ export function openWork(): void {
         let closed = 0;
         for (const w of items()) {
           if (ended(w)) closed++;
-          const key = [w.revision, w.kind === 'job' ? refs : '', w.dependency_state, w.match_id,
-            w.check_eligible, w.check_now_eligible, w.check_status, ...(w.allowed_next || [])].join('.');
+          const key = JSON.stringify([w.revision, w.kind === 'job' ? refs : '', w.dependency_state, w.match_id,
+            w.resume_token, w.resume_targets, w.check_eligible, w.check_now_eligible, w.check_status, w.allowed_next]);
           put(w.item_id, key, () => itemCard(w, jobs), ended(w) ? archive : list);
         }
         for (const [id, card] of cards) if (!next.has(id)) card.remove();

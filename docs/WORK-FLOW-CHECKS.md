@@ -86,3 +86,56 @@ flowchart TD
 [Referenz- und Protokolltests](../tests/test_work_observations.py) prüfen konkurrierende Prozessangaben, getrennte Räume, mehrere Seiten und veraltete Revisionen. [Prüftermine](../tests/test_work_checks.py) decken verspätete und veränderte Freigaben ab. [Browserproben](../tests/test_concile_ui_work.py) prüfen die sichtbare Begründung, eine neue Notiz und Abbrechen vor dem Modellaufruf. Eine echte fachliche Abnahme bleibt Sache des Nutzers.
 
 Diese Ergänzung verwendet weiterhin Schema 10. Vor einer Rücknahme ausstehende Sofortprüfungen abgleichen und die zugehörigen Aufrufe auslaufen lassen. UI und Worker gemeinsam auf den vorherigen Stand zurücksetzen. Bereits erfasste Beobachtungen bleiben im bestehenden Auftragsformat lesbar.
+
+## Wer prüft, wer nimmt ab und wer setzt fort?
+
+**Befund.** Ein Seat sah die menschliche Abschlussoption. Der Server verwarf seinen Abschlussversuch, ohne den Grund an den Seat zurückzugeben. Die Pause blieb bestehen und die Schaltfläche zum Öffnen der Aufgaben sah wie eine Fortsetzungsaktion aus. Das lässt sich mit einem beliebigen externen Auftrag nachstellen.
+
+**Entscheidung.** Der Seat meldet einen technischen Befund. Der Mensch entscheidet über die Abnahme und getrennt davon über neue Modellkosten. Diese Trennung lässt sich an drei beobachtbaren Größen prüfen. Beim Öffnen der Liste bleiben Auftragsrevision und Zahl der Aufrufe gleich. Bei der einfachen Abnahme steigt nur die Revision. Erst eine bestätigte Fortsetzung erzeugt eine Frage und einen neuen Lauf.
+
+Der [ausführbare Ablauf](../tests/formal/work_acceptance.json) enthält acht Bedienfälle. Das Diagramm zeigt die sichtbaren Zustände. Die Freigabe für den eigentlichen Start prüft der Server erneut.
+
+```mermaid
+flowchart TD
+  s0["Abgenommen"]
+  s1["Abnahme offen"]
+  s2["Auftragsliste"]
+  s3["Beobachtung"]
+  s4["Bestätigung"]
+  s5["Fortgesetzt"]
+  s6["Pause"]
+  s7["Rückmeldung"]
+  s6 -->|"Aufgaben anzeigen"| s2
+  s2 -->|"Schließen"| s6
+  s2 -->|"Status ungeklärt"| s3
+  s3 -->|"Neue Frage im Chat"| s5
+  s3 -->|"Beleg zur Prüfung"| s1
+  s3 -->|"Unzulässige Meldung"| s7
+  s7 -->|"Nächster regulärer Turn"| s3
+  s2 -->|"Prüfbeleg vorhanden"| s1
+  s1 -->|"Aktualisierter Prüfbeleg"| s1
+  s1 -->|"Nur abnehmen"| s0
+  s1 -->|"Letzte Abnahme und Fortsetzung wählen"| s4
+  s4 -->|"Abbrechen"| s1
+  s4 -->|"Konflikt oder neuere Aktivität"| s2
+  s4 -->|"Freigabe und Start angenommen"| s5
+  s0 -->|"Neue Frage im Chat"| s5
+```
+
+| Ebene | Regel und Nachweis |
+|---|---|
+| Rollen | [Lean](../tests/formal/WorkRoles.lean) prüft sieben Eigenschaften. Die [Python-Gegenprobe](../tests/test_work_roles.py) vergleicht 1.188 Kontexte mit je elf Zielzuständen. Ein technischer Nachtrag ist dem zuständigen Seat vorbehalten. Nur Menschen können einen geprüften Auftrag abnehmen. |
+| Empfang | [Rückmeldungen](../tests/test_work_feedback.py) verwenden feste Fehlergründe und die Quellnachricht. Seitenfragen, unabhängige Prüfungen und unbestätigte Zustellungen quittieren den Hinweis nicht. Maßgeblich bleibt der gespeicherte Auftrag. Die ergänzende Chatnotiz kann bei einem Absturz zwischen den Schreibvorgängen fehlen. |
+| Sichtbarkeit | Die [Browserfälle](../tests/test_concile_ui_work.py) prüfen den Klick bei schmaler Ansicht, den Kostendialog, Abbrechen und veraltete Bestätigungen. Die Zähler für Prüfung und Beobachtung sind Teilmengen der Aufträge und werden nicht doppelt gezählt. |
+| Fortsetzung | [Integrationstests](../tests/test_work_resume.py) prüfen konkurrierende Clients, identische Anfragen, veränderte Räume, neue Blocker und Rücknahme bei abgelehntem Start. Die Rollenbeweise allein machen keine Aussage über SQLite oder Provider. |
+
+Der Server bindet die Bestätigung an Raum, Revision, aktive Arbeitspause, ursprüngliche Frage, Adressaten und Konfiguration. Ältere Pausen ohne Frage-ID verwenden die letzte passende Chatfrage. Der Server betrachtet höchstens 64 Ereignisse nach der Pause einschließlich der Pause selbst. Markierte Prüfungen desselben Auftrags dürfen dazwischenliegen. Bei Unklarheit bleibt die normale Abnahme verfügbar. Eine Frage an einen anderen Teilnehmerkreis wird nicht automatisch um weitere Seats erweitert.
+
+`work_update` mit `completed` und dem angebotenen `work_resume_token` fordert beide Aktionen an. Der Wert dient dem Versionsabgleich. Die Zulassung von Abnahme, Frage und Lauf erfolgt in einer SQLite-Transaktion. Der Provider startet danach über die üblichen Berechtigungsprüfungen. Bei einem späteren Providerfehler bleibt die Abnahme gültig. Der Nutzer kann im selben Raum weiterfragen. Eine Wiederholung derselben Anfrage verwendet den vorhandenen Beleg.
+
+```sh
+lean +leanprover/lean4:v4.36.0 --run tests/formal/WorkRoles.lean | cmp - tests/fixtures/work_roles.txt
+uv run --python 3.9 --no-project --with pytest pytest -q tests/test_work_{roles,feedback,resume}.py tests/test_concile_ui_work.py
+```
+
+**Rücknahme.** Schema 10 bleibt unverändert. Vor dem Zurücksetzen laufende Aufrufe und Prüfungen auslaufen lassen, Anfragen mit unbekanntem Ausgang abgleichen und UI und Worker zusammen auf den vorherigen Stand mit Schema 10 bringen. Abnahmen bleiben gespeichert. Bereits gestartete Turns nicht erneut anstoßen.

@@ -281,3 +281,101 @@ def test_browser_check_now_requires_cost_confirmation_and_never_updates_the_job(
         thread.join(timeout=3)
         orch.close()
         log.close()
+
+
+def test_browser_job_acceptance_and_optional_resume_are_separate_confirmed_actions():
+    _browser(r"""
+    const html = fs.readFileSync(file, 'utf8');
+    const now = Math.floor(Date.now()/1000);
+    const room = {room_id:'r',title:'Test',layout:'stream',workspace_path:'',default_access_mode:'read-only',
+      auto_mode:'complete',seat_configs:['a','b'].map(handle => ({handle, label:handle, provider:'claude',
+        enabled:true, access_mode:'read-only', model:'test'}))};
+    const events = [1,2].map(seq => ({seq, room_id:'r', author_seat:'user', kind:'system_note',
+      content:'Historical pause ' + seq, metadata:{autopilot:true, autopilot_event:'stop_andon',
+        reason_code:'work_pending', resumable:true}}));
+    for (const [i,kind] of ['question','proposal'].entries()) {
+      events.push({seq:3+i,room_id:'r',round_id:'check',kind,author_seat:i?'a':'user',target_seats:['a'],
+        content:'Read-only observation',metadata:{work_check_id:'sch_check_last_1'}});
+    }
+    const actions = [];
+    let token = 'old';
+    const snapshot = () => {
+      const n = actions.length;
+      const items = ['first','last'].map((item_id,i) => {
+        const state = i < n ? 'completed' : i === n ? 'review' : 'running';
+        return {room_id:'r', item_id, kind:'job', state, source:'user', target:'a', created_at:now, updated_at:now,
+          revision:3+i, reference:'ref-'+i, summary:'Check '+i, detail:'Latest evidence <img src=x> '+i,
+          allowed_next:state==='review' ? ['failed','completed'] : [],
+          ...(n===1 && i===1 ? {resume_token:token, resume_targets:['a','b']} : {})};
+      });
+      return {room,rooms:[room],events,runs:[],locale:'en',work_items:items,
+        work_blockers:{job:2-n,review:n<2?1:0,observing:n===0?1:0},state_version:token+n};
+    };
+    await page.route('**/*', async route => {
+      const req = route.request();
+      if (req.resourceType()==='document') return route.fulfill({contentType:'text/html',body:html});
+      if (!req.url().endsWith('/api/tool')) return route.abort();
+      const {name,arguments:args} = req.postDataJSON();
+      if (name==='concile_app_dispatch') actions.push(args);
+      return route.fulfill({json:{structuredContent:name==='concile_app_catalog'?{providers:{},workspaces:[]}:snapshot()}});
+    });
+    await page.goto(url);
+    const note = page.locator('.autopilot-paused').last();
+    await note.waitFor();
+    assert.match(await note.textContent(),/Review and accept × 1/);
+    assert.match(await note.textContent(),/Autopilot paused.*Job × 1.*Running\/Waiting/);
+    assert.match(await note.innerText(),/External work may continue.*in chat/);
+    assert.equal(await note.locator('button').innerText(),'View work list');
+    assert.match(await page.locator('.autopilot-paused').first().textContent(),/Historical pause 1/);
+    assert.equal(await page.locator('[data-pause-action=work]:visible').count(),1);
+    await note.locator('[data-pause-action=work]').click();
+    const card = page.locator('[data-work-state=review]');
+    await card.locator('summary').click();
+    assert.equal(await card.locator('.work-resume').count(),0);
+    assert.match(await card.locator('.work-status').innerText(),/Review and accept/);
+    assert.match(await card.innerText(),/Technical review provides evidence/);
+    assert.match(await card.locator('option[value=completed]').textContent(),/Accept only/);
+    await card.locator('[name=work_state]').selectOption('completed');
+    await card.locator('[type=submit]').click();
+    const body = page.locator('.confirm-body');
+    assert.match(await body.innerText(),/Latest evidence <img src=x> 0/);
+    assert.match(await body.innerText(),/No model call/);
+    await page.keyboard.press('Escape');
+    assert.equal(actions.length,0);
+    await card.locator('[type=submit]').click();
+    await confirm();
+    const resume = card.locator('.work-resume');
+    await card.locator('summary').click();
+    await resume.waitFor();
+    assert.equal(await resume.getAttribute('type'),'button');
+    assert.equal(actions.length,1);
+    assert.equal(actions[0].action,'work_update');
+    assert.equal(actions[0].work_item_id,'first');
+    assert.equal(actions[0].work_state,'completed');
+    assert.equal('work_resume_token' in actions[0],false);
+    await card.locator('[name=work_state]').selectOption('failed');
+    assert.ok(await resume.isDisabled());
+    await card.locator('[name=work_state]').selectOption('');
+    await card.locator('[name=work_detail]').fill('Verified');
+    const previous = await resume.elementHandle();
+    await resume.click();
+    token = 'fresh';
+    await page.waitForFunction(el => !el.isConnected, previous);
+    await confirm();
+    await card.locator('[role=alert]').filter({hasText:'Work changed'}).waitFor();
+    await resume.click();
+    assert.equal(actions.length,1);
+    for (const fact of ['last','Rev. 4','ref-1','Check 1','Latest evidence <img src=x> 1','Verified','@a, @b','credits'])
+      assert.ok((await body.innerText()).includes(fact),fact);
+    assert.equal(await page.locator('.confirm-body img').count(),0);
+    await page.keyboard.press('Escape');
+    assert.equal(actions.length,1);
+    await resume.click();
+    await confirm();
+    await card.waitFor({state:'detached'});
+    assert.equal(actions.length,2);
+    const {client_request_id, ...payload} = actions[1];
+    assert.ok(client_request_id);
+    assert.deepEqual(payload,{action:'work_update',room_id:'r',work_item_id:'last',work_revision:4,
+      work_state:'completed',work_detail:'Verified',work_resume_token:'fresh'});
+    """)

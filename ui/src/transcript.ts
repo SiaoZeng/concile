@@ -19,10 +19,8 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
     const isLongDoc =
       ev.content.length > 1000 ||
       /(?:^|\n)(?:#{1,4}\s|\|[^|\n]+\|[ \t]*\n[ \t]*\|[\s:-]+\|)/m.test(ev.content);
-    const u = document.createElement('div');
-    u.className = isLongDoc ? 'user-msg long-doc' : 'user-msg';
-    const meta = document.createElement('div');
-    meta.className = 'user-msg-meta';
+    const u = mk('div', isLongDoc ? 'user-msg long-doc' : 'user-msg');
+    const meta = mk('div', 'user-msg-meta');
     const targetText = ev.target_seats.length > 0 ? ev.target_seats.map((t) => `@${t}`).join(', ') : t('msg.allTargets');
     const slashMeta = ev.metadata?.slash as { name?: string; subcommand?: string } | undefined;
     const slashTag = slashMeta?.name
@@ -34,20 +32,15 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
         : '';
     meta.innerHTML = `<strong>${escapeHtml(t('msg.you'))}</strong><span class="target-badge">→ ${escapeHtml(targetText)}</span>${slashTag}${lenTag}<span>${formatTime(ev.created_at)}</span>`;
 
-    const bodyWrap = document.createElement('div');
-    bodyWrap.className = 'user-msg-body-wrap';
-    const body = document.createElement('div');
-    body.className = 'md-root';
+    const bodyWrap = mk('div', 'user-msg-body-wrap');
+    const body = mk('div', 'md-root');
     body.innerHTML = renderMarkdownHtml(ev.content, false);
     bodyWrap.appendChild(body);
     u.append(meta, bodyWrap);
 
     if (ev.content.length > 2600) {
       bodyWrap.classList.add('collapsed');
-      const toggleBtn = document.createElement('button');
-      toggleBtn.type = 'button';
-      toggleBtn.className = 'expand-doc-btn';
-      toggleBtn.textContent = t('msg.expand');
+      const toggleBtn = mk('button', 'expand-doc-btn', t('msg.expand'));
       toggleBtn.onclick = () => {
         const isCollapsed = bodyWrap.classList.toggle('collapsed');
         toggleBtn.textContent = isCollapsed ? t('msg.expand') : t('msg.collapse');
@@ -59,21 +52,16 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
 
   if (ev.kind === 'system_note') {
     if (ev.metadata?.queued_guidance) {
-      const u = document.createElement('div');
-      u.className = 'user-msg queued-note';
-      const meta = document.createElement('div');
-      meta.className = 'user-msg-meta';
+      const u = mk('div', 'user-msg queued-note');
+      const meta = mk('div', 'user-msg-meta');
       const tag = document.createElement('strong');
       tag.textContent = t('msg.queuedNoteTag');
       const recips = Array.isArray(ev.target_seats) && ev.target_seats.length
         ? ev.target_seats.map((h) => `@${h}`).join(', ')
         : '';
-      const tm = document.createElement('span');
-      tm.className = 'msg-time';
-      tm.textContent = `${recips ? `→ ${recips} · ` : ''}${formatTime(ev.created_at)}`;
+      const tm = mk('span', 'msg-time', `${recips ? `→ ${recips} · ` : ''}${formatTime(ev.created_at)}`);
       meta.append(tag, tm);
-      const body = document.createElement('div');
-      body.className = 'queued-note-body';
+      const body = mk('div', 'queued-note-body');
       body.textContent =
         typeof ev.metadata?.note_body === 'string' && ev.metadata.note_body.trim()
           ? ev.metadata.note_body
@@ -85,33 +73,22 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
       const hasPartial = ev.metadata?.partial_checkpoint === true && ev.metadata?.has_partial_text !== false;
       const cfg = seatByHandle.get(ev.author_seat);
       const prov = String(ev.metadata?.provider || cfg?.provider || ev.author_seat);
-      const card = document.createElement('div');
-      card.className = `msg-card partial-checkpoint ${providerClass(prov, ev.author_seat)}`;
+      const card = mk('div', `msg-card partial-checkpoint ${providerClass(prov, ev.author_seat)}`);
 
-      const head = document.createElement('div');
-      head.className = 'msg-head';
+      const head = mk('div', 'msg-head');
 
-      const dot = document.createElement('span');
-      dot.className = `dot ${providerClass(prov, ev.author_seat)}`;
-      const sp = document.createElement('span');
-      sp.className = 'speaker';
-      sp.textContent = `@${ev.author_seat}`;
+      const dot = mk('span', `dot ${providerClass(prov, ev.author_seat)}`);
+      const sp = mk('span', 'speaker', `@${ev.author_seat}`);
       const pMeta = providerBadgeMeta(prov);
-      const pb = document.createElement('span');
-      pb.className = `provider-badge ${pMeta.cls}`;
-      pb.textContent = `${pMeta.icon} ${pMeta.short}`;
+      const pb = mk('span', `provider-badge ${pMeta.cls}`, `${pMeta.icon} ${pMeta.short}`);
       head.append(dot, sp, pb);
 
-      const badge = document.createElement('span');
-      badge.className = 'pill warn';
-      badge.textContent = hasPartial ? t('msg.partialCheckpoint') : t('msg.terminalErrorNotice');
+      const badge = mk('span', 'pill warn', hasPartial ? t('msg.partialCheckpoint') : t('msg.terminalErrorNotice'));
       head.appendChild(badge);
 
       const model = stripModelPath(String(ev.metadata?.model || cfg?.model || ''));
       if (model && model.toLowerCase() !== ev.author_seat.toLowerCase()) {
-        const mp = document.createElement('span');
-        mp.className = 'pill';
-        mp.textContent = model;
+        const mp = mk('span', 'pill', model);
         head.appendChild(mp);
       }
       const rawTermStatus = String(ev.metadata?.terminal_status || '').trim().toLowerCase();
@@ -125,28 +102,21 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
               : 'interrupted'
             : '';
       if (termStatus) {
-        const stPill = document.createElement('span');
-        stPill.className = 'pill';
-        stPill.textContent = localizedSeatStatus(termStatus);
+        const stPill = mk('span', 'pill', localizedSeatStatus(termStatus));
         head.appendChild(stPill);
       }
 
-      const timeEl = document.createElement('span');
-      timeEl.className = 'msg-time';
-      timeEl.textContent = formatTime(ev.created_at);
+      const timeEl = mk('span', 'msg-time', formatTime(ev.created_at));
       head.appendChild(timeEl);
       card.appendChild(head);
 
       if (errNote) {
-        const errDiv = document.createElement('div');
-        errDiv.className = 'partial-checkpoint-err';
-        errDiv.textContent = errNote;
+        const errDiv = mk('div', 'partial-checkpoint-err', errNote);
         card.appendChild(errDiv);
       }
 
       if (hasPartial || !errNote) {
-        const body = document.createElement('div');
-        body.className = 'md-root';
+        const body = mk('div', 'md-root');
         body.innerHTML = renderMarkdownHtml(ev.content, false);
         card.appendChild(body);
       }
@@ -156,8 +126,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
       const reasonCode = String(ev.metadata?.reason_code || '');
       const eventRoomId = ev.room_id;
       const pauseAutoMode = String(ev.metadata?.auto_mode || '');
-      const note = document.createElement('div');
-      note.className = 'sys-note autopilot-paused';
+      const note = mk('div', 'sys-note autopilot-paused');
       note.dataset.pauseSeq = String(ev.seq);
       note.dataset.pauseRoom = eventRoomId;
       note.dataset.pauseReason = reasonCode;
@@ -166,15 +135,13 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
       note.appendChild(txt);
       if (reasonCode === 'work_pending') {
         // Even legacy notes with resumable=true must never submit a generic prompt.
-        const work = mk('button', 'btn autopilot-pause-btn', t('work.open'));
-        work.type = 'button';
+        const work = mk('button', 'btn autopilot-pause-btn', t('work.view'));
         work.dataset.pauseAction = 'work';
         work.setAttribute('aria-haspopup', 'dialog');
         work.onclick = () => { if (ST.currentRoom?.room_id === eventRoomId) openWork(); };
         note.append(work);
       } else if (reasonCode === 'need_human') {
         const replyBtn = mk('button', 'btn btn-primary autopilot-pause-btn', t('autopilot.replyBtn'));
-        replyBtn.type = 'button';
         replyBtn.dataset.pauseAction = 'reply';
         replyBtn.onclick = () => {
           D.elComposerTa?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -190,7 +157,6 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
       } else if (ev.metadata?.resumable !== false) {
         const isPrimary = reasonCode === 'stagnation' || reasonCode === 'max_rounds' || reasonCode === 'seat_timeout';
         const contBtn = mk('button', `btn${isPrimary ? ' btn-primary' : ''} autopilot-pause-btn`, t('autopilot.continueBtn'));
-        contBtn.type = 'button';
         contBtn.dataset.pauseAction = 'continue';
         contBtn.onclick = () => {
           if (!ST.currentRoom || ST.currentRoom.room_id !== eventRoomId || S.dispatching || hasRunningRun()) return;
@@ -206,64 +172,45 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
       }
       return note;
     }
-    const note = document.createElement('div');
-    note.className = 'sys-note';
-    note.textContent = ev.content;
+    const note = mk('div', 'sys-note', ev.content);
     return note;
   }
 
   const cfg = seatByHandle.get(ev.author_seat);
   const prov = String(ev.metadata?.provider || cfg?.provider || ev.author_seat);
-  const card = document.createElement('div');
-  card.className = `msg-card ${providerClass(prov, ev.author_seat)}`;
+  const card = mk('div', `msg-card ${providerClass(prov, ev.author_seat)}`);
 
-  const head = document.createElement('div');
-  head.className = 'msg-head';
+  const head = mk('div', 'msg-head');
 
-  const dot = document.createElement('span');
-  dot.className = `dot ${providerClass(prov, ev.author_seat)}`;
-  const sp = document.createElement('span');
-  sp.className = 'speaker';
-  sp.textContent = `@${ev.author_seat}`;
+  const dot = mk('span', `dot ${providerClass(prov, ev.author_seat)}`);
+  const sp = mk('span', 'speaker', `@${ev.author_seat}`);
   const pMeta = providerBadgeMeta(prov);
-  const pb = document.createElement('span');
-  pb.className = `provider-badge ${pMeta.cls}`;
-  pb.textContent = `${pMeta.icon} ${pMeta.short}`;
+  const pb = mk('span', `provider-badge ${pMeta.cls}`, `${pMeta.icon} ${pMeta.short}`);
   head.append(dot, sp, pb);
 
   if (ev.metadata?.slash === 'btw') {
     card.classList.add('btw-reply');
-    const btwPill = document.createElement('span');
-    btwPill.className = 'pill slash-pill';
-    btwPill.textContent = '/btw';
+    const btwPill = mk('span', 'pill slash-pill', '/btw');
     head.appendChild(btwPill);
   }
 
   if (ev.kind === 'decision') {
-    const dp = document.createElement('span');
-    dp.className = 'pill decision';
-    dp.textContent = t('msg.decisionBadge');
+    const dp = mk('span', 'pill decision', t('msg.decisionBadge'));
     head.appendChild(dp);
   }
   const model = stripModelPath(String(ev.metadata?.model || cfg?.model || ''));
   if (model && model.toLowerCase() !== ev.author_seat.toLowerCase()) {
-    const mp = document.createElement('span');
-    mp.className = 'pill';
-    mp.textContent = model;
+    const mp = mk('span', 'pill', model);
     head.appendChild(mp);
   }
   const eff = String(ev.metadata?.effort || '');
   if (eff) {
-    const ep = document.createElement('span');
-    ep.className = 'pill';
-    ep.textContent = t('msg.thinkingPill', { effort: eff });
+    const ep = mk('span', 'pill', t('msg.thinkingPill', { effort: eff }));
     head.appendChild(ep);
   }
   const am = String(ev.metadata?.access_mode || '');
   if (am) {
-    const ap = document.createElement('span');
-    ap.className = `pill ${am === 'turbo' || am === 'full-access' ? 'warn' : ''}`;
-    ap.textContent = accessLabel(prov, am);
+    const ap = mk('span', `pill ${am === 'turbo' || am === 'full-access' ? 'warn' : ''}`, accessLabel(prov, am));
     head.appendChild(ap);
   }
 
@@ -282,10 +229,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
   const strippedContent = ev.content.replace(/\s*`?\[CONCILE_STATUS\s+[^\]]+\]`?\s*$/i, '').trimEnd();
 
   if ((ev.kind === 'proposal' || ev.kind === 'critique') && ev.author_seat !== 'user') {
-    const decBtn = document.createElement('button');
-    decBtn.type = 'button';
-    decBtn.className = 'msg-decision-btn';
-    decBtn.textContent = t('msg.recordDecisionBtn');
+    const decBtn = mk('button', 'msg-decision-btn', t('msg.recordDecisionBtn'));
     decBtn.title = t('msg.recordDecisionTitle');
     // Extract compact strings up front so the click closure does not pin the full ConcileEvent.
     const decisionRoomId = ev.room_id;
@@ -308,20 +252,17 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
     head.appendChild(decBtn);
   }
 
-  const timeEl = document.createElement('span');
-  timeEl.className = 'msg-time';
+  const timeEl = mk('span', 'msg-time');
   const dur = ev.metadata?.duration_ms ? `${(Number(ev.metadata.duration_ms) / 1000).toFixed(1)}s · ` : '';
   timeEl.textContent = `${dur}${formatTime(ev.created_at)}`;
   head.appendChild(timeEl);
   card.appendChild(head);
 
   if (ev.metadata?.thinking) {
-    const det = document.createElement('details');
-    det.className = 'thinking-box';
+    const det = mk('details', 'thinking-box');
     const sum = document.createElement('summary');
     sum.textContent = t('msg.showThinking');
-    const tc = document.createElement('div');
-    tc.className = 'thinking-content';
+    const tc = mk('div', 'thinking-content');
     const thinkText = String(ev.metadata.thinking);
     let loaded = false;
     det.addEventListener('toggle', () => {
@@ -334,8 +275,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
     card.appendChild(det);
   }
 
-  const body = document.createElement('div');
-  body.className = 'md-root';
+  const body = mk('div', 'md-root');
   body.innerHTML = renderMarkdownHtml(strippedContent || ev.content, false);
   card.appendChild(body);
 
@@ -343,9 +283,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
   const metaObj = ev.metadata || {};
   const telemetryPills: HTMLSpanElement[] = [];
   const pill = (label: string) => {
-    const span = document.createElement('span');
-    span.className = 'telemetry-pill';
-    span.textContent = label;
+    const span = mk('span', 'telemetry-pill', label);
     telemetryPills.push(span);
   };
   if (Array.isArray(metaObj.delivered_ranges)) {
@@ -369,8 +307,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
     const outTok = Number(usageObj.output_tokens ?? usageObj.outputTokens ?? 0);
     const totalTok = Number(usageObj.total_tokens ?? usageObj.totalTokens ?? (inTok + outTok));
     if (totalTok > 0 || inTok > 0) {
-      const tp = document.createElement('span');
-      tp.className = 'telemetry-pill';
+      const tp = mk('span', 'telemetry-pill');
       tp.textContent =
         totalTok > 0
           ? t('telemetry.tokens', { count: totalTok.toLocaleString() })
@@ -383,9 +320,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
   }
   const rawCost = metaObj.cost_usd ?? metaObj.costUsd ?? usageObj?.cost_usd;
   if (rawCost !== undefined && rawCost !== null && rawCost !== '' && !Number.isNaN(Number(rawCost))) {
-    const cp = document.createElement('span');
-    cp.className = 'telemetry-pill';
-    cp.textContent = `$${Number(rawCost).toFixed(4)}`;
+    const cp = mk('span', 'telemetry-pill', `$${Number(rawCost).toFixed(4)}`);
     telemetryPills.push(cp);
   }
   const diffFiles = Array.isArray(metaObj.changed_files)
@@ -394,8 +329,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
       ? metaObj.files_changed
       : null;
   if (metaObj.has_diff || metaObj.diff || metaObj.diff_summary || (diffFiles && diffFiles.length > 0)) {
-    const dp = document.createElement('span');
-    dp.className = 'telemetry-pill';
+    const dp = mk('span', 'telemetry-pill');
     dp.textContent =
       diffFiles && diffFiles.length > 0 ? t('telemetry.diffFiles', { count: diffFiles.length }) : t('telemetry.diff');
     if (typeof metaObj.diff_summary === 'string' && metaObj.diff_summary) {
@@ -411,15 +345,13 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
       ? metaObj.plan
       : null;
   if (metaObj.plan || metaObj.has_plan || (planSteps && planSteps.length > 0)) {
-    const pp = document.createElement('span');
-    pp.className = 'telemetry-pill';
+    const pp = mk('span', 'telemetry-pill');
     pp.textContent =
       planSteps && planSteps.length > 0 ? t('telemetry.planSteps', { count: planSteps.length }) : t('telemetry.plan');
     telemetryPills.push(pp);
   }
   if (telemetryPills.length > 0) {
-    const trow = document.createElement('div');
-    trow.className = 'telemetry-row';
+    const trow = mk('div', 'telemetry-row');
     trow.append(...telemetryPills);
     card.appendChild(trow);
   }
@@ -488,6 +420,7 @@ export function syncAutopilotPauseCards(): void {
   if (nodes.length === 0) return;
 
   let latestPauseSeq = -1;
+  let workPause = false;
   const btwRoundIds = new Set<string>();
   const roundOriginSeq = new Map<string, number>();
   for (const ev of S.allEvents) {
@@ -503,13 +436,18 @@ export function syncAutopilotPauseCards(): void {
       ev.metadata?.autopilot_event === 'stop_andon' &&
       ev.metadata?.reason_code !== 'auto_off'
     ) {
-      if (ev.seq > latestPauseSeq) latestPauseSeq = ev.seq;
+      if (ev.seq > latestPauseSeq) {
+        latestPauseSeq = ev.seq;
+        workPause = ev.metadata.reason_code === 'work_pending';
+      }
     }
   }
   const hasNewerActivity =
     latestPauseSeq >= 0 &&
     S.allEvents.some((ev) => {
       if (ev.seq <= latestPauseSeq) return false;
+      // A read-only observation adds evidence to the pause without resuming the conversation.
+      if (workPause && ev.metadata?.work_check_id) return false;
       if (ev.metadata?.autopilot_event === 'stop_done') return true;
       const slashMeta = ev.metadata?.slash;
       const slashName = typeof slashMeta === 'string' ? slashMeta : slashMeta?.name;
@@ -535,10 +473,16 @@ export function syncAutopilotPauseCards(): void {
       const text = note.querySelector('span')!;
       if (!text.dataset.original) text.dataset.original = text.textContent || '';
       const counts = ST.workBlockers;
-      const parts = [counts.job && t('work.job') + ' × ' + counts.job,
+      const review = counts.review || 0;
+      const observing = counts.observing || 0;
+      const other = counts.job - review - observing;
+      const parts = [review && t('work.needs') + ' × ' + review,
+        observing && t('work.job') + ' × ' + observing + ' (' + t('work.running') + '/' + t('work.waiting') + ')',
+        other && t('work.job') + ' × ' + other,
         counts.request && t('work.request') + ' × ' + counts.request,
         counts.decision && t('work.decision') + ' × ' + counts.decision].filter(Boolean);
-      text.textContent = !isActive ? text.dataset.original : parts.length ? t('work.waiting') + ' · ' + parts.join(' · ') : t('work.cleared');
+      text.textContent = !isActive ? text.dataset.original : !parts.length ? t('work.cleared')
+        : t('work.halt') + ' · ' + parts.join(' · ') + (observing ? '\n' + t('work.watch') : '');
     }
     if (btn.dataset.pauseAction === 'continue') {
       btn.disabled = !isActive || busy;
@@ -557,19 +501,13 @@ export function resetHistoryDOM(): void {
 
 // ---- Optimistic UI helpers ----
 export function addPendingUserBubble(text: string): HTMLElement {
-  const u = document.createElement('div');
-  u.className = 'user-msg pending';
-  const meta = document.createElement('div');
-  meta.className = 'user-msg-meta';
+  const u = mk('div', 'user-msg pending');
+  const meta = mk('div', 'user-msg-meta');
   const who = document.createElement('strong');
   who.textContent = t('msg.you');
-  const st = document.createElement('span');
-  st.className = 'pending-label';
-  st.textContent = t('msg.pendingSending');
+  const st = mk('span', 'pending-label', t('msg.pendingSending'));
   meta.append(who, st);
-  const body = document.createElement('div');
-  body.className = 'md-root';
-  body.textContent = text.length > 4000 ? `${text.slice(0, 4000)}…` : text;
+  const body = mk('div', 'md-root', text.length > 4000 ? `${text.slice(0, 4000)}…` : text);
   u.append(meta, body);
   D.elHistoryZone.appendChild(u);
   S.pendingUserBubbles.push({ text: text.trim(), el: u });
