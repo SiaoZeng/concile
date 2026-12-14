@@ -43,6 +43,10 @@ export function updateHeader(): void {
   if (key === S.lastHeaderKey) return;
   S.lastHeaderKey = key;
 
+  // Catalog and progress refreshes may run between focus and keyboard activation.
+  const focused = document.activeElement;
+  const restoreWork = focused instanceof HTMLElement && focused.id === 'concile-work-btn' &&
+    focused.dataset.room === room.room_id && D.elHeader.contains(focused);
   D.elHeader.innerHTML = '';
 
   const toggleSide = document.createElement('button');
@@ -264,10 +268,12 @@ export function updateHeader(): void {
   const count = openWorkCount();
   const work = mk('button', 'work-btn', t('work.open'));
   work.id = 'concile-work-btn';
+  work.dataset.room = room.room_id;
   work.setAttribute('aria-haspopup', 'dialog');
   work.onclick = openWork;
   if (count) work.append(mk('span', undefined, String(count)));
   headerRight.append(accSeg, laySeg, cfgBtn, work, costsBtn, bell, langSel);
   D.elHeader.append(toggleSide, titleInput, wsWrap, headerRight);
+  if (restoreWork) work.focus({ preventScroll: true });
 }
 
