@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [1.4.2] — 2026-12-15
+
+### Changed
+- Show Next run beside the chat mode. Keep Manual, Group chat and Auto: Until Done available. Preserve existing Consensus rooms and add 3 and 6 to the Autopilot limits.
+- Keep Work in the provider panel while empty and show it in the header when attention is needed.
+
+### Fixed
+- Reject a send from a stale composer if another client changed its round limit. Preserve the draft for review.
+
 ## [1.4.1] — 2026-12-15
 
 ### Changed

@@ -31,13 +31,27 @@ flowchart TD
   A -->|Stop or interruption| I[Preserve available checkpoint]
 ```
 
+## Choosing how to continue
+
+The composer shows the conversation mode beside **Next run**. Both settings persist in the room. If another window changes either setting before a send, review the updated selection and resend the preserved draft. A new selection leaves the current run alone.
+
+| Mode | What starts another round? |
+|---|---|
+| Manual | Another user message. The round selector is hidden. |
+| Group chat | A direct request at the beginning of a reply, subject to the limit. With ∞ the conversation can still end after one round. |
+| Auto: Until Done | The existing Autopilot checks agent status, progress, outstanding work and requests for human input. It can pause before reaching the selected maximum. |
+
+Both multi-round modes offer ∞, 3, 6, 12, 30, 60 and 120. Group chat also offers a single sequential round. Older custom limits and the current mode in saved Consensus rooms remain visible. After switching away from Consensus, the composer offers the three modes above.
+
 ## Long work, permissions and recovery
 
 - The current speaker can keep working. A user can add guidance for a waiting speaker. It is included with the prior settled replies. A long first turn delays subsequent speakers. Use manual parallel chat or `/discuss` for independent simultaneous answers. The timer and progress settings in [installation](INSTALLATION.md) still apply. An active tool can keep an ACP turn open.
 - Invitations are public. The next turn receives the corresponding stored messages in full after secret filtering, including beyond the normal history window. Other history remains incremental. A provider can still reject input beyond its own limit.
 - A peer cannot enlist a seat with a higher level of access than the initial selection. Target identity, enabled state, workspace and effective policy are rechecked. A permission request still belongs to the human. Group chat reads existing work as evidence and never creates work from control footers.
 - Stop prevents automatic follow-ups. A newer conversation supersedes pending handoffs. A reconnect to a live worker reads its state. After a worker crash, the worker reconciles orphaned claims and preserves available partial output. It does not replay an interrupted action. Verify external results before continuing explicitly.
-- For one round without automatic peer calls choose Manual. Consensus and Complete remain available for explicit use. Slash commands, workflows, goals, scheduled runs and isolated status checks retain their own routing rules.
+- For one round without automatic peer calls choose Manual. Slash commands, workflows, goals, scheduled runs and isolated status checks retain their own routing rules.
+
+Open **Work** in the provider panel when the list is empty. Open jobs, requests, decisions or drafts move the button into the header with a count. Closed records stay accessible in the archive. An external renderer, training process or build can continue after the chat ends. A record or deadline alone will never wake the agents. A status check must be explicitly requested and may use model credits. Once evidence is available, send a follow-up in the same room. Provider permission requests remain separate.
 
 ## Verification and rollback
 

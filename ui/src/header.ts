@@ -1,7 +1,7 @@
 import { getLocale, LOCALE_OPTIONS, normalizeLocale, setLocale, t, type Locale } from './i18n';
 import { D, H, S, ST } from './state';
 import { openCostDashboard } from './costs';
-import { openWork, openWorkCount } from './work';
+import { openWorkCount, workButton } from './work';
 import { browserNotificationsOn, toggleBrowserNotifications } from './notify';
 import { confirmDialog, mk } from './utils';
 
@@ -242,14 +242,10 @@ export function updateHeader(): void {
   costsBtn.onclick = openCostDashboard;
 
   const count = openWorkCount();
-  const work = mk('button', 'work-btn', t('work.open'));
-  work.id = 'concile-work-btn';
-  work.dataset.room = costsBtn.dataset.room = room.room_id;
-  work.setAttribute('aria-haspopup', 'dialog');
-  work.onclick = () => openWork();
-  if (count) work.append(mk('span', undefined, String(count)));
-  headerRight.append(accSeg, laySeg, cfgBtn, work, costsBtn, bell, langSel);
+  costsBtn.dataset.room = room.room_id;
+  headerRight.append(accSeg, laySeg, cfgBtn);
+  if (count) headerRight.append(workButton(room.room_id, count));
+  headerRight.append(costsBtn, bell, langSel);
   D.elHeader.append(toggleSide, titleInput, wsWrap, headerRight);
-  [work, costsBtn].find(btn => btn.id === restoreId)?.focus({ preventScroll: true });
+  if (restoreId) (document.getElementById(restoreId) || cfgBtn).focus({ preventScroll: true });
 }
-

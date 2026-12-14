@@ -304,7 +304,8 @@ class TurnService:
             auto_mode=room.get("auto_mode") if auto_mode is None else auto_mode,
         )
         try:
-            if req.expected_auto_mode is not None and req.expected_auto_mode != room.get("auto_mode"):
+            if ((req.expected_auto_mode is not None and req.expected_auto_mode != room.get("auto_mode"))
+                    or (req.expected_auto_max_rounds is not None and req.expected_auto_max_rounds != room.get("auto_max_rounds"))):
                 raise ValueError(t("group.mode_changed", effective_locale(self.log)))
             self._validate_send_inputs(room["seat_configs"], parsed_slash, mode, explicit_targets, scheduled_limits,
                                        attachment_ids)

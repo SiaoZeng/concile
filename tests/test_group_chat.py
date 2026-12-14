@@ -84,6 +84,16 @@ def test_reject_stale_mode_and_unknown_user_target_before_opening(group):
     assert not any(p.calls for p in h.providers.values())
 
 
+@pytest.mark.parametrize("mode", ["group", "complete"])
+def test_stale_next_run_limit_never_invokes_a_seat(group, mode):
+    h = group
+    h.log.ensure_room(room_id=h.room_id, auto_mode=mode, auto_max_rounds=0)
+    with pytest.raises(ValueError, match="round limit"):
+        h.finish(h.send_async("Hi", expected_auto_mode=mode, expected_auto_max_rounds=3))
+    assert not h.log.list_events(h.room_id)
+    assert not any(p.calls for p in h.providers.values())
+
+
 def test_unrelated_work_stays_read_only_and_cannot_pause_group(group):
     h = group
     job = h.log.put_work_item(h.room_id, kind="job", target="codex", source="pi",

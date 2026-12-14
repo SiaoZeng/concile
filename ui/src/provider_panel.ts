@@ -1,3 +1,4 @@
+import { openWorkCount, workButton } from './work';
 import { instanceAction } from './actions';
 import { contextEditor, contextRows, type ContextRow, saveContextRows } from './context_profiles';
 import { getLocale, isSharedKey, localizedAccessModeOption, localizedProviderLabel, t } from './i18n';
@@ -55,19 +56,6 @@ function findActiveModelEntry(cfg: SeatConfig, models: ModelEntry[]): ModelEntry
     );
   }
   return undefined;
-}
-
-// Autopilot round cap: 0 = no round cap (the server's stagnation stop still ends a session); the range
-// mirrors `db_schema.MIN_AUTO_MAX_ROUNDS`/`MAX_AUTO_MAX_ROUNDS`.
-const DEFAULT_AUTO_MAX_ROUNDS = 12;
-const MAX_AUTO_MAX_ROUNDS = 120;
-export const AUTO_ROUND_CHOICES: readonly number[] = [0, 12, 30, 60, 120];
-
-export function clampMaxRounds(raw: unknown): number {
-  // Avoid implicit conversions such as Number(false) and truncating 0.5 to an unlimited cap.
-  const n = typeof raw === 'string' && /^[+-]?\d+$/.test(raw) ? Number(raw) : raw;
-  if (typeof n !== 'number' || !Number.isInteger(n)) return DEFAULT_AUTO_MAX_ROUNDS;
-  return n === 0 ? 0 : Math.max(1, Math.min(MAX_AUTO_MAX_ROUNDS, n));
 }
 
 // ------------------------------------------------------------ provider instances (plan A.1 / A.2, tasks 3I / 3K)
@@ -782,12 +770,12 @@ export function updateProviderPanel(): void {
     loc: getLocale(),
     roomId: room.room_id,
     show: S.showConfigPanel,
+    emptyWork: !openWorkCount(),
     seats: room.seat_configs,
     serialWriters: Boolean(room.serial_writers),
     mcpProfile: room.mcp_profile || 'lean',
     autoMode: room.auto_mode,
     autoCompact: room.auto_compact !== false,
-    autoMaxRounds: clampMaxRounds(room.auto_max_rounds),
     policies: ST.effectiveSeatPolicies,
     catLoaded: Boolean(ST.catalog),
     catRev: ST.catalog?.catalogRevision || '',
@@ -861,33 +849,9 @@ export function updateProviderPanel(): void {
       H.optimisticRoomPatch(curRoom.room_id, { auto_compact: nextVal });
       void H.dispatch({ action: 'update_room', room_id: curRoom.room_id, auto_compact: nextVal }).catch(H.handleActionError);
     };
-
-    const curMaxRounds = clampMaxRounds(room.auto_max_rounds);
-    const rSel = mk('select', 'effort-quick-sel');
-    const group = room.auto_mode === 'group';
-    rSel.title = t(group ? 'provider.groupRounds' : 'provider.autoRoundsTitle');
-    rSel.setAttribute('aria-label', rSel.title);
-    const roundChoices = group ? [1, 3, 6, ...AUTO_ROUND_CHOICES] : [...AUTO_ROUND_CHOICES];
-    if (!roundChoices.includes(curMaxRounds)) roundChoices.push(curMaxRounds);
-    // Unlimited (0) first, then the caps in ascending order.
-    roundChoices.sort((a, b) => a - b);
-    for (const n of roundChoices) {
-      const opt = mk('option');
-      opt.value = String(n);
-      opt.textContent = n === 0 ? t('provider.autoRoundsUnlimited') : t('provider.autoRoundsOption', { n });
-      if (n === curMaxRounds) opt.selected = true;
-      rSel.appendChild(opt);
-    }
-    rSel.onchange = () => {
-      const curRoom = ST.currentRoom;
-      const nextR = clampMaxRounds(rSel.value);
-      if (!curRoom || nextR === clampMaxRounds(curRoom.auto_max_rounds)) return;
-      H.optimisticRoomPatch(curRoom.room_id, { auto_max_rounds: nextR });
-      void H.dispatch({ action: 'update_room', room_id: curRoom.room_id, auto_max_rounds: nextR }).catch(H.handleActionError);
-    };
-
-    runtimeBar.append(acBtn, rSel);
+    runtimeBar.append(acBtn);
   }
+  if (!openWorkCount()) runtimeBar.append(workButton(room.room_id));
   D.elProviderSlot.appendChild(runtimeBar);
 
   const pbar = document.createElement('div');

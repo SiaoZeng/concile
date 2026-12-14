@@ -131,7 +131,11 @@ def test_browser_work_decision_reference_and_tracking_only(tmp_path, monkeypatch
                                               "enabled": True, "access_mode": "read-only"}])
         cap = srv.session_manager.mint_capability()["capability"]
         _browser(r"""
-    await open();
+    await page.goto(url);
+    await page.locator('.room-runtime-bar').waitFor();
+    assert.equal(await page.locator('.header-right #concile-work-btn').count(), 0);
+    await page.locator('.room-runtime-bar #concile-work-btn').press('Enter');
+    await page.locator('.work-dialog').waitFor();
     async function create(kind, summary) {
       const section = page.locator('.work-create');
       await section.locator('summary').click();
@@ -149,6 +153,8 @@ def test_browser_work_decision_reference_and_tracking_only(tmp_path, monkeypatch
       await section.locator('[type=submit]').click();
       const item = page.locator('.work-item').filter({hasText:summary});
       await item.waitFor();
+      await page.locator('.header-right #concile-work-btn').waitFor({state:'attached'});
+      assert.equal(await page.locator('#concile-work-btn').count(), 1);
       await item.locator('summary').click();
       return item;
     }

@@ -39,6 +39,8 @@ def test_browser_group_preview_limit_switch_and_literal_evidence():
     const preview = page.locator('.route-preview');
     assert.equal(await mode.inputValue(), 'group');
     assert.equal(await mode.locator('option:checked').textContent(), 'Group chat');
+    assert.deepEqual(await mode.locator('option').evaluateAll(os=>os.map(o=>o.value)), ['group','off','complete']);
+    assert.match(await mode.locator('option[value=complete]').textContent(), /Until Done/);
     assert.match(await preview.textContent(), /∞.*cost/);
     assert.equal(await box.getAttribute('aria-describedby'), await preview.getAttribute('id'));
     assert.ok(await preview.getAttribute('id'));
@@ -58,21 +60,26 @@ def test_browser_group_preview_limit_switch_and_literal_evidence():
     }
     if (!(await page.locator('.seat-cfg-card').count())) await page.locator('.header-right .btn').click();
     assert.equal(await page.locator('.room-runtime-bar .seg').count(), 1);
-    const cap = page.locator('.room-runtime-bar select');
+    const cap = page.locator('.mention-bar .rounds-quick-sel');
     assert.equal(await cap.inputValue(), '0');
     assert.match(await cap.locator('option:checked').textContent(), /∞/);
-    assert.equal(await cap.locator('option[value="1"]').count(), 1);
+    assert.deepEqual(await cap.locator('option').evaluateAll(os=>os.map(o=>o.value)), ['0','1','3','6','12','30','60','120']);
+    assert.equal(await page.locator('.room-runtime-bar select').count(), 0);
     await mode.selectOption('off');
     await box.fill('Manual @beta');
     await box.press('Enter');
     await page.waitForSelector('.composer-actions button:disabled');
     assert.deepEqual(actions.map(a=>a.action), ['update_room']);
+    const sent = page.waitForResponse(r => r.url().endsWith('/api/tool') &&
+      r.request().postDataJSON().arguments?.action === 'send');
     release();
+    await sent;
     await page.waitForSelector('.composer-actions button:enabled');
     await page.waitForFunction(() => document.querySelector('.auto-quick-sel')?.value==='off');
     assert.deepEqual(actions.map(a=>a.action), ['update_room','send']);
     assert.equal(actions[1].prompt, 'Manual @beta');
     assert.equal(actions[1].expected_auto_mode, 'off');
+    assert.equal(await cap.count(), 0);
     await box.fill('Manual @beta');
     assert.doesNotMatch(await preview.textContent(), /@alpha/);
     """)
@@ -103,13 +110,31 @@ def test_browser_group_routes_across_agents_then_recovers_from_bad_input(tmp_pat
         const box = page.locator('#concile-composer');
         const replies = page.locator('.history-zone .msg-card .md-root');
         assert.equal(await mode.inputValue(), 'group');
+        // Simulate a second client changing the cap after this window's last preview.
+        async function stale(route) {
+          const body = route.request().postDataJSON();
+          if (body.arguments?.prompt === 'Stale limit') {
+            body.arguments.expected_auto_max_rounds = 3;
+            return route.continue({postData:JSON.stringify(body)});
+          }
+          await route.continue();
+        }
+        await page.route('**/api/tool', stale);
+        await box.fill('Stale limit');
+        await box.press('Enter');
+        await page.locator('.banner.error').filter({hasText:'round limit'}).waitFor();
+        assert.equal(await box.inputValue(), 'Stale limit');
+        await page.unroute('**/api/tool', stale);
         await box.fill('@unknown Wrong recipient');
         await box.press('Enter');
         await page.locator('.banner.error').waitFor();
         assert.equal(await box.inputValue(), '@unknown Wrong recipient');
+        const submitted = page.waitForRequest(r => r.url().endsWith('/api/tool') &&
+          r.postDataJSON()?.arguments?.prompt === '@codex Check the reference with @pi');
         await box.fill('@codex Check the reference with @pi');
         await box.press('Enter');
         await replies.filter({hasText:'@user Verified FR-17/A'}).waitFor();
+        assert.equal((await submitted).postDataJSON().arguments.expected_auto_max_rounds, 0);
         assert.deepEqual(await replies.allInnerTexts(), ['@pi Verify FR-17/A','@user Verified FR-17/A']);
         await page.reload();
         await replies.filter({hasText:'@user Verified FR-17/A'}).waitFor();
@@ -128,9 +153,9 @@ def test_browser_group_routes_across_agents_then_recovers_from_bad_input(tmp_pat
         assert.equal(await mode.inputValue(), 'off');
         await page.getByTitle('New Concile chat').click();
         await page.waitForFunction(() => document.querySelector('.auto-quick-sel')?.value === 'group');
-        // Creating a conversation collapses settings. Reloading opens them by default.
-        await page.locator('.header-right .btn').click();
-        const rounds = page.locator('.room-runtime-bar select');
+        // The next-run control is accessible while settings are closed.
+        assert.equal(await page.locator('.room-runtime-bar').count(), 0);
+        const rounds = page.locator('.mention-bar .rounds-quick-sel');
         assert.equal(await rounds.inputValue(), '0');
         for (const value of [3, 0]) {
           const written = page.waitForResponse(r => r.url().endsWith('/api/tool') &&

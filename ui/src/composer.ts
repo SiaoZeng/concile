@@ -171,7 +171,7 @@ export function updateRoutePreview(): void {
     }
   }
   const isUnmatchedMention = isMention && targets.length === 0;
-  const limit = ST.currentRoom.auto_max_rounds ?? 12;
+  const limit = clampMaxRounds(ST.currentRoom.auto_max_rounds);
   const base = group
     ? (isUnmatchedMention ? t('composer.groupInvalid') : t('composer.groupHint', { names, rounds: limit === 0 ? '∞' : limit }))
     : isMention
@@ -243,7 +243,8 @@ export function updateRoutePreview(): void {
       : !skipBusy && busyTargets.length > 0
         ? t('composer.routeBusySuffix', { busy: busyTargets.join(', ') })
         : '';
-  const nextText = `${base}${singleSeatHint}${goalSerialHint}${statusSuffix}`;
+  const until = !activeSlash && !statusSuffix && ST.currentRoom.auto_mode === 'complete';
+  const nextText = `${base}${singleSeatHint}${goalSerialHint}${statusSuffix}` + (until ? ' · ' + t('composer.untilHint') : '');
   const tone = isUnmatchedMention || isSerialGoalWarn ? 'warn' : allTargetsQueued || willLiveSteer ? 'info' : 'normal';
   const cacheKey = `${tone}|${nextText}`;
   if (cacheKey !== S.lastRoutePreviewText) {
@@ -298,6 +299,44 @@ export function summarizeSeatContext(usage: Record<string, any> | undefined, ctx
   return null;
 }
 
+const DEFAULT_AUTO_MAX_ROUNDS = 12;
+const MAX_AUTO_MAX_ROUNDS = 120;
+export const AUTO_ROUND_CHOICES: readonly number[] = [0, 3, 6, 12, 30, 60, 120];
+
+export function clampMaxRounds(raw: unknown): number {
+  // Avoid implicit conversions such as Number(false) and truncating 0.5 to an unlimited cap.
+  const n = typeof raw === 'string' && /^[+-]?\d+$/.test(raw) ? Number(raw) : raw;
+  if (typeof n !== 'number' || !Number.isInteger(n)) return DEFAULT_AUTO_MAX_ROUNDS;
+  return n === 0 ? 0 : Math.max(1, Math.min(MAX_AUTO_MAX_ROUNDS, n));
+}
+
+function nextRunSelect(room: NonNullable<typeof ST.currentRoom>) {
+  const curMaxRounds = clampMaxRounds(room.auto_max_rounds);
+  const rSel = mk('select', 'effort-quick-sel rounds-quick-sel');
+  const group = room.auto_mode === 'group';
+  rSel.title = t(group ? 'provider.groupRounds' : 'provider.autoRoundsTitle');
+  rSel.setAttribute('aria-label', rSel.title);
+  const roundChoices = group ? [1, ...AUTO_ROUND_CHOICES] : [...AUTO_ROUND_CHOICES];
+  if (!roundChoices.includes(curMaxRounds)) roundChoices.push(curMaxRounds);
+  // Keep nonstandard saved limits visible until the user changes them.
+  roundChoices.sort((a, b) => a - b);
+  for (const n of roundChoices) {
+    const opt = mk('option');
+    opt.value = String(n);
+    opt.textContent = n === 0 ? t('provider.autoRoundsUnlimited') : t('provider.autoRoundsOption', { n });
+    if (n === curMaxRounds) opt.selected = true;
+    rSel.appendChild(opt);
+  }
+  rSel.onchange = () => {
+    const curRoom = ST.currentRoom;
+    const nextR = clampMaxRounds(rSel.value);
+    if (curRoom?.room_id !== room.room_id || nextR === clampMaxRounds(curRoom.auto_max_rounds)) return;
+    H.optimisticRoomPatch(curRoom.room_id, { auto_max_rounds: nextR });
+    void H.dispatch({ action: 'update_room', room_id: curRoom.room_id, auto_max_rounds: nextR }).catch(H.handleActionError);
+  };
+  return rSel;
+}
+
 export function updateMentionBar(): void {
   if (!ST.currentRoom) return;
   const room = ST.currentRoom;
@@ -307,6 +346,7 @@ export function updateMentionBar(): void {
   const key = JSON.stringify({
     loc: getLocale(),
     roomId: room.room_id,
+    rounds: room.auto_max_rounds,
     autoMode: room.auto_mode || 'off',
     seats: room.seat_configs.map((c) => [c.handle, c.provider, c.model, c.effort, c.access_mode, Boolean(c.plan_mode), c.label, c.profile, c.hermes_provider || '', c.enabled]),
     sessSummary, busy: [...busy], compact: compact?.seat_capabilities,
@@ -440,6 +480,7 @@ export function updateMentionBar(): void {
       ['consensus', 'composer.autoConsensus'],
       ['complete', 'composer.autoComplete'],
     ] as const) {
+      if (val === 'consensus' && curAuto !== val) continue;
       const opt = mk('option');
       opt.value = val;
       opt.textContent = t(labelKey);
@@ -449,11 +490,12 @@ export function updateMentionBar(): void {
     autoSel.onchange = () => {
       const curRoom = ST.currentRoom;
       const nextAuto = autoSel.value as typeof curAuto;
-      if (!curRoom || (curRoom.auto_mode || 'off') === nextAuto) return;
+      if (curRoom?.room_id !== room.room_id || (curRoom.auto_mode || 'off') === nextAuto) return;
       H.optimisticRoomPatch(curRoom.room_id, { auto_mode: nextAuto });
       void H.dispatch({ action: 'update_room', room_id: curRoom.room_id, auto_mode: nextAuto }).catch(H.handleActionError);
     };
     D.elMentionBar.appendChild(autoSel);
+    if (curAuto !== 'off') D.elMentionBar.appendChild(nextRunSelect(room));
   }
 
   // Compact context-usage chips with 1-click `/compact`

@@ -28,6 +28,16 @@ export function openWorkCount(): number {
   return ST.workDrafts.length + (ST.workOpen >= 0 ? ST.workOpen : ST.workItems.filter(w => !ended(w)).length);
 }
 
+export function workButton(roomId: string, count = 0) {
+  const button = mk('button', 'work-btn', t('work.open'));
+  button.id = 'concile-work-btn';
+  button.dataset.room = roomId;
+  button.setAttribute('aria-haspopup', 'dialog');
+  button.onclick = () => { if (ST.currentRoom?.room_id === roomId) openWork(); };
+  if (count) button.append(mk('span', undefined, String(count)));
+  return button;
+}
+
 function label(w: WorkItem, state: WorkState, action = false): string {
   if (action && state === w.state) return t('work.refresh', { state: t(states[state]) });
   if (action && w.state === 'draft') return t(state === 'pending' ? 'work.release' : 'work.discard');

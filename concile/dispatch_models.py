@@ -81,7 +81,7 @@ _ACCESS_MODE = {"enum": ["read-only", "workspace-edit", "full-access", "turbo"]}
 _MCP_PROFILE = {"enum": ["lean", "full"]}
 _AUTO_MODE = {"enum": ["off", "group", "consensus", "complete"]}
 _AUTO_MAX_ROUNDS = {"minimum": MIN_AUTO_MAX_ROUNDS, "maximum": MAX_AUTO_MAX_ROUNDS,
-                    "description": "Autopilot round cap; 0 = no round cap (the stagnation stop still applies)."}
+                    "description": "Round limit for group chat or Autopilot. Zero removes the round limit."}
 _COPY_MODE = {"enum": ["markdown", "last_round", "room_id", "workspace"]}
 _ENV_ITEMS = {
     "maxItems": 64,
@@ -121,6 +121,7 @@ class SendChatRequest(DispatchRequest):
 
     prompt: str = field(default="", metadata=_meta(required="dispatch.app.prompt"))
     expected_auto_mode: Optional[str] = field(default=None, metadata=_meta(**_AUTO_MODE))
+    expected_auto_max_rounds: Optional[int] = field(default=None, metadata=_meta(**_AUTO_MAX_ROUNDS))
     targets: Optional[List[str]] = None
     attachment_ids: Optional[List[str]] = None
 
@@ -888,3 +889,4 @@ class SendRequest:
     workflow_verify_only: bool = False
     auto_mode: Optional[str] = None
     expected_auto_mode: Optional[str] = None
+    expected_auto_max_rounds: Optional[int] = None
