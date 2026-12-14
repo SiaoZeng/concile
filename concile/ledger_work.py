@@ -15,36 +15,19 @@ from typing import Any, Callable, Dict, List, Optional
 
 from concile.i18n import keyed_error
 from concile.redaction import normalize_seat_handle, redact_text, validate_id, validate_lease_key
+from concile.work_roles import (
+    RESERVED as _RESERVED,
+    TERMINAL_WORK_STATES as TERMINAL_WORK_STATES,
+    WORK_KINDS,
+    WORK_STATES,
+    agent_actions,
+    human_actions,
+)
 
 
 class WorkItemError(ValueError):
     """Invalid, stale, conflicting or inaccessible room work."""
 
-
-WORK_KINDS = frozenset({"request", "job", "decision"})
-TERMINAL_WORK_STATES = frozenset({"completed", "cancelled", "failed"})
-WORK_STATES = TERMINAL_WORK_STATES | {"draft", "pending", "forwarded", "acknowledged", "running", "waiting", "review", "blocked"}
-_RESERVED = frozenset({"running", "waiting"})
-
-# Public transitions are returned with each item. Forwarding has its own private admission.
-_REQUEST = {
-    "draft": {"pending"},
-    "pending": {"acknowledged", "running", "review", "completed", "blocked"},
-    "forwarded": {"acknowledged", "running", "review", "completed", "blocked"},
-    "acknowledged": {"running", "review", "completed", "blocked"},
-    "running": {"waiting", "review", "completed", "blocked"},
-    "waiting": {"running", "review", "completed", "blocked"},
-    "review": {"running", "completed", "blocked"},
-    "blocked": {"pending", "running"},
-}
-_JOB = {
-    "pending": {"running", "waiting", "review", "blocked"},
-    "running": {"waiting", "review", "blocked"},
-    "waiting": {"running", "review", "blocked"},
-    "review": {"running", "completed", "blocked"},
-    "blocked": {"pending", "running"},
-}
-_NEXT = {"request": _REQUEST, "job": _JOB, "decision": {"pending": {"completed"}}}
 
 _SELECT = """
 SELECT w.*, CASE WHEN w.kind='job' AND w.state IN ('running','waiting') THEN EXISTS (
@@ -88,19 +71,10 @@ def _clean(value: str, limit: int, *, required: bool = False) -> str:
 
 
 def _allowed(row: sqlite3.Row) -> List[str]:
-    state = row["state"]
-    if state in TERMINAL_WORK_STATES:
-        return []
-    targets = _NEXT[row["kind"]][state] | {"cancelled", "failed"}
-    if row["kind"] == "job" and state in _RESERVED and not row["pending_check"]:
-        targets.add(state)
-    if row["dependency_state"] in ("failed", "cancelled"):
-        return ["cancelled", "failed"]
-    if not row["ready"]:
-        targets &= {"pending", "blocked", "cancelled", "failed"}
-    if not row["available"]:
-        targets -= _RESERVED
-    return sorted(targets)
+    return human_actions(
+        row["kind"], row["state"], ready=bool(row["ready"]), broken=row["dependency_state"] in ("failed", "cancelled"),
+        available=bool(row["available"]), pending_check=bool(row["pending_check"]),
+    )
 
 
 def _as_item(row: sqlite3.Row) -> Dict[str, Any]:
@@ -144,6 +118,31 @@ def _written(conn: sqlite3.Connection, rid: str, iid: str, now: float) -> Dict[s
     row = _get(conn, rid, iid)
     assert row is not None
     return _as_item(row)
+
+
+def _apply_status(conn: sqlite3.Connection, row: sqlite3.Row, state: Optional[str], detail: str) -> float:
+    now = time.time()
+    conn.execute(
+        """UPDATE work_items SET revision = revision + 1, state = ?, detail = ?, forward_claimed = ?, updated_at = ?
+           WHERE room_id = ? AND item_id = ? AND revision = ?""",
+        (state or row["state"], detail or row["detail"], int(state is None or row["forward_claimed"]), now,
+         row["room_id"], row["item_id"], row["revision"]),
+    )
+    return now
+
+
+def complete_review_locked(conn: sqlite3.Connection, room_id: str, item_id: str, revision: int, detail: str) -> None:
+    """Accept a job review inside the caller's transaction so failed run admission rolls back both."""
+    if not conn.in_transaction or type(revision) is not int or revision < 1:
+        raise keyed_error(WorkItemError, "ledger.work.invalid")
+    room = conn.execute(_ROOM, (room_id,)).fetchone()
+    row = _get(conn, room_id, item_id)
+    if not room or room["archived"] or not row or row["revision"] != revision:
+        raise keyed_error(WorkItemError, "ledger.work.stale")
+    if row["kind"] != "job" or row["state"] != "review" or "completed" not in _allowed(row):
+        raise keyed_error(WorkItemError, "ledger.work.transition")
+    now = _apply_status(conn, row, "completed", _clean(detail, 2000))
+    _written(conn, room_id, item_id, now)
 
 
 def blocker_counts(conn: sqlite3.Connection, room_id: str) -> Dict[str, int]:
@@ -270,14 +269,15 @@ class LedgerWorkMixin:
         return self._write_work(room_id, item_id, revision, None, "")
 
     def transition_work_item(
-        self, room_id: str, item_id: str, *, revision: int, state: str, detail: str = "",
+        self, room_id: str, item_id: str, *, revision: int, state: str, detail: str = "", actor_seat: Optional[str] = None,
     ) -> Dict[str, Any]:
         if not isinstance(state, str) or state not in WORK_STATES:
             raise keyed_error(WorkItemError, "ledger.work.invalid")
-        return self._write_work(room_id, item_id, revision, state, _clean(detail, 2000))
+        return self._write_work(room_id, item_id, revision, state, _clean(detail, 2000), actor_seat)
 
     def _write_work(
         self, room_id: str, item_id: str, revision: int, state: Optional[str], detail: str,
+        actor_seat: Optional[str] = None,
     ) -> Dict[str, Any]:
         if type(revision) is not int or revision < 1:
             raise keyed_error(WorkItemError, "ledger.work.invalid")
@@ -286,27 +286,23 @@ class LedgerWorkMixin:
             room = conn.execute(_ROOM, (room_id,)).fetchone()
             if row is None or room is None or row["revision"] != revision:
                 raise keyed_error(WorkItemError, "ledger.work.stale")
-            if state is None or state == "forwarded":
+            if actor_seat is not None and actor_seat not in self._row_to_room(room)["active_seats"]:
+                raise keyed_error(WorkItemError, "ledger.work.seat")
+            if actor_seat is None and (state is None or state == "forwarded"):
                 if (row["kind"] != "request" or row["state"] != "pending" or not row["ready"]
                         or bool(row["forward_claimed"]) != (state == "forwarded")):
                     raise keyed_error(WorkItemError, "ledger.work.stale")
-            elif state not in _allowed(row):
+            elif state not in (_allowed(row) if actor_seat is None else agent_actions(_as_item(row), actor_seat)):
                 if not row["ready"]:
                     raise keyed_error(WorkItemError, "ledger.work.dependency")
                 if state in _RESERVED and not row["available"]:
                     raise keyed_error(WorkItemError, "ledger.work.resource")
                 raise keyed_error(WorkItemError, "ledger.work.transition")
-            if state == row["state"] and (not detail or detail == row["detail"]):
+            if (actor_seat is not None and not detail) or (state == row["state"] and (not detail or detail == row["detail"])):
                 raise keyed_error(WorkItemError, "ledger.work.evidence")
             if row["kind"] == "decision" and state in {"completed", "failed"} and not detail:
                 raise keyed_error(WorkItemError, "ledger.work.reason")
-            now = time.time()
-            conn.execute(
-                """UPDATE work_items SET revision = revision + 1, state = ?, detail = ?, forward_claimed = ?, updated_at = ?
-                   WHERE room_id = ? AND item_id = ? AND revision = ?""",
-                (state or row["state"], detail or row["detail"], int(state is None or row["forward_claimed"]), now,
-                 room_id, item_id, revision),
-            )
+            now = _apply_status(conn, row, state, detail)
             if state in ("failed", "cancelled"):
                 # Keep interrupted work visible and invalidate stale actions. Drafts
                 # and decisions have no blocked state, so retain their original kind.

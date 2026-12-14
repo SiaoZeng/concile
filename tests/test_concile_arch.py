@@ -77,6 +77,7 @@ PURE_MODULE_BUDGETS: Dict[str, int] = {
     "concile/turns/plan.py": 150,
     "concile/turns/peer.py": 150,
     "concile/work_gate.py": 150,
+    "concile/work_roles.py": 150,
 }
 _IMPURE_IMPORTS = frozenset({
     "os", "time", "threading", "sqlite3", "subprocess", "socket", "uuid", "random", "datetime", "select", "signal",
