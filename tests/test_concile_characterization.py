@@ -747,6 +747,7 @@ def test_autopilot_live_steer_busy_seat(harness_factory):
     out = h.finish(box)
     assert out["autopilot"]["stop_reason"] == "quorum_done"
     assert steered["run_id"] == out["run_id"]
+    assert out["autopilot"]["rounds"] == len(codex.calls) == 1
     compare_golden("send_message_autopilot_live_steer", _autopilot_snapshot(h, [out, steered]))
 
 

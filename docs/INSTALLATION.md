@@ -122,15 +122,15 @@ CONCILE_CODEX_MCP_ALLOWLIST="github,postgres" \
   /usr/bin/python3 concile_server.py --worker --data-dir "$HOME/.concile"
 ```
 
-- **Parallel vs. Serial Multi-Seat Execution (`serial_writers`):** New rooms use sequential group chat. Manual mode and parallel review support concurrent replies. Toggle `Serial` per room in the Provider Panel whenever you want strict sequential writes on a shared workspace without worktrees.
+- **Parallel vs. Serial Multi-Seat Execution (`serial_writers`):** New rooms use Auto: Until Done. This mode can run agents concurrently. Group chat always runs speakers in sequence. Toggle `Serial` per room in the Provider Panel whenever you want strict sequential writes on a shared workspace without worktrees.
 
 ---
 
 ## First conversation after an update
 
-Open the room and check the mode beside the composer. Existing rooms keep their saved values. For sequential turns without Autopilot, choose **Group chat**. For one round, choose **Manual**. **Auto: Until Done** enables Autopilot. The **Next run** selector sets the maximum for multi-round conversations. If another client changes these settings, review the new preview before sending the retained draft again.
+New rooms start in **Auto: Until Done** with ∞. An agent may continue without an `@` mention. Each follow-up can cost credits and uses the agent’s effective access. Check access and **Next run** before sending. Choose a finite limit to bound rounds, **Manual** for one round or **Group chat** for sequential replies with direct peer requests.
 
-If ∞ ends after one round, check for a leading peer address in group chat or a pause reason in Auto. Opening **Work** shows records without starting a model call. See [routing examples and recovery](GROUP-CHAT.md).
+Existing rooms keep their saved mode and limit. If another window changes either setting, review the new preview and send the retained draft again. When upgrading from 1.4, reopen the tab to load the new controls. Old Work records remain available under **Work archive** in provider settings for the relevant room. Send a new message to continue after an old pause. See [examples and recovery](GROUP-CHAT.md).
 
 ---
 

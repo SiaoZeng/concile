@@ -245,11 +245,8 @@ export function updateRoutePreview(): void {
         ? t('composer.routeBusySuffix', { busy: busyTargets.join(', ') })
         : '';
   const until = !activeSlash && !statusSuffix && ST.currentRoom.auto_mode === 'complete';
-  const { job = 0, request = 0, decision = 0 } = ST.workBlockers || {};
-  const n = job + request + decision;
   const nextText = `${base}${singleSeatHint}${goalSerialHint}${statusSuffix}`
-    + (until ? ' · ' + t('composer.untilHint') : '')
-    + (until && n ? ' · ' + t('composer.untilWork', { n }) : '');
+    + (until ? ' · ' + t('composer.untilHint') : '');
   const tone = isUnmatchedMention || isSerialGoalWarn ? 'warn' : allTargetsQueued || willLiveSteer ? 'info' : 'normal';
   const cacheKey = `${tone}|${nextText}`;
   if (cacheKey !== S.lastRoutePreviewText) {

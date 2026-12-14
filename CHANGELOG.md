@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [1.5.0] — 2026-12-15
+
+### Changed
+- New rooms start in **Auto: Until Done** with ∞. Agents can request more turns on their own task without addressing a peer. Each turn can incur charges. Existing rooms and forks retain their settings. Imports stay manual and read-only.
+- Automatic chat follows agent replies, handoffs, human questions and progress. A plain answer without a continuation signal or direct request finishes that speaker’s turn. Stop, permission prompts, usage limits and stagnation checks still apply.
+- Existing Work records are available in a read-only archive under provider settings. Previously authorized one-off status checks keep their separate schedule.
+
+### Removed
+- Ordinary conversations no longer create jobs, requests or approval drafts. A historical Work record cannot block completion. Old pause notes stay in the transcript. Send a new message to continue.
+
 ## [1.4.2] — 2026-12-15
 
 ### Changed

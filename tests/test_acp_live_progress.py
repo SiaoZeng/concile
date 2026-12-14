@@ -146,7 +146,7 @@ def test_overflow_keeps_redacted_tail_in_preview_and_interrupted_checkpoint(tmp_
     from contextlib import closing
 
     from concile.db_schema import MAX_ADAPTER_RESPONSE_CHARS
-    from concile.work_protocol import directions
+    from concile.autopilot import parse_seat_signal
 
     turn, host = _turn()
     with closing(EventLog(tmp_path / "turn.db")) as log:
@@ -168,8 +168,9 @@ def test_overflow_keeps_redacted_tail_in_preview_and_interrupted_checkpoint(tmp_
         assert len(live) <= MAX_ADAPTER_RESPONSE_CHARS
         assert live.startswith(start) and live.endswith(marker)
         assert "truncated" in live and sample[-24:] not in live
-        draft, = directions(live, run, "seat", ["seat", "review"])
-        assert draft["final"] and draft["target"] == "review"
+        signal = parse_seat_signal(live, handle="seat", enabled_handles=["seat", "review"], mode="chat")
+        assert signal["status"] == "handoff" and signal["to"] == ["review"]
+        assert not log.list_work_items(room["room_id"])
         log.coalescer.update_seat(run, "seat", {"status": "cancelled"}, checkpoint=True)
         ev, = log.list_events(room["room_id"])
         assert ev["metadata"]["partial_checkpoint"] and ev["content"] == live

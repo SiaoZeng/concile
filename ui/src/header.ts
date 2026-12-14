@@ -1,7 +1,6 @@
 import { getLocale, LOCALE_OPTIONS, normalizeLocale, setLocale, t, type Locale } from './i18n';
 import { D, H, S, ST } from './state';
 import { openCostDashboard } from './costs';
-import { openWorkCount, workButton } from './work';
 import { browserNotificationsOn, toggleBrowserNotifications } from './notify';
 import { confirmDialog, mk } from './utils';
 
@@ -38,7 +37,6 @@ export function updateHeader(): void {
     customWsEditing: S.customWsEditing,
     wsCount: ST.catalog?.workspaces?.length || 0,
     bell: browserNotificationsOn(),
-    work: openWorkCount(),
   });
   if (key === S.lastHeaderKey) return;
   S.lastHeaderKey = key;
@@ -241,10 +239,8 @@ export function updateHeader(): void {
   costsBtn.setAttribute('aria-haspopup', 'dialog');
   costsBtn.onclick = openCostDashboard;
 
-  const count = openWorkCount();
   costsBtn.dataset.room = room.room_id;
   headerRight.append(accSeg, laySeg, cfgBtn);
-  if (count) headerRight.append(workButton(room.room_id, count));
   headerRight.append(costsBtn, bell, langSel);
   D.elHeader.append(toggleSide, titleInput, wsWrap, headerRight);
   if (restoreId) (document.getElementById(restoreId) || cfgBtn).focus({ preventScroll: true });

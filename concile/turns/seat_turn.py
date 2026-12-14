@@ -89,9 +89,7 @@ from concile.turns.plan import (
     plan_btw_access,
     queued_turn_coalescible,
 )
-from concile.work_resume import peer_context, review_context
 from concile.turns.group import instruction as group_instruction
-from concile.work_protocol import WORK_INSTRUCTION, confirm_projection, record_reply, work_context
 from concile.workspace_evidence import capture_workspace_anchor, compare_anchors, detect_git_root
 
 logger = get_logger(__name__)
@@ -201,8 +199,6 @@ class SeatTurnState:
     # prompt projection (I7: `projected_seqs` are exactly the event seqs this turn's prompt carries)
     proj: Dict[str, Any] = field(default_factory=dict)
     projected_seqs: List[int] = field(default_factory=list)
-    work_revisions: Dict[str, int] = field(default_factory=dict)
-    work_feedback_seq: int = 0
     queued_notes: List[Dict[str, Any]] = field(default_factory=list)
     ap_instruction: str = ""
     caps: Any = None
@@ -1016,21 +1012,10 @@ class SeatTurn:
             if not q_item.get("failed"):
                 st.queued_notes.append(q_item)
         st.ap_instruction = self._autopilot_instruction()
-        if not (st.sidecar or w.is_btw_slash or req.parsed_slash or req.workflow_prompt is not None or w.command_entry):
-            meta = (w.question_ev or {}).get("metadata", {})
-            inbox = (review_context(host.log, w.room_id, st.handle, meta["review_jobs"])
-                     if meta.get("work_review_round") else work_context(host.log, w.room_id, st.handle,
-                                                                         read_only=w.group_chat))
-            st.work_revisions = inbox.get("revisions", {})
-            st.work_feedback_seq = inbox.get("feedback_seq", 0)
-            instructions = [inbox.get("text"), WORK_INSTRUCTION if st.ap_instruction and not w.group_chat else "", st.ap_instruction]
-            if meta.get("work_team") and isinstance(meta.get("team_jobs"), dict):
-                instructions.insert(0, peer_context(host.log, w.room_id, st.handle, meta["team_jobs"], st.work_revisions))
-            st.ap_instruction = "\n".join(p for p in instructions if p)
         st.proj = host.log.build_projection(
             w.room_id, target_seat=st.handle, mode=w.mode, current_round_id=w.round_id,
             prompt_override=w.ap_prompt_override, extra_instruction=st.ap_instruction,
-            group_inputs=w.group_sources(), parallel_writers=w.effective_parallel, room=w.room)
+            group_inputs=w.group_sources() + w.addressed.get(st.handle, ()), parallel_writers=w.effective_parallel, room=w.room)
         st.caps = host.instances.seat_caps(self.cfg)
         slash = req.parsed_slash
         st.native_slash = bool(slash is not None and expands_natively(slash.name, st.provider, st.caps)
@@ -1216,7 +1201,7 @@ class SeatTurn:
         st.proj = host.log.build_projection(
             w.room_id, target_seat=st.handle, mode=w.mode, current_round_id=w.round_id,
             prompt_override=w.ap_prompt_override, extra_instruction=st.ap_instruction,
-            group_inputs=w.group_sources(), parallel_writers=w.effective_parallel, force_full_history=True, room=w.room)
+            group_inputs=w.group_sources() + w.addressed.get(st.handle, ()), parallel_writers=w.effective_parallel, force_full_history=True, room=w.room)
         if not st.isolated_command and self.req.workflow_prompt is None:
             st.projected_seqs = list(st.proj.get("projected_seqs") or [])
             self._apply_queued_notes(st.proj, st.projected_seqs)
@@ -1555,15 +1540,6 @@ class SeatTurn:
         if delivered is not None:
             self._acknowledge(ev, usage, delivered, new_tid=new_tid, transport=transport,
                               receipt=self._history_receipt(bool(out.get("prompt_delivered", True))))
-        work = []
-        changed_jobs: List[str] = []
-        if (delivered is not None and not self.cancelled() and not st.isolated_command
-                and not self.req.parsed_slash and self.req.workflow_prompt is None and out.get("prompt_delivered", True)):
-            legacy = w.autopilot_active and not w.group_chat
-            if legacy or st.work_revisions or st.work_feedback_seq:
-                work = record_reply(host.log, w.room_id, st.handle, w.all_enabled_handles, ev, st.work_revisions,
-                                    autopilot=legacy, reply=resp_text, changed_jobs=changed_jobs)
-                confirm_projection(host.log, w.room_id, st.handle, st.work_revisions)
         if st.goal_id and st.attempt_id:
             self._checkpoint_goal(out, usage, event_id=ev["event_id"], resp_text=resp_text, new_tid=new_tid, elapsed_ms=elapsed_ms)
         st.finished.set()
@@ -1588,8 +1564,6 @@ class SeatTurn:
             "text": resp_text,
             "event": ev,
             **({"undelivered": True} if w.group_chat and not out.get("prompt_delivered", True) else {}),
-            **({"work_items": work} if work else {}),
-            **({"work_changed": True} if changed_jobs else {}),
             **({"signal": seat_signal} if seat_signal is not None else {}),
             # A Stop reached the seat, which still delivered its answer: the answer is kept, the state stays
             # `completed`, and the Autopilot stop report lists the seat apart from the stopped ones (E-6).
@@ -1635,12 +1609,6 @@ class SeatTurn:
         diff_payload = out.get("diff") if out.get("diff") else None
         rate_limits_payload = out.get("rate_limits") if isinstance(out.get("rate_limits"), dict) else None
         ranges = self._history_receipt(bool(out.get("prompt_delivered", True))).get("projected_ranges")
-        work_delivered = delivered is not None and out.get("prompt_delivered", True)
-        question = (w.question_ev or {}).get("metadata", {})
-        feedback = {}
-        if st.work_feedback_seq:
-            feedback = ({"work_feedback_seq": st.work_feedback_seq} if work_delivered
-                        else {"work_feedback_pending": True})
         return self.host.log.append_event(
             w.room_id,
             author_seat=st.handle, guard=self._assert_fences,
@@ -1663,10 +1631,6 @@ class SeatTurn:
                 "transport": transport,
                 "duration_ms": elapsed_ms,
                 **({"delivered_seqs": delivered} if delivered is not None else {}),
-                **({"work_projection": dict(st.work_revisions)} if st.work_revisions and work_delivered else {}),
-                **feedback,
-                **({"work_review_round": True, "work_pause_seq": question["work_pause_seq"]}
-                   if question.get("work_review_round") else {}),
                 **({"slash": slash.name} if slash else {}),
                 **({"work_check_id": w.work_check_id} if st.observation else {}),
                 **({"btw_sidecar": True} if not st.observation and (st.sidecar or out.get("btw_sidecar")) else {}),

@@ -11,6 +11,7 @@ import pytest
 
 from concile.event_log import EventLog
 from concile.ledger_work import WorkItemError
+from concile.work_checks import check_id, check_statuses
 from concile.orchestrator import ConcileOrchestrator
 
 CFG = {"provider": "claude", "handle": "observer", "enabled": True, "access_mode": "read-only"}
@@ -58,8 +59,6 @@ def _finish(orch, run_id):
 
 @pytest.mark.parametrize("state", ["pending", "waiting"])
 def test_once_twelve_hours_restart_and_no_autopilot(tmp_path, state):
-    from concile.work_checks import check_id
-
     with _session(tmp_path) as orch:
         job = _job(orch, tmp_path, state=state)
         due, rid = job["due_at"], job["room_id"]
@@ -148,7 +147,7 @@ def test_unapproved_dependency_and_permission_denied(tmp_path):
 def test_duplicate_concurrent_creation_one_winner_and_visible_snapshot(tmp_path):
     with _session(tmp_path) as orch, ThreadPoolExecutor(max_workers=2) as workers:
         job = _job(orch, tmp_path)
-        assert orch.get_snapshot(job["room_id"])["work_items"][0]["check_eligible"]
+        assert not check_statuses(orch.log, job["room_id"], [job])
         barrier = threading.Barrier(2)
 
         def schedule():
@@ -161,8 +160,7 @@ def test_duplicate_concurrent_creation_one_winner_and_visible_snapshot(tmp_path)
 
         assert sum(f.result() for f in [workers.submit(schedule), workers.submit(schedule)]) == 1
         assert len(orch.scheduler.list_schedules()) == 1
-        item, = orch.get_snapshot(job["room_id"])["work_items"]
-        assert item["check_status"] == "active" and not item["check_eligible"]
+        assert check_statuses(orch.log, job["room_id"], [job]) == {check_id(job): "active"}
 
 
 @pytest.mark.parametrize("before", ["create_schedule", "create_run"])
@@ -309,8 +307,7 @@ def test_check_visibility_independent_of_schedule_history_window(tmp_path, monke
         monkeypatch.setattr(orch.scheduler, "list_schedules", lambda **kwargs: [
             {"schedule_id": f"sch_old_{i}", "status": "completed"} for i in range(200)
         ])
-        item, = orch.get_snapshot(job["room_id"])["work_items"]
-        assert item["check_status"] == sched["status"] and not item["check_eligible"]
+        assert check_statuses(orch.log, job["room_id"], [job]) == {check_id(job): sched["status"]}
 
 
 @pytest.mark.parametrize("phase", ["claimed", "dispatching", "writing_note"])
@@ -364,8 +361,7 @@ def test_explicit_check_now_no_implicit_grant_and_no_replay(tmp_path, state, due
     with _session(tmp_path) as orch:
         job = _job(orch, tmp_path, due_at=due, state=state)
         rid, iid = job["room_id"], job["item_id"]
-        item, = orch.get_snapshot(rid)["work_items"]
-        assert item["check_now_eligible"] and not item["check_eligible"]
+        assert "work_items" not in orch.get_snapshot(rid)
         with pytest.raises(WorkItemError):
             _schedule(orch, job)
         assert not orch.scheduler.list_schedules()

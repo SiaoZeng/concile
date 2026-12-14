@@ -1,4 +1,4 @@
-import { openWorkCount, workButton } from './work';
+import { archiveButton } from './work_archive';
 import { instanceAction } from './actions';
 import { contextEditor, contextRows, type ContextRow, saveContextRows } from './context_profiles';
 import { getLocale, isSharedKey, localizedAccessModeOption, localizedProviderLabel, t } from './i18n';
@@ -770,7 +770,7 @@ export function updateProviderPanel(): void {
     loc: getLocale(),
     roomId: room.room_id,
     show: S.showConfigPanel,
-    emptyWork: !openWorkCount(),
+    hasArchive: ST.workTotal > 0,
     seats: room.seat_configs,
     serialWriters: Boolean(room.serial_writers),
     mcpProfile: room.mcp_profile || 'lean',
@@ -851,7 +851,7 @@ export function updateProviderPanel(): void {
     };
     runtimeBar.append(acBtn);
   }
-  if (!openWorkCount()) runtimeBar.append(workButton(room.room_id));
+  if (ST.workTotal > 0) runtimeBar.append(archiveButton(room.room_id));
   D.elProviderSlot.appendChild(runtimeBar);
 
   const pbar = document.createElement('div');

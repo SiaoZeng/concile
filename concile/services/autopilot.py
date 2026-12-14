@@ -142,12 +142,11 @@ class AutopilotService:
             room = self.log.get_room(room_id)
             if room is None:
                 raise RoomNotFoundError(t("room.not_found", effective_locale(self.log), room=room_id))
-            if launch.group_inputs:
-                root = coordinator.root.ctx
-                handle, = launch.targets
+            root = coordinator.root.ctx
+            for handle in launch.targets:
                 original = root.dispatch_policy_hashes.get(handle)
                 if (not original or coordinator.session.cancel_ev.is_set() or coordinator.session.superseded_ev.is_set()
-                        or (not coordinator.explicit_auto_mode and room.get("auto_mode") != "group")
+                        or (not coordinator.explicit_auto_mode and room.get("auto_mode") != coordinator.auto_mode)
                         or not permits_peer(root.room, room, handle, coordinator.root.handles)
                         or original != self._scopes.compute_seat_policy_hash(room_id, handle, room=room)):
                     raise ValueError(t("group.group_blocked", coordinator.locale))
@@ -166,23 +165,11 @@ class AutopilotService:
             wave = self._waves.open_wave(WaveSpec(
                 room=room, room_id=room_id, locale=locale, cmd=cmd, route=route, targets=list(route.targets),
                 request=("", room_id), ap_session=coordinator.session, round_id=launch.round_id,
-                group_inputs=launch.group_inputs, prompt_override=launch.prompt_override, in_flight=launch.in_flight,
+                group_inputs=launch.group_inputs, addressed=launch.addressed, prompt_override=launch.prompt_override, in_flight=launch.in_flight,
                 late_results=launch.late_results, stream=launch.stream,
             ))
             coordinator.start_wave(wave)
         return wave
-
-    def notify_confirmed_work(self, room_id: str, run_id: str, item_id: str) -> None:
-        """Only a user confirmation can wake an idle peer before the source turn ends."""
-        with self._runs.lock:
-            session = next((s for s in self.sessions_locked(room_id) if run_id in s.run_ids), None)
-            if not session or session.cancel_ev.is_set() or session.superseded_ev.is_set():
-                return
-            wake = session.wakeup_cb
-            if wake:
-                session.confirmed_work[item_id] = run_id
-        if wake:
-            wake()
 
     def wake_sessions(self) -> None:
         """Re-enter every coordinator of this process (`wakeup_cb`), e.g. when the worker starts to drain."""

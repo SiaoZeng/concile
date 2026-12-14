@@ -27,14 +27,13 @@ back into the conversation: the app result is not meant for the model.
 
 ## What users do inside a room
 
-- New rooms use group chat. A plain message lets all enabled seats answer in order. Everyone
-  can read the conversation. An exact leading @handle selects a speaker. An agent can call a
-  peer with one leading @handle. A later mention or @user starts no agent. Calls may cost credits.
-  New rooms start at ∞. An empty queue ends the exchange. Existing rooms retain their settings.
-- Choose Manual for one round or Auto: Until Done for Autopilot. Next run sets the maximum
-  rounds. At ∞ Autopilot can still pause for work, human input or lack of progress.
-- Work appears in the header for open items and in provider settings otherwise. Opening it
-  costs no credits. An external job finishing alone does not restart the conversation.
+- New rooms start in Auto: Until Done with ∞. Agents can continue without a mention or
+  request a reply from a peer. Calls may cost credits. Check access and the Next run limit.
+  Human input or lack of progress can still pause a run. Existing rooms keep their settings.
+- Manual sends one round. Group chat answers in order. An agent requests another reply
+  with a single leading @handle. An empty queue ends group chat even at ∞.
+- Provider settings show a read-only archive for rooms with earlier Work records.
+  These records cannot block a run. External completion alone does not wake the chat.
 - `/discuss <topic>`: a structured peer-review round with dissent detection.
 - `/goal <objective>`: a durable, budgeted goal for a seat (`/goal status|pause|resume|clear`).
 - `/btw <question>`: a quick side question. It runs as a concurrent sidecar only on seats that

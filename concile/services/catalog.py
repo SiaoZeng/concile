@@ -16,8 +16,7 @@ import time
 from typing import Any, Dict, List, Mapping, Optional
 
 from concile.autopilot import legacy_pause_display
-from concile.work_protocol import drafts
-from concile.work_panel import read_panel
+from concile.work_panel import archive_summary, read_archive
 from concile.catalog_service import CatalogDiscoveryCache, discover_workspaces
 from concile.event_log_rooms import RoomNotFoundError
 from concile.i18n import resolve_locale, t
@@ -593,10 +592,8 @@ class CatalogService:
         effective_policies = {cfg["handle"]: self._scopes.room_seat_policy(room, cfg, eff_loc)
                               for cfg in room.get("seat_configs") or []}
         schedules = self.scheduler.list_schedules(room_id=rid)
-        panel = read_panel(self.log, rid, 0, drafts(running_runs, room["active_seats"], []))
-        self._work_checks(room, effective_policies, panel["work_items"])
         return {
-            **panel,
+            **archive_summary(self.log, rid),
             "incremental": after > 0,
             "after_seq": after,
             "locale": stored_locale,
@@ -619,33 +616,9 @@ class CatalogService:
             "active_runs": running_runs,
         }
 
-    def work_page(self, rid: str, page: int) -> Dict[str, Any]:
+    def work_page(self, rid: str, page: int, chunk: int = 0) -> Dict[str, Any]:
         """Extra pages never replace a full room snapshot or its long-poll cursor."""
         room = self.log.get_room(rid)
         if room is None:
             raise RoomNotFoundError(t("room.not_found", effective_locale(self.log), room=rid))
-        panel = read_panel(self.log, rid, page, [])
-        locale = effective_locale(self.log)
-        policies = {c["handle"]: self._scopes.room_seat_policy(room, c, locale) for c in room["seat_configs"]}
-        self._work_checks(room, policies, panel["work_items"])
-        return {"room_id": rid, "work_page": page, **panel}
-
-    def _work_checks(self, room: Dict[str, Any], effective_policies: Mapping[str, Any],
-                     work: List[Dict[str, Any]]) -> None:
-        rid = room["room_id"]
-        if work:
-            from concile.work_checks import check_eligible, check_id, check_statuses
-
-            statuses = check_statuses(self.log, rid, work)
-            for item in work:
-                sid = check_id(item)
-                if sid in statuses:
-                    item["check_status"] = statuses[sid]
-                available = (
-                    sid not in statuses and self.scheduler.is_enabled() and not room["archived"]
-                    and item["target"] in room["active_seats"]
-                )
-                policy = effective_policies.get(item["target"], {})
-                item["check_eligible"] = available and check_eligible(item, policy)
-                if available and check_eligible(item, policy, immediate=True):
-                    item["check_now_eligible"] = True
+        return read_archive(self.log, room["room_id"], page, chunk)

@@ -11,7 +11,8 @@ import hashlib
 import json
 import sqlite3
 import time
-from typing import Any, Dict, Optional, Sequence
+from datetime import datetime, timezone
+from typing import Any, Dict, Mapping, Optional, Sequence
 
 from concile.cron_expr import ScheduleError
 from concile.i18n import keyed_error, t
@@ -20,10 +21,26 @@ from concile.ledger_work import _ROOM, WorkItemError, _as_item, _get
 from concile.providers.instances import spec_from_row
 from concile.providers.registry import Instance
 from concile.redaction import redact_text
-from concile.work_protocol import work_record
 
 _PREFIX = "sch_check_"
 _CHECK_SECONDS = 300
+
+
+def work_record(log: Any, rid: str, item: Mapping[str, Any]) -> str:
+    """Render protected ledger values unchanged. Without an assignee this is a read-only observation."""
+    entry = {k: item[k] for k in ("item_id", "revision", "kind", "source", "target", "state", "depends_on",
+                                  "due_at", "reference", "summary", "detail")}
+    entry["allowed_next"] = []
+    if item["kind"] == "job":
+        recorded = datetime.fromtimestamp(item["updated_at"], timezone.utc)
+        entry["recorded_at_utc"] = recorded.isoformat(timespec="seconds")
+    if item["depends_on"]:
+        parent = log.get_work_item(rid, item["depends_on"])
+        if not parent or parent["state"] != "completed":
+            raise keyed_error(WorkItemError, "ledger.work.dependency")
+        entry["prerequisite"] = {k: parent[k] for k in ("item_id", "kind", "revision", "state", "reference",
+                                                        "summary", "detail")}
+    return json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
 
 
 def check_id(item: Dict[str, Any]) -> str:

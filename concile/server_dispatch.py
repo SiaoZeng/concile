@@ -17,13 +17,6 @@ from concile.dispatch_models import (
     REQUEST_TYPES,
     ConfirmGoalRequest,
     RequestContextGapRequest,
-    WorkCreateRequest,
-    WorkScheduleRequest,
-    WorkReviewRequest,
-    WorkTeamRequest,
-    WorkUpdateRequest,
-    WorkLinkRequest,
-    WorkForwardRequest,
     CopyRoomRequest,
     CreateRoomRequest,
     DeleteAttachmentRequest,
@@ -59,8 +52,6 @@ from concile.dispatch_models import (
 from concile.db_schema import VALID_ACCESS_MODES
 from concile.event_log_rooms import RoomNotFoundError
 from concile.i18n import error_text, normalize_locale, t
-from concile.ledger_work import WorkItemError
-from concile.work_protocol import confirm_draft
 from concile.log import get_logger
 from concile.providers.registry import full_access_mode_for
 from concile.redaction import normalize_seat_handle, redact_text
@@ -172,7 +163,7 @@ class ServerDispatchMixin:
         try:
             reply = self._execute_app_dispatch(request, (request_id, scope))
         except (RoomDeletionRejected, RoomNotFoundError, InstanceRejected, RoomDocumentError, SearchQueryError,
-                SearchUnavailable, WorkItemError) as exc:
+                SearchUnavailable) as exc:
             # Refused before any state change: the outcome is known, so the journal records a failure.
             return self._fail_request(request_id, scope, exc)
         except Exception as exc:
@@ -188,7 +179,7 @@ class ServerDispatchMixin:
         effective_run_id = data.get("run_id") or (
             data["result"].get("run_id") if isinstance(data.get("result"), dict) else None
         )
-        if action in ("send", "discuss", "workflow_action", "work_update", "work_review", "work_team") and effective_run_id:
+        if action in ("send", "discuss", "workflow_action") and effective_run_id:
             journal = self.orch.ledger.get_request(request_id, scope_room_id=scope)
             if journal and journal["run_id"] == effective_run_id:
                 return reply
@@ -436,68 +427,6 @@ class ServerDispatchMixin:
                 goal["goal_id"], status="completed", expected_revision=request.expected_goal_revision, fence=fence,
                 checkpoint={**goal["checkpoint"], "confirmed_by_user": True})
         return self._snapshot_reply(t("goal.review_confirmed", seat=goal["seat_handle"]), request.action, rid)
-
-    def _on_work_create(self, request: WorkCreateRequest, room: Dict[str, Any], reserved: Reserved) -> Reply:
-        rid = room["room_id"]
-        self.orch.log.put_work_item(rid, source="user", kind=request.work_kind, origin="ui:" + reserved[0],
-                                    target=request.work_target, summary=request.work_summary,
-                                    reference=request.work_reference, due_at=request.work_due_at,
-                                    resource=request.work_resource, depends_on=request.work_depends_on)
-        return self._snapshot_reply(t("work.saved"), request.action, rid)
-
-    def _on_work_team(self, request: WorkTeamRequest, room: Dict[str, Any], reserved: Reserved) -> Reply:
-        from concile.work_resume import prepare_team
-
-        rid = room["room_id"]
-        prompt, targets = prepare_team(self.orch.log, rid, request)
-        dispatched = self.orch.send_message(SendRequest(
-            room_id=rid, prompt=prompt, explicit_targets=targets, reserved_request=reserved, work_resume=request,
-        ))
-        return self._snapshot_reply(t("dispatch.app.sent", run=dispatched["run_id"]), request.action, rid, **dispatched)
-
-    def _on_work_review(self, request: WorkReviewRequest, room: Dict[str, Any], reserved: Reserved) -> Reply:
-        from concile.work_resume import prepare_review
-
-        rid = room["room_id"]
-        prompt, targets = prepare_review(self.orch.log, rid, request)
-        dispatched = self.orch.send_message(SendRequest(
-            room_id=rid, prompt=prompt, explicit_targets=targets, reserved_request=reserved, work_resume=request,
-            auto_mode="off",
-        ))
-        return self._snapshot_reply(t("dispatch.app.sent", run=dispatched["run_id"]), request.action, rid, **dispatched)
-
-    def _on_work_update(self, request: WorkUpdateRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
-        rid = room["room_id"]
-        if request.work_resume_digest:
-            from concile.work_resume import prepare_resume
-
-            prompt, targets = prepare_resume(self.orch.log, rid, request)
-            dispatched = self.orch.send_message(SendRequest(
-                room_id=rid, prompt=prompt, explicit_targets=targets, reserved_request=_reserved, work_resume=request,
-            ))
-            return self._snapshot_reply(t("dispatch.app.sent", run=dispatched["run_id"]), request.action, rid, **dispatched)
-        self.orch.log.transition_work_item(rid, request.work_item_id, revision=request.work_revision,
-                                           state=request.work_state, detail=request.work_detail)
-        return self._snapshot_reply(t("work.saved"), request.action, rid)
-
-    def _on_work_link(self, request: WorkLinkRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
-        from concile.work_panel import reconcile_job
-
-        rid = room["room_id"]
-        reconcile_job(self.orch.log, rid, request.work_item_id, request.work_revision,
-                      request.work_duplicate_of, request.work_other_revision)
-        return self._snapshot_reply(t("work.saved"), request.action, rid)
-
-    def _on_work_forward(self, request: WorkForwardRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
-        confirm_draft(self.orch, room, request.work_draft_id)
-        return self._snapshot_reply(t("work.saved"), request.action, room["room_id"])
-
-    def _on_work_check(self, request: WorkScheduleRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
-        from concile.work_checks import schedule_check
-
-        rid = room["room_id"]
-        schedule_check(self.orch, rid, request.work_item_id, request.work_revision, immediate=request.work_check_now)
-        return self._snapshot_reply(t("work.saved"), request.action, rid)
 
     def _on_request_context_gap(self, request: RequestContextGapRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
         rid = room["room_id"]
@@ -784,13 +713,6 @@ _HANDLERS: Dict[Type[DispatchRequest], Handler] = {
     ForkRoomRequest: ServerDispatchMixin._on_fork_room,
     CopyRoomRequest: ServerDispatchMixin._on_copy_room,
     ConfirmGoalRequest: ServerDispatchMixin._on_confirm_goal,
-    WorkCreateRequest: ServerDispatchMixin._on_work_create,
-    WorkReviewRequest: ServerDispatchMixin._on_work_review,
-    WorkTeamRequest: ServerDispatchMixin._on_work_team,
-    WorkUpdateRequest: ServerDispatchMixin._on_work_update,
-    WorkLinkRequest: ServerDispatchMixin._on_work_link,
-    WorkForwardRequest: ServerDispatchMixin._on_work_forward,
-    WorkScheduleRequest: ServerDispatchMixin._on_work_check,
     RequestContextGapRequest: ServerDispatchMixin._on_request_context_gap,
     UpdateSeatsRequest: ServerDispatchMixin._on_update_seats,
     SetAccessAllRequest: ServerDispatchMixin._on_set_access_all,

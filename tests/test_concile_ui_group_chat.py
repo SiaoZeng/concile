@@ -101,7 +101,7 @@ def test_browser_group_routes_across_agents_then_recovers_from_bad_input(tmp_pat
     srv, orch, log, httpd, thread, base = ui._start_isolated_http_server(tmp_path, monkeypatch)
     try:
         room = log.create_room(
-            title="Group", workspace_path=str(tmp_path / "workspace"), default_access_mode="read-only",
+            title="Group", auto_mode="group", auto_max_rounds=0, workspace_path=str(tmp_path / "workspace"), default_access_mode="read-only",
             seat_configs=[dict(handle=h, provider=h, enabled=True, access_mode="read-only") for h in ("codex", "pi")])
         cap = srv.session_manager.mint_capability()["capability"]
         _browser(r"""
@@ -152,11 +152,15 @@ def test_browser_group_routes_across_agents_then_recovers_from_bad_input(tmp_pat
         await page.reload();
         assert.equal(await mode.inputValue(), 'off');
         await page.getByTitle('New Concile chat').click();
-        await page.waitForFunction(() => document.querySelector('.auto-quick-sel')?.value === 'group');
+        await page.waitForFunction(() => document.querySelector('.auto-quick-sel')?.value === 'complete');
+        assert.match(await page.locator('.route-preview').innerText(), /paid follow-ups/);
+        assert.equal(await page.locator('#concile-work-btn, #concile-work-archive').count(), 0);
         // The next-run control is accessible while settings are closed.
         assert.equal(await page.locator('.room-runtime-bar').count(), 0);
         const rounds = page.locator('.mention-bar .rounds-quick-sel');
         assert.equal(await rounds.inputValue(), '0');
+        await mode.selectOption('group');
+        await page.waitForFunction(() => document.querySelector('.route-preview')?.textContent.includes('Round limit ∞'));
         for (const value of [3, 0]) {
           const written = page.waitForResponse(r => r.url().endsWith('/api/tool') &&
             r.request().postDataJSON().arguments?.auto_max_rounds === value);
@@ -185,7 +189,7 @@ def test_browser_group_routes_across_agents_then_recovers_from_bad_input(tmp_pat
         log.close()
 
 
-def test_until_done_work_pause_becomes_history_when_switching_to_group():
+def test_old_work_pause_is_history_even_after_returning_to_auto():
     _browser(r"""
     const room = {room_id:'r', title:'Chat', layout:'stream', workspace_path:'',default_access_mode:'read-only',
       auto_mode:'complete', auto_max_rounds:0, seat_configs:[{handle:'a', label:'a', provider:'claude',
@@ -208,19 +212,21 @@ def test_until_done_work_pause_becomes_history_when_switching_to_group():
     });
     await page.goto(url);
     const preview=page.locator('.route-preview');
-    const note=page.locator('.autopilot-paused');
+    const note=page.locator('.sys-note');
     const mode=page.locator('.auto-quick-sel');
     await note.waitFor();
-    assert.match(await preview.textContent(), /Autopilot.*paid follow-ups.*4/);
-    assert.match(await note.innerText(), /Autopilot paused/);
+    assert.match(await preview.textContent(), /paid follow-ups/);
+    assert.doesNotMatch(await preview.textContent(), /open items/i);
+    assert.equal(await page.locator('.autopilot-paused,#concile-work-btn').count(), 0);
+    assert.equal(await note.locator('button').count(), 0);
+    await note.locator('summary').click();
+    assert.match(await note.innerText(), /Prior work pause/);
     await mode.selectOption('group');
     await page.waitForFunction(()=>document.querySelector('.route-preview')?.textContent.includes('Round limit'));
     assert.doesNotMatch(await preview.textContent(), /Autopilot/);
-    assert.equal(await note.innerText(), 'Prior work pause');
-    assert.ok(await note.evaluate(el=>el.classList.contains('superseded')));
-    assert.equal(await note.locator('button:visible').count(), 0);
     await mode.selectOption('complete');
-    await note.locator('button:visible').waitFor();
-    assert.match(await preview.textContent(), /Autopilot.*paid follow-ups.*4/);
+    await page.waitForFunction(()=>document.querySelector('.route-preview')?.textContent.includes('paid follow-ups'));
+    assert.equal(await page.locator('.autopilot-paused,#concile-work-btn').count(), 0);
+    assert.equal(await note.locator('button').count(), 0);
     assert.deepEqual(actions, ['update_room','update_room']);
     """)

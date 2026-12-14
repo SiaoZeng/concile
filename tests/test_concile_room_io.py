@@ -162,7 +162,7 @@ def test_export_import_round_trip_is_equal_modulo_ids(log, tmp_path):
     assert (source_doc["room"]["workspace_path"], source_doc["room"]["mcp_profile"]) == (str(tmp_path.resolve()),
                                                                                          "full")
     assert (copy_doc["room"]["workspace_path"], copy_doc["room"]["mcp_profile"]) == ("", "lean")
-    assert (source_doc["room"]["auto_mode"], copy_doc["room"]["auto_mode"]) == ("group", "off")
+    assert (source_doc["room"]["auto_mode"], copy_doc["room"]["auto_mode"]) == ("complete", "off")
     source_doc["room"].update(workspace_path="", mcp_profile="lean", auto_mode="off")
     assert _canonical(copy_doc) == _canonical(source_doc)
     # Every id is new, and the references inside JSON values follow their records.

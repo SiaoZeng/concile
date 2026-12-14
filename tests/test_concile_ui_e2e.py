@@ -850,6 +850,10 @@ function signalAndWait(triggerName, ackName, timeoutMs = 8000) {
     return Boolean(pause?.classList.contains('superseded') && btn && getComputedStyle(btn).display === 'none');
   }, { timeout: 10000 });
 
+  // The outgoing question alone retires the card. Wait until the terminal note
+  // is visible before injecting the next pause so no late reply can supersede it.
+  await page.locator('.history-zone .sys-note').filter({hasText:'[Autopilot] Completed'}).waitFor();
+
   // 7. `need_human` pause -> renders `✎ Reply` focusing composer WITHOUT auto-sending
   signalAndWait('inject_need_human', 'need_human_injected');
   const nhSel = '.history-zone .sys-note.autopilot-paused[data-pause-reason="need_human"]';

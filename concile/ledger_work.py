@@ -15,7 +15,6 @@ from typing import Any, Callable, Dict, List, Optional
 
 from concile.i18n import keyed_error
 from concile.redaction import normalize_seat_handle, redact_text, validate_id, validate_lease_key
-from concile.work_drafts import annotate_drafts
 from concile.work_roles import (
     RESERVED as _RESERVED,
     TERMINAL_WORK_STATES as TERMINAL_WORK_STATES,
@@ -245,7 +244,6 @@ class LedgerWorkMixin:
         query += "ORDER BY w.state IN ('completed','cancelled','failed'), w.created_at DESC, w.rowid DESC LIMIT ?"
         with self._read() as conn:
             items = [_as_item(r) for r in conn.execute(query, (room_id, max(1, min(500, int(limit)))))]
-            annotate_drafts(conn, room_id, items)
             return items
 
     def work_blockers(self, room_id: str) -> Dict[str, int]:
@@ -278,7 +276,6 @@ class LedgerWorkMixin:
             if row is None:
                 return None
             item = _as_item(row)
-            annotate_drafts(conn, room_id, [item])
             return item
 
     def claim_work_forward(self, room_id: str, item_id: str, *, revision: int) -> Dict[str, Any]:
@@ -304,10 +301,7 @@ class LedgerWorkMixin:
             if row is None or room is None or row["revision"] != revision:
                 raise keyed_error(WorkItemError, "ledger.work.stale")
             if row["state"] == "draft" and state == "pending":
-                draft = _as_item(row)
-                annotate_drafts(conn, room_id, [draft])
-                if draft.get("draft_seen_seq"):
-                    raise keyed_error(WorkItemError, "ledger.work.stale")
+                raise keyed_error(WorkItemError, "ledger.work.stale")
             if actor_seat is not None and actor_seat not in self._row_to_room(room)["active_seats"]:
                 raise keyed_error(WorkItemError, "ledger.work.seat")
             if actor_seat is None and (state is None or state == "forwarded"):
