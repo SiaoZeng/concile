@@ -248,6 +248,11 @@ class WorkCheckRequest(DispatchRequest):
 
 
 @dataclass(frozen=True)
+class WorkScheduleRequest(WorkCheckRequest):
+    work_check_now: bool = False
+
+
+@dataclass(frozen=True)
 class WorkUpdateRequest(WorkCheckRequest):
     work_state: str = ""
     work_detail: str = ""
@@ -639,7 +644,7 @@ REQUEST_TYPES: Dict[str, Type[DispatchRequest]] = {
     "work_update": WorkUpdateRequest,
     "work_link": WorkLinkRequest,
     "work_forward": WorkForwardRequest,
-    "work_check": WorkCheckRequest,
+    "work_check": WorkScheduleRequest,
     "request_context_gap": RequestContextGapRequest,
     "update_seats": UpdateSeatsRequest,
     "set_access_all": SetAccessAllRequest,

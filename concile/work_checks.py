@@ -46,10 +46,20 @@ def is_work_check(sched: Dict[str, Any]) -> bool:
     return str(sched.get("schedule_id") or "").startswith(_PREFIX)
 
 
-def check_eligible(item: Dict[str, Any], policy: Dict[str, Any], *, future: bool = True) -> bool:
+def check_eligible(item: Dict[str, Any], policy: Dict[str, Any], *, future: bool = True,
+                   immediate: bool = False) -> bool:
+    if item["kind"] != "job" or item["target"] == "user":
+        return False
+    due = item["due_at"]
+    if immediate:
+        if due and due > time.time():
+            return False
+    elif not due or (future and due <= time.time()):
+        return False
+    running = item["state"] == "running"
     return bool(
-        item["kind"] == "job" and item["state"] in ("pending", "waiting") and item["target"] != "user"
-        and "running" in item["allowed_next"] and item["due_at"] and (not future or item["due_at"] > time.time())
+        (item["state"] in ("pending", "waiting") or (running and immediate))
+        and ("waiting" if running else "running") in item["allowed_next"]
         and policy.get("configured_access_mode") == policy.get("effective_access_mode") == "read-only"
         and not policy.get("blocked") and policy.get("enforceable") and policy.get("blocks_file_writes")
         and policy.get("blocks_shell") and policy.get("blocks_mcp_mutations")
@@ -61,7 +71,7 @@ def _denied() -> WorkItemError:
 
 
 def _binding(conn: sqlite3.Connection, log: Any, instances: Any, rid: str, iid: str, prompt: str, *,
-             future: bool, targets: Optional[Sequence[Dict[str, Any]]] = None) -> tuple:
+             future: bool, immediate_at: Optional[float] = None, targets: Optional[Sequence[Dict[str, Any]]] = None) -> tuple:
     row = _get(conn, rid, iid)
     room_row = conn.execute(_ROOM, (rid,)).fetchone()
     if not row or not room_row or room_row["archived"]:
@@ -73,7 +83,7 @@ def _binding(conn: sqlite3.Connection, log: Any, instances: Any, rid: str, iid: 
         raise _denied()
     mode = cfg.get("access_mode") or room["default_access_mode"]
     policy = instances.seat_access_policy(cfg, mode)
-    if not check_eligible(item, policy, future=future):
+    if not check_eligible(item, policy, future=future, immediate=immediate_at is not None):
         raise _denied()
     instance = instances.seat_instance(cfg)
     if not isinstance(instance, Instance):
@@ -90,35 +100,44 @@ def _binding(conn: sqlite3.Connection, log: Any, instances: Any, rid: str, iid: 
     # Hash the stored instance settings. Never copy provider config or environment into the schedule.
     material = [rid, check_id(item), prompt, cfg, scope, binding[0] if binding else "", dict(stored),
                 {k: v for k, v in policy.items() if k != "reason"}]
+    if immediate_at is not None:
+        # Bind immediate consent to this exact slot without invalidating existing timers.
+        material.append(["immediate", immediate_at])
     digest = hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
     return item, digest
 
 
-def schedule_check(orch: Any, room_id: str, item_id: str, revision: int) -> Dict[str, Any]:
+def schedule_check(orch: Any, room_id: str, item_id: str, revision: int, *, immediate: bool = False) -> Dict[str, Any]:
     """The only entry point for scheduling an observation, called by explicit user action."""
     log, scheduler = orch.log, orch.scheduler
     job = log.get_work_item(room_id, item_id)
     if not job or type(revision) is not int or revision != job["revision"]:
         raise keyed_error(WorkItemError, "ledger.work.stale")
-    if not scheduler.is_enabled():
+    if not isinstance(immediate, bool) or not scheduler.is_enabled():
         raise _denied()
+    immediate_at = time.time() if immediate else None
     data = json.dumps({k: job[k] for k in ("item_id", "revision", "summary", "reference", "state", "detail")}, ensure_ascii=False)
     prompt = redact_text(t("ledger.work.check", data=data))
     with log._read() as conn:
-        item, digest = _binding(conn, log, orch.instances, room_id, item_id, prompt, future=True)
+        item, digest = _binding(conn, log, orch.instances, room_id, item_id, prompt, future=True,
+                                immediate_at=immediate_at)
     if job["revision"] != item["revision"]:
         raise keyed_error(WorkItemError, "ledger.work.stale")
 
     def guard(conn: sqlite3.Connection) -> None:
-        _, current = _binding(conn, log, orch.instances, room_id, item_id, prompt, future=True)
+        _, current = _binding(conn, log, orch.instances, room_id, item_id, prompt, future=True,
+                              immediate_at=immediate_at)
         if current != digest or not scheduler.is_enabled():
             raise _denied()
 
     try:
         return scheduler.create_schedule(
-            room_id=room_id, seat_handle=item["target"], kind="once", expr=item["due_at"], prompt=prompt,
+            room_id=room_id, seat_handle=item["target"], kind="once", prompt=prompt,
+            expr=immediate_at if immediate else item["due_at"],
+            missed_policy="skip_missed" if immediate else "coalesce_one",
             schedule_id=check_id(item), guard=guard,
-            budget={"max_runs": 1, "budget_seconds": _CHECK_SECONDS, "work_item_id": item_id, "work_digest": digest},
+            budget={"max_runs": 1, "budget_seconds": _CHECK_SECONDS, "work_item_id": item_id, "work_digest": digest,
+                    **({"immediate_at": immediate_at} if immediate else {})},
         )
     except (ScheduleError, ValueError, sqlite3.IntegrityError) as exc:
         raise _denied() from exc
@@ -134,8 +153,12 @@ def verify_check(conn: sqlite3.Connection, log: Any, instances: Any, sid: str, r
     if not row or row["prompt"] != prompt:
         raise _denied()
     budget = json.loads(row["budget_json"])
-    item, digest = _binding(conn, log, instances, rid, budget.get("work_item_id"), prompt, future=False, targets=targets)
-    if (check_id(item) != sid or item["target"] != row["seat_handle"] or item["due_at"] != row["claim_slot"]
+    slot = budget.get("immediate_at")
+    if slot is not None and (type(slot) not in (int, float) or not 0 <= time.time() - slot <= _CHECK_SECONDS):
+        raise _denied()
+    item, digest = _binding(conn, log, instances, rid, budget.get("work_item_id"), prompt, future=False,
+                            immediate_at=slot, targets=targets)
+    if (check_id(item) != sid or item["target"] != row["seat_handle"] or (slot if slot is not None else item["due_at"]) != row["claim_slot"]
             or digest != budget.get("work_digest") or budget.get("max_runs") != 1
             or budget.get("budget_seconds") != _CHECK_SECONDS):
         raise _denied()

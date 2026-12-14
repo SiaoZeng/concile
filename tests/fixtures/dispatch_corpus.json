@@ -65,6 +65,19 @@
    "expect": "accept"
   },
   {
+   "source": "ui/src/work.ts#work_check_now",
+   "action": "work_check",
+   "args": {
+    "action": "work_check",
+    "room_id": "room_001",
+    "work_item_id": "wi_ab",
+    "work_revision": 1,
+    "work_check_now": true
+   },
+   "legacy_validated": false,
+   "expect": "accept"
+  },
+  {
    "source": "ui/src/composer.ts#request_context_gap",
    "action": "request_context_gap",
    "args": {

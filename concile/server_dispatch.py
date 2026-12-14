@@ -18,7 +18,7 @@ from concile.dispatch_models import (
     ConfirmGoalRequest,
     RequestContextGapRequest,
     WorkCreateRequest,
-    WorkCheckRequest,
+    WorkScheduleRequest,
     WorkUpdateRequest,
     WorkLinkRequest,
     WorkForwardRequest,
@@ -461,11 +461,11 @@ class ServerDispatchMixin:
         confirm_draft(self.orch, room, request.work_draft_id)
         return self._snapshot_reply(t("work.saved"), request.action, room["room_id"])
 
-    def _on_work_check(self, request: WorkCheckRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
+    def _on_work_check(self, request: WorkScheduleRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
         from concile.work_checks import schedule_check
 
         rid = room["room_id"]
-        schedule_check(self.orch, rid, request.work_item_id, request.work_revision)
+        schedule_check(self.orch, rid, request.work_item_id, request.work_revision, immediate=request.work_check_now)
         return self._snapshot_reply(t("work.saved"), request.action, rid)
 
     def _on_request_context_gap(self, request: RequestContextGapRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
@@ -756,7 +756,7 @@ _HANDLERS: Dict[Type[DispatchRequest], Handler] = {
     WorkUpdateRequest: ServerDispatchMixin._on_work_update,
     WorkLinkRequest: ServerDispatchMixin._on_work_link,
     WorkForwardRequest: ServerDispatchMixin._on_work_forward,
-    WorkCheckRequest: ServerDispatchMixin._on_work_check,
+    WorkScheduleRequest: ServerDispatchMixin._on_work_check,
     RequestContextGapRequest: ServerDispatchMixin._on_request_context_gap,
     UpdateSeatsRequest: ServerDispatchMixin._on_update_seats,
     SetAccessAllRequest: ServerDispatchMixin._on_set_access_all,

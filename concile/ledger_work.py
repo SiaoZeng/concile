@@ -47,7 +47,11 @@ _JOB = {
 _NEXT = {"request": _REQUEST, "job": _JOB, "decision": {"pending": {"completed"}}}
 
 _SELECT = """
-SELECT w.*, (w.depends_on IS NULL OR parent.state = 'completed') AS ready,
+SELECT w.*, CASE WHEN w.kind='job' AND w.state IN ('running','waiting') THEN EXISTS (
+           SELECT 1 FROM schedules AS s WHERE s.room_id=w.room_id
+           AND s.schedule_id='sch_check_' || w.item_id || '_' || w.revision
+           AND s.status NOT IN ('cancelled','completed','expired')
+       ) ELSE 0 END AS pending_check, (w.depends_on IS NULL OR parent.state = 'completed') AS ready,
        CASE WHEN w.depends_on IS NULL THEN ''
             WHEN parent.state IN ('failed','cancelled','completed') THEN parent.state
             ELSE COALESCE((
@@ -88,6 +92,8 @@ def _allowed(row: sqlite3.Row) -> List[str]:
     if state in TERMINAL_WORK_STATES:
         return []
     targets = _NEXT[row["kind"]][state] | {"cancelled", "failed"}
+    if row["kind"] == "job" and state in _RESERVED and not row["pending_check"]:
+        targets.add(state)
     if row["dependency_state"] in ("failed", "cancelled"):
         return ["cancelled", "failed"]
     if not row["ready"]:
@@ -99,7 +105,7 @@ def _allowed(row: sqlite3.Row) -> List[str]:
 
 def _as_item(row: sqlite3.Row) -> Dict[str, Any]:
     item = dict(row)
-    del item["ready"], item["available"]
+    del item["ready"], item["available"], item["pending_check"]
     item["forward_claimed"] = bool(item["forward_claimed"])
     item["delivery_only"] = bool(item["delivery_only"])
     item["depends_on"] = item["depends_on"] or ""
@@ -290,6 +296,8 @@ class LedgerWorkMixin:
                 if state in _RESERVED and not row["available"]:
                     raise keyed_error(WorkItemError, "ledger.work.resource")
                 raise keyed_error(WorkItemError, "ledger.work.transition")
+            if state == row["state"] and (not detail or detail == row["detail"]):
+                raise keyed_error(WorkItemError, "ledger.work.evidence")
             if row["kind"] == "decision" and state in {"completed", "failed"} and not detail:
                 raise keyed_error(WorkItemError, "ledger.work.reason")
             now = time.time()

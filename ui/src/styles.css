@@ -2305,6 +2305,7 @@ html, body {
   border-radius: 6px;
   padding: 6px;
 }
+.work-match { display: block; font-weight: 600; background: var(--color-background-warning); }
 .work-time.past, .work-error { color: var(--color-text-danger); }
 .work-error:not(:empty) { margin-top: 8px; }
 .work-draft, [data-work-state=review] .work-status { background: var(--color-background-warning); }

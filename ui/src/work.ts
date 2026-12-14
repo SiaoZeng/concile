@@ -1,5 +1,5 @@
 /** One room's durable work and unconfirmed directions. Only explicit actions dispatch. */
-import { getLocale, t } from './i18n';
+import { getLocale, t, type MessageKey } from './i18n';
 import { callServerTool } from './transport';
 import { H, ST, store } from './state';
 import type { WorkDraft, WorkItem, WorkState } from './types';
@@ -11,21 +11,11 @@ const states = {
   completed: 'work.completed', failed: 'work.failed', cancelled: 'work.cancelled',
 } as const;
 const kinds = { request: 'work.request', job: 'work.job', decision: 'work.decision' } as const;
-function checkLabel(status: string): string {
-  switch (status) {
-    case 'active': return t('work.scheduled');
-    case 'claimed': return t('work.claimed');
-    case 'paused': return t('work.paused');
-    case 'completed': return t('work.completed');
-    case 'expired': return t('work.expired');
-    case 'dispatching': return t('work.dispatching');
-    case 'budget_limited': return t('work.budget');
-    case 'policy_blocked': return t('work.policy');
-    case 'needs_reconcile': return t('work.reconcile');
-    case 'cancelled': return t('work.cancelled');
-    default: return status;
-  }
-}
+const checks: Record<string, MessageKey> = {
+  active: 'work.scheduled', claimed: 'work.claimed', paused: 'work.paused', completed: 'work.completed',
+  expired: 'work.expired', dispatching: 'work.dispatching', budget_limited: 'work.budget',
+  policy_blocked: 'work.policy', needs_reconcile: 'work.reconcile', cancelled: 'work.cancelled',
+};
 
 const ended = (w: WorkItem) => ['completed', 'failed', 'cancelled'].includes(w.state);
 const seat = (id: string) => id === 'user' ? t('msg.you') : '@' + id;
@@ -39,6 +29,7 @@ export function openWorkCount(): number {
 }
 
 function label(w: WorkItem, state: WorkState, action = false): string {
+  if (action && state === w.state) return t('work.refresh', { state: t(states[state]) });
   if (action && w.state === 'draft' && state === 'pending') return t('work.release');
   if (action && state === 'cancelled') return t('work.untrack');
   if (w.kind === 'decision') {
@@ -185,11 +176,16 @@ function itemCard(w: WorkItem, jobs: WorkItem[]) {
   const head = mk('summary');
   head.append(mk('span', 'work-status', label(w, w.state)), mk('strong', undefined, t(kinds[w.kind])),
     mk('span', 'work-meta', route(w)), mk('span', 'work-summary', w.summary), mk('span', 'work-time'));
+  if (w.match_id) head.append(mk('span', 'work-match',
+    t(w.match_reason === 'location' ? 'work.matchLocation' : 'work.matchRef', { id: w.match_id })));
   const meta = [revision(w), w.reference && t('work.reference') + ' · ' + w.reference,
     w.depends_on && t('work.depends') + ' · ' + w.depends_on, w.resource && t('work.resource') + ' · ' + w.resource];
   card.append(head, mk('div', 'work-meta', meta.filter(Boolean).join(' · ')));
   if (w.detail) card.append(mk('p', undefined, w.detail));
-  if (w.check_status) card.append(mk('div', 'work-meta', t('work.checkStatus', { state: checkLabel(w.check_status) })));
+  if (w.check_status) {
+    const state = Object.hasOwn(checks, w.check_status) ? t(checks[w.check_status]) : w.check_status;
+    card.append(mk('div', 'work-meta', t('work.checkStatus', { state })));
+  }
   if (w.duplicate_of) card.append(mk('div', 'work-meta', t('work.link') + ' · ' + w.duplicate_of));
   if (ended(w) || !w.allowed_next?.length) return card;
   if (broken(w)) card.append(mk('p', 'work-error', t('work.parentFailed')));
@@ -204,7 +200,9 @@ function itemCard(w: WorkItem, jobs: WorkItem[]) {
   for (const next of w.allowed_next) state.add(new Option(label(w, next, true), next));
   const detail = mk('textarea');
   detail.maxLength = 2000;
-  state.onchange = () => { detail.required = w.kind === 'decision' && ['completed', 'failed'].includes(state.value); };
+  state.onchange = () => {
+    detail.required = state.value === w.state || (w.kind === 'decision' && ['completed', 'failed'].includes(state.value));
+  };
   const save = saveButton(t('instance.save'));
   form.append(field('work_state', t('work.update'), state), field('work_detail', t('work.detail'), detail), save);
   form.onsubmit = e => {
@@ -221,10 +219,14 @@ function itemCard(w: WorkItem, jobs: WorkItem[]) {
       confirm ? context + '\n' + confirm : undefined, label(w, next, true));
   };
   // The server checks the seat's effective policy. Never infer eligibility from a provider or mode label.
-  if (w.check_eligible && !w.check_status && w.due_at && w.due_at > Date.now() / 1000) {
-    const check = mk('button', 'btn work-check', t('work.check'));
-    const hint = t('work.checkHint', { seat: w.target, at: date(w.due_at) });
-    check.onclick = () => void submit(check, w.room_id, { action: 'work_check', ...ids }, context + '\n' + hint);
+  if (!w.check_status && (w.check_now_eligible || (w.check_eligible && w.due_at))) {
+    const check = mk('button', 'btn work-check', t(w.check_now_eligible ? 'work.now' : 'work.check'));
+    check.onclick = () => {
+      // Capture the choice at click time. A future confirmation can never turn into an immediate grant.
+      const now = !!w.check_now_eligible || (w.due_at ?? Infinity) <= Date.now() / 1000;
+      const hint = now ? t('work.nowHint', { seat: w.target }) : t('work.checkHint', { seat: w.target, at: date(w.due_at!) });
+      void submit(check, w.room_id, { action: 'work_check', ...ids, work_check_now: now }, context + '\n' + hint);
+    };
     card.append(check);
   }
   if (w.kind === 'job' && !w.resource && !w.depends_on && jobs.length > 1) {
@@ -237,7 +239,11 @@ function itemCard(w: WorkItem, jobs: WorkItem[]) {
       if (!select.length) {
         for (const j of jobs) if (j.item_id !== w.item_id)
           select.add(new Option(j.item_id + ' · ' + j.summary.slice(0, 60), j.item_id));
+        if (w.match_id) select.value = w.match_id;
+        else if (select.length > 1) select.selectedIndex = -1;
       }
+      link.disabled = !select.value;
+      select.onchange = () => { link.disabled = !select.value; };
       alternatives.hidden = !alternatives.hidden;
       choose.setAttribute('aria-expanded', String(!alternatives.hidden));
       if (!alternatives.hidden) select.focus();
@@ -262,11 +268,17 @@ function updateTime(card: HTMLElement, w: WorkItem) {
   const now = Date.now() / 1000;
   const past = Boolean(!ended(w) && w.due_at && now >= w.due_at);
   const parts = [t('work.changed', { at: date(w.updated_at) })];
-  if (!ended(w)) parts.push(t('work.age', { duration: formatElapsed(now - w.created_at) }));
+  const job = w.kind === 'job';
+  if (!ended(w)) parts.push(t(job ? 'work.recorded' : 'work.age', {
+    duration: formatElapsed(now - (job ? w.updated_at : w.created_at)),
+  }));
   if (w.due_at) parts.push(t(past ? 'work.overdue' : 'work.due') + ' · ' + date(w.due_at));
   time.classList.toggle('past', past);
   time.textContent = parts.join(' · ');
-  if (past) card.querySelector('.work-check')?.remove();
+  if (past && w.check_eligible) {
+    const check = card.querySelector('.work-check');
+    if (check && check.textContent !== t('work.now')) check.textContent = t('work.now');
+  }
 }
 
 /** Reconcile by identity, keeping each unchanged card and in-progress edit intact through long polls. */
@@ -278,7 +290,7 @@ export function openWork(): void {
   const dlg = openModal({
     title: t('work.open') + ' · ' + room.title, className: 'work-dialog',
     build(body, close) {
-      body.append(mk('div', 'work-meta', t('work.external')));
+      body.append(mk('div', 'work-meta', t('work.external') + ' ' + t('work.verify')));
       let extra: WorkItem[] = [];
       let pages = 0, generation = 0;
       const items = () => ST.workItems.concat(extra);
@@ -322,7 +334,8 @@ export function openWork(): void {
                   for (const el of card.querySelectorAll<HTMLSelectElement | HTMLTextAreaElement>('[name]')) {
                     const before = prev.querySelector<HTMLSelectElement | HTMLTextAreaElement>(`[name="${el.name}"]`);
                     if (!before) continue;
-                    if (el.name === 'work_duplicate_of' && prev.querySelector('.work-choose[aria-expanded=true]')) {
+                    if (el.name === 'work_duplicate_of') {
+                      if (!prev.querySelector('.work-choose[aria-expanded=true]')) continue;
                       card.querySelector<HTMLButtonElement>('.work-choose')?.click();
                     }
                     el.value = before.value;
@@ -346,7 +359,8 @@ export function openWork(): void {
         let closed = 0;
         for (const w of items()) {
           if (ended(w)) closed++;
-          const key = [w.revision, w.kind === 'job' ? refs : '', w.dependency_state, w.check_eligible, w.check_status, ...(w.allowed_next || [])].join('.');
+          const key = [w.revision, w.kind === 'job' ? refs : '', w.dependency_state, w.match_id,
+            w.check_eligible, w.check_now_eligible, w.check_status, ...(w.allowed_next || [])].join('.');
           put(w.item_id, key, () => itemCard(w, jobs), ended(w) ? archive : list);
         }
         for (const [id, card] of cards) if (!next.has(id)) card.remove();

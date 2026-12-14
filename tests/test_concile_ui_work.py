@@ -204,7 +204,8 @@ def test_old_wait_note_opens_work_without_a_turn_and_reconciles_two_observations
                               summary=f"Observation {i}")
         for source in ["primary", "copy"]:
             log.put_work_item(rid, kind="job", source="codex", target="codex", origin=source,
-                              summary=source, state="waiting", reference="same-id")
+                              summary=source, state="waiting",
+                              reference="farm:pid-25:/export/8" if source == "copy" else "farm:/export/8")
         cap = srv.session_manager.mint_capability()["capability"]
         _browser(r"""
     await page.goto(url);
@@ -217,7 +218,15 @@ def test_old_wait_note_opens_work_without_a_turn_and_reconciles_two_observations
     await page.locator('.work-more').click();
     await page.locator('.work-item').filter({hasText:'Observation 0'}).waitFor();
     const copy = page.locator('.work-item').filter({has:page.locator('.work-summary',{hasText:'copy'})});
+    assert.match(await copy.locator('summary').innerText(), /Possible duplicate.*host and path/i);
+    assert.match(await copy.locator('.work-time').innerText(), /Last record/);
     await copy.locator('summary').click();
+    await copy.locator('[name=work_state]').selectOption('waiting');
+    assert.equal(await copy.locator('[name=work_detail]').evaluate(el=>el.required),true);
+    await copy.locator('[name=work_detail]').fill('Exported frame 500');
+    await copy.locator('[type=submit]').click();
+    await copy.locator('p').filter({hasText:'Exported frame 500'}).waitFor();
+    assert.equal(await copy.locator('.work-check').count(),0);
     await copy.locator('.work-choose').click();
     await copy.locator('.work-link').click();
     await page.keyboard.press('Escape');
@@ -225,6 +234,7 @@ def test_old_wait_note_opens_work_without_a_turn_and_reconciles_two_observations
     await copy.locator('.work-link').click();
     await confirm();
     await page.locator('[data-work-state=cancelled]').waitFor({state:'attached'});
+    assert.equal(await page.locator('.work-match').count(),0);
     await page.keyboard.press('Escape');
     await page.locator('.autopilot-paused').filter({hasText:'Job × 1'}).waitFor();
     await btn.press('Enter');
@@ -237,5 +247,37 @@ def test_old_wait_note_opens_work_without_a_turn_and_reconciles_two_observations
         httpd.shutdown()
         thread.join(timeout=5)
         httpd.server_close()
+        orch.close()
+        log.close()
+
+
+def test_browser_check_now_requires_cost_confirmation_and_never_updates_the_job(tmp_path, monkeypatch):
+    srv, orch, log, httpd, thread, base = _start_isolated_http_server(tmp_path, monkeypatch)
+    try:
+        room = log.create_room(title="Report", workspace_path=str(tmp_path / "workspace"),
+                               seat_configs=[{"handle": "a", "provider": "claude", "model": "test",
+                                              "enabled": True, "access_mode": "read-only"}])
+        rid = room["room_id"]
+        job = log.put_work_item(rid, kind="job", target="a", source="user", summary="Upload",
+                                origin="upload", state="running", reference="storage:upload-8", due_at=1)
+        cap = srv.session_manager.mint_capability()["capability"]
+        _browser(r"""
+    await open();
+    const job = page.locator('.work-item');
+    await job.locator('summary').click();
+    const check = job.getByRole('button',{name:'Check once now'});
+    await check.click();
+    const body = page.locator('.confirm-body');
+    assert.match(await body.innerText(),/read-only.*@a.*model credits/);
+    await page.keyboard.press('Escape');
+    assert.equal(await job.locator('.work-check').count(),1);
+    assert.equal(await page.locator('[data-work-state=running]').count(),1);
+    """, url=f"{base}/#cap={cap}", secret=cap)
+        assert log.get_work_item(rid, job["item_id"]) == job
+        assert not orch.scheduler.list_schedules() and not log.list_runs(rid)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=3)
         orch.close()
         log.close()

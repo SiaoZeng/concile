@@ -641,8 +641,11 @@ class CatalogService:
                 sid = check_id(item)
                 if sid in statuses:
                     item["check_status"] = statuses[sid]
-                item["check_eligible"] = (
+                available = (
                     sid not in statuses and self.scheduler.is_enabled() and not room["archived"]
                     and item["target"] in room["active_seats"]
-                    and check_eligible(item, effective_policies.get(item["target"], {}))
                 )
+                policy = effective_policies.get(item["target"], {})
+                item["check_eligible"] = available and check_eligible(item, policy)
+                if available and check_eligible(item, policy, immediate=True):
+                    item["check_now_eligible"] = True
