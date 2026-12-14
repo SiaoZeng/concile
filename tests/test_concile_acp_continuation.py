@@ -738,7 +738,7 @@ def test_agy_native_acp_steering_neither_opens_nor_closes_a_continuation(replay,
     finally:
         adapter.close()
     factory.assert_complete()
-    assert steer == {"ok": True, "session_id": "agy_ses_03", "steered": True}
+    assert steer == {"ok": True, "session_id": "agy_ses_03", "steered": True, "steering_evidence": "queued"}
     assert len(delivered) == 1
     cont = delivered[0]
     assert cont["end_reason"] == "usage_update" and cont["response"] == "Background tests passed: 42/42."

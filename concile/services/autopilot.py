@@ -24,7 +24,7 @@ from concile.providers.registry import Instance
 from concile.redaction import redact_text
 from concile.services.ports import Instances, RoomWork, SeatScopes, WaveOpener
 from concile.services.runtime import Executors, RunRegistry, ShutdownGate, effective_locale, settle_effect
-from concile.turns.coordinator import AutopilotCoordinator, WaveLaunch
+from concile.turns.coordinator import AutopilotCoordinator, SteeringEvidence, WaveLaunch
 from concile.turns.effects import RoomDeletionRejected, autopilot_outcome
 from concile.turns.plan import SendCommand, route_send
 from concile.turns.waves import AutopilotSession, WaveRunner, WaveSpec
@@ -107,20 +107,26 @@ class AutopilotService:
             raw = os.environ.get("CONCILE_AUTOPILOT_ROLLING_GRACE_S")
         return _delay_seconds(raw, DEFAULT_ROLLING_GRACE_S)
 
-    def steer_peer(self, room_id: str, handle: str, run_id: str, text: str, stopped: Callable[[], bool]) -> bool:
+    def steer_peer(self, room_id: str, handle: str, run_id: str, text: str,
+                   stopped: Callable[[], bool]) -> Optional[SteeringEvidence]:
         """Bind the send to the original turn. SeatTurn.release holds this same lock until unregister."""
         key = f"{room_id}:{handle}"
         with self._runs.steering_target(key, handle, run_id) as instance_id:
             if not instance_id:
-                return False
+                return None
             inst = self._instances.instance(instance_id)
             if (not isinstance(inst, Instance) or not registry.native_steering(inst)
                     or not callable(getattr(inst.adapter, "steer_turn", None)) or stopped()):
-                return False
+                return None
             # The run key is scoped to this locked seat. Never fall back to a room or a cached session.
             reply = registry.steer(inst, redact_text(text), room_id=room_id, seat=handle,
                                    run_id=run_id, run_key=key, session_id="")
-            return reply.get("ok") is True and reply.get("steered") is not False
+            if reply.get("ok") is not True or reply.get("steered") is False:
+                return None
+            # The synchronous steering RPCs return only after the provider accepts the request.
+            # A locally enqueued prompt has weaker evidence and must keep the request pending.
+            evidence = reply.get("steering_evidence", "transport_accepted")
+            return evidence if evidence in ("queued", "transport_accepted") else None
 
     def submit_peer(self, send: Callable[[], None]) -> None:
         """Provider I/O must not occupy a coordinator worker or the shared deadline clock."""

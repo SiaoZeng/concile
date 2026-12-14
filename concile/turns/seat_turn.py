@@ -1536,8 +1536,10 @@ class SeatTurn:
         if (delivered is not None and not self.cancelled() and not st.isolated_command
                 and not self.req.parsed_slash and self.req.workflow_prompt is None and out.get("prompt_delivered", True)):
             if w.autopilot_active or st.work_revisions:
-                work = record_reply(host.log, w.room_id, st.handle, w.all_enabled_handles, ev, st.work_revisions,
-                                    autopilot=w.autopilot_active, reply=resp_text)
+                # For a clipped response the adapter checked code fences before truncation.
+                if out.get("status_fields") != {}:
+                    work = record_reply(host.log, w.room_id, st.handle, w.all_enabled_handles, ev, st.work_revisions,
+                                        autopilot=w.autopilot_active, reply=resp_text)
                 confirm_projection(host.log, w.room_id, st.handle, st.work_revisions)
         if st.goal_id and st.attempt_id:
             self._checkpoint_goal(out, usage, event_id=ev["event_id"], resp_text=resp_text, new_tid=new_tid, elapsed_ms=elapsed_ms)
@@ -1630,6 +1632,8 @@ class SeatTurn:
                 "transport": transport,
                 "duration_ms": elapsed_ms,
                 **({"delivered_seqs": delivered} if delivered is not None else {}),
+                **({"work_projection": dict(st.work_revisions)} if st.work_revisions
+                   and delivered is not None and out.get("prompt_delivered", True) else {}),
                 **({"slash": slash.name} if slash else {}),
                 **({"work_check_id": w.work_check_id} if st.observation else {}),
                 **({"btw_sidecar": True} if not st.observation and (st.sidecar or out.get("btw_sidecar")) else {}),

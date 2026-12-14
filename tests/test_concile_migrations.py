@@ -764,3 +764,58 @@ def test_seat_configs_get_an_instance_field_defaulting_to_the_provider():
     assert {s["handle"]: s["instance"] for s in seats} == {
         "codex": "codex", "agy2": "acp", "oc": "my-opencode", "bad": "pi", "typo": "hermes"}
     assert sanitize_seat_configs(seats) == seats  # idempotent
+
+
+def test_v9_work_upgrade_preserves_assignments_and_retires_only_orphan_checks(tmp_path, monkeypatch):
+    db = tmp_path / "board.db"
+    with monkeypatch.context() as patch:
+        patch.setattr(db_schema, "MIGRATIONS", db_schema.MIGRATIONS[:9])
+        with closing(EventLog(db)) as log:
+            rid = log.create_room()["room_id"]
+            job, orphan = "wi_" + "a" * 16, "wi_" + "b" * 16
+            with log._write() as conn:
+                conn.executemany(
+                    """INSERT INTO work_items(item_id,room_id,kind,source,target,summary,origin,
+                                              state,depends_on,created_at,updated_at)
+                       VALUES (?,?,'request',?,'codex','Review',?,?,?,1,1)""",
+                    [
+                        ("direction", rid, "antigravity", "work_" + "c" * 32, "forwarded", None),
+                        ("assignment", rid, "antigravity", "evt_ab:1", "forwarded", None),
+                        ("user", rid, "user", "work_" + "d" * 32, "forwarded", None),
+                        ("unsuccessful", rid, "user", "ui:1", "cancelled", None),
+                        ("dependent", rid, "user", "ui:2", "pending", "unsuccessful"),
+                    ],
+                )
+                conn.execute(
+                    """INSERT INTO work_items(item_id,room_id,kind,source,target,summary,origin,state,created_at,updated_at)
+                       VALUES (?,?,'job','user','codex','Status','ui:3','pending',1,1)""", (job, rid),
+                )
+                for iid in (job, orphan):
+                    sid = f"sch_check_{iid}_1"
+                    conn.execute(
+                        """INSERT INTO schedules(schedule_id,room_id,seat_handle,kind,expr,prompt,budget_json,status,created_at)
+                           VALUES (?,?,'codex','once','1','Observe',?,'claimed',1)""",
+                        (sid, rid, json.dumps({"work_item_id": iid, "work_digest": "binding"})),
+                    )
+                    conn.execute(
+                        """INSERT INTO schedule_runs(schedule_run_id,schedule_id,room_id,slot,status,started_at)
+                           VALUES (?,?,?,1,'claimed',1)""", (iid, sid, rid),
+                    )
+    result = migrate_database(db)
+    assert result.applied[0] == 10
+    assert _signature(db) == _fresh_signature(tmp_path)
+    with closing(sqlite3.connect(result.backup_path)) as backup:
+        assert backup.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert backup.execute("SELECT count(*) FROM schedules").fetchone()[0] == 2
+    with closing(EventLog(db)) as log:
+        assert log.get_work_item(rid, "direction")["delivery_only"]
+        assert not log.get_work_item(rid, "assignment")["delivery_only"]
+        assert not log.get_work_item(rid, "user")["delivery_only"]
+        assert log.get_work_item(rid, "dependent")["state"] == "blocked"
+        assert not any(row["duplicate_of"] for row in log.list_work_items(rid))
+        assert log.work_blockers(rid) == {"request": 3, "decision": 0, "job": 1}
+        with log._read() as conn:
+            assert [r[0] for r in conn.execute("SELECT schedule_id FROM schedules")] == [f"sch_check_{job}_1"]
+            assert dict(conn.execute("SELECT schedule_run_id,status FROM schedule_runs")) == {
+                job: "claimed", orphan: "cancelled"}
+            assert not conn.execute("PRAGMA foreign_key_check").fetchall()

@@ -20,6 +20,7 @@ from concile.dispatch_models import (
     WorkCreateRequest,
     WorkCheckRequest,
     WorkUpdateRequest,
+    WorkLinkRequest,
     WorkForwardRequest,
     CopyRoomRequest,
     CreateRoomRequest,
@@ -448,6 +449,14 @@ class ServerDispatchMixin:
                                            state=request.work_state, detail=request.work_detail)
         return self._snapshot_reply(t("work.saved"), request.action, rid)
 
+    def _on_work_link(self, request: WorkLinkRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
+        from concile.work_panel import reconcile_job
+
+        rid = room["room_id"]
+        reconcile_job(self.orch.log, rid, request.work_item_id, request.work_revision,
+                      request.work_duplicate_of, request.work_other_revision)
+        return self._snapshot_reply(t("work.saved"), request.action, rid)
+
     def _on_work_forward(self, request: WorkForwardRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
         confirm_draft(self.orch, room, request.work_draft_id)
         return self._snapshot_reply(t("work.saved"), request.action, room["room_id"])
@@ -745,6 +754,7 @@ _HANDLERS: Dict[Type[DispatchRequest], Handler] = {
     ConfirmGoalRequest: ServerDispatchMixin._on_confirm_goal,
     WorkCreateRequest: ServerDispatchMixin._on_work_create,
     WorkUpdateRequest: ServerDispatchMixin._on_work_update,
+    WorkLinkRequest: ServerDispatchMixin._on_work_link,
     WorkForwardRequest: ServerDispatchMixin._on_work_forward,
     WorkCheckRequest: ServerDispatchMixin._on_work_check,
     RequestContextGapRequest: ServerDispatchMixin._on_request_context_gap,

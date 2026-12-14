@@ -34,7 +34,7 @@ def requests_from(result: Mapping[str, Any], running: Mapping[str, str], enabled
     if not footer or strip_control_footer(footer) or (result.get("text") and not final_marker(result["text"])):
         return []
     signal = parse_seat_signal(footer, handle=source, enabled_handles=enabled, mode="chat")
-    if not signal["explicit"]:
+    if not signal["explicit"] or (result.get("signal") or {}).get("explicit") is False:
         return []
     body = "\n".join(line for line in strip_control_footer(text).splitlines() if not line.startswith("CONCILE_WORK "))
     if len(body) > 4000:
@@ -51,7 +51,8 @@ def requests_from(result: Mapping[str, Any], running: Mapping[str, str], enabled
                 item = final.get(target)
                 iid = item["item_id"] if item else ""
                 # A concatenated stream may include earlier, still unapproved drafts for other seats.
-                payload = work_message(item) if item and "[CONCILE_STATUS" in body.upper() else message
+                use_item = item and (item.get("structured") or "[CONCILE_STATUS" in body.upper())
+                payload = work_message(item) if use_item else message
                 requests.append(PeerRequest(source, target, signal["status"], event_id, running[target], payload, iid))
     # An explicit, committed work report is independent of the author's own turn status.
     for item in items:

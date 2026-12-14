@@ -1,5 +1,6 @@
 /** One room's durable work and unconfirmed directions. Only explicit actions dispatch. */
 import { getLocale, t } from './i18n';
+import { callServerTool } from './transport';
 import { H, ST, store } from './state';
 import type { WorkDraft, WorkItem, WorkState } from './types';
 import { confirmDialog, formatElapsed, mk, openModal } from './utils';
@@ -34,7 +35,7 @@ const date = (seconds: number) => new Date(seconds * 1000).toLocaleString(getLoc
 const revision = (w: WorkItem) => w.item_id + ' · ' + t('work.revision', { n: w.revision });
 
 export function openWorkCount(): number {
-  return ST.workDrafts.length + ST.workItems.filter(w => !ended(w)).length;
+  return ST.workDrafts.length + (ST.workOpen >= 0 ? ST.workOpen : ST.workItems.filter(w => !ended(w)).length);
 }
 
 function label(w: WorkItem, state: WorkState, action = false): string {
@@ -44,6 +45,7 @@ function label(w: WorkItem, state: WorkState, action = false): string {
     if (state === 'completed') return t(action ? 'interaction.approveBtn' : 'work.approved');
     if (state === 'failed') return t(action ? 'interaction.denyBtn' : 'work.denied');
   }
+  if (state === 'pending' && w.forward_claimed) return t('work.unconfirmed');
   return t(states[state]);
 }
 
@@ -99,7 +101,7 @@ function alertLine() {
   return line;
 }
 
-function createForm(room: string, body: HTMLElement) {
+function createForm(room: string, body: HTMLElement, items: () => WorkItem[]) {
   const create = mk('details', 'work-create');
   const form = mk('form', 'work-form');
   const kind = mk('select');
@@ -126,12 +128,18 @@ function createForm(room: string, body: HTMLElement) {
     options(target, targets, seat);
     if (missing) target.selectedIndex = -1;
     target.required = true;
-    const ids = ['', ...ST.workItems.map(w => w.item_id)];
-    if (dependency.value && !ids.includes(dependency.value)) ids.push(dependency.value);
+    const ids = ['', ...items().filter(w => !['failed','cancelled'].includes(w.state) && !broken(w)).map(w => w.item_id)];
+    const invalid = dependency.value && !ids.includes(dependency.value);
     options(dependency, ids, id => {
-      const item = ST.workItems.find(w => w.item_id === id);
+      const item = items().find(w => w.item_id === id);
       return item ? id + ' · ' + item.summary.slice(0, 60) : id || '—';
     });
+    if (invalid) {
+      dependency.selectedIndex = -1;
+      dependency.setCustomValidity(t('work.parentFailed'));
+      dependency.onchange = () => dependency.setCustomValidity('');
+    }
+    if (reset) dependency.setCustomValidity('');
   };
   kind.onchange = () => fields(true);
   form.append(field('work_kind', t('work.kind'), kind), field('work_target', t('work.target'), target),
@@ -167,7 +175,9 @@ function draftCard(room: string, draft: WorkDraft) {
   return card;
 }
 
-function itemCard(w: WorkItem) {
+const broken = (w: WorkItem) => ['failed', 'cancelled'].includes(w.dependency_state || '');
+
+function itemCard(w: WorkItem, jobs: WorkItem[]) {
   const card = mk('details', 'work-item');
   card.dataset.workState = w.state;
   card.dataset.workId = w.item_id;
@@ -180,7 +190,10 @@ function itemCard(w: WorkItem) {
   card.append(head, mk('div', 'work-meta', meta.filter(Boolean).join(' · ')));
   if (w.detail) card.append(mk('p', undefined, w.detail));
   if (w.check_status) card.append(mk('div', 'work-meta', t('work.checkStatus', { state: checkLabel(w.check_status) })));
+  if (w.duplicate_of) card.append(mk('div', 'work-meta', t('work.link') + ' · ' + w.duplicate_of));
   if (ended(w) || !w.allowed_next?.length) return card;
+  if (broken(w)) card.append(mk('p', 'work-error', t('work.parentFailed')));
+  if (w.kind === 'job' && !w.check_status) card.append(mk('div', 'work-meta', t('work.noCheck')));
 
   const ids = { work_item_id: w.item_id, work_revision: w.revision };
   const context = [revision(w), route(w), w.reference, w.summary].filter(Boolean).join('\n');
@@ -214,6 +227,32 @@ function itemCard(w: WorkItem) {
     check.onclick = () => void submit(check, w.room_id, { action: 'work_check', ...ids }, context + '\n' + hint);
     card.append(check);
   }
+  if (w.kind === 'job' && !w.resource && !w.depends_on && jobs.length > 1) {
+    const choose = mk('button', 'btn work-choose', t('work.link'));
+    choose.setAttribute('aria-expanded', 'false');
+    const alternatives = mk('div');
+    alternatives.hidden = true;
+    const select = mk('select');
+    choose.onclick = () => {
+      if (!select.length) {
+        for (const j of jobs) if (j.item_id !== w.item_id)
+          select.add(new Option(j.item_id + ' · ' + j.summary.slice(0, 60), j.item_id));
+      }
+      alternatives.hidden = !alternatives.hidden;
+      choose.setAttribute('aria-expanded', String(!alternatives.hidden));
+      if (!alternatives.hidden) select.focus();
+    };
+    const link = mk('button', 'btn work-link', t('work.untrack'));
+    link.type = 'button';
+    link.onclick = () => {
+      const other = jobs.find(j => j.item_id === select.value);
+      if (other) void submit(link, w.room_id, { action: 'work_link', ...ids,
+        work_duplicate_of: other.item_id, work_other_revision: other.revision },
+        [context, t('work.linkHint'), revision(other), route(other), other.reference, other.summary].join('\n'));
+    };
+    alternatives.append(field('work_duplicate_of', t('work.job'), select), link);
+    card.append(choose, alternatives);
+  }
   card.append(form, alertLine());
   return card;
 }
@@ -240,16 +279,21 @@ export function openWork(): void {
     title: t('work.open') + ' · ' + room.title, className: 'work-dialog',
     build(body, close) {
       body.append(mk('div', 'work-meta', t('work.external')));
-      const refreshFields = createForm(roomId, body);
+      let extra: WorkItem[] = [];
+      let pages = 0, generation = 0;
+      const items = () => ST.workItems.concat(extra);
+      const refreshFields = createForm(roomId, body, items);
       const list = mk('div', 'work-list');
       const archive = mk('details', 'work-archive');
       const summary = mk('summary');
       archive.append(summary);
       const empty = mk('p', 'work-meta', t('work.empty'));
-      body.append(list, empty, archive);
+      const more = mk('button', 'btn work-more', t('search.more'));
+      const error = alertLine();
+      body.append(list, empty, archive, more, error);
       let cards = new Map<string, HTMLElement>();
       const tick = () => {
-        for (const w of ST.workItems) {
+        for (const w of items()) {
           const card = cards.get(w.item_id);
           if (card && (!ended(w) || archive.open)) updateTime(card, w);
         }
@@ -257,6 +301,9 @@ export function openWork(): void {
       const render = () => {
         if (ST.currentRoom?.room_id !== roomId) { close(); return; }
         refreshFields();
+        more.hidden = items().length >= ST.workTotal;
+        const jobs = items().filter(w => w.kind === 'job' && !ended(w));
+        const refs = jobs.map(w => w.item_id + w.revision).join(',');
         const next = new Map<string, HTMLElement>();
         const previous = new Map<HTMLElement, HTMLElement>();
         const put = (key: string, version: string, factory: () => HTMLElement, container: HTMLElement = list) => {
@@ -275,6 +322,9 @@ export function openWork(): void {
                   for (const el of card.querySelectorAll<HTMLSelectElement | HTMLTextAreaElement>('[name]')) {
                     const before = prev.querySelector<HTMLSelectElement | HTMLTextAreaElement>(`[name="${el.name}"]`);
                     if (!before) continue;
+                    if (el.name === 'work_duplicate_of' && prev.querySelector('.work-choose[aria-expanded=true]')) {
+                      card.querySelector<HTMLButtonElement>('.work-choose')?.click();
+                    }
                     el.value = before.value;
                     if (el instanceof HTMLSelectElement) el.dispatchEvent(new Event('change'));
                     if (before === document.activeElement) restore = el;
@@ -294,10 +344,10 @@ export function openWork(): void {
         };
         for (const draft of [...ST.workDrafts].reverse()) put(draft.draft_id, draft.draft_id, () => draftCard(roomId, draft));
         let closed = 0;
-        for (const w of ST.workItems) {
+        for (const w of items()) {
           if (ended(w)) closed++;
-          const key = [w.revision, w.check_eligible, w.check_status, ...(w.allowed_next || [])].join('.');
-          put(w.item_id, key, () => itemCard(w), ended(w) ? archive : list);
+          const key = [w.revision, w.kind === 'job' ? refs : '', w.dependency_state, w.check_eligible, w.check_status, ...(w.allowed_next || [])].join('.');
+          put(w.item_id, key, () => itemCard(w, jobs), ended(w) ? archive : list);
         }
         for (const [id, card] of cards) if (!next.has(id)) card.remove();
         cards = next;
@@ -307,9 +357,41 @@ export function openWork(): void {
         tick();
       };
       render();
-      const stop = store.subscribe(s => JSON.stringify([s.currentRoom?.room_id, seats(), s.workDrafts, s.workItems]), render);
+      const load = async (count: number, reset: boolean) => {
+        const token = ++generation;
+        const next = reset ? [] : extra.slice();
+        more.disabled = true;
+        error.textContent = '';
+        try {
+          let n = reset ? 0 : pages;
+          while (n < count && ST.workItems.length + next.length < ST.workTotal) {
+            const res = await callServerTool('concile_app_state', {room_id: roomId, work_page: ++n});
+            if (token !== generation || ST.currentRoom?.room_id !== roomId) return;
+            const data = res.structuredContent;
+            if (data?.room_id !== roomId || data.work_page !== n || data.work_stamp !== ST.workStamp ||
+                data.work_total !== ST.workTotal || !data.work_items?.length) throw new Error(t('error.loadFailed'));
+            next.push(...data.work_items);
+          }
+          extra = next;
+          pages = n;
+          render();
+        } catch (e) {
+          if (token === generation) {
+            if (reset) { extra = []; pages = 0; render(); }
+            error.textContent = String(e);
+          }
+        } finally {
+          if (token === generation) more.disabled = false;
+        }
+      };
+      more.onclick = () => void load(pages + 1, false);
+      const stop = store.subscribe(s => JSON.stringify([s.currentRoom?.room_id, seats(), s.workDrafts,
+        s.workItems, s.workStamp, s.workTotal]), () => {
+        if (ST.currentRoom?.room_id === roomId && pages) void load(pages, true);
+        else render();
+      });
       const timer = window.setInterval(tick, 1000);
-      dispose = () => { stop(); window.clearInterval(timer); };
+      dispose = () => { ++generation; stop(); window.clearInterval(timer); };
     },
   });
   dlg.addEventListener('close', () => dispose(), { once: true });

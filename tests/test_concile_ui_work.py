@@ -189,3 +189,53 @@ def test_browser_work_decision_reference_and_tracking_only(tmp_path, monkeypatch
         thread.join(timeout=3)
         orch.close()
         log.close()
+
+
+def test_old_wait_note_opens_work_without_a_turn_and_reconciles_two_observations(tmp_path, monkeypatch):
+    srv, orch, log, httpd, thread, base = _start_isolated_http_server(tmp_path, monkeypatch)
+    try:
+        room = log.create_room(title="Wait", workspace_path=str(tmp_path / "workspace"))
+        rid = room["room_id"]
+        log.append_event(rid, author_seat="user", kind="system_note", content="Work is pending.",
+                         metadata={"autopilot": True, "autopilot_event": "stop_andon",
+                                   "reason_code": "work_pending", "resumable": True})
+        for i in range(101):
+            log.put_work_item(rid, kind="request", source="user", target="codex", origin=f"task{i}",
+                              summary=f"Observation {i}")
+        for source in ["primary", "copy"]:
+            log.put_work_item(rid, kind="job", source="codex", target="codex", origin=source,
+                              summary=source, state="waiting", reference="same-id")
+        cap = srv.session_manager.mint_capability()["capability"]
+        _browser(r"""
+    await page.goto(url);
+    const btn = page.locator('[data-pause-action=work]');
+    await btn.waitFor();
+    await page.locator('.autopilot-paused').filter({hasText:'Job × 2'}).waitFor();
+    assert.equal(await page.locator('[data-pause-action=continue]').count(), 0);
+    assert.match(await page.locator('#concile-work-btn').textContent(), /103/);
+    await btn.press('Enter');
+    await page.locator('.work-more').click();
+    await page.locator('.work-item').filter({hasText:'Observation 0'}).waitFor();
+    const copy = page.locator('.work-item').filter({has:page.locator('.work-summary',{hasText:'copy'})});
+    await copy.locator('summary').click();
+    await copy.locator('.work-choose').click();
+    await copy.locator('.work-link').click();
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('[data-work-state=cancelled]').count(),0);
+    await copy.locator('.work-link').click();
+    await confirm();
+    await page.locator('[data-work-state=cancelled]').waitFor({state:'attached'});
+    await page.keyboard.press('Escape');
+    await page.locator('.autopilot-paused').filter({hasText:'Job × 1'}).waitFor();
+    await btn.press('Enter');
+    await page.locator('.work-dialog').waitFor();
+    """, url=f"{base}/#cap={cap}", secret=cap)
+        assert not log.list_runs(rid)
+        assert log.work_blockers(rid)["job"] == 1
+        assert not any(ev["kind"] == "question" for ev in log.list_events(rid))
+    finally:
+        httpd.shutdown()
+        thread.join(timeout=5)
+        httpd.server_close()
+        orch.close()
+        log.close()

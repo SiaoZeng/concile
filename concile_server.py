@@ -162,11 +162,17 @@ class ConcileServer(ServerDispatchMixin):
         last `state_version` get a tiny `{"unchanged": true}` reply when nothing moved, and may
         pass `wait_ms` to block until something changes (long-poll).
         """
+        req_room = str(args.get("room_id") or "")
+        if "work_page" in args:
+            panel = self.orch.catalog.work_page(req_room, args["work_page"])
+            return {"text": json.dumps({"work_page": panel["work_page"]}), "structured": panel}
+        return self._room_snapshot(req_room, args)
+
+    def _room_snapshot(self, req_room: str, args: Dict[str, Any]) -> Dict[str, Any]:
         raw_limit = args.get("event_limit")
         limit = 150 if raw_limit is None else max(10, min(int(raw_limit), 300))
         raw_after = args.get("after_seq")
         after_seq = 0 if raw_after is None else max(0, int(raw_after))
-        req_room = str(args.get("room_id") or "")
         known = str(args.get("known_version") or "")
         known_rooms_hash = str(args.get("known_rooms_hash") or "")
         known_runs_hash = str(args.get("known_runs_hash") or "")
@@ -251,62 +257,7 @@ class ConcileServer(ServerDispatchMixin):
                     truncated = after_seq > 0 and len(events) >= limit
                     next_cursor = after_seq if truncated or not events else max(after_seq, int(events[-1]["seq"]))
                     if compact:
-                        # Strip duplicated partials from historical `runs`:
-                        # - completed/persisted seats already live in `events`
-                        # - running runs already stream their live partials via `active_runs`/`active_run`
-                        # Shallow-copy run/seat_state dicts so `active_runs`/`active_run` are never mutated.
-                        compact_runs = []
-                        for run in snap.get("runs") or []:
-                            if not isinstance(run, dict):
-                                compact_runs.append(run)
-                                continue
-                            is_running = run.get("status") == "running"
-                            raw_states = run.get("seat_states") or {}
-                            new_states: Dict[str, Any] = {}
-                            changed_any = False
-                            for seat_id, st in raw_states.items():
-                                if isinstance(st, dict) and (
-                                    is_running
-                                    or st.get("status") == "completed"
-                                    or st.get("event_id")
-                                    or st.get("partial_event_id")
-                                ):
-                                    if st.get("partial_text") or st.get("partial_thinking"):
-                                        st_copy = dict(st)
-                                        st_copy["partial_text"] = ""
-                                        st_copy["partial_thinking"] = ""
-                                        new_states[seat_id] = st_copy
-                                        changed_any = True
-                                    else:
-                                        new_states[seat_id] = st
-                                else:
-                                    new_states[seat_id] = st
-                            if changed_any:
-                                run_copy = dict(run)
-                                run_copy["seat_states"] = new_states
-                                compact_runs.append(run_copy)
-                            else:
-                                compact_runs.append(run)
-                        snap["runs"] = compact_runs
-                        # Slim event metadata in compact UI snapshots: replace raw `diff` blobs with
-                        # `has_diff: True` (preserving `diff_summary`) and drop UI-unused `file_refs`.
-                        slim_events = []
-                        for ev in events:
-                            if not isinstance(ev, dict):
-                                slim_events.append(ev)
-                                continue
-                            meta = ev.get("metadata")
-                            if isinstance(meta, dict) and ("diff" in meta or "file_refs" in meta):
-                                new_meta = {k: v for k, v in meta.items() if k not in ("diff", "file_refs")}
-                                if meta.get("diff"):
-                                    new_meta["has_diff"] = True
-                                ev_copy = dict(ev)
-                                ev_copy["metadata"] = new_meta
-                                slim_events.append(ev_copy)
-                            else:
-                                slim_events.append(ev)
-                        snap["events"] = slim_events
-                        snap.pop("schedules", None)
+                        self._compact_snapshot(snap, events)
                     structured = redact_nested(snap)
                     # Versions are always scoped to the RESOLVED room so the follow-up poll (which names
                     # that room explicitly) can be answered with `unchanged` right away.
@@ -345,6 +296,65 @@ class ConcileServer(ServerDispatchMixin):
             "structured": structured,
             "pre_redacted": True,
         }
+
+    @staticmethod
+    def _compact_snapshot(snap: Dict[str, Any], events: list) -> None:
+        # Strip duplicated partials from historical `runs`:
+        # - completed/persisted seats already live in `events`
+        # - running runs already stream their live partials via `active_runs`/`active_run`
+        # Shallow-copy run/seat_state dicts so `active_runs`/`active_run` are never mutated.
+        compact_runs = []
+        for run in snap.get("runs") or []:
+            if not isinstance(run, dict):
+                compact_runs.append(run)
+                continue
+            is_running = run.get("status") == "running"
+            raw_states = run.get("seat_states") or {}
+            new_states: Dict[str, Any] = {}
+            changed_any = False
+            for seat_id, st in raw_states.items():
+                if isinstance(st, dict) and (
+                    is_running
+                    or st.get("status") == "completed"
+                    or st.get("event_id")
+                    or st.get("partial_event_id")
+                ):
+                    if st.get("partial_text") or st.get("partial_thinking"):
+                        st_copy = dict(st)
+                        st_copy["partial_text"] = ""
+                        st_copy["partial_thinking"] = ""
+                        new_states[seat_id] = st_copy
+                        changed_any = True
+                    else:
+                        new_states[seat_id] = st
+                else:
+                    new_states[seat_id] = st
+            if changed_any:
+                run_copy = dict(run)
+                run_copy["seat_states"] = new_states
+                compact_runs.append(run_copy)
+            else:
+                compact_runs.append(run)
+        snap["runs"] = compact_runs
+        # Slim event metadata in compact UI snapshots: replace raw `diff` blobs with
+        # `has_diff: True` (preserving `diff_summary`) and drop UI-unused `file_refs`.
+        slim_events = []
+        for ev in events:
+            if not isinstance(ev, dict):
+                slim_events.append(ev)
+                continue
+            meta = ev.get("metadata")
+            if isinstance(meta, dict) and ("diff" in meta or "file_refs" in meta):
+                new_meta = {k: v for k, v in meta.items() if k not in ("diff", "file_refs")}
+                if meta.get("diff"):
+                    new_meta["has_diff"] = True
+                ev_copy = dict(ev)
+                ev_copy["metadata"] = new_meta
+                slim_events.append(ev_copy)
+            else:
+                slim_events.append(ev)
+        snap["events"] = slim_events
+        snap.pop("schedules", None)
 
     def _tool_app_catalog(self, args: Dict[str, Any]) -> Dict[str, Any]:
         cat = self.orch.get_catalog(

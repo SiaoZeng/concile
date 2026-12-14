@@ -259,6 +259,17 @@ class WorkUpdateRequest(WorkCheckRequest):
 
 
 @dataclass(frozen=True)
+class WorkLinkRequest(WorkCheckRequest):
+    work_duplicate_of: str = ""
+    work_other_revision: int = 0
+
+    def check(self) -> None:
+        super().check()
+        if not self.work_duplicate_of or self.work_duplicate_of == self.work_item_id or self.work_other_revision < 1:
+            raise DispatchInputError(t("ledger.work.invalid"))
+
+
+@dataclass(frozen=True)
 class WorkForwardRequest(DispatchRequest):
     work_draft_id: str = ""
 
@@ -626,6 +637,7 @@ REQUEST_TYPES: Dict[str, Type[DispatchRequest]] = {
     "confirm_goal": ConfirmGoalRequest,
     "work_create": WorkCreateRequest,
     "work_update": WorkUpdateRequest,
+    "work_link": WorkLinkRequest,
     "work_forward": WorkForwardRequest,
     "work_check": WorkCheckRequest,
     "request_context_gap": RequestContextGapRequest,

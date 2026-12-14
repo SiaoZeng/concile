@@ -11,7 +11,7 @@ import math
 import sqlite3
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from concile.i18n import keyed_error
 from concile.redaction import normalize_seat_handle, redact_text, validate_id, validate_lease_key
@@ -48,6 +48,17 @@ _NEXT = {"request": _REQUEST, "job": _JOB, "decision": {"pending": {"completed"}
 
 _SELECT = """
 SELECT w.*, (w.depends_on IS NULL OR parent.state = 'completed') AS ready,
+       CASE WHEN w.depends_on IS NULL THEN ''
+            WHEN parent.state IN ('failed','cancelled','completed') THEN parent.state
+            ELSE COALESCE((
+                WITH RECURSIVE chain(item_id, depends_on, state) AS (
+                    SELECT parent.item_id, parent.depends_on, parent.state
+                    UNION
+                    SELECT a.item_id, a.depends_on, a.state FROM work_items a
+                    JOIN chain ON a.item_id = chain.depends_on
+                    WHERE a.room_id = w.room_id AND chain.state NOT IN ('failed','cancelled','completed')
+                ) SELECT state FROM chain WHERE state IN ('failed','cancelled') LIMIT 1
+            ), parent.state) END AS dependency_state,
        NOT EXISTS (SELECT 1 FROM work_items AS other
                    WHERE other.resource = w.resource AND other.resource <> ''
                      AND other.state IN ('running', 'waiting') AND other.item_id <> w.item_id) AS available
@@ -77,6 +88,8 @@ def _allowed(row: sqlite3.Row) -> List[str]:
     if state in TERMINAL_WORK_STATES:
         return []
     targets = _NEXT[row["kind"]][state] | {"cancelled", "failed"}
+    if row["dependency_state"] in ("failed", "cancelled"):
+        return ["cancelled", "failed"]
     if not row["ready"]:
         targets &= {"pending", "blocked", "cancelled", "failed"}
     if not row["available"]:
@@ -88,6 +101,7 @@ def _as_item(row: sqlite3.Row) -> Dict[str, Any]:
     item = dict(row)
     del item["ready"], item["available"]
     item["forward_claimed"] = bool(item["forward_claimed"])
+    item["delivery_only"] = bool(item["delivery_only"])
     item["depends_on"] = item["depends_on"] or ""
     item["allowed_next"] = _allowed(row)
     return item
@@ -126,6 +140,18 @@ def _written(conn: sqlite3.Connection, rid: str, iid: str, now: float) -> Dict[s
     return _as_item(row)
 
 
+def blocker_counts(conn: sqlite3.Connection, room_id: str) -> Dict[str, int]:
+    """One definition of blocking work for the coordinator and the UI."""
+    rows = conn.execute(
+        """SELECT kind, COUNT(*) FROM work_items WHERE room_id = ?
+           AND state NOT IN ('draft','completed','cancelled','failed')
+           AND NOT (kind='request' AND state='forwarded' AND delivery_only=1)
+           GROUP BY kind""",
+        (room_id,),
+    )
+    return {"job": 0, "decision": 0, "request": 0, **dict(rows)}
+
+
 class LedgerWorkMixin:
     """EventLog methods. Readiness checks and the corresponding write share BEGIN IMMEDIATE."""
 
@@ -133,6 +159,7 @@ class LedgerWorkMixin:
         self, room_id: str, *, kind: str, source: str, target: str, summary: str, origin: str,
         reference: str = "", due_at: Optional[float] = None, state: str = "pending",
         depends_on: str = "", resource: str = "", origin_seq: int = 0, require_new: bool = False,
+        delivery_only: bool = False, guard: Optional[Callable[[sqlite3.Connection], None]] = None,
     ) -> Dict[str, Any]:
         if not isinstance(kind, str) or kind not in WORK_KINDS or not isinstance(state, str):
             raise keyed_error(WorkItemError, "ledger.work.invalid")
@@ -151,6 +178,8 @@ class LedgerWorkMixin:
             source, target = normalize_seat_handle(source), normalize_seat_handle(target)
         except ValueError as exc:
             raise keyed_error(WorkItemError, "ledger.work.invalid") from exc
+        if type(delivery_only) is not bool or (delivery_only and (kind != "request" or source == "user")):
+            raise keyed_error(WorkItemError, "ledger.work.invalid")
         if not rid or (kind == "decision" and (target != "user" or not reference)):
             raise keyed_error(WorkItemError, "ledger.work.invalid")
         with self._write() as conn:
@@ -162,8 +191,8 @@ class LedgerWorkMixin:
             if existing:
                 if require_new:
                     raise keyed_error(WorkItemError, "ledger.work.stale")
-                if ((source, summary, reference, parent, resource, due_at) !=
-                        tuple(existing[k] for k in ("source", "summary", "reference", "depends_on", "resource", "due_at"))):
+                fields = ("source", "summary", "reference", "depends_on", "resource", "due_at", "delivery_only")
+                if (source, summary, reference, parent, resource, due_at, delivery_only) != tuple(existing[k] for k in fields):
                     raise keyed_error(WorkItemError, "ledger.work.conflict")
                 return _as_item(existing)
             active = set(self._row_to_room(room)["active_seats"]) | {"user"}
@@ -172,7 +201,9 @@ class LedgerWorkMixin:
             anchor = _anchor(conn, rid, origin, origin_seq)
             if parent:
                 pre = _get(conn, rid, parent)
-                if pre is None or (state in _RESERVED and pre["state"] != "completed"):
+                if (pre is None or pre["state"] in ("failed", "cancelled")
+                        or pre["dependency_state"] in ("failed", "cancelled")
+                        or (state in _RESERVED and pre["state"] != "completed")):
                     raise keyed_error(WorkItemError, "ledger.work.dependency")
             if resource and state in _RESERVED and conn.execute(
                 "SELECT 1 FROM work_items WHERE resource=? AND state IN ('running', 'waiting')", (resource,)
@@ -180,11 +211,14 @@ class LedgerWorkMixin:
                 raise keyed_error(WorkItemError, "ledger.work.resource")
             now = time.time()
             iid = "wi_" + uuid.uuid4().hex[:16]
+            if guard is not None:
+                guard(conn)
             conn.execute(
                 """INSERT INTO work_items(item_id, room_id, kind, source, target, summary, origin, origin_seq,
-                     reference, due_at, state, depends_on, resource, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (iid, rid, kind, source, target, summary, origin, anchor, reference, due_at, state, parent, resource, now, now),
+                     reference, due_at, state, depends_on, resource, created_at, updated_at, delivery_only)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (iid, rid, kind, source, target, summary, origin, anchor, reference, due_at, state, parent, resource,
+                 now, now, int(delivery_only)),
             )
             return _written(conn, rid, iid, now)
 
@@ -196,14 +230,17 @@ class LedgerWorkMixin:
         with self._read() as conn:
             return [_as_item(r) for r in conn.execute(query, (room_id, max(1, min(500, int(limit)))))]
 
-    def has_open_obligations(self, room_id: str) -> bool:
-        """Never infer completion from a bounded UI or prompt window."""
+    def work_blockers(self, room_id: str) -> Dict[str, int]:
+        """Count binding work independently of the UI, context window and seat activity.
+
+        An addressed status line asks for delivery. Once forwarded, only an explicit
+        assignment or a seat accepting the work keeps it on the critical path.
+        """
         with self._read() as conn:
-            return bool(conn.execute(
-                """SELECT EXISTS (SELECT 1 FROM work_items WHERE room_id = ?
-                   AND kind IN ('job','decision') AND state NOT IN ('completed','cancelled','failed'))""",
-                (room_id,),
-            ).fetchone()[0])
+            return blocker_counts(conn, room_id)
+
+    def has_open_obligations(self, room_id: str) -> bool:
+        return any(self.work_blockers(room_id).values())
 
     def list_due_work_items(self, *, now: float, limit: int = 100) -> List[Dict[str, Any]]:
         """Read-only candidates for observation. Recheck each revision and state at claim time."""
@@ -262,4 +299,62 @@ class LedgerWorkMixin:
                 (state or row["state"], detail or row["detail"], int(state is None or row["forward_claimed"]), now,
                  room_id, item_id, revision),
             )
+            if state in ("failed", "cancelled"):
+                # Keep interrupted work visible and invalidate stale actions. Drafts
+                # and decisions have no blocked state, so retain their original kind.
+                conn.execute(
+                    """WITH RECURSIVE descendants(item_id) AS (
+                           SELECT item_id FROM work_items WHERE room_id=? AND depends_on=?
+                           UNION
+                           SELECT w.item_id FROM work_items w JOIN descendants d ON w.depends_on=d.item_id
+                           WHERE w.room_id=? AND w.state NOT IN ('failed','cancelled','completed')
+                       )
+                       UPDATE work_items SET revision=revision+1, updated_at=?,
+                           state=CASE WHEN kind='decision' OR state='draft' THEN state ELSE 'blocked' END
+                       WHERE item_id IN descendants AND state NOT IN ('failed','cancelled','completed')""",
+                    (room_id, item_id, room_id, now),
+                )
             return _written(conn, room_id, item_id, now)
+
+    def work_inbox(self, room_id: str, seat: str) -> List[Dict[str, Any]]:
+        """Select actionable work before limiting results, independently of the catalog page.
+
+        Rotate each queue by this seat's persisted replies, not by UI reads or new arrivals.
+        Always interleave incoming work, decisions and follow-ups. A serializable read does
+        not itself acknowledge any item or change the next projection.
+        """
+        # Empty rooms are common. Avoid preparing a window query and two recursive
+        # joins on every seat turn when there has never been a work item.
+        with self._read() as conn:
+            if not conn.execute("SELECT 1 FROM work_items WHERE room_id=? LIMIT 1", (room_id,)).fetchone():
+                return []
+        query = """
+            WITH eligible AS (
+                SELECT w.item_id, w.rowid AS pos,
+                    CASE WHEN w.kind = 'decision' THEN 1
+                         WHEN w.target = :seat AND w.state = 'pending' THEN 0
+                         WHEN w.target = :seat THEN 2 ELSE 3 END AS lane
+                FROM work_items w LEFT JOIN work_items p ON p.item_id=w.depends_on AND p.room_id=w.room_id
+                WHERE w.room_id=:room AND w.state NOT IN ('draft','completed','cancelled','failed')
+                  AND (w.kind='decision' OR w.target=:seat OR w.source=:seat)
+                  AND (w.depends_on IS NULL OR p.state='completed')
+            ), queue AS (
+                SELECT item_id, lane, row_number() OVER (PARTITION BY lane ORDER BY pos)-1 AS idx,
+                       count(*) OVER (PARTITION BY lane) AS total FROM eligible
+            ), rotating AS (
+                SELECT item_id, lane, (idx+total-((SELECT count(*) FROM events WHERE room_id=:room
+                    AND author_seat=:seat AND kind IN ('proposal','critique')) % total)) % total AS priority
+                FROM queue
+            )
+        """ + _SELECT + """
+            JOIN rotating q ON q.item_id=w.item_id
+            WHERE q.priority < 12 ORDER BY q.priority, q.lane
+        """
+        with self._read() as conn:
+            rows = [_as_item(r) for r in conn.execute(query, {"room": room_id, "seat": seat})]
+            outcomes = conn.execute(
+                _SELECT + """ WHERE w.room_id=? AND w.kind='decision' AND w.source=?
+                               AND w.state IN ('completed','cancelled','failed')
+                               ORDER BY w.updated_at DESC, w.rowid DESC LIMIT 2""", (room_id, seat))
+            rows[2:2] = [_as_item(r) for r in outcomes]
+        return rows

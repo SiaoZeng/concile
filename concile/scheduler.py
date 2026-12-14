@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from concile.event_log import EventLog
 from concile.i18n import resolve_locale, t, use_locale
 from concile.ledger_common import ScheduleRunStatus
+from concile.work_checks import is_work_check
 from concile.ledger_leases import (
     OWNER_LEASE_LIVE_SQL,
     OWNER_LEASE_TTL_SECONDS,
@@ -907,9 +908,19 @@ class ConcileScheduler:
         content: str,
         metadata: Dict[str, Any],
     ) -> None:
+        def still_current(conn: sqlite3.Connection) -> None:
+            # A rewind can remove the observation after a policy decision, right
+            # before the scheduler appends its notice. Check inside that write.
+            if not conn.execute(
+                "SELECT 1 FROM schedules WHERE room_id=? AND schedule_id=? AND last_run_id=?",
+                (room_id, metadata["schedule_id"], metadata["claim_run_id"]),
+            ).fetchone():
+                raise ValueError("Obsolete observation slot")
+
         try:
             self.log.append_event(
                 room_id,
+                guard=still_current if is_work_check(metadata) else None,
                 author_seat=seat_handle,
                 kind="system_note",
                 content=content,

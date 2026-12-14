@@ -67,7 +67,6 @@ OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
     "concile/services/goals.py::GoalService._reconcile_goals": 185,
     "concile/workspace_evidence.py::_capture_git_anchor": 176,
     "concile/worktree_manager.py::WorktreeManager.provision_worktree": 152,
-    "concile_server.py::ConcileServer._tool_app_state": 191,
     "concile_server.py::main": 192,
 }
 
@@ -77,6 +76,7 @@ OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
 PURE_MODULE_BUDGETS: Dict[str, int] = {
     "concile/turns/plan.py": 150,
     "concile/turns/peer.py": 150,
+    "concile/work_gate.py": 150,
 }
 _IMPURE_IMPORTS = frozenset({
     "os", "time", "threading", "sqlite3", "subprocess", "socket", "uuid", "random", "datetime", "select", "signal",

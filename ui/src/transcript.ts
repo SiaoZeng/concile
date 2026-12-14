@@ -1,9 +1,10 @@
+import { openWork } from './work';
 import { turnUsage } from './costs';
 import { localizedSeatStatus, t } from './i18n';
 import { escapeHtml, renderMarkdownHtml } from './markdown';
 import { D, H, hasRunningRun, S, ST, updateEmptyStateFlag } from './state';
 import type { ConcileEvent, Room, SeatConfig } from './types';
-import { accessLabel, formatTime, providerBadgeMeta, providerClass, showToast, stripModelPath } from './utils';
+import { accessLabel, formatTime, mk, providerBadgeMeta, providerClass, showToast, stripModelPath } from './utils';
 
 export function tokenHint(input: number, output: number, cached?: number): string {
   const hint = t('telemetry.inOutTokens', { in: input.toLocaleString(), out: output.toLocaleString() });
@@ -163,12 +164,18 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
       const txt = document.createElement('span');
       txt.textContent = ev.display_content ?? ev.content;
       note.appendChild(txt);
-      if (reasonCode === 'need_human') {
-        const replyBtn = document.createElement('button');
+      if (reasonCode === 'work_pending') {
+        // Even legacy notes with resumable=true must never submit a generic prompt.
+        const work = mk('button', 'btn autopilot-pause-btn', t('work.open'));
+        work.type = 'button';
+        work.dataset.pauseAction = 'work';
+        work.setAttribute('aria-haspopup', 'dialog');
+        work.onclick = () => { if (ST.currentRoom?.room_id === eventRoomId) openWork(); };
+        note.append(work);
+      } else if (reasonCode === 'need_human') {
+        const replyBtn = mk('button', 'btn btn-primary autopilot-pause-btn', t('autopilot.replyBtn'));
         replyBtn.type = 'button';
-        replyBtn.className = 'btn btn-primary autopilot-pause-btn';
         replyBtn.dataset.pauseAction = 'reply';
-        replyBtn.textContent = t('autopilot.replyBtn');
         replyBtn.onclick = () => {
           D.elComposerTa?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
           D.elComposerTa?.focus();
@@ -182,11 +189,9 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
         note.appendChild(replyBtn);
       } else if (ev.metadata?.resumable !== false) {
         const isPrimary = reasonCode === 'stagnation' || reasonCode === 'max_rounds' || reasonCode === 'seat_timeout';
-        const contBtn = document.createElement('button');
+        const contBtn = mk('button', `btn${isPrimary ? ' btn-primary' : ''} autopilot-pause-btn`, t('autopilot.continueBtn'));
         contBtn.type = 'button';
-        contBtn.className = `btn${isPrimary ? ' btn-primary' : ''} autopilot-pause-btn`;
         contBtn.dataset.pauseAction = 'continue';
-        contBtn.textContent = t('autopilot.continueBtn');
         contBtn.onclick = () => {
           if (!ST.currentRoom || ST.currentRoom.room_id !== eventRoomId || S.dispatching || hasRunningRun()) return;
           const curMode = ST.currentRoom.auto_mode && ST.currentRoom.auto_mode !== 'off' ? ST.currentRoom.auto_mode : '';
@@ -526,6 +531,15 @@ export function syncAutopilotPauseCards(): void {
     const btn = note.querySelector<HTMLButtonElement>('.autopilot-pause-btn');
     if (!btn) continue;
     btn.style.display = isActive ? '' : 'none';
+    if (btn.dataset.pauseAction === 'work' && ST.workBlockers) {
+      const text = note.querySelector('span')!;
+      if (!text.dataset.original) text.dataset.original = text.textContent || '';
+      const counts = ST.workBlockers;
+      const parts = [counts.job && t('work.job') + ' × ' + counts.job,
+        counts.request && t('work.request') + ' × ' + counts.request,
+        counts.decision && t('work.decision') + ' × ' + counts.decision].filter(Boolean);
+      text.textContent = !isActive ? text.dataset.original : parts.length ? t('work.waiting') + ' · ' + parts.join(' · ') : t('work.cleared');
+    }
     if (btn.dataset.pauseAction === 'continue') {
       btn.disabled = !isActive || busy;
       btn.title = autoOff ? t('autopilot.continueOffHint') : '';

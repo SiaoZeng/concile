@@ -100,6 +100,7 @@ TOOLS: List[Dict[str, Any]] = [
                 "room_id": {"type": "string"},
                 "event_limit": {"type": "integer"},
                 "after_seq": {"type": "integer"},
+                "work_page": {"type": "integer", "minimum": 0},
                 "known_version": {"type": "string"},
                 "wait_ms": {"type": "integer"},
                 "known_rooms_hash": {"type": "string"},

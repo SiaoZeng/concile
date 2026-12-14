@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict
+from typing import Any, Dict, Iterator, Tuple
 
 from concile.redaction import redact_text
 
@@ -16,6 +16,28 @@ _KV_RE = re.compile(
     r'([a-z_]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s\]]+))',
     re.IGNORECASE,
 )
+
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_INDENT = re.compile(r"^ {0,3}(?: |\t)")
+
+
+def control_lines(text: str) -> Iterator[Tuple[str, bool]]:
+    """Retain source positions. Indented examples and fenced code carry no control authority."""
+    fence = ""
+    for line in text.splitlines(keepends=True):
+        edge = _FENCE.match(line)
+        visible = not fence and not edge and not _INDENT.match(line)
+        if edge:
+            if not fence:
+                fence = edge[1]
+            elif edge[1].startswith(fence) and not line[edge.end():].strip():
+                fence = ""
+        yield line, visible
+
+
+def control_text(text: str) -> str:
+    """Hide code from explicit markers as well as implicit mention-based routing."""
+    return "".join(line if visible else ".\n" for line, visible in control_lines(text))
 
 
 def status_fields(text: str) -> Dict[str, str]:
@@ -49,4 +71,9 @@ def bounded_reply(text: str) -> Dict[str, Any]:
     limit = 120_000
     if len(clean) <= limit:
         return {"response": clean}
-    return {"response": keep_ends(clean, limit), "status_fields": status_fields(clean)}
+    visible = control_text(clean)
+    tail = clean.rstrip().rpartition("\n")[2]
+    # A cut can hide an opening fence. Earlier valid markers must not authorize
+    # a control block that was inside code in the original reply.
+    hidden = _STATUS_TAG_RE.fullmatch(tail.strip()) and not visible.rstrip().endswith(tail)
+    return {"response": keep_ends(clean, limit), "status_fields": {} if hidden else status_fields(visible)}

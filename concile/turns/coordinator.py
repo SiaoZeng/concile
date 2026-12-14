@@ -41,7 +41,7 @@ import uuid
 import weakref
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Callable, Deque, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Literal, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from concile.autopilot import (
     RoundDecision,
@@ -53,6 +53,7 @@ from concile.autopilot import (
     result_signal,
     round_cap_label,
     round_cap_reached,
+    strip_control_footer,
     usage_limit_stop_decision,
 )
 from concile.i18n import t
@@ -62,7 +63,8 @@ from concile.services.runtime import OrchestratorClosedError
 from concile.redaction import redact_text
 from concile.turns.effects import RoomDeletionRejected
 from concile.turns.peer import PeerRequest, PeerWait, requests_from, work_message
-from concile.ledger_work import WorkItemError
+from concile.work_gate import WorkGate
+from concile.ledger_work import TERMINAL_WORK_STATES, WorkItemError
 from concile.turns.waves import AutopilotSession, WaveKind, WaveRunner, WaveSubmitError
 from concile.workspace_evidence import (
     capture_artifact_fingerprint,
@@ -73,6 +75,7 @@ from concile.workspace_evidence import (
 )
 
 logger = get_logger(__name__)
+SteeringEvidence = Literal["queued", "transport_accepted"]
 
 
 class Phase(enum.Enum):
@@ -194,6 +197,15 @@ class ProgressHistory:
 
 
 @dataclass
+class DeferredWake:
+    """Causes coalesced behind one occupied seat. Never keep the replies themselves."""
+
+    run_id: str
+    request_ids: Set[str] = field(default_factory=set)
+    result_seqs: Set[int] = field(default_factory=set)
+
+
+@dataclass
 class CoordinatorState:
     """The loop variables of the session's evaluation."""
 
@@ -209,6 +221,7 @@ class CoordinatorState:
     history: ProgressHistory = field(default_factory=ProgressHistory)
     hint_emitted: bool = False
     pending_wakes: List[str] = field(default_factory=list)
+    deferred_wakes: Dict[str, DeferredWake] = field(default_factory=dict)
     parked: Dict[str, Optional[float]] = field(default_factory=dict)  # usage-limited seats -> reset time
     pending_discuss: bool = False
     pending_handoff_notes: Dict[str, List[str]] = field(default_factory=dict)
@@ -573,11 +586,16 @@ class AutopilotCoordinator:
         prev_streak, prev_stance = st.no_progress_streak, st.stance_key
         decision = self._decide(cur_results, cur_dissent, progress, user_stopped, inflight_now, late_arrivals_now,
                                 batch_wave_rids)
-        if decision["action"] in ("continue_work", "continue_discuss", "stop_done", "wait_inflight"):
-            decisions = [i for i in new_work if i["kind"] == "decision"]
-            if decisions or (decision["action"] == "stop_done" and self.host.log.has_open_obligations(self.room_id)):
+        # A local prerequisite need not stop independent work. Explicit human stops
+        # still take precedence in the planner. Never turn a wait into another prompt.
+        if decision["action"] == "stop_done":
+            counts = self.host.log.work_blockers(self.room_id)
+            gate = WorkGate(request=bool(counts["request"]), job=bool(counts["job"]),
+                            approval=bool(counts["decision"]), inflight=bool(inflight_now), quorum=True)
+            if gate.choose() != "F":
                 decision.update(action="stop_andon", reason_code="work_pending", next_targets=[],
-                                reason_text=t("work.pause_pending", self.locale))
+                                reason_text=t("work.pause_pending", self.locale, **counts))
+                decision["work_blockers"] = counts
         # Keep the successful-peer evidence until the last seat's decision. The snapshot
         # is atomic with the batch, even if another seat finished during evaluation.
         for run_id in batch_wave_rids.difference(inflight_turns.values()):
@@ -817,6 +835,10 @@ class AutopilotCoordinator:
             text += " Deferred peer handoff: " + "; ".join(handoff_hints[:3])
         return text
 
+    def _cancelled_source(self, run_id: str, source: str) -> bool:
+        return any(row["cancel_all"] or source in row["cancel_seats"]
+                   for row in self.host.log.cancel_requested_runs([run_id]))
+
     def _confirmed_work(self) -> bool:
         """An explicit user action can release one peer while a provider still owns its source turn."""
         with self.host.run_lock:
@@ -831,13 +853,14 @@ class AutopilotCoordinator:
         for iid, source_run in work.items():
             item = self.host.log.get_work_item(self.room_id, iid)
             if (not item or item["state"] != "pending" or item["forward_claimed"]
-                    or active.get(item["source"]) != source_run):
+                    or active.get(item["source"]) != source_run or self._cancelled_source(source_run, item["source"])):
                 continue
             target = item["target"]
             if target in active:
                 req = PeerRequest(item["source"], target, "request", iid, active[target], work_message(item), iid)
-                self.host.submit_peer(lambda req=req: self._forward_peer(req))
-            elif target in st.participants and target not in targets and target not in st.parked:
+                self.host.submit_peer(lambda req=req, src=source_run: self._forward_peer(req, source_run=src))
+            elif WorkGate(fresh=target not in targets, allowed=target in st.participants,
+                          ready=target not in st.parked, stopped=self._user_stopped()).choose() == "D":
                 targets.append(target)
         if (not targets or not self.policy.stream_seats or round_cap_reached(st.round, self.max_rounds)
                 or st.no_progress_streak >= 2 or self.auto_mode != "complete"):
@@ -875,13 +898,14 @@ class AutopilotCoordinator:
                 if item.run_id != request.run_id or request.status in ("continue", "request"):
                     self.host.submit_peer(lambda req=request, at=check: self._forward_peer(req, at))
                 elif check is not None:
-                    self._peer_note(request, check, sent=False)
+                    self._peer_note(request, check, evidence=None)
 
-    def _forward_peer(self, request: PeerRequest, check_at: Optional[float] = None) -> None:
+    def _forward_peer(self, request: PeerRequest, check_at: Optional[float] = None, *, source_run: str = "") -> None:
         """A queued attempt may outlive the target or a Stop. Never redirect to a replacement turn."""
         def stopped() -> bool:
             return (self._user_stopped() or self.session.superseded_ev.is_set() or self._aborting
-                    or self.phase is Phase.DONE or self.state.pending_terminal is not None)
+                    or self.phase is Phase.DONE or self.state.pending_terminal is not None
+                    or (bool(source_run) and self._cancelled_source(source_run, request.source)))
 
         if stopped():
             return
@@ -897,8 +921,8 @@ class AutopilotCoordinator:
                 if not item or item["forward_claimed"] or item["state"] != "pending":
                     return
                 claim = self.host.log.claim_work_forward(self.room_id, request.item_id, revision=item["revision"])
-            sent = self.host.steer_peer(self.room_id, request.target, request.run_id, request.text, stopped)
-            if sent and request.item_id:
+            evidence = self.host.steer_peer(self.room_id, request.target, request.run_id, request.text, stopped)
+            if evidence == "transport_accepted" and request.item_id:
                 self.host.log.transition_work_item(self.room_id, request.item_id, revision=claim["revision"],
                                                    state="forwarded")
         except WorkItemError:
@@ -906,16 +930,18 @@ class AutopilotCoordinator:
             return
         except Exception:
             logger.warning("autopilot peer steering was not confirmed", exc_info=True)
-            sent = False
+            evidence = None
         if stopped():
             return
-        self._peer_note(request, check_at, sent=sent)
+        self._peer_note(request, check_at, evidence=evidence)
 
-    def _peer_note(self, request: PeerRequest, check_at: Optional[float], *, sent: bool) -> None:
-        key = "autopilot.peer.forwarded" if sent else "autopilot.peer.deferred"
+    def _peer_note(self, request: PeerRequest, check_at: Optional[float], *, evidence: Optional[SteeringEvidence]) -> None:
+        status = {None: "deferred", "queued": "queued", "transport_accepted": "forwarded"}[evidence]
+        key = f"autopilot.peer.{status}"
         self._note(t(key, self.locale, source=request.source, target=request.target), {
             "autopilot": True, "autopilot_event": "peer_request",
-            "reason_code": "peer_forwarded" if sent else "peer_deferred",
+            "reason_code": f"peer_{status}",
+            **({"steering_evidence": evidence} if evidence else {}),
             **({"source_event_id": request.event_id} if request.event_id != request.item_id else {}),
             **({"work_item_id": request.item_id} if request.item_id else {}),
             "source_seat": request.source, "target_seat": request.target,
@@ -969,17 +995,69 @@ class AutopilotCoordinator:
 
     # ------------------------------------------------------------------ evaluation helpers
 
+    def _remember_wakes(self, result: Mapping[str, Any], signal: Mapping[str, Any], running: Dict[str, str]) -> None:
+        """Retain the exact request IDs or independent addressed result that led to an in-flight wake."""
+        if not running:
+            return
+        st = self.state
+        addressed = (signal["status"] == "handoff" or (signal["status"] == "done" and signal.get("explicit")))
+        recipients = set(signal.get("to") or ()) if addressed else set()
+        requests = [r for r in result.get("work_items", ()) if r["kind"] == "request"]
+        targets = recipients | {r["target"] for r in requests if not r.get("signal")}
+        for target in targets.intersection(running):
+            if target in st.pending_wakes and target not in st.deferred_wakes:
+                continue  # A previous unrelated wake cannot be retired by this reply.
+            wake = st.deferred_wakes.setdefault(target, DeferredWake(running[target]))
+            linked = [r for r in requests if r["target"] == target]
+            wake.request_ids.update(r["item_id"] for r in linked)
+            if target not in recipients:
+                continue
+            event = result.get("event") or {}
+            # A bare routing footer on a request adds no second obligation. Preserve other
+            # material, including a new result in the reason alone, until its full projection.
+            body = strip_control_footer(result.get("text") or event.get("content") or "")
+            lines = [line for line in body.splitlines() if line.strip()]
+            reports = [r for r in linked if not r.get("signal") or r.get("structured")]
+            requests_only = (linked and len(lines) == len(reports)
+                             and all(line.startswith("CONCILE_WORK ") for line in lines))
+            reason = signal.get("reason")
+            new_reason = reason and signal["status"] == "done" and all(reason != r["summary"] for r in linked)
+            if not requests_only or new_reason or (event.get("metadata") or {}).get("file_refs"):
+                wake.result_seqs.add(event.get("seq") or 0)  # A missing sequence cannot prove delivery.
+
+    def _recheck_wake(self, completion: SeatCompletion) -> None:
+        """Retire only fully accounted-for causes, before the planner removes the target's done credit."""
+        st = self.state
+        target = completion.handle
+        wake = st.deferred_wakes.pop(target, None)
+        if (not wake or wake.run_id != completion.run_id or target not in st.pending_wakes
+                or not completion.result.get("ok") or st.pending_discuss):
+            return
+        event = completion.result.get("event") or {}
+        delivered = (event.get("metadata") or {}).get("delivered_seqs") or ()
+        if not wake.result_seqs.issubset(delivered):
+            return
+        for iid in wake.request_ids:
+            item = self.host.log.get_work_item(self.room_id, iid)
+            if not item or item["state"] not in TERMINAL_WORK_STATES:
+                return
+        st.pending_wakes.remove(target)
+        st.pending_handoff_notes.pop(target, None)
+
     def _absorb(self, batch: Sequence[SeatCompletion], inflight_turns: Dict[str, str]) -> Tuple[List[str], Set[str]]:
         """Record handoffs to running seats and late results of rolled-past seats; return (late seats, wave ids)."""
         st = self.state
         late_arrivals_now: List[str] = []
         batch_wave_rids: Set[str] = set()
-        for seat_h, seat_res, w_rid, _round in batch:
+        for completion in batch:
+            self._recheck_wake(completion)
+            seat_h, seat_res, w_rid, _round = completion
             batch_wave_rids.add(w_rid)
             if seat_res.get("ok"):
                 st.wave_had_ok[w_rid] = True
                 sig_b = result_signal({**seat_res, "handle": seat_h}, mention_universe=st.room_enabled,
                                       phase=st.phase_mode)
+                self._remember_wakes(seat_res, sig_b, inflight_turns)
                 if (sig_b.get("status") == "handoff" or (sig_b.get("status") == "done" and sig_b.get("explicit"))) \
                         and sig_b.get("reason"):
                     for tgt_h in sig_b.get("to") or ():
@@ -1173,7 +1251,8 @@ class AutopilotCoordinator:
         self._note(decision["reason_text"], {
             "autopilot": True, "autopilot_event": decision["action"], "reason_code": decision["reason_code"],
             "auto_mode": self.auto_mode, "round": self.state.round, "workspace_scan_capped": ws_cap,
-            "resumable": decision["action"] == "stop_andon" and decision["reason_code"] not in ("auto_off", "need_human"),
+            "resumable": decision["action"] == "stop_andon" and decision["reason_code"] not in ("auto_off", "need_human", "work_pending"),
+            **({"work_blockers": decision["work_blockers"]} if "work_blockers" in decision else {}),
             **({"stop_report": decision["stop_report"]} if decision.get("stop_report") else {}),
             # A usage-limit stop with a known reset time (`ProviderFailure.reset_at`, plan 5D).
             **({"reset_at": decision["reset_at"]} if decision.get("reset_at") is not None else {}),

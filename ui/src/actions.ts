@@ -231,6 +231,10 @@ export function snapshotPatch(snap: Snapshot, roomChanged: boolean): Partial<App
     workspaceRecoveryInteractions: list(snap.workspace_recovery_interactions) || [],
     roomAttachments: keep('roomAttachments', list(snap.attachments), []),
     workItems: keep('workItems', list(snap.work_items), []),
+    workBlockers: keep('workBlockers', snap.work_blockers, null),
+    workOpen: keep('workOpen', snap.work_open, -1),
+    workTotal: keep('workTotal', snap.work_total, 0),
+    workStamp: keep('workStamp', snap.work_stamp ?? 0, 0),
     workDrafts: list(snap.work_drafts) || [],
     roomWorkflows: keep('roomWorkflows', list(snap.workflows), []),
     roomWorktrees: keep('roomWorktrees', list(snap.worktrees), []),
@@ -674,7 +678,7 @@ async function dispatchMutation(args: Record<string, any>, patch?: SeatWrite['pa
   // A late composer reply (including a fork) settles its original draft only. Poll the current
   // view for fresh state rather than replaying an old snapshot after A -> B -> A.
   if (['send', 'discuss', 'steer_seat', 'upload_attachment', 'delete_attachment',
-       'work_create', 'work_update', 'work_forward', 'work_check'].includes(actName)
+       'work_create', 'work_update', 'work_link', 'work_forward', 'work_check'].includes(actName)
       && (epoch !== S.roomEpoch || draft !== S.drafts.get(args.room_id)
           || (S.desiredRoomId && S.desiredRoomId !== args.room_id))) {
     if (S.desiredRoomId === args.room_id) void fetchState(args.room_id, true);
