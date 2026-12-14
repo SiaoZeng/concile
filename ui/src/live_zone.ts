@@ -219,10 +219,9 @@ function updateProgress(refs: LiveCardRefs, handle: string, runId: string, st: S
     // Quiet notices arrive once. Render the clock from the original time even on unchanged polls.
     if (st.quiet_since) {
       const duration = formatElapsed(age(st.quiet_since));
-      facts.push(t(st.quiet_tool ? 'work.quietTool' : 'work.quiet', { duration }));
+      facts.push(t(st.quiet_tool ? 'ctx.quietTool' : 'ctx.quiet', { duration }));
     }
     if (refs.repeatedMarker) facts.push(t('ctx.repeat'));
-    if (ST.workDrafts.some(d => d.run_id === runId && d.source === handle)) facts.push(t('work.unsent'));
     if (peer) {
       const m = peer.metadata;
       facts.push(t('ctx.wait', { source: m.source_seat, seat: handle, age: age(source?.created_at || peer.created_at) }),

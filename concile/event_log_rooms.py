@@ -653,8 +653,8 @@ class EventLogRoomsMixin:
             final_ws = ws or ""
             final_title = clean_title or (Path(final_ws).name if final_ws else t("room.default_title", self._get_meta_conn(conn, "ui_locale") or None))
             final_access = clean_access or "full-access"
-            new_auto_mode = clean_auto_mode or ("group" if auto_mode is None else "off")
-            unlimited = new_auto_mode == "group" and auto_max_rounds is None
+            new_auto_mode = clean_auto_mode or ("complete" if auto_mode is None else "off")
+            unlimited = new_auto_mode in ("group", "complete") and auto_max_rounds is None
             if clean_cfgs is not None:
                 final_cfgs = clean_cfgs
             else:
@@ -706,7 +706,7 @@ class EventLogRoomsMixin:
         default_access_mode: str = "full-access",
         serial_writers: bool = False,
         mcp_profile: str = "lean",
-        auto_mode: str = "group",
+        auto_mode: str = "complete",
         auto_max_rounds: Optional[int] = None,
         auto_compact: bool = True,
     ) -> Dict[str, Any]:

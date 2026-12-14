@@ -180,7 +180,8 @@ def test_sidebar_global_entrypoint_catalog_group_chat_and_neon_mention(tmp_path,
             "params": {"name": "concile_app_dispatch", "arguments": {"action": "update_seats", "room_id": room_id, "seat_configs": seats_opt}},
         })
 
-        assert opened["result"]["structuredContent"]["room"]["auto_mode"] == "group"
+        assert opened["result"]["structuredContent"]["room"]["auto_mode"] == "complete"
+        assert opened["result"]["structuredContent"]["room"]["auto_max_rounds"] == 0
         # Model aliases remain available in manual mode. Group chat requires exact handles.
         log.ensure_room(room_id=room_id, auto_mode="off")
         # Turn 1: `@Neon` targets ONLY Antigravity (Neon).
@@ -328,7 +329,7 @@ def test_per_seat_serialization_timeout_session_preserve_and_resume_full_rebuild
     orch = ConcileOrchestrator(event_log=log, agy=agy, codex=_FakeCodex(), hermes=_FakeHermes())
     srv = concile_server.ConcileServer(orch)
     try:
-        room = log.ensure_room(title="Serial Test", workspace_path=str(tmp_path))
+        room = log.ensure_room(title="Serial Test", auto_mode="off", workspace_path=str(tmp_path))
         log.ensure_room(room_id=room["room_id"], seat_configs=[dict(cfg, access_mode="turbo") if cfg["provider"] == "antigravity" else cfg for cfg in room["seat_configs"]])
         rid = room["room_id"]
 
@@ -400,7 +401,7 @@ def test_group_run_distinguishes_partial_error_and_cancelled_and_preserves_parti
     orch = ConcileOrchestrator(event_log=log, agy=agy, codex=codex, claude=_FakeClaude(), hermes=_FakeHermes())
     srv = concile_server.ConcileServer(orch)
     try:
-        room = log.ensure_room(title="Status Matrix", workspace_path=str(tmp_path))
+        room = log.ensure_room(title="Status Matrix", auto_mode="group", workspace_path=str(tmp_path))
         rid = room["room_id"]
         seats = [
             dict(
@@ -484,6 +485,7 @@ def test_effective_access_policies_new_room_defaults_preserve_existing_and_block
         })["result"]["structuredContent"]
         new_room = created["room"]
         assert new_room["default_access_mode"] == "full-access"
+        assert (new_room["auto_mode"], new_room["auto_max_rounds"]) == ("complete", 0)
         by_seat = {s["handle"]: s for s in new_room["seat_configs"]}
         assert by_seat["antigravity"]["access_mode"] == "turbo"
         assert by_seat["codex"]["access_mode"] == "full-access"
@@ -714,7 +716,7 @@ def test_shared_workspace_chat_routes_replies_and_keeps_mentions_in_room_history
     orch = ConcileOrchestrator(event_log=log, agy=Agy(), codex=Codex())
     srv = concile_server.ConcileServer(orch)
     try:
-        rid = log.create_room(workspace_path=str(tmp_path), serial_writers=True, seat_configs=[
+        rid = log.create_room(workspace_path=str(tmp_path), auto_mode="group", serial_writers=True, seat_configs=[
             {"handle": "gemini", "provider": "antigravity", "access_mode": "turbo", "enabled": True},
             {"handle": "code", "provider": "codex", "access_mode": "full-access", "enabled": True},
         ])["room_id"]
@@ -941,7 +943,7 @@ def test_seat_replacement_requires_separate_access_change(tmp_path):
         log.close()
 
 
-def test_explicit_work_check_now_is_typed_and_journaled_once(tmp_path):
+def test_retired_work_check_is_journaled_as_failed_without_scheduling(tmp_path):
     log = EventLog(tmp_path / "check-now.db")
     orch = ConcileOrchestrator(event_log=log, claude=_FakeClaude())
     srv = concile_server.ConcileServer(orch)
@@ -958,13 +960,13 @@ def test_explicit_work_check_now_is_typed_and_journaled_once(tmp_path):
             return srv.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
                 "name": "concile_app_dispatch", "arguments": args}})
 
-        check("true", "invalid-now")
-        check(False, "no-grant")
+        for flag in (False, True):
+            key = "legacy-now" if flag else "legacy-scheduled"
+            for _ in range(2):
+                assert check(flag, key)["result"]["isError"]
+            assert orch.ledger.get_request(key, scope_room_id=rid)["status"] == "failed"
         assert not orch.scheduler.list_schedules()
-        for _ in range(2):
-            assert not check(True, "once-now")["result"].get("isError")
-        scheduled, = orch.scheduler.list_schedules()
-        assert scheduled["budget"]["immediate_at"] == scheduled["next_run_at"]
+        assert log.get_work_item(rid, job["item_id"]) == job
     finally:
         orch.close()
         log.close()

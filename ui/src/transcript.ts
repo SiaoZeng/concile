@@ -1,4 +1,3 @@
-import { openWork, syncReview } from './work';
 import { turnUsage } from './costs';
 import { localizedSeatStatus, t } from './i18n';
 import { escapeHtml, renderMarkdownHtml } from './markdown';
@@ -123,6 +122,12 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
     }
     if (ev.metadata?.autopilot && ev.metadata?.autopilot_event === 'stop_andon' && ev.metadata?.reason_code !== 'auto_off') {
       const reasonCode = String(ev.metadata?.reason_code || '');
+      if (reasonCode === 'work_pending') {
+        // Preserve old pause text as history, even when a legacy note says it can resume.
+        const history = mk('details', 'sys-note');
+        history.append(mk('summary', undefined, t('work.pastPause')), mk('p', undefined, ev.display_content ?? ev.content));
+        return history;
+      }
       const eventRoomId = ev.room_id;
       const pauseAutoMode = String(ev.metadata?.auto_mode || '');
       const note = mk('div', 'sys-note autopilot-paused');
@@ -131,14 +136,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
       note.dataset.pauseReason = reasonCode;
       const txt = mk('span', undefined, ev.display_content ?? ev.content);
       note.appendChild(txt);
-      if (reasonCode === 'work_pending') {
-        // Even legacy notes with resumable=true must never submit a generic prompt.
-        const work = mk('button', 'btn autopilot-pause-btn', t('work.view'));
-        work.dataset.pauseAction = 'work';
-        work.setAttribute('aria-haspopup', 'dialog');
-        work.onclick = () => { if (ST.currentRoom?.room_id === eventRoomId) openWork(true); };
-        note.append(work);
-      } else if (reasonCode === 'need_human') {
+      if (reasonCode === 'need_human') {
         const replyBtn = mk('button', 'btn btn-primary autopilot-pause-btn', t('autopilot.replyBtn'));
         replyBtn.dataset.pauseAction = 'reply';
         replyBtn.onclick = () => {
@@ -411,15 +409,12 @@ export function appendCommittedEvents(newEvents: ConcileEvent[], room: Room): vo
   syncAutopilotPauseCards();
 }
 
-let dueTimer: number | undefined;
 export function syncAutopilotPauseCards(): void {
-  window.clearTimeout(dueTimer);
   if (!D.elHistoryZone) return;
   const nodes = D.elHistoryZone.querySelectorAll<HTMLElement>('.sys-note.autopilot-paused[data-pause-seq]');
   if (nodes.length === 0) return;
 
   let latestPauseSeq = -1;
-  let workPause = false;
   const btwRoundIds = new Set<string>();
   const roundOriginSeq = new Map<string, number>();
   for (const ev of S.allEvents) {
@@ -435,19 +430,13 @@ export function syncAutopilotPauseCards(): void {
       ev.metadata?.autopilot_event === 'stop_andon' &&
       ev.metadata?.reason_code !== 'auto_off'
     ) {
-      if (ev.seq > latestPauseSeq) {
-        latestPauseSeq = ev.seq;
-        workPause = ev.metadata.reason_code === 'work_pending';
-      }
+      latestPauseSeq = Math.max(latestPauseSeq, ev.seq);
     }
   }
   const hasNewerActivity =
     latestPauseSeq >= 0 &&
     S.allEvents.some((ev) => {
       if (ev.seq <= latestPauseSeq) return false;
-      // Read-only checks and scoped chat reports add evidence without resuming Autopilot.
-      if (workPause && (ev.metadata?.work_check_id ||
-        (ev.metadata?.work_review_round && ev.metadata.work_pause_seq === latestPauseSeq))) return false;
       if (ev.metadata?.autopilot_event === 'stop_done') return true;
       const slashMeta = ev.metadata?.slash;
       const slashName = typeof slashMeta === 'string' ? slashMeta : slashMeta?.name;
@@ -469,35 +458,6 @@ export function syncAutopilotPauseCards(): void {
     const btn = note.querySelector<HTMLButtonElement>('.autopilot-pause-btn');
     if (!btn) continue;
     btn.style.display = isActive ? '' : 'none';
-    if (btn.dataset.pauseAction === 'work') {
-      syncReview(note, isActive ? seq : -1);
-      if (!ST.workBlockers) continue;
-      const text = note.querySelector('span')!;
-      if (!text.dataset.original) text.dataset.original = text.textContent || '';
-      const counts = ST.workBlockers;
-      const review = counts.review || 0;
-      const observing = counts.observing || 0;
-      const other = counts.job - review - observing;
-      const parts = [review && t('work.needs') + ' × ' + review,
-        counts.running && t('work.running') + ' × ' + counts.running,
-        counts.waiting && t('work.waiting') + ' × ' + counts.waiting,
-        observing && !counts.running && !counts.waiting && t('work.job') + ' × ' + observing,
-        other && t('work.job') + ' × ' + other,
-        counts.request && t('work.request') + ' × ' + counts.request,
-        counts.decision && t('work.decision') + ' × ' + counts.decision].filter(Boolean);
-      if (isActive && observing) {
-        const jobs = ST.workItems.filter(w => w.kind === 'job' && ['running', 'waiting'].includes(w.state));
-        const scheduled = jobs.filter(w => w.check_status === 'active').length;
-        if (scheduled) parts.push(t('work.checkStatus', { state: t('work.scheduled') }) + ' × ' + scheduled);
-        const due = jobs.filter(w => w.due_at && !w.check_status).map(w => w.due_at! * 1000 - Date.now());
-        const overdue = due.filter(ms => ms <= 0).length;
-        if (overdue) parts.push(t('work.overdue') + ' × ' + overdue);
-        const next = Math.min(...due.filter(ms => ms > 0));
-        if (Number.isFinite(next)) dueTimer = window.setTimeout(syncAutopilotPauseCards, Math.min(2e9, next + 10));
-      }
-      text.textContent = !isActive ? text.dataset.original : !parts.length ? t('work.cleared')
-        : t('work.halt') + ' · ' + parts.join(' · ') + (observing ? '\n' + t(ST.workTeam ? 'work.idle' : 'work.watch') : '');
-    }
     if (btn.dataset.pauseAction === 'continue') {
       btn.disabled = !isActive || busy;
       btn.title = autoOff ? t('autopilot.continueOffHint') : '';

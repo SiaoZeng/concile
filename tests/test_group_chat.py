@@ -16,12 +16,15 @@ def group(tmp_path, monkeypatch):
 def test_new_default_and_existing_mode(group):
     log = group.log
     for room in (log.create_room(), log.ensure_room(room_id="room_fresh")):
-        assert (room["auto_mode"], room["auto_max_rounds"]) == ("group", 0)
+        assert (room["auto_mode"], room["auto_max_rounds"]) == ("complete", 0)
     assert log.create_room(auto_max_rounds=False)["auto_max_rounds"] == 12
     for mode in ("off", "complete", "consensus", "group"):
         room = log.create_room(auto_mode=mode)
-        assert room["auto_max_rounds"] == (0 if mode == "group" else 12)
-        assert log.ensure_room(room_id=room["room_id"], title="Renamed")["auto_mode"] == mode
+        assert room["auto_max_rounds"] == (0 if mode in ("group", "complete") else 12)
+        updated = log.ensure_room(room_id=room["room_id"], title="Renamed")
+        forked = log.fork_room(room["room_id"])
+        for saved in (updated, forked):
+            assert (saved["auto_mode"], saved["auto_max_rounds"]) == (mode, room["auto_max_rounds"])
     capped = log.create_room(auto_max_rounds=12)
     assert log.ensure_room(room_id=capped["room_id"], title="Renamed")["auto_max_rounds"] == 12
     assert log.fork_room(capped["room_id"])["auto_max_rounds"] == 12
@@ -97,12 +100,12 @@ def test_stale_next_run_limit_never_invokes_a_seat(group, mode):
 def test_unrelated_work_stays_read_only_and_cannot_pause_group(group):
     h = group
     job = h.log.put_work_item(h.room_id, kind="job", target="codex", source="pi",
-                              summary="Existing", origin="job1", reference="ref1", state="waiting")
+                              summary="Archived export FR-21", origin="job1", reference="ref1", state="waiting")
     h.providers["codex"].script(text='CONCILE_WORK {"kind":"decision","summary":"Agree?"}\n'
                                     '[CONCILE_STATUS status=done to=@pi]')
     out = h.finish(h.send_async("@codex Unrelated"))
     prompt = h.providers["codex"].calls[0]["prompt"]
-    assert "Existing" in prompt and "CONCILE_WORK" not in prompt and "CONCILE_STATUS" not in prompt
+    assert "Archived export FR-21" not in prompt and "CONCILE_WORK" not in prompt and "CONCILE_STATUS" not in prompt
     assert out["autopilot"]["stop_reason"] == "idle"
     assert h.log.get_work_item(h.room_id, job["item_id"])["revision"] == job["revision"]
     assert h.orch.get_snapshot(h.room_id)["work_total"] == 1

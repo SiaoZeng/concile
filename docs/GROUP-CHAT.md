@@ -1,6 +1,39 @@
-# Group chat in Concile 1.4
+# Conversation modes in Concile 1.5
 
-A turn is one agent reply. A conversation can contain many turns after a single user message. Group chat is the default for new rooms, including the first room. Existing and forked rooms retain their mode. Imported rooms still open in quarantine with manual replies and read-only access.
+New rooms, including the first room, start in **Auto: Until Done** with ∞. A turn is one agent reply. One message can lead to several rounds and several paid calls. Review the selected agents, their effective access and the limit before sending. Existing and forked rooms keep their settings. Imported rooms open in quarantine with manual replies and read-only access.
+
+| Mode | What starts another round? | When does it end? |
+|---|---|---|
+| Auto: Until Done | An agent signals that it can continue, or requests another participant. An agent can work alone across rounds without using `@`. | All participants finish and no handoffs remain. Human input, lack of progress or a failure can pause the run. |
+| Group chat | An agent starts a reply with one exact peer address. | The speaker queue empties. That can happen after one round at ∞. |
+| Manual | Another user message. | After one round. |
+
+**Next run** sets a maximum of 3, 6, 12, 30, 60 or 120 rounds. Choose ∞ to remove that limit. Group chat also offers 1. Manual hides the selector. Older custom limits and the current mode in saved Consensus rooms remain visible. After switching away from Consensus, the composer offers the three modes above.
+
+The room shares both settings across clients. If another window changes either setting before a send, review the updated selection and resend the preserved draft. A new limit applies to the next run. Changing mode can prevent further automatic turns in a running conversation. Use Stop to interrupt a running speaker.
+
+## Auto: Until Done
+
+Suppose you ask one agent to check an export. It can inspect the output, request another turn to compare the result against the source, then finish. It can also address a peer with “@editor Check the audio at frame 75”. You do not need to send a separate “continue” between these steps. A plain answer without a continuation signal or a direct request finishes that speaker. A human question pauses the run for your response.
+
+```mermaid
+flowchart TD
+  A[Send a message] --> B[Selected agents answer]
+  B --> C{Human input needed?}
+  C -->|Yes| D[Show the question and wait for a reply]
+  D --> A
+  C -->|No| E{All done and no handoffs pending?}
+  E -->|Yes| F[End conversation]
+  E -->|No| G{Another turn ready?}
+  G -->|No| H[Wait for an active speaker]
+  H --> C
+  G -->|Yes| I{Allowed, making progress and within limit?}
+  I -->|Yes| B
+  I -->|No| J[Pause and show reason]
+  B -->|Stop or failure| K[Preserve available output]
+```
+
+## Group chat
 
 | Input | Who answers |
 |---|---|
@@ -13,7 +46,7 @@ A turn is one agent reply. A conversation can contain many turns after a single 
 
 An address must come first, followed by message text. Handles are case-insensitive and may end in a comma or colon. Later mentions, indented code and quotations in agent replies do not request a turn. Write “I agree with @beta” to acknowledge. Starting with “@beta is right” would request another reply. The parser has no language-specific interpretation of intent.
 
-The first round covers all initially selected seats. Each additional round calls one seat. Each call may incur provider charges. New group chats default to ∞ (stored as 0). Explicit peer requests can continue until the queue empties, you press Stop, or a permission, provider or other error ends the run. Repeated requests can incur repeated charges. For a fixed limit choose 1, 3, 6, 12, 30, 60 or 120 before sending. The setting persists in the room and applies to the next run. Existing rooms and forks keep their stored values. A limit notice means that another turn was requested but did not start. Review the last message and send a new request if needed.
+The first round covers all initially selected seats. Each additional round calls one seat. Each call may incur provider charges. Explicit peer requests can continue until the queue empties, you press Stop, or a permission, provider or other error ends the run. Repeated requests can incur repeated charges. For a fixed limit choose 1, 3, 6, 12, 30, 60 or 120 before sending. The setting persists in the room and applies to the next run. A limit notice means that another turn was requested but did not start. Review the last message and send a new request if needed.
 
 ```mermaid
 flowchart TD
@@ -31,36 +64,21 @@ flowchart TD
   A -->|Stop or interruption| I[Preserve available checkpoint]
 ```
 
-## Choosing how to continue
+## Long tasks, permissions and recovery
 
-The composer shows the conversation mode beside **Next run**. Both settings persist in the room. If another window changes either setting before a send, review the updated selection and resend the preserved draft. A new limit applies to the next run. Changing mode can prevent further automatic turns in a running conversation. Use Stop to interrupt a running speaker.
+- A long first turn in Group chat delays the next speaker. You can add guidance for a queued speaker. For independent concurrent replies, review the room’s writer settings and use Auto, Manual or `/discuss`. Active tools can keep a provider turn open. See [installation](INSTALLATION.md).
+- In Group chat, invitations are public. The next turn receives the corresponding stored messages in full after secret filtering, including beyond the normal history window. Other history remains incremental. A provider can still reject input beyond its own limit.
+- A Group chat peer cannot enlist a seat with higher access than the initial selection. Target identity, enabled state, workspace and effective policy are rechecked. A permission request still belongs to the human.
+- Stop prevents automatic follow-ups. It may leave an external process running. Verify its status and any output before requesting another attempt. A reconnect to a live worker reads its state. After a worker crash the worker reconciles orphaned claims and preserves available partial output. It does not replay an interrupted action.
+- If an external process finishes after the conversation ends, send a message with its existing reference. For example, “Check the existing export for revision 42. Do not start another export.” External completion alone does not prompt a model.
+- Slash commands, workflows, goals and scheduled runs keep their own routing rules.
 
-| Mode | What starts another round? |
-|---|---|
-| Manual | Another user message. The round selector is hidden. |
-| Group chat | A direct request at the beginning of a reply, subject to the limit. With ∞ the conversation can still end after one round. |
-| Auto: Until Done | The existing Autopilot checks agent status, progress, outstanding work and requests for human input. It can pause before reaching the selected maximum. |
+## After upgrading from 1.4
 
-Both multi-round modes offer ∞, 3, 6, 12, 30, 60 and 120. Group chat also offers a single sequential round. Older custom limits and the current mode in saved Consensus rooms remain visible. After switching away from Consensus, the composer offers the three modes above.
-
-### Why did the conversation stop?
-
-- **Group chat, ∞.** A message to everyone starts one round. If the last speaker writes “I agree with @editor”, the queue can be empty. “@editor Please verify the new output” requests another reply. To resume, send a message to the intended recipient in the same room.
-- **Auto: Until Done, ∞.** A seat can finish its turn while a request it acknowledged remains open. The send preview counts outstanding jobs, requests and decisions that may prevent completion. The Work button can show a higher number because it includes drafts and other nonblocking items. Review the specific records before requesting another round. A generic “continue” can lead to the same pause.
-- **Changed back to Group chat.** A previous Autopilot pause becomes a historical note. The records remain available in Work. Ordinary group replies cannot approve a decision, close an existing job or trigger a work pause.
-
-## Long work, permissions and recovery
-
-- The current speaker can keep working. A user can add guidance for a waiting speaker. It is included with the prior settled replies. A long first turn delays subsequent speakers. Use manual parallel chat or `/discuss` for independent simultaneous answers. The timer and progress settings in [installation](INSTALLATION.md) still apply. An active tool can keep an ACP turn open.
-- Invitations are public. The next turn receives the corresponding stored messages in full after secret filtering, including beyond the normal history window. Other history remains incremental. A provider can still reject input beyond its own limit.
-- A peer cannot enlist a seat with a higher level of access than the initial selection. Target identity, enabled state, workspace and effective policy are rechecked. A permission request still belongs to the human. Group chat reads existing work as evidence and never creates work from control footers.
-- Stop prevents automatic follow-ups. A newer conversation supersedes pending handoffs. A reconnect to a live worker reads its state. After a worker crash, the worker reconciles orphaned claims and preserves available partial output. It does not replay an interrupted action. Verify external results before continuing explicitly.
-- For one round without automatic peer calls choose Manual. Slash commands, workflows, goals, scheduled runs and isolated status checks retain their own routing rules.
-
-Open **Work** in the provider panel when the list is empty. Open jobs, requests, decisions or drafts move the button into the header with a count. Closed records stay accessible in the archive. An external renderer, training process or build can continue after the chat ends. A record or deadline alone will never wake the agents. A status check must be explicitly requested and may use model credits. Once evidence is available, send a follow-up in the same room. Provider permission requests remain separate.
+Older Work entries are available in **Work archive** under provider settings in rooms that contain records. Opening the archive uses no model credits. The recorded state is historical. It cannot grant permission, start another agent or prevent the current conversation from finishing. Old Work pauses remain visible in history. Send your next message in the same room to resume the conversation. Previously authorized one-off checks remain separate.
 
 ## Verification and rollback
 
-[Production tests](../tests/test_group_chat.py) cover routing, rights, failure, cost bounds, queued guidance, abrupt process loss and delivery beyond 100,000 characters. [Browser tests](../tests/test_concile_ui_group_chat.py) cover preview, dispatch, reload and failed sends. The [earlier experiment](GRUPPENCHAT-PROTOTYP-2026-12-15.md) records the motivation and its limitations. The live comparison now uses the production group dispatcher.
+[Auto tests](../tests/test_auto_chat.py) cover continuation and direct handoffs. [Group tests](../tests/test_group_chat.py) cover routing, rights, failure, Stop and delivery. [Browser tests](../tests/test_concile_ui_group_chat.py) cover the preview, settings and recovery. [Archive tests](../tests/test_work_archive.py) check retrieval and stale clients.
 
-A room can switch to Manual immediately for future messages. To roll back the release, wait until the worker is idle, stop it, restore the prior runtime and plugin together, then verify the worker version. No database schema change is required. Earlier versions treat the unrecognized group setting as off.
+Choose Manual immediately to limit future messages to one round. For a software rollback, wait for the worker to go idle, back up the database, stop the worker and restore the previous runtime and plugin together. Verify the version and reopen the client. Version 1.5 uses the same database schema as 1.4.2. An older client can apply its earlier Work rules to stored entries again.

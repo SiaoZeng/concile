@@ -1,6 +1,6 @@
 {
   "name": "concile",
-  "version": "1.4.2",
+  "version": "1.5.0",
   "description": "Standalone Multi-Provider Chat (Antigravity + ChatGPT/Codex + Claude Code + Hermes) with shared workspace access and synchronized history.",
   "author": {
     "name": "Jan"

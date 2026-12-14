@@ -5,7 +5,7 @@
 **Standalone Multi-Provider AI Group Chat & Consensus Workspace**  
 for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and **Hermes Desktop / CLI**
 
-[![Version](https://img.shields.io/badge/version-1.4.2-1A73E8)](#)
+[![Version](https://img.shields.io/badge/version-1.5.0-1A73E8)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-3776AB)](#)
 [![Protocol](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
@@ -30,26 +30,21 @@ for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and
 
 | Mode | What happens after I send? |
 |---|---|
-| **Group chat** (default) | Active agents reply in order. Start with an exact `@handle` to choose the recipient. A reply starting with one peer address requests another turn. Once the queue is empty the chat goes idle, even at ∞. |
+| **Auto: Until Done** (default) | An agent can continue its own task without an `@` mention or ask a peer for a reply. The run ends when all participants finish and no requests remain. Human input or stalled progress can pause it. |
+| **Group chat** | Active agents reply in order. Start with an exact `@handle` to choose the recipient. A reply starting with one peer address requests another turn. Once the queue is empty the chat goes idle, even at ∞. |
 | **Manual** | The selected agents answer for one round. |
-| **Auto: Until Done** | Autopilot evaluates progress and can ask for more replies. A human decision, unresolved work or lack of progress can pause the run even at ∞. |
 
 **Next run** sets a maximum. Choose ∞ (the new room default), 3, 6, 12, 30, 60 or 120 rounds. Group chat also offers 1. The room remembers both settings across clients. Each model call may cost credits. Use Stop to end a chain of replies.
 
-Open **Work** in the header when items are pending or in provider settings when the list is empty. Opening the list and finishing an external job both leave the chat idle. See [examples and recovery](docs/GROUP-CHAT.md).
+Existing rooms keep their settings. Check the mode and access level before sending. Each automatic follow-up uses the selected agents’ permissions. For a single reply from each selected agent, choose Manual. See [examples and recovery](docs/GROUP-CHAT.md).
 
 ### Features
 
 - **Single-Layer Anti-Recursion & Lean MCP Diet:** `concile` MCP lives strictly on the host layer (`CONCILE_CHILD_SEAT=1` prevents child seats from spawning recursive Concile servers), and rooms default to `Lean MCPs` (toggleable to `Full MCPs` per room) with quick room-wide Effort & `/compact` controls.
 - **Shared Cross-Host State:** All desktop hosts share one local SQLite WAL database (`~/.concile/concile.db`, created empty on first launch) through a user-private single-owner worker (`~/.concile/run/worker.sock`, `0700`/`0600`).
-- **Zero External Python Runtime Dependencies:** Runs cleanly on pure **Python 3.9+ stdlib** and ships a pre-built, single-file, zero-network UI (`ui/dist/concile.html`, `510.8 KiB`, strict CSP `default-src 'none'`).
+- **Zero External Python Runtime Dependencies:** Runs cleanly on pure **Python 3.9+ stdlib** and ships a pre-built, single-file, zero-network UI (`ui/dist/concile.html`, strict CSP `default-src 'none'`).
 - **Context management** includes native auto-compaction for long sessions. Codex defaults to [hybrid compaction](docs/compaction-strategies.md). Concile checks the thread before sending waiting input and follows active native goals.
-- When Autopilot is waiting for tracked work, open **Work** to see outstanding jobs, requests and decisions. This action uses no model credits. A due date alone is a reminder. Link duplicate observations only after confirming the same external attempt.
-- The panel flags possible duplicates by scoped reference or matching host and path. A status records the last observation. Use **New evidence** to update an unchanged status. Eligible read-only seats can run one confirmed check for an undated or overdue job.
-- A seat can submit technical evidence. You accept the job. **Accept only** records the result without a model call. On the last review of a paused chat, **Accept and resume** asks you to confirm the participants and possible model charges.
-- **Resume teamwork** starts a confirmed Autopilot session with the original participants for independent work while external jobs continue. It leaves reviews open.
-- A job keeps its technical evidence when you accept it. Confirmed seats receive the complete record after secret redaction. Check the effective access, possible charges and round limit before starting. Delivered drafts move to history with a receipt.
-- **Ask for status** requests a single chat round from the assigned seats, with the displayed room permissions. Confirm the scope and potential charges first. Autopilot stays paused. An addressed result can reach a seat that finished earlier, and simple acknowledgements end the exchange.
+- Rooms with older records show a read-only **Work archive** in provider settings. Archived entries cannot pause a run. Finishing an external process alone does not restart an idle conversation.
 - **Model context** — Set the requested Codex window, an Antigravity ACP budget and [automatic compaction thresholds](docs/compaction-strategies.md) by provider instance and model. The context indicator shows the last window reported by the provider.
 - Interactive ACP Autopilot turns warn after five quiet minutes and pause after fifteen without progress. Active tools and pending approvals are exempt. Set `CONCILE_IDLE_TIMEOUT=0` to allow extended silence.
 - When a seat explicitly requests discussion or hands work to a busy peer in a different round, Autopilot tries live steering where supported. After 15 minutes it reports the delay or lets the requester take one independent step within the round limit. The busy turn keeps running. Set `CONCILE_AUTOPILOT_DISCUSS_WAIT_S=0` to disable this deadline.

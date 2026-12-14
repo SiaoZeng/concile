@@ -289,22 +289,14 @@ export type WorkState = 'draft' | 'pending' | 'forwarded' | 'acknowledged' | 'ru
   'review' | 'blocked' | 'completed' | 'cancelled' | 'failed';
 
 export interface WorkItem {
-  draft_seen_seq?: number;
-  resume_digest?: string;
-  resume_targets?: string[];
-  match_id?: string;
-  match_reason?: 'reference' | 'location';
-  check_now_eligible?: boolean;
+  origin_seq?: number;
   duplicate_of?: string;
-  dependency_state?: string;
-  forward_claimed?: boolean;
   room_id: string;
   item_id: string;
   kind: 'request' | 'job' | 'decision';
   source: string;
   target: string;
   summary: string;
-  origin: string;
   reference: string;
   resource: string;
   depends_on: string;
@@ -312,39 +304,13 @@ export interface WorkItem {
   state: WorkState;
   revision: number;
   detail: string;
-  allowed_next: WorkState[];
-  check_eligible?: boolean;
-  check_status?: string;
   created_at: number;
   updated_at: number;
 }
 
-export interface WorkDraft {
-  reference?: string;
-  draft_id: string;
-  run_id: string;
-  source: string;
-  target: string;
-  summary: string;
-  signal: string;
-}
-
-export interface WorkReview {
-  digest: string;
-  targets: string[];
-  items: string[];
-  pause_seq: number;
-}
-
 export interface Snapshot {
-  work_review?: WorkReview | null;
-  work_team?: WorkReview | null;
-  work_items?: WorkItem[];
-  work_open?: number;
-  work_blockers?: Record<string, number>;
   work_total?: number;
   work_stamp?: number;
-  work_drafts?: WorkDraft[];
   incremental?: boolean;
   after_seq?: number;
   room: Room;

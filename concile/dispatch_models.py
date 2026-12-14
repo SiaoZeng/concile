@@ -149,7 +149,7 @@ class CreateRoomRequest(DispatchRequest):
     access_mode: str = field(default="full-access", metadata=_meta(**_ACCESS_MODE))
     serial_writers: bool = False
     mcp_profile: str = field(default="lean", metadata=_meta(**_MCP_PROFILE))
-    auto_mode: str = field(default="group", metadata=_meta(**_AUTO_MODE))
+    auto_mode: str = field(default="complete", metadata=_meta(**_AUTO_MODE))
     auto_max_rounds: Optional[int] = field(default=None, metadata=_meta(**_AUTO_MAX_ROUNDS))
     auto_compact: bool = True
 
@@ -222,91 +222,6 @@ class ConfirmGoalRequest(DispatchRequest):
     def check(self) -> None:
         if not self.goal_id or self.expected_goal_revision < 0:
             raise DispatchInputError(t("goal.resume_stale"))
-
-
-@dataclass(frozen=True)
-class WorkCreateRequest(DispatchRequest):
-    work_kind: str = field(default="", metadata=_meta(enum=["job", "request", "decision"]))
-    work_summary: str = ""
-    work_target: str = ""
-    work_reference: str = ""
-    work_due_at: Optional[float] = None
-    work_depends_on: str = ""
-    work_resource: str = ""
-
-    def check(self) -> None:
-        if self.work_kind not in ("job", "request", "decision") or not self.work_summary.strip() or not self.work_target:
-            raise DispatchInputError(t("ledger.work.invalid"))
-
-
-@dataclass(frozen=True)
-class WorkCheckRequest(DispatchRequest):
-    work_item_id: str = ""
-    work_revision: int = 0
-
-    def check(self) -> None:
-        if not self.work_item_id or self.work_revision < 1:
-            raise DispatchInputError(t("ledger.work.invalid"))
-
-
-@dataclass(frozen=True)
-class WorkScheduleRequest(WorkCheckRequest):
-    work_check_now: bool = False
-
-
-@dataclass(frozen=True)
-class WorkTeamRequest(DispatchRequest):
-    work_team_digest: str = ""
-
-    def check(self) -> None:
-        digest = self.work_team_digest
-        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
-            raise DispatchInputError(t("work.team_denied"))
-
-
-@dataclass(frozen=True)
-class WorkReviewRequest(DispatchRequest):
-    work_review_digest: str = ""
-
-    def check(self) -> None:
-        digest = self.work_review_digest
-        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
-            raise DispatchInputError(t("work.review_denied"))
-
-
-@dataclass(frozen=True)
-class WorkUpdateRequest(WorkCheckRequest):
-    work_state: str = ""
-    work_detail: str = ""
-    work_resume_digest: str = ""
-
-    def check(self) -> None:
-        super().check()
-        token = self.work_resume_digest
-        if token and (self.work_state != "completed" or len(token) != 64 or any(c not in "0123456789abcdef" for c in token)):
-            raise DispatchInputError(t("work.resume_denied"))
-        if not self.work_state or self.work_state == "forwarded":
-            raise DispatchInputError(t("ledger.work.invalid"))
-
-
-@dataclass(frozen=True)
-class WorkLinkRequest(WorkCheckRequest):
-    work_duplicate_of: str = ""
-    work_other_revision: int = 0
-
-    def check(self) -> None:
-        super().check()
-        if not self.work_duplicate_of or self.work_duplicate_of == self.work_item_id or self.work_other_revision < 1:
-            raise DispatchInputError(t("ledger.work.invalid"))
-
-
-@dataclass(frozen=True)
-class WorkForwardRequest(DispatchRequest):
-    work_draft_id: str = ""
-
-    def check(self) -> None:
-        if not self.work_draft_id:
-            raise DispatchInputError(t("ledger.work.invalid"))
 
 
 @dataclass(frozen=True)
@@ -666,13 +581,6 @@ REQUEST_TYPES: Dict[str, Type[DispatchRequest]] = {
     "fork_room": ForkRoomRequest,
     "copy_room": CopyRoomRequest,
     "confirm_goal": ConfirmGoalRequest,
-    "work_create": WorkCreateRequest,
-    "work_update": WorkUpdateRequest,
-    "work_review": WorkReviewRequest,
-    "work_team": WorkTeamRequest,
-    "work_link": WorkLinkRequest,
-    "work_forward": WorkForwardRequest,
-    "work_check": WorkScheduleRequest,
     "request_context_gap": RequestContextGapRequest,
     "update_seats": UpdateSeatsRequest,
     "set_access_all": SetAccessAllRequest,
@@ -881,7 +789,6 @@ class SendRequest:
     client_request_id: Optional[str] = None
     scheduled_limits: Optional[Dict[str, float]] = None
     work_check_id: str = ""
-    work_resume: Optional[Union[WorkUpdateRequest, WorkReviewRequest, WorkTeamRequest]] = None
     confirmed_resume_revision: Optional[int] = None
     reserved_request: Optional[Tuple[str, str]] = None
     workflow_id: str = ""

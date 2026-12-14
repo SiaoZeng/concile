@@ -79,7 +79,7 @@ def test_prior_handoff_does_not_hide_a_job_start_from_the_outgoing_seat(tmp_path
                                 '[CONCILE_STATUS status=done to=@codex reason="Export started"]')
         h.providers["codex"].default_text = 'Agreed.\n[CONCILE_STATUS status=done to=@pi]'
         result = h.finish(h.send_async("@codex Review"))
-        assert result["autopilot"]["stop_reason"] == "work_pending"
+        assert result["autopilot"]["stop_reason"] == "quorum_done"
         assert len(h.providers["pi"].calls) == 1
         assert len(h.providers["codex"].calls) == 2
         assert "Started export." in h.providers["codex"].calls[1]["prompt"]
@@ -110,15 +110,6 @@ def _drive(handles, monkeypatch, *, cap=0, ws_changed=True):
     return co, finish, launches
 
 
-def test_new_job_evidence_can_return_once_even_with_continual_activity(monkeypatch):
-    co, finish, launches = _drive(("a", "b"), monkeypatch)
-    finish(1, _reply("a", "b"), {"ok": True, "handle": "b", "text": "[CONCILE_STATUS status=done]"})
-    finish(2, _reply("b", "a", work_changed=True))
-    finish(3, _reply("a", "b", work_changed=True))
-    assert [launch.targets for launch in launches] == [("b",), ("a",)]
-    assert co.summary.stop_reason == "quorum_done"
-
-
 def test_a_third_addressee_is_distinct_from_an_echo(monkeypatch):
     co, finish, launches = _drive(("a", "b", "c"), monkeypatch)
     co.state.done_seats.update(("b", "c"))
@@ -129,15 +120,11 @@ def test_a_third_addressee_is_distinct_from_an_echo(monkeypatch):
     assert co.summary.stop_reason == "quorum_done"
 
 
-@pytest.mark.parametrize("kind", ["handoff", "request"])
-def test_new_work_can_request_another_turn(monkeypatch, kind):
+def test_new_handoff_can_request_another_turn(monkeypatch):
     co, finish, launches = _drive(("a", "b"), monkeypatch)
     co.state.done_seats.add("b")
     finish(1, _reply("a", "b"))
-    if kind == "handoff":
-        finish(2, _reply("b", "a", "handoff"))
-    else:
-        finish(2, _reply("b", "a", work_items=[{"kind": "request", "target": "a", "item_id": "1"}]))
+    finish(2, _reply("b", "a", "handoff"))
     assert [launch.targets for launch in launches] == [("b",), ("a",)]
 
 
@@ -163,17 +150,16 @@ def test_lean_done_relay_policy():
     from concile.turns.done_relay import DoneRelay
 
     rows = (Path(__file__).parent / "fixtures" / "done_relay.txt").read_text().strip()
-    assert len(rows) == 16
-    for (self_target, seen, changed, returned), expected in zip(product([False, True], repeat=4), rows):
+    assert len(rows) == 4
+    for (self_target, seen), expected in zip(product([False, True], repeat=2), rows):
         target = "a" if self_target else "b"
-        path = DoneRelay(frozenset({target}) if seen else frozenset(), returned)
-        follow = path.follow("a", target, changed)
-        assert ("-" if follow is None else str(int(follow.returned))) == expected
+        path = DoneRelay(frozenset({target}) if seen else frozenset())
+        assert (path.follow("a", target) is not None) == (expected == "1")
 
 
 @pytest.mark.parametrize("changed", [False, True])
 @pytest.mark.parametrize("first", ["pi", "codex"])
-def test_only_accepted_job_evidence_grants_the_return_hop(tmp_path, monkeypatch, changed, first):
+def test_old_job_marker_never_grants_a_return_hop(tmp_path, monkeypatch, changed, first):
     import json
 
     h = Harness(tmp_path, monkeypatch, gates=["pi", "codex"], auto_mode="complete", auto_max_rounds=0)
@@ -190,9 +176,9 @@ def test_only_accepted_job_evidence_grants_the_return_hop(tmp_path, monkeypatch,
         box = h.send_async("Check the export")
         _finish_first_wave(h, first)
         result = h.finish(box)
-        assert result["autopilot"]["stop_reason"] == "work_pending"
-        assert len(h.providers["pi"].calls) == 2 and len(h.providers["codex"].calls) == 1 + int(changed)
-        assert h.log.get_work_item(h.room_id, item["item_id"])["state"] == ("review" if changed else "running")
+        assert result["autopilot"]["stop_reason"] == "quorum_done"
+        assert len(h.providers["pi"].calls) == 2 and len(h.providers["codex"].calls) == 1
+        assert h.log.get_work_item(h.room_id, item["item_id"])["state"] == "running"
     finally:
         h.close()
 
@@ -212,25 +198,11 @@ def test_exact_receipt_settles_the_old_cause_only(monkeypatch, reverse):
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_coalesced_outcomes_do_not_reset_a_return_allowance(monkeypatch, reverse):
+def test_coalesced_outcomes_ignore_legacy_work_flags(monkeypatch, reverse):
     co, finish, launches = _drive(("a", "b", "c"), monkeypatch)
     co.state.done_seats.add("b")
     pair = [_reply("a", "b"), _reply("c", "b")]
     finish(1, *(reversed(pair) if reverse else pair))
     finish(2, _reply("b", "a,@c", work_changed=True))
-    finish(3, _reply("a", "b", work_changed=True), _reply("c", "b", work_changed=True))
-    assert [launch.targets for launch in launches] == [("b",), ("a", "c")]
+    assert [launch.targets for launch in launches] == [("b",)]
     assert co.summary.stop_reason == "quorum_done"
-
-
-def test_repeated_evidence_signature_still_hits_stagnation():
-    def decide(changed, prev=""):
-        return evaluate_autopilot_round(
-            auto_mode="complete", round_num=3, max_rounds=0, results=[_reply("a", "b")],
-            enabled_handles=["a", "b"], done_seats={"b"}, dissent=None, workspace_changed=False,
-            work_changed=changed, no_progress_streak=1 if prev else 0, prev_progress_sig=prev)
-
-    ordinary = decide(False)
-    fresh = decide(True, ordinary["progress_sig"])
-    assert fresh["reason_code"] == "peer_handoff"
-    assert decide(True, fresh["progress_sig"])["reason_code"] == "stagnation"

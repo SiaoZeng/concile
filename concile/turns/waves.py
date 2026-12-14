@@ -28,9 +28,8 @@ import functools
 import itertools
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from concile.dispatch_models import WorkReviewRequest, WorkTeamRequest, WorkUpdateRequest
 from concile.i18n import error_text, t, use_locale
 from concile.log import get_logger
 from concile.orchestrator_common import detect_dissent
@@ -124,6 +123,7 @@ class WaveLaunch:
     serial_writers: Optional[bool]  # None: the room's setting
     stream: bool
     group_inputs: Tuple[int, ...] = ()
+    addressed: Dict[str, Tuple[int, ...]] = field(default_factory=dict)
 
 
 @dataclass(eq=False)
@@ -140,7 +140,6 @@ class AutopilotSession:
     run_id: str = ""
     run_ids: Set[str] = field(default_factory=set)
     wakeup_cb: Optional[Callable[[], None]] = None  # re-enters the coordinator (stop, supersession, close)
-    confirmed_work: Dict[str, str] = field(default_factory=dict)  # work item -> source run
     rolling_multi_writer: bool = False  # parallel writers of a rolling session share the workspace
     late_continuations: Dict[str, List[str]] = field(default_factory=dict)  # receiving seat -> late sources
 
@@ -171,12 +170,11 @@ class WaveSpec:
     durable_goal_run: bool = False
     scheduled_limits: Optional[Dict[str, float]] = None
     work_check_id: str = ""
-    work_resume: Optional[Union[WorkUpdateRequest, WorkReviewRequest, WorkTeamRequest]] = None
-    accepted_question: Optional[Dict[str, Any]] = None
     confirmed_resume_revision: Optional[int] = None
     workflow_verify_only: bool = False
     # Autopilot continuation (set by the coordinator)
     group_inputs: Tuple[int, ...] = ()
+    addressed: Dict[str, Tuple[int, ...]] = field(default_factory=dict)
     ap_session: Optional[AutopilotSession] = None
     round_id: str = ""
     prompt_override: str = ""
@@ -251,6 +249,7 @@ class WaveContext:
     ap_late_results: Tuple[str, ...] = ()
     ap_prompt_override: str = ""
     group_inputs: Tuple[int, ...] = ()
+    addressed: Dict[str, Tuple[int, ...]] = field(default_factory=dict)
     deadline_timer: Optional[threading.Timer] = None
     queue_order: int = field(default_factory=lambda: next(_WAVE_ORDER))  # FIFO position of this run's seat turns
     results: List[Dict[str, Any]] = field(default_factory=list)

@@ -108,7 +108,7 @@ def _turn(*, provider: str = NATIVE_PROVIDER, slash: str = "", instance: Any = N
     w = SimpleNamespace(
         work_check_id="",
         room_id="room_1", run_id="run_1", round_id="rnd_1", mode="chat", run_locale="en", autopilot_active=False,
-        group_chat=False, group_sources=lambda: (),
+        group_chat=False, group_sources=lambda: (), addressed={},
         all_enabled_handles=["seat"], ap_round=0, ap_max_rounds=0, active_workflow_id="",
         question_ev={"seq": question_seq, "event_id": "ev_q"}, confirmed_resume_revision=None,
         res_lock=threading.Lock(), results=[], seat_cancelled=lambda _handle: cancelled,

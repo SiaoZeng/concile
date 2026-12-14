@@ -276,13 +276,18 @@ def test_request_context_gap_rpc_reserves_one_actual_delivery(tmp_path):
             assert reply["structuredContent"]["seat_sessions"]["codex"]["context_gaps"][0]["requested"]
             assert dispatch(**args)["isError"]
             assert len(provider.turn_calls) == 1
+            before_review = log.list_events(rid)[-1]["seq"]
             send("@codex /review check auth")
-            assert "delivered_ranges" not in log.list_events(rid)[-1]["metadata"]
+            assert all("delivered_ranges" not in e["metadata"] for e in log.list_events(rid, after_seq=before_review))
             assert log.get_seat_session(rid, "codex")["context_gaps"] == [{**gap, "requested": True}]
+            before_delivery = log.list_events(rid)[-1]["seq"]
             second = send("Proceed")
             assert second.count("UNSEEN_PASSAGE") == 1 and "FIRST" not in second and "LAST" not in second
             assert not log.get_seat_session(rid, "codex").get("context_gaps")
-            delivered, = log.list_events(rid)[-1]["metadata"]["delivered_ranges"]
+            # Auto appends a closing note. The delivery receipt belongs to the agent reply.
+            reply, = [e for e in log.list_events(rid, after_seq=before_delivery)
+                      if e["author_seat"] == "codex" and e["kind"] == "proposal"]
+            delivered, = reply["metadata"]["delivered_ranges"]
             assert delivered["seq"] == seq and delivered["ranges"] == gap["missing"]
             assert dispatch(**args)["isError"]
             assert "UNSEEN_PASSAGE" not in send("Continue")

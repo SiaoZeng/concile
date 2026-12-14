@@ -178,13 +178,6 @@ def test_typed_views_reproduce_the_legacy_normalization():
 
 # The smallest payload each action accepts (its required fields and action checks satisfied).
 _MINIMAL: Dict[str, Dict[str, Any]] = {
-    "work_create": {"work_kind": "job", "work_summary": "Review the output", "work_target": "alpha"},
-    "work_link": {"work_item_id": "wi_ab", "work_revision": 1, "work_duplicate_of": "wi_cd", "work_other_revision": 2},
-    "work_update": {"work_item_id": "wi_ab", "work_revision": 1, "work_state": "completed"},
-    "work_forward": {"work_draft_id": "work_123"},
-    "work_review": {"work_review_digest": "a" * 64},
-    "work_team": {"work_team_digest": "a" * 64},
-    "work_check": {"work_item_id": "wi_ab", "work_revision": 1},
     "confirm_goal": {"goal_id": "goal_a", "expected_goal_revision": 2},
     "request_context_gap": {"seat_handle": "alpha", "seq": 2, "revision": "a"},
     "send": {"prompt": "x"}, "record_decision": {"prompt": "x"}, "update_seats": {"seat_configs": [{}]},
@@ -193,7 +186,7 @@ _MINIMAL: Dict[str, Dict[str, Any]] = {
     "delete_attachment": {"attachment_id": "a"}, "search": {"query": "abc"}, "export_room": {"room_id": "r"},
     "import_room": {"document": "{}"}, "export_room_chunk": {"room_id": "r"},
 }
-_VALID_SAMPLES = {"work_team_digest": "a" * 64, "work_review_digest": "a" * 64, "work_resume_digest": "a" * 64, "subaction": "list", "locale": "de", "chunk_bytes": 64 * 1024}
+_VALID_SAMPLES = {"subaction": "list", "locale": "de", "chunk_bytes": 64 * 1024}
 
 
 def _sample(name: str, schema: Dict[str, Any]) -> Any:

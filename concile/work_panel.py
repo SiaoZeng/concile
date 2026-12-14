@@ -1,111 +1,65 @@
-"""Bounded, decision-first work pages and human reconciliation of two observations."""
+"""Read-only archive of records saved by earlier versions of Concile."""
 from __future__ import annotations
 
-import time
-from typing import Any, Dict, List
+import json
+import sqlite3
+from typing import Any, Dict
 
 from concile.i18n import keyed_error
-from concile.work_drafts import annotate_drafts
-from concile.work_resume import resume_offer, review_offer
-from concile.work_references import annotate_matches
-from concile.ledger_work import TERMINAL_WORK_STATES, WorkItemError, _as_item, _get, _ROOM, _SELECT, blocker_counts
+from concile.ledger_work import WorkItemError
+from concile.redaction import redact_nested
 
-_PAGE_SIZE = 100
+# Leave space for the MCP envelope under the 1 MiB host limit. JSON fragments can
+# double in size when their quotes and backslashes are escaped in the envelope.
+_PAGE_BYTES = 900 * 1024
+_CHUNK_SIZE = _PAGE_BYTES // 2
 
 
-def read_panel(log: Any, rid: str, page: int, candidates: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Read counts, rows and draft identities from the same SQLite snapshot."""
-    if type(page) is not int or not 0 <= page < 2**53:
-        raise keyed_error(WorkItemError, "ledger.work.invalid")
+def _summary(conn: sqlite3.Connection, rid: str) -> Dict[str, Any]:
+    total, updated = conn.execute(
+        "SELECT COUNT(*), MAX(updated_at) FROM work_items WHERE room_id=?", (rid,)
+    ).fetchone()
+    return {"work_total": total, "work_stamp": updated or 0}
+
+
+def archive_summary(log: Any, rid: str) -> Dict[str, Any]:
+    """Normal chat polls need only know whether the room has an archive."""
     with log._read() as conn:
-        # A single read establishes the empty snapshot and avoids loading any job metadata.
-        if not conn.execute("SELECT 1 FROM work_items WHERE room_id=? LIMIT 1", (rid,)).fetchone():
-            return {"work_total": 0, "work_open": 0, "work_blockers": {},
-                    "work_items": [], "work_drafts": candidates}
+        return _summary(conn, rid)
+
+
+def read_archive(log: Any, rid: str, offset: int, chunk: int) -> Dict[str, Any]:
+    """Load complete records newest first. Advance the offset by the number of records received."""
+    if any(type(n) is not int or not 0 <= n < 2**53 for n in (offset, chunk)):
+        raise keyed_error(WorkItemError, "ledger.work.invalid")
+    items = []
+    size = 0
+    with log._read() as conn:
         conn.execute("BEGIN")
         try:
-            total, opened, stamp = conn.execute(
-                """SELECT COUNT(*), COUNT(CASE WHEN state NOT IN ('completed','failed','cancelled') THEN 1 END), MAX(updated_at)
-                   FROM work_items WHERE room_id=?""", (rid,)
-            ).fetchone()
-            if not total:
-                return {"work_total": 0, "work_stamp": 0, "work_blockers": {}, "work_open": 0, "work_page": page,
-                        "work_items": [], "work_drafts": candidates}
-            counts = blocker_counts(conn, rid)
-            offer = team = None
-            if counts["job"]:
-                review, running, waiting = conn.execute(
-                    """SELECT COUNT(CASE WHEN w.state='review' AND (w.depends_on IS NULL OR parent.state='completed')
-                                         THEN 1 END),
-                              COUNT(CASE WHEN w.state='running' THEN 1 END),
-                              COUNT(CASE WHEN w.state='waiting' THEN 1 END)
-                       FROM work_items w LEFT JOIN work_items parent
-                         ON parent.item_id=w.depends_on AND parent.room_id=w.room_id
-                       WHERE w.room_id=? AND w.kind='job'""", (rid,)
-                ).fetchone()
-                if review:
-                    counts["review"] = review
-                if running or waiting:
-                    counts.update(observing=running + waiting, running=running, waiting=waiting)
-            # A receipt may be on any page. Resolve identities once for this snapshot,
-            # without fetching the bodies of unrelated work items.
-            recorded = [dict(row, allowed_next=[]) for row in conn.execute(
-                """SELECT item_id, source, target, state, origin, origin_seq FROM work_items
-                   WHERE room_id=? AND state='draft' AND origin_seq IS NOT NULL""", (rid,)
-            )]
-            annotate_drafts(conn, rid, recorded)
-            seen = {d["item_id"]: d["draft_seen_seq"] for d in recorded if "draft_seen_seq" in d}
-            opened -= len(seen)
-            rows = conn.execute(_SELECT + """WHERE w.room_id=?
-                ORDER BY w.state IN ('completed','failed','cancelled'), w.state='draft',
-                         w.kind!='decision', w.kind!='job', w.state!='review', w.created_at DESC, w.rowid DESC
-                LIMIT ? OFFSET ?""", (rid, _PAGE_SIZE, _PAGE_SIZE * page)).fetchall()
-            items = [_as_item(row) for row in rows]
-            for item in items:
-                if item["item_id"] in seen:
-                    item.update(draft_seen_seq=seen[item["item_id"]], allowed_next=[])
-            if not page and counts.get("observing"):
-                candidate = review_offer(conn, log, rid)
-                if candidate and set(candidate["items"]).issubset(i["item_id"] for i in items):
-                    offer = candidate
-                    continuation = review_offer(conn, log, rid, team=True)
-                    if continuation and set(continuation["items"]).issubset(i["item_id"] for i in items):
-                        team = continuation
-            if counts["job"] > 1:
-                annotate_matches(conn, rid, items)
-            elif counts.get("review") and not counts["decision"] and not counts["request"]:
-                for item in items:
-                    if item["kind"] == "job" and item["state"] == "review":
-                        item.update(resume_offer(conn, log, rid, item))
+            page = {"room_id": rid, "work_page": offset, "work_items": items, **_summary(conn, rid)}
+            rows = conn.execute(
+                """SELECT item_id,room_id,kind,source,target,summary,reference,due_at,state,detail,revision,
+                          created_at,updated_at,origin_seq,duplicate_of,depends_on,resource
+                   FROM work_items WHERE room_id=? ORDER BY created_at DESC,rowid DESC LIMIT 100 OFFSET ?""",
+                (rid, offset),
+            )
+            for row in rows:
+                item = redact_nested(dict(row))
+                raw = json.dumps(item, ensure_ascii=True)
+                if size + len(raw) + 2 > _PAGE_BYTES:
+                    if items:
                         break
-            drafts = [d for d in candidates if not conn.execute(
-                "SELECT 1 FROM work_items WHERE room_id=? AND origin=?", (rid, d["draft_id"])
-            ).fetchone()]
+                    count = (len(raw) + _CHUNK_SIZE - 1) // _CHUNK_SIZE
+                    if chunk >= count:
+                        raise keyed_error(WorkItemError, "ledger.work.invalid")
+                    start = chunk * _CHUNK_SIZE
+                    return dict(page, work_chunk=chunk, work_chunk_count=count,
+                                work_json_chunk=raw[start:start + _CHUNK_SIZE])
+                items.append(item)
+                size += len(raw) + 2
+            if chunk:
+                raise keyed_error(WorkItemError, "ledger.work.invalid")
+            return page
         finally:
             conn.rollback()
-    return {"work_team": team, "work_review": offer, "work_blockers": counts, "work_total": total, "work_stamp": stamp, "work_open": opened,
-            "work_items": items, "work_drafts": drafts}
-
-
-def reconcile_job(log: Any, rid: str, duplicate: str, revision: int, canonical: str, other_revision: int) -> None:
-    """A human has identified the same external attempt. Never decide this from a PID or summary."""
-    with log._write() as conn:
-        if duplicate == canonical or not conn.execute(_ROOM, (rid,)).fetchone():
-            raise keyed_error(WorkItemError, "ledger.work.invalid")
-        for iid, rev in ((duplicate, revision), (canonical, other_revision)):
-            row = _get(conn, rid, iid)
-            if (row is None or row["kind"] != "job" or row["state"] in TERMINAL_WORK_STATES
-                    or row["revision"] != rev or type(rev) is not int):
-                raise keyed_error(WorkItemError, "ledger.work.stale")
-        # Keep reservations and dependent work intact. A canonical observation cannot become a chain.
-        if conn.execute("""SELECT 1 FROM work_items WHERE room_id=? AND
-                (depends_on=? OR duplicate_of=? OR (item_id=? AND (resource<>'' OR depends_on IS NOT NULL)))""",
-                (rid, duplicate, duplicate, duplicate)).fetchone():
-            raise keyed_error(WorkItemError, "ledger.work.dependency")
-        if conn.execute("""SELECT 1 FROM schedules WHERE room_id=? AND instr(schedule_id, 'sch_check_' || ? || '_')=1
-                           AND status IN ('claimed','dispatching','needs_reconcile')""", (rid, duplicate)).fetchone():
-            raise keyed_error(WorkItemError, "ledger.work.stale")
-        now = time.time()
-        conn.execute("""UPDATE work_items SET state='cancelled', duplicate_of=?, revision=revision+1, updated_at=?
-                        WHERE room_id=? AND item_id=?""", (canonical, now, rid, duplicate))
-        conn.execute("UPDATE rooms SET updated_at=? WHERE room_id=?", (now, rid))

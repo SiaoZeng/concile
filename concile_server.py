@@ -163,9 +163,10 @@ class ConcileServer(ServerDispatchMixin):
         pass `wait_ms` to block until something changes (long-poll).
         """
         req_room = str(args.get("room_id") or "")
-        if "work_page" in args:
-            panel = self.orch.catalog.work_page(req_room, args["work_page"])
-            return {"text": json.dumps({"work_page": panel["work_page"]}), "structured": panel}
+        if "work_page" in args or "work_chunk" in args:
+            panel = self.orch.catalog.work_page(req_room, args.get("work_page"), args.get("work_chunk", 0))
+            # Archive records are redacted before slicing into independent transport fragments.
+            return {"text": json.dumps({"work_page": panel["work_page"]}), "structured": panel, "pre_redacted": True}
         return self._room_snapshot(req_room, args)
 
     def _room_snapshot(self, req_room: str, args: Dict[str, Any]) -> Dict[str, Any]:

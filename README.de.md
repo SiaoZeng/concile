@@ -5,7 +5,7 @@
 **Eigenständiger Multi-Provider-KI-Gruppenchat & Konsens-Arbeitsbereich**  
 für **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop** und **Hermes Desktop / CLI**
 
-[![Version](https://img.shields.io/badge/Version-1.4.2-1A73E8)](#)
+[![Version](https://img.shields.io/badge/Version-1.5.0-1A73E8)](#)
 [![Lizenz: MIT](https://img.shields.io/badge/Lizenz-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20nur%20Stdlib-3776AB)](#)
 [![Protokoll](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
@@ -30,26 +30,21 @@ Mit **Concile** arbeitest du mit **Antigravity**, **ChatGPT / Codex**, **Claude 
 
 | Modus | Was geschieht nach dem Senden? |
 |---|---|
-| **Gruppenchat** (Standard) | Die aktiven Agenten antworten nacheinander. Mit einem exakten `@Namen` am Anfang wählst du den Empfänger. Beginnt eine Antwort mit der Adresse eines anderen Agenten, kommt dieser zu Wort. Ist die Warteschlange leer, endet der Austausch auch bei ∞. |
+| **Auto: Bis fertig** (Standard) | Ein Agent kann ohne `@` an seiner Aufgabe weiterarbeiten oder eine Antwort von einem anderen Agenten anfordern. Der Lauf endet, sobald alle fertig sind und keine Übergabe aussteht. Rückfragen an dich oder fehlender Fortschritt können ihn anhalten. |
+| **Gruppenchat** | Die aktiven Agenten antworten nacheinander. Mit einem exakten `@Namen` am Anfang wählst du den Empfänger. Beginnt eine Antwort mit der Adresse eines anderen Agenten, kommt dieser zu Wort. Ist die Warteschlange leer, endet der Austausch auch bei ∞. |
 | **Manuell** | Die ausgewählten Agenten antworten eine Runde lang. |
-| **Auto: Bis fertig** | Der Autopilot beurteilt den Fortschritt und kann weitere Antworten anfordern. Er kann auch bei ∞ wegen offener Aufgaben, einer nötigen Entscheidung oder fehlenden Fortschritts pausieren. |
 
 **Nächster Lauf** setzt eine Obergrenze. Zur Wahl stehen ∞ (Standard für neue Räume), 3, 6, 12, 30, 60 oder 120 Runden. Der Gruppenchat bietet zusätzlich 1. Der Raum speichert Modus und Grenze für alle Fenster. Jeder Modellaufruf kann Kosten verursachen. Mit Stopp beendest du eine Folge von Antworten.
 
-**Aufgaben** findest du bei offenen Einträgen oben im Chat, bei leerer Liste in den Anbieter-Einstellungen. Die Liste zu öffnen oder einen externen Prozess abzuschließen startet keine neue Runde. Siehe [Gruppenchat](docs/GROUP-CHAT.md) und [Langzeitaufträge](docs/LANGZEITAUFTRAEGE.md).
+Bestehende Räume behalten ihre Einstellungen. Prüfe vor dem Senden den Modus und die Zugriffsrechte. Auch automatische Folgerunden nutzen die Rechte der jeweiligen Agenten. Siehe [Gesprächsablauf](docs/GROUP-CHAT.md) und [Langzeitaufträge](docs/LANGZEITAUFTRAEGE.md).
 
 ### Funktionen
 
 - **Single-Layer Anti-Recursion & Lean MCP-Diät:** `concile` MCP läuft ausschließlich auf der Host-Ebene (`CONCILE_CHILD_SEAT=1` verhindert rekursive Child-Server), und Räume starten im schnellen `Lean MCPs`-Profil (pro Raum auf `Full MCPs` umschaltbar) inkl. 1-Klick-Effort-Wahl & `/compact`-Kontextanzeige.
 - **Host-übergreifend synchronisiert:** Alle Desktop-Clients teilen sich eine lokale SQLite-WAL-Datenbank (`~/.concile/concile.db`, wird beim ersten Start sauber neu angelegt) über einen langlebigen, benutzerprivaten Worker (`~/.concile/run/worker.sock`, Rechte `0700`/`0600`).
-- **Keine externen Python-Laufzeitabhängigkeiten:** Läuft vollständig auf der **Python 3.9+ Standardbibliothek** und liefert ein vorgebautes, netzwerkfreies Single-File-UI-Bundle (`ui/dist/concile.html`, `510.8 KiB`, strikte CSP `default-src 'none'`).
+- **Keine externen Python-Laufzeitabhängigkeiten:** Läuft vollständig auf der **Python 3.9+ Standardbibliothek** und liefert ein vorgebautes, netzwerkfreies Single-File-UI-Bundle (`ui/dist/concile.html`, strikte CSP `default-src 'none'`).
 - **Kontextverwaltung** umfasst die automatische Komprimierung langer Sitzungen. Codex verwendet standardmäßig die [hybride Komprimierung](docs/compaction-strategies.md). Concile prüft den Thread vor der Zustellung und verfolgt laufende native Goals.
-- Wenn der Autopilot auf offene Arbeit wartet, zeigt **Aufgaben** die Aufträge, Bitten und Entscheidungen im Raum. Das Öffnen verbraucht keine Modelltokens. Ein Termin allein ist eine Erinnerung. Ordne doppelte Meldungen nur zu, wenn sie denselben externen Versuch betreffen.
-- Die Liste markiert mögliche Duplikate anhand einer eindeutigen Referenz oder desselben Hosts und Pfads. Mit **Neuer Beleg** lässt sich der letzte Eintrag bei unverändertem Status aktualisieren. Für Aufträge ohne Termin oder mit verstrichenem Termin können geeignete Seats mit Lesezugriff nach Bestätigung einmal prüfen.
-- Ein Seat kann einen Prüfbeleg vorlegen. Die Abnahme liegt bei dir. **Nur abnehmen** speichert das Ergebnis ohne Modellaufruf. Bei der letzten offenen Prüfung eines pausierten Chats zeigt **Abnehmen und fortsetzen** vor deiner Bestätigung die Beteiligten und einen Kostenhinweis.
-- **Teamarbeit fortsetzen** startet nach Bestätigung den Autopiloten mit den ursprünglichen Beteiligten für unabhängige Schritte. Externe Aufträge können weiterlaufen. Abnahmen bleiben offen.
-- Bei der Abnahme bleibt der Prüfbeleg erhalten. Bestätigte Empfänger erhalten den vollständigen Auftrag nach der Geheimnisbereinigung. Prüfe vor einem Start die wirksamen Rechte, mögliche Kosten und das Rundenlimit. Zugestellte Entwürfe stehen mit Empfangsnummer im Verlauf.
-- **Stand abfragen** bittet die zuständigen Seats einmal um einen Bericht. Prüfe vor der Bestätigung die angezeigten Raumrechte und möglichen Kosten. Der Autopilot bleibt pausiert. Adressierte Ergebnisse erreichen auch früher fertig gewordene Seats. Reine Bestätigungen beenden den Austausch.
+- Frühere Einträge findest du im jeweiligen Raum im schreibgeschützten **Aufgabenarchiv** der Anbieter-Einstellungen. Sie blockieren keinen Lauf. Das Ende eines externen Prozesses allein startet keine neue Runde.
 - **Modellkontext** — Pro Instanz und Modell lassen sich das angefragte Codex-Fenster, ein lokales Budget für Antigravity ACP und die [Komprimierungsschwellen](docs/compaction-strategies.md) einstellen. Die Kontextanzeige zeigt die zuletzt gemeldete Fenstergröße.
 - Bei interaktiven ACP-Autopilot-Runden erscheint nach fünf Minuten ohne Fortschritt ein Hinweis. Nach 15 Minuten pausiert der Autopilot. Laufende Werkzeuge und offene Freigaben sind ausgenommen. Mit `CONCILE_IDLE_TIMEOUT=0` ist längere Stille erlaubt.
 - Bei einer ausdrücklichen Bitte um Diskussion oder Übergabe an einen beschäftigten Seat aus einer anderen Runde versucht der Autopilot nach Möglichkeit Live-Steering. Nach 15 Minuten meldet er die Verzögerung oder erlaubt dem fragenden Seat einen unabhängigen Schritt innerhalb des Rundenlimits. Der laufende Turn bleibt aktiv. Mit `CONCILE_AUTOPILOT_DISCUSS_WAIT_S=0` lässt sich diese Frist abschalten.

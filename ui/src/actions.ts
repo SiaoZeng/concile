@@ -232,14 +232,8 @@ export function snapshotPatch(snap: Snapshot, roomChanged: boolean): Partial<App
     pendingInteractions: list(snap.pending_interactions) || [],
     workspaceRecoveryInteractions: list(snap.workspace_recovery_interactions) || [],
     roomAttachments: keep('roomAttachments', list(snap.attachments), []),
-    workItems: keep('workItems', list(snap.work_items), []),
-    workReview: snap.work_review ?? null,
-    workTeam: snap.work_team ?? null,
-    workBlockers: keep('workBlockers', snap.work_blockers, null),
-    workOpen: keep('workOpen', snap.work_open, -1),
     workTotal: keep('workTotal', snap.work_total, 0),
-    workStamp: keep('workStamp', snap.work_stamp ?? 0, 0),
-    workDrafts: list(snap.work_drafts) || [],
+    workStamp: keep('workStamp', snap.work_stamp, 0),
     roomWorkflows: keep('roomWorkflows', list(snap.workflows), []),
     roomWorktrees: keep('roomWorktrees', list(snap.worktrees), []),
     latestRuns: keep('latestRuns', list(snap.runs), []),
@@ -610,7 +604,7 @@ async function dispatchMutation(args: Record<string, any>, patch?: SeatWrite['pa
   }
   const digest = safeDigestHex(JSON.stringify(args));
   let hash: string;
-  if (!slashStop && (args.action === 'send' || args.action === 'discuss' || args.action === 'work_review' || args.action === 'work_team' || args.work_resume_digest)) {
+  if (!slashStop && (args.action === 'send' || args.action === 'discuss')) {
     let cancel!: () => void;
     const stopped = new Promise<void>(resolve => { cancel = resolve; });
     const item = { room: args.room_id, cancel };
@@ -683,8 +677,7 @@ async function dispatchMutation(args: Record<string, any>, patch?: SeatWrite['pa
   const actName = String(args.action || '');
   // A late composer reply (including a fork) settles its original draft only. Poll the current
   // view for fresh state rather than replaying an old snapshot after A -> B -> A.
-  if (['send', 'discuss', 'steer_seat', 'upload_attachment', 'delete_attachment',
-       'work_create', 'work_update', 'work_link', 'work_forward', 'work_check', 'work_review', 'work_team'].includes(actName)
+  if (['send', 'discuss', 'steer_seat', 'upload_attachment', 'delete_attachment'].includes(actName)
       && (epoch !== S.roomEpoch || draft !== S.drafts.get(args.room_id)
           || (S.desiredRoomId && S.desiredRoomId !== args.room_id))) {
     if (S.desiredRoomId === args.room_id) void fetchState(args.room_id, true);

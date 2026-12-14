@@ -62,7 +62,7 @@ def test_room_autopilot_and_autocompact_settings_persist_and_fork(tmp_path: Path
             seat_configs=_two_seat_configs(),
             default_access_mode="full-access",
         )
-        assert room["auto_mode"] == "group"
+        assert room["auto_mode"] == "complete"
         assert room["auto_max_rounds"] == 0
         assert room["auto_compact"] is True
 
@@ -1148,6 +1148,7 @@ def test_codex_no_cumulative_fallthrough_session_reset_and_trailing_strip(
     try:
         room = log.create_room(
             title="ResumeResetRoom",
+            auto_mode="off",
             workspace_path=str(tmp_path),
             seat_configs=[_two_seat_configs()[1]],
             default_access_mode="full-access",
