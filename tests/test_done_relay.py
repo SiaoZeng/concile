@@ -36,19 +36,27 @@ def test_two_outputs_reach_both_seats_in_either_order(mode, first):
     assert result["next_targets"] == ["a", "b"] and result["done_seats"] == set()
 
 
+def _finish_first_wave(h, first):
+    # Both prompts must be projected before either reply arrives.
+    h.gates.wait_reached("pi")
+    h.gates.wait_reached("codex")
+    h.gates.release(first)
+    h.gates.wait_passed("note:waiting_inflight")
+    h.gates.release("codex" if first == "pi" else "pi")
+
+
 @pytest.mark.parametrize("first", ["pi", "codex"])
 def test_reciprocal_results_have_one_followup_each_even_with_persistent_acknowledgements(tmp_path, monkeypatch, first):
     second = "pi" if first == "codex" else "codex"
-    h = Harness(tmp_path, monkeypatch, gates=["second"], auto_mode="complete", auto_max_rounds=0)
+    h = Harness(tmp_path, monkeypatch, gates=["pi", "codex"], auto_mode="complete", auto_max_rounds=0)
     try:
         h.orch.autopilot.rolling_grace_s = 0
         for source, target in [(first, second), (second, first)]:
             provider = h.providers[source]
-            provider.script("reply", text=_reply(source, target)["text"], **({"gate": "second"} if source == second else {}))
+            provider.script("reply", text=_reply(source, target)["text"], gate=source)
             provider.default_text = f'Received.\n[CONCILE_STATUS status=done to=@{target}]'
         box = h.send_async("Review outputs")
-        h.gates.wait_passed("note:waiting_inflight")
-        h.gates.release("second")
+        _finish_first_wave(h, first)
         result = h.finish(box)
         assert result["autopilot"]["stop_reason"] == "quorum_done"
         assert result["autopilot"]["rounds"] == 2
@@ -164,10 +172,11 @@ def test_lean_done_relay_policy():
 
 
 @pytest.mark.parametrize("changed", [False, True])
-def test_only_accepted_job_evidence_grants_the_return_hop(tmp_path, monkeypatch, changed):
+@pytest.mark.parametrize("first", ["pi", "codex"])
+def test_only_accepted_job_evidence_grants_the_return_hop(tmp_path, monkeypatch, changed, first):
     import json
 
-    h = Harness(tmp_path, monkeypatch, auto_mode="complete", auto_max_rounds=0)
+    h = Harness(tmp_path, monkeypatch, gates=["pi", "codex"], auto_mode="complete", auto_max_rounds=0)
     try:
         h.orch.autopilot.rolling_grace_s = 0
         item = h.log.put_work_item(h.room_id, kind="job", target="pi", source="user", state="running",
@@ -175,9 +184,12 @@ def test_only_accepted_job_evidence_grants_the_return_hop(tmp_path, monkeypatch,
         report = json.dumps(dict(item_id=item["item_id"], revision=1 if changed else 99, state="review",
                                  detail="Validated sample"))
         h.providers["codex"].default_text = _reply("codex", "pi")["text"]
-        h.providers["pi"].script("reply", text="[CONCILE_STATUS status=done]")
+        h.providers["codex"].script("reply", text=h.providers["codex"].default_text, gate="codex")
+        h.providers["pi"].script("reply", text="[CONCILE_STATUS status=done]", gate="pi")
         h.providers["pi"].script("reply", text=f'CONCILE_WORK {report}\n[CONCILE_STATUS status=done to=@codex]')
-        result = h.finish(h.send_async("Check the export"))
+        box = h.send_async("Check the export")
+        _finish_first_wave(h, first)
+        result = h.finish(box)
         assert result["autopilot"]["stop_reason"] == "work_pending"
         assert len(h.providers["pi"].calls) == 2 and len(h.providers["codex"].calls) == 1 + int(changed)
         assert h.log.get_work_item(h.room_id, item["item_id"])["state"] == ("review" if changed else "running")
@@ -209,3 +221,16 @@ def test_coalesced_outcomes_do_not_reset_a_return_allowance(monkeypatch, reverse
     finish(3, _reply("a", "b", work_changed=True), _reply("c", "b", work_changed=True))
     assert [launch.targets for launch in launches] == [("b",), ("a", "c")]
     assert co.summary.stop_reason == "quorum_done"
+
+
+def test_repeated_evidence_signature_still_hits_stagnation():
+    def decide(changed, prev=""):
+        return evaluate_autopilot_round(
+            auto_mode="complete", round_num=3, max_rounds=0, results=[_reply("a", "b")],
+            enabled_handles=["a", "b"], done_seats={"b"}, dissent=None, workspace_changed=False,
+            work_changed=changed, no_progress_streak=1 if prev else 0, prev_progress_sig=prev)
+
+    ordinary = decide(False)
+    fresh = decide(True, ordinary["progress_sig"])
+    assert fresh["reason_code"] == "peer_handoff"
+    assert decide(True, fresh["progress_sig"])["reason_code"] == "stagnation"

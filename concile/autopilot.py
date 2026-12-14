@@ -848,6 +848,10 @@ def _complete(r: _Round, route: _Routing, *, changed: bool, work_changed: bool, 
     if work is None:
         return _wait(r, route)
     signature, substantive = _build_progress_signature(r.signals, r.results)
+    # A committed outcome can have the same reason as the preceding bare acknowledgement.
+    # Keep a single evidence bit: counters and successive revision IDs cannot buy more turns.
+    if work_changed:
+        signature = "work|" + signature
     repeated = bool(signature and (signature == prev_sig or signature in r.history))
     progress = (
         changed or bool(r.late or route.idle_sync)
