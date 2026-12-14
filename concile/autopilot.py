@@ -479,7 +479,6 @@ def _collect_handoff_targets(
     mention_universe: Sequence[str],
     participants: Sequence[str],
     prev_done: Set[str],
-    updated_done: Set[str],
     inflight: Set[str],
 ) -> List[str]:
     """Peers that a seat's `to=` explicitly asks into the next wave, in first-mention order."""
@@ -492,11 +491,10 @@ def _collect_handoff_targets(
                 continue
             if st == "handoff":
                 targets.append(tgt)
-            elif st == "done" and s.get("explicit"):
-                # `status=done to=@peer` addressing an enabled peer who has not yet completed is a handoff
-                # instead of silently dropping `to=`.
-                if tgt not in updated_done:
-                    targets.append(tgt)
+            elif st == "done" and s.get("explicit") and h != tgt:
+                # Completion credits the sender. It proves nothing about which later or concurrent
+                # results the recipient saw. The coordinator removes receipt echoes before planning.
+                targets.append(tgt)
             elif st == "continue" and s.get("explicit"):
                 # `status=continue to=@peer` keeps the sender working AND asks a peer back in: one parked
                 # before this round (earlier `done`/`handoff`) or outside the current participants. A peer in
@@ -664,7 +662,7 @@ def _route(r: _Round, failed: bool) -> _Routing:
             done.discard(h)
     handoffs = _collect_handoff_targets(
         r.signals, mention_universe=r.available, participants=r.participants,
-        prev_done=r.done, updated_done=done, inflight=r.inflight,
+        prev_done=r.done, inflight=r.inflight,
     )
     # Announce fresh handoffs first, but keep already deferred wakes ahead of new ones.
     ready = [h for h in dict.fromkeys(handoffs + r.wakes) if h not in r.inflight]
@@ -711,7 +709,7 @@ def _wait(r: _Round, route: _Routing, *, discuss: bool = False, streak: Optional
         "reason_code": "waiting_inflight", "reason_text": t("autopilot.waiting_inflight", r.locale, busy=r.busy),
         "done_seats": set(route.done), "no_progress_streak": r.streak if streak is None else streak,
         "stance_key": r.stance if streak is None else route.stance,
-        "pending_wakes": list(dict.fromkeys(route.deferred + route.active)) if discuss else route.deferred,
+        "pending_wakes": list(dict.fromkeys(route.deferred + (route.active if discuss else route.ready))),
         "pending_discuss": keep_discuss,
     }
 
@@ -844,14 +842,20 @@ def _next_work(r: _Round, route: _Routing) -> Optional[_NextWork]:
     return _NextWork("continue_work", "chat", targets, route.done, reason_code, reason_text)
 
 
-def _complete(r: _Round, route: _Routing, *, changed: bool, scan_capped: bool, prev_sig: str) -> RoundDecision:
+def _complete(r: _Round, route: _Routing, *, changed: bool, work_changed: bool, scan_capped: bool,
+              prev_sig: str) -> RoundDecision:
     work = _next_work(r, route)
     if work is None:
         return _wait(r, route)
     signature, substantive = _build_progress_signature(r.signals, r.results)
+    # A committed outcome can have the same reason as the preceding bare acknowledgement.
+    # Keep a single evidence bit: counters and successive revision IDs cannot buy more turns.
+    if work_changed:
+        signature = "work|" + signature
     repeated = bool(signature and (signature == prev_sig or signature in r.history))
     progress = (
         changed or bool(r.late or route.idle_sync)
+        or (work_changed and not repeated)
         or (route.newly_done and (r.cap != UNLIMITED_AUTO_MAX_ROUNDS or not repeated))
         or (r.phase != work.mode and not repeated)
     )
@@ -895,6 +899,7 @@ def evaluate_autopilot_round(
     locale: Optional[str] = None,
     workspace_scan_capped: bool = False,
     artifact_changed: bool = False,
+    work_changed: bool = False,
     prev_progress_sig: str = "",
     seen_progress_sigs: Optional[Sequence[str]] = None,
     in_flight_handles: Optional[Sequence[str]] = None,
@@ -958,7 +963,7 @@ def evaluate_autopilot_round(
         return stop_at_cap
     if r.consensus:
         return _consensus(r, route)
-    return _complete(r, route, changed=workspace_changed or artifact_changed,
+    return _complete(r, route, changed=workspace_changed or artifact_changed, work_changed=work_changed,
                      scan_capped=workspace_scan_capped, prev_sig=prev_progress_sig)
 
 

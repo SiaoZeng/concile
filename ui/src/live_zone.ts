@@ -2,7 +2,7 @@ import { getLocale, localizedSeatStatus, t } from './i18n';
 import { escapeHtml, StreamingMarkdownView } from './markdown';
 import { D, editDraft, H, pruneStoppingRoom, reportDraftError, S, ST } from './state';
 import type { LiveCardRefs, Room, SeatRunState } from './types';
-import { announce, formatElapsed, providerBadgeMeta, providerClass, seatSupportsLiveSteer, showToast, stripModelPath } from './utils';
+import { mk, announce, formatElapsed, providerBadgeMeta, providerClass, seatSupportsLiveSteer, showToast, stripModelPath } from './utils';
 
 function rescueDraftToComposer(roomId: string, handle: string, draft: string): void {
   const clean = draft.trim();
@@ -18,52 +18,35 @@ function rescueDraftToComposer(roomId: string, handle: string, draft: string): v
 
 function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId: string): LiveCardRefs {
   const prov = st.provider || handle;
-  const card = document.createElement('div');
-  card.className = `msg-card streaming ${providerClass(prov, handle)}`;
+  const card = mk('div', `msg-card streaming ${providerClass(prov, handle)}`);
 
-  const head = document.createElement('div');
-  head.className = 'msg-head';
+  const head = mk('div', 'msg-head');
 
-  const dot = document.createElement('span');
-  dot.className = `dot ${providerClass(prov, handle)}`;
-  const sp = document.createElement('span');
-  sp.className = 'speaker';
-  sp.textContent = `@${handle}`;
+  const dot = mk('span', `dot ${providerClass(prov, handle)}`);
+  const sp = mk('span', 'speaker', `@${handle}`);
   const pMeta = providerBadgeMeta(prov);
-  const pb = document.createElement('span');
-  pb.className = `provider-badge ${pMeta.cls}`;
-  pb.textContent = `${pMeta.icon} ${pMeta.short}`;
+  const pb = mk('span', `provider-badge ${pMeta.cls}`, `${pMeta.icon} ${pMeta.short}`);
   head.append(dot, sp, pb);
 
   if (st.slash === 'btw') {
     card.classList.add('btw-reply');
-    const btwPill = document.createElement('span');
-    btwPill.className = 'pill slash-pill';
-    btwPill.textContent = '/btw';
+    const btwPill = mk('span', 'pill slash-pill', '/btw');
     head.appendChild(btwPill);
   }
 
   const cleanModel = stripModelPath(st.model || '');
   if (cleanModel && cleanModel.toLowerCase() !== handle.toLowerCase()) {
-    const mp = document.createElement('span');
-    mp.className = 'pill';
-    mp.textContent = cleanModel;
+    const mp = mk('span', 'pill', cleanModel);
     head.appendChild(mp);
   }
   if (st.effort) {
-    const ep = document.createElement('span');
-    ep.className = 'pill';
-    ep.textContent = t('msg.thinkingPill', { effort: st.effort });
+    const ep = mk('span', 'pill', t('msg.thinkingPill', { effort: st.effort }));
     head.appendChild(ep);
   }
-  const statusPill = document.createElement('span');
-  statusPill.className = 'pill';
-  statusPill.textContent = localizedSeatStatus(st.status);
+  const statusPill = mk('span', 'pill', localizedSeatStatus(st.status));
   head.appendChild(statusPill);
 
-  const seatStopBtn = document.createElement('button');
-  seatStopBtn.type = 'button';
-  seatStopBtn.className = 'icon-btn';
+  const seatStopBtn = mk('button', 'icon-btn');
   seatStopBtn.style.marginLeft = 'auto';
   seatStopBtn.textContent = '⏹';
   seatStopBtn.title = `${t('menu.stop')} @${handle}`;
@@ -97,32 +80,27 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
   head.appendChild(seatStopBtn);
   card.appendChild(head);
 
-  const thinkingDetails = document.createElement('details');
-  thinkingDetails.className = 'thinking-box';
+  const thinkingDetails = mk('details', 'thinking-box');
   thinkingDetails.style.display = 'none';
-  const sum = document.createElement('summary');
-  sum.textContent = t('msg.thinkingLive');
-  const thinkingBody = document.createElement('div');
-  thinkingBody.className = 'thinking-content';
+  const sum = mk('summary', undefined, t('msg.thinkingLive'));
+  const thinkingBody = mk('div', 'thinking-content');
   thinkingDetails.append(sum, thinkingBody);
   card.appendChild(thinkingDetails);
 
   const mdView = new StreamingMarkdownView();
   card.appendChild(mdView.el);
 
-  const placeholderEl = document.createElement('div');
+  const placeholderEl = mk('div');
   placeholderEl.innerHTML = `<em>${escapeHtml(t('msg.placeholderWorking'))}</em>`;
   card.appendChild(placeholderEl);
 
   // Live step/tool activity stays pinned at the bottom of the card so long prose never hides live progress.
-  const activityEl = document.createElement('div');
-  activityEl.className = 'activity-line';
+  const activityEl = mk('div', 'activity-line');
   activityEl.style.display = 'none';
-  const progressEl = document.createElement('div');
-  progressEl.className = 'activity-line peer-progress';
+  const progressEl = mk('div', 'activity-line peer-progress');
   card.append(activityEl, progressEl);
 
-  const errorEl = document.createElement('div');
+  const errorEl = mk('div');
   errorEl.style.color = 'var(--color-text-danger, #cf222e)';
   errorEl.style.display = 'none';
   card.appendChild(errorEl);
@@ -162,14 +140,10 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
   });
 
   const supportsLiveSteer = seatSupportsLiveSteer(handle, prov);
-  const steerRow = document.createElement('div');
-  steerRow.className = 'steer-row';
-  const inp = document.createElement('input');
+  const steerRow = mk('div', 'steer-row');
+  const inp = mk('input');
   inp.placeholder = prov === 'codex' ? t('msg.steerPlaceholder') : t('msg.steerProviderPlaceholder', { seat: handle });
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  btn.className = 'btn';
-  btn.textContent = t('msg.steerBtn');
+  const btn = mk('button', 'btn', t('msg.steerBtn'));
   const sendSteer = () => {
     if (refs.steerBusy) return;
     const txt = inp.value.trim();

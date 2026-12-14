@@ -1,9 +1,9 @@
 /** One room's durable work and unconfirmed directions. Only explicit actions dispatch. */
 import { getLocale, t, type MessageKey } from './i18n';
 import { callServerTool } from './transport';
-import { H, ST, store } from './state';
+import { H, ST, store, hasRunningRun } from './state';
 import type { WorkDraft, WorkItem, WorkState } from './types';
-import { confirmDialog, formatElapsed, mk, openModal } from './utils';
+import { accessLabel, confirmDialog, formatElapsed, mk, openModal } from './utils';
 
 const states = {
   draft: 'work.held', pending: 'work.pending', forwarded: 'work.forwarded', acknowledged: 'work.acknowledged',
@@ -100,6 +100,52 @@ function alertLine() {
   return line;
 }
 
+// Only the server can offer a paid status round. Bind its consent to the exact pause and jobs.
+export function syncReview(host: HTMLElement, seq?: number) {
+  const room = ST.currentRoom;
+  const offer = ST.workReview;
+  const prev = host.querySelector<HTMLButtonElement>('.work-round');
+  const jobs = ST.workItems.filter(w => offer?.items?.includes(w.item_id));
+  if (!room || !offer || !/^[a-f0-9]{64}$/.test(offer.digest) || (seq != null && offer.pause_seq !== seq)
+      || !jobs.length || jobs.length !== offer.items.length || !offer.targets?.length || hasRunningRun()) {
+    prev?.remove();
+    return;
+  }
+  if (prev?.dataset.version === offer.digest) return;
+  const title = t('work.ask') + ' × ' + jobs.length;
+  const btn = mk('button', 'btn work-round', title);
+  btn.dataset.version = offer.digest;
+  btn.setAttribute('aria-haspopup', 'dialog');
+  btn.onclick = async () => {
+    const error = host.querySelector<HTMLElement>('[role=alert]');
+    const status = host.querySelector<HTMLElement>('[role=status]');
+    if (error) error.textContent = '';
+    const targets = offer.targets.map(h => {
+      const cfg = room.seat_configs.find(c => c.handle === h);
+      return seat(h) + ' · ' + accessLabel(cfg?.provider || '', cfg?.access_mode || room.default_access_mode);
+    });
+    const body = [t('work.askHint'), ...targets, ...jobs.map(w =>
+      [revision(w), route(w), t(states[w.state]), date(w.updated_at), w.reference, w.summary, w.detail].filter(Boolean).join('\n')
+    )].join('\n\n');
+    if (!await confirmDialog({title, body, confirmLabel:title})) return;
+    if (ST.currentRoom?.room_id !== room.room_id || !host.isConnected) return;
+    try {
+      if (!btn.isConnected || ST.workReview?.digest !== offer.digest || hasRunningRun()) throw new Error(t('work.stale'));
+      btn.disabled = true;
+      if (status) status.textContent = '';
+      await H.dispatch({ action: 'work_review', room_id: room.room_id, work_review_digest: offer.digest });
+      if (status) status.textContent = t('work.sent');
+    } catch (e) {
+      if (error?.isConnected) error.textContent = e instanceof Error ? e.message : String(e);
+      else H.handleActionError(e);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  if (prev) prev.replaceWith(btn);
+  else host.append(btn);
+}
+
 function createForm(room: string, body: HTMLElement, items: () => WorkItem[]) {
   const create = mk('details', 'work-create');
   const form = mk('form', 'work-form');
@@ -186,16 +232,13 @@ function itemCard(w: WorkItem, jobs: WorkItem[]) {
   head.append(mk('span', 'work-status', review ? t('work.needs') : label(w, w.state)),
     mk('strong', undefined, t(kinds[w.kind])),
     mk('span', 'work-meta', route(w)), mk('span', 'work-summary', w.summary), mk('span', 'work-time'));
+  if (w.draft_seen_seq) head.append(mk('span', 'work-match', t('work.seen', { n: w.draft_seen_seq })));
   if (w.match_id) head.append(mk('span', 'work-match',
     t(w.match_reason === 'location' ? 'work.matchLocation' : 'work.matchRef', { id: w.match_id })));
   const meta = [revision(w), w.reference && t('work.reference') + ' · ' + w.reference,
     w.depends_on && t('work.depends') + ' · ' + w.depends_on, w.resource && t('work.resource') + ' · ' + w.resource];
   card.append(head, mk('div', 'work-meta', meta.filter(Boolean).join(' · ')));
   if (w.detail) card.append(mk('p', undefined, w.detail));
-  if (w.check_status) {
-    const state = Object.hasOwn(checks, w.check_status) ? t(checks[w.check_status]) : w.check_status;
-    card.append(mk('div', 'work-meta', t('work.checkStatus', { state })));
-  }
   if (w.duplicate_of) card.append(mk('div', 'work-meta', t('work.link') + ' · ' + w.duplicate_of));
   if (ended(w) || !w.allowed_next?.length) return card;
   if (broken(w)) card.append(mk('p', 'work-error', t('work.parentFailed')));
@@ -214,7 +257,9 @@ function itemCard(w: WorkItem, jobs: WorkItem[]) {
   const state = mk('select');
   state.add(new Option('—', ''));
   state.required = true;
-  for (const next of w.allowed_next) state.add(new Option(label(w, next, true), next));
+  for (const next of w.allowed_next) {
+    if (next !== 'pending' || !w.draft_seen_seq) state.add(new Option(label(w, next, true), next));
+  }
   const detail = mk('textarea');
   detail.maxLength = 2000;
   state.onchange = () => {
@@ -292,13 +337,18 @@ function itemCard(w: WorkItem, jobs: WorkItem[]) {
 function updateTime(card: HTMLElement, w: WorkItem) {
   const time = card.querySelector<HTMLElement>('.work-time')!;
   const now = Date.now() / 1000;
-  const past = Boolean(!ended(w) && w.due_at && now >= w.due_at);
+  const due = w.state !== 'review' && !ended(w) && w.due_at;
+  const past = Boolean(due && now >= due && !w.check_status);
   const parts = [t('work.changed', { at: date(w.updated_at) })];
   const job = w.kind === 'job';
   if (!ended(w)) parts.push(t(job ? 'work.recorded' : 'work.age', {
     duration: formatElapsed(now - (job ? w.updated_at : w.created_at)),
   }));
-  if (w.due_at) parts.push(t(past ? 'work.overdue' : 'work.due') + ' · ' + date(w.due_at));
+  if (w.check_status) {
+    const state = Object.hasOwn(checks, w.check_status) ? t(checks[w.check_status]) : w.check_status;
+    parts.push(t('work.checkStatus', {state}) + (due ? ' · ' + date(due) : ''));
+  }
+  else if (due) parts.push(t(past ? 'work.overdue' : 'work.due') + ' · ' + date(due));
   time.classList.toggle('past', past);
   time.textContent = parts.join(' · ');
   if (past && w.check_eligible) {
@@ -308,7 +358,7 @@ function updateTime(card: HTMLElement, w: WorkItem) {
 }
 
 /** Reconcile by identity, keeping each unchanged card and in-progress edit intact through long polls. */
-export function openWork(): void {
+export function openWork(focusReview = false): void {
   const room = ST.currentRoom;
   if (!room) return;
   const roomId = room.room_id;
@@ -317,6 +367,11 @@ export function openWork(): void {
     title: t('work.open') + ' · ' + room.title, className: 'work-dialog',
     build(body, close) {
       body.append(mk('div', 'work-meta', t('work.external') + ' ' + t('work.verify')));
+      const round = mk('div');
+      const status = mk('div', 'work-meta');
+      status.setAttribute('role', 'status');
+      round.append(status, alertLine());
+      body.append(round);
       let extra: WorkItem[] = [];
       let pages = 0, generation = 0;
       const items = () => ST.workItems.concat(extra);
@@ -339,6 +394,7 @@ export function openWork(): void {
       };
       const render = () => {
         if (ST.currentRoom?.room_id !== roomId) { close(); return; }
+        syncReview(round);
         refreshFields();
         more.hidden = items().length >= ST.workTotal;
         const jobs = items().filter(w => w.kind === 'job' && !ended(w));
@@ -387,7 +443,7 @@ export function openWork(): void {
         for (const w of items()) {
           if (ended(w)) closed++;
           const key = JSON.stringify([w.revision, w.kind === 'job' ? refs : '', w.dependency_state, w.match_id,
-            w.resume_digest, w.resume_targets, w.check_eligible, w.check_now_eligible, w.check_status, w.allowed_next]);
+            w.draft_seen_seq, w.resume_digest, w.resume_targets, w.check_eligible, w.check_now_eligible, w.check_status, w.allowed_next]);
           put(w.item_id, key, () => itemCard(w, jobs), ended(w) ? archive : list);
         }
         for (const [id, card] of cards) if (!next.has(id)) card.remove();
@@ -398,6 +454,14 @@ export function openWork(): void {
         tick();
       };
       render();
+      if (focusReview && !ST.workBlockers?.decision) {
+        const first = items().find(w => w.state === 'review' && w.allowed_next?.includes('completed'));
+        const card = first && cards.get(first.item_id);
+        if (card instanceof HTMLDetailsElement) {
+          card.open = true;
+          card.querySelector('summary')?.setAttribute('autofocus', '');
+        }
+      }
       const load = async (count: number, reset: boolean) => {
         const token = ++generation;
         const next = reset ? [] : extra.slice();
@@ -427,7 +491,7 @@ export function openWork(): void {
       };
       more.onclick = () => void load(pages + 1, false);
       const stop = store.subscribe(s => JSON.stringify([s.currentRoom?.room_id, seats(), s.workDrafts,
-        s.workItems, s.workStamp, s.workTotal]), () => {
+        s.workReview, hasRunningRun(), s.workItems, s.workStamp, s.workTotal]), () => {
         if (ST.currentRoom?.room_id === roomId && pages) void load(pages, true);
         else render();
       });

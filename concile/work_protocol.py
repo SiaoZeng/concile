@@ -6,25 +6,20 @@ approves a decision, or interprets a command in a description. Keep the model-fa
 
 from __future__ import annotations
 
-import hashlib
 import json
-import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Mapping, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from concile.autopilot import parse_seat_signal
 from concile.i18n import keyed_error
 from concile.ledger_work import WorkItemError
 from concile.log import get_logger
-from concile.redaction import redact_text
-from concile.reply_text import control_lines, keep_ends, status_fields
+from concile.reply_text import keep_ends
 from concile.work_feedback import pending_feedback, record_rejections, record_review
+from concile.work_markers import directions, drafts, final_marker, reports_from
 from concile.work_roles import agent_actions
 
 logger = get_logger(__name__)
-_STATUS = re.compile(r'^`?\[CONCILE_STATUS\s+[^\]\n]+\]`?', re.I)
-_MAX_REPORTS = 16
-_MAX_DIRECTIONS = 64
 WORK_INSTRUCTION = (
     "Separate your turn from external work. Never keep a turn open with sleep, polling or a native "
     "timer just to check back. Report a durable external reference and end the turn. Use continue "
@@ -36,108 +31,6 @@ WORK_INSTRUCTION = (
     "A due time is only a reminder. Do not assume review, approval or delivery. Use need_human "
     "for required decisions and done when no independent work remains."
 )
-
-
-def _digest(*parts: Any) -> str:
-    return "work_" + hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()[:32]
-
-
-def directions(text: str, run_id: str, source: str, enabled: Sequence[str]) -> List[Dict[str, Any]]:
-    """Preserve individual addressed markers, even if another response immediately follows a bracket."""
-    found: List[Dict[str, Any]] = []
-    section = start = offset = 0
-    end = len(text.rstrip())
-    for line, visible in control_lines(text):
-        here = offset
-        offset += len(line)
-        if not visible:
-            continue
-        stripped = line.strip()
-        marker = _STATUS.match(stripped)
-        if not marker:
-            continue
-        fields = status_fields(marker.group())
-        signal = parse_seat_signal(marker.group(), handle=source, enabled_handles=enabled, mode="chat")
-        section += 1
-        block = text[start:here]
-        body = "\n".join(s for s in block.splitlines() if not s.startswith("CONCILE_WORK ")).strip()
-        start = here + line.index(marker.group()) + marker.end()
-        if not fields.get("to") or not signal["explicit"] or signal["status"] not in ("continue", "handoff", "discuss"):
-            continue
-        reason = fields.get("reason", "")
-        summary = redact_text((reason + "\n" + body).strip())
-        # The marker routes the first structured request per addressee. All further
-        # requests remain independent, including requests sent to the same seat.
-        reports = _reports(block + marker.group())
-        for target in signal["to"]:
-            if target == source:
-                continue
-            index = next((i for i, r in enumerate(reports) if _addresses(r, target)), None)
-            report = reports[index] if index is not None else {}
-            description = redact_text(report["summary"].strip()) if report else summary
-            reference = redact_text(report.get("reference", "").strip())
-            if not description:
-                continue
-            # Stable over trimming of the stream, distinct across repeated identical
-            # sections. Changed text or reference invalidates prior human approval.
-            key = _digest(run_id, source, target, section, marker.group(), description, reference)
-            found.append(dict(draft_id=key, run_id=run_id, source=source, target=target, signal=signal["status"],
-                              summary=keep_ends(description, 2000), final=start == end, reference=reference,
-                              report_index=index))
-    return found[-_MAX_DIRECTIONS:]
-
-
-def drafts(runs: Sequence[Mapping[str, Any]], enabled: Sequence[str],
-           items: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    known = {item["origin"] for item in items}
-    result = []
-    for run in runs:
-        if run.get("status") != "running" or run.get("cancel_requested"):
-            continue
-        for source, seat in run.get("seat_states", {}).items():
-            if source not in enabled or source in run.get("cancel_seats", ()) or seat.get("status") != "streaming":
-                continue
-            for item in directions(seat.get("partial_text") or "", run["run_id"], source, enabled):
-                if item["draft_id"] not in known:
-                    result.append(item)
-    return result[-_MAX_DIRECTIONS:]
-
-
-def final_marker(text: str) -> str:
-    """Only a standalone terminal line outside code can authorize a new report or live forwarding."""
-    last = ""
-    for line, visible in control_lines(text.rstrip()):
-        last = line.strip() if visible else ""
-    return last if _STATUS.fullmatch(last) else ""
-
-
-def _addresses(report: Mapping[str, Any], target: str) -> bool:
-    """Only a valid independent request may own the final routing marker."""
-    name, summary, ref = report.get("to"), report.get("summary"), report.get("reference", "")
-    return ("item_id" not in report and report.get("kind") == "request" and report.get("after") is None
-            and isinstance(name, str) and name.lstrip("@") == target
-            and isinstance(summary, str) and bool(summary.strip()) and len(summary) <= 2000
-            and isinstance(ref, str) and len(ref) <= 512 and "\x00" not in summary + ref
-            and not re.search(r"[\ud800-\udfff]", summary + ref))
-
-
-def _reports(text: str) -> List[Dict[str, Any]]:
-    lines = text.rstrip().splitlines()
-    reports = []
-    for line in reversed(lines[:-1]):
-        if not line.strip():
-            continue
-        if not line.startswith("CONCILE_WORK ") or len(reports) >= _MAX_REPORTS:
-            break
-        if len(line) > 3200:
-            reports.append({})
-            break
-        try:
-            row = json.loads(line[len("CONCILE_WORK "):])
-        except (ValueError, RecursionError):
-            row = None
-        reports.append(row if isinstance(row, dict) else {})
-    return reports[::-1]
 
 
 def work_context(log: Any, room_id: str, seat: str) -> Dict[str, Any]:
@@ -197,7 +90,7 @@ def work_context(log: Any, room_id: str, seat: str) -> Dict[str, Any]:
 
 
 def _update(log: Any, room_id: str, source: str, event: Mapping[str, Any],
-            revisions: Mapping[str, int], report: Mapping[str, Any]) -> None:
+            revisions: Mapping[str, int], report: Mapping[str, Any]) -> bool:
     iid, revision, state = report["item_id"], report.get("revision"), report.get("state")
     if not isinstance(iid, str) or type(revision) is not int or revisions.get(iid) != revision:
         raise keyed_error(WorkItemError, "ledger.work.stale")
@@ -216,10 +109,12 @@ def _update(log: Any, room_id: str, source: str, event: Mapping[str, Any],
     item = log.transition_work_item(room_id, iid, revision=revision, state=state, detail=detail, actor_seat=source)
     if item["kind"] == "job" and item["state"] == "review":
         record_review(log, room_id, source, event, item)
+    return item["kind"] == "job" and (item["state"] != old["state"] or item["state"] == "review")
 
 
 def record_reply(log: Any, room_id: str, source: str, enabled: Sequence[str], event: Mapping[str, Any],
-                 revisions: Mapping[str, int], *, autopilot: bool, reply: str) -> List[Dict[str, Any]]:
+                 revisions: Mapping[str, int], *, autopilot: bool, reply: str,
+                 changed_jobs: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     """Accept bounded declarations from the author. Never let another seat sign off human decisions."""
     text = str(event["content"])
     meta = event.get("metadata") or {}
@@ -251,12 +146,13 @@ def record_reply(log: Any, room_id: str, source: str, enabled: Sequence[str], ev
                     items.append(dict(item, signal=direction["signal"], final=True, structured=index is not None))
             except WorkItemError:
                 logger.info("Work request rejected after the room changed", exc_info=True)
-    for i, report in enumerate(_reports(reply)):
+    for i, report in enumerate(reports_from(reply)):
         if i in routed:
             continue
         try:
             if "item_id" in report:
-                _update(log, room_id, source, event, revisions, report)
+                if _update(log, room_id, source, event, revisions, report) and changed_jobs is not None:
+                    changed_jobs.append(report["item_id"])
                 continue
             if not report:
                 raise keyed_error(WorkItemError, "ledger.work.invalid")

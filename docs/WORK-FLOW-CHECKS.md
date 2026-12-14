@@ -4,7 +4,7 @@ Stand 14. Dezember 2026 · [Bedienung](LANGZEITAUFTRAEGE.md) · [Ablauffälle](.
 
 **Wozu?** Wer nach einer langen Pause zurückkehrt, muss erkennen können, ob ein Auftrag offen ist, ob eine Prüfung läuft und welche Aktion neue Arbeit auslöst. Eine bloße Wiederholung der Frage kann den zugrunde liegenden Zustand unverändert lassen. Ein offener Auftrag ist zugleich kein Nachweis dafür, dass ein externer Prozess noch läuft.
 
-**Welche Alternative?** Eine reine Textänderung ließ die falsche Aktion bestehen. Eine zeitgesteuerte Wiederholung hätte ohne neue Information Modellkosten erzeugt. Die Wartekarte öffnet daher ausschließlich den aktuellen Aufgabenstand. Die ausdrücklich genehmigte einmalige Prüfung hat einen eigenen Ablauf.
+**Welche Alternative?** Eine reine Textänderung ließ die falsche Aktion bestehen. Eine zeitgesteuerte Wiederholung hätte ohne neue Information Modellkosten erzeugt. „Aufgaben anzeigen“ öffnet den aktuellen Aufgabenstand. Die bestätigte Statusrunde und die einmalige isolierte Prüfung haben eigene Abläufe.
 
 ## Zustände der Wartekarte
 
@@ -129,7 +129,7 @@ flowchart TD
 | Sichtbarkeit | Die [Browserfälle](../tests/test_concile_ui_work.py) prüfen den Klick bei schmaler Ansicht, den Kostendialog, Abbrechen und veraltete Bestätigungen. Die Zähler für Prüfung und Beobachtung sind Teilmengen der Aufträge und werden nicht doppelt gezählt. |
 | Fortsetzung | [Integrationstests](../tests/test_work_resume.py) prüfen konkurrierende Clients, identische Anfragen, veränderte Räume, neue Blocker und Rücknahme bei abgelehntem Start. Die Rollenbeweise allein machen keine Aussage über SQLite oder Provider. |
 
-Der Server bindet die Bestätigung an Raum, Revision, aktive Arbeitspause, ursprüngliche Frage, Adressaten und Konfiguration. Ältere Pausen ohne Frage-ID verwenden die letzte passende Chatfrage. Der Server betrachtet höchstens 64 Ereignisse nach der Pause einschließlich der Pause selbst. Markierte Prüfungen desselben Auftrags dürfen dazwischenliegen. Bei Unklarheit bleibt die normale Abnahme verfügbar. Eine Frage an einen anderen Teilnehmerkreis wird nicht automatisch um weitere Seats erweitert.
+Der Server bindet die Bestätigung an Raum, Revision, aktive Arbeitspause, ursprüngliche Frage, Adressaten und Konfiguration. Ältere Pausen ohne Frage-ID verwenden die letzte passende Chatfrage. Der Server betrachtet höchstens 64 Ereignisse nach der Pause einschließlich der Pause selbst. Markierte Einzelprüfungen zu Aufträgen des Raums und ausdrücklich bestätigte Statusrunden derselben Pause dürfen dazwischenliegen. Bei Unklarheit bleibt die normale Abnahme verfügbar. Eine Frage an einen anderen Teilnehmerkreis wird nicht automatisch um weitere Seats erweitert.
 
 `work_update` mit `completed` und dem angebotenen `work_resume_digest` fordert beide Aktionen an. Der Wert dient dem Versionsabgleich. Die Zulassung von Abnahme, Frage und Lauf erfolgt in einer SQLite-Transaktion. Der Provider startet danach über die üblichen Berechtigungsprüfungen. Bei einem späteren Providerfehler bleibt die Abnahme gültig. Der Nutzer kann im selben Raum weiterfragen. Eine Wiederholung derselben Anfrage verwendet den vorhandenen Beleg.
 
@@ -139,3 +139,65 @@ uv run --python 3.9 --no-project --with pytest pytest -q tests/test_work_{roles,
 ```
 
 **Rücknahme.** Schema 10 bleibt unverändert. Vor dem Zurücksetzen laufende Aufrufe und Prüfungen auslaufen lassen, Anfragen mit unbekanntem Ausgang abgleichen und UI und Worker zusammen auf den vorherigen Stand mit Schema 10 bringen. Abnahmen bleiben gespeichert. Bereits gestartete Turns nicht erneut anstoßen.
+
+## Gleichzeitige Übergaben und gemischte Pausen
+
+**Welche Entscheidung war falsch?** Der Planer bewertete ein früheres `done` des Empfängers als Grund, ihn bei einer neuen adressierten Abschlussmeldung zu übergehen. Bei zwei wechselseitigen Ergebnissen genügte eine Vertauschung der Abschlusszeiten, um den nächsten Empfänger zu wechseln. Eine spätere reguläre Zustellung konnte die Lücke verdecken.
+
+**Was sieht die Person?** Ein einzelner Sammelwert für laufende und wartende Arbeit ließ weder erkennen, welche Meldung fällig war, noch ob überhaupt ein Prüftermin bestand. Bei einer Mischung aus menschlicher Abnahme und externen Aufträgen öffnete der einzige Knopf immer wieder die Liste. Ein bereits übermittelter früherer Entwurf konnte außerdem wie eine neue Bitte aussehen.
+
+**Welche Wege wurden verglichen?** Ein Zeitgeber hat keine Kenntnis des externen Ergebnisses und eine pauschale Wiederaufnahme kann mehrere kostenpflichtige Turns erzeugen. Eine einzige, bewusst freigegebene Statusrunde an die zuständigen Seats hält Abnahme, Abfrage und Fortsetzung getrennt. Das Signal für die automatische Zustellung zwischen Seats ist die adressierte Meldung. Bei einer reinen Bestätigung endet die Kette.
+
+Der [Ablauf mit neun Bedienfällen](../tests/formal/work_relay.json) zeigt den normalen Weg, einen Konflikt und die Rückkehr aus der Pause.
+
+```mermaid
+flowchart TD
+  s0["Abgenommen"]
+  s1["Aufgaben"]
+  s2["Aufträge prüfen"]
+  s3["Bestätigung"]
+  s4["Eine Chatrunde"]
+  s5["Einmalige Rückgabe"]
+  s6["Parallele Arbeit"]
+  s7["Pause"]
+  s8["Vorgemerkt"]
+  s9["Weiterarbeit"]
+  s10["Zustellung"]
+  s6 -->|"Ergebnis an beschäftigten Seat"| s8
+  s6 -->|"Ergebnis an fertigen Seat"| s10
+  s8 -->|"Empfang bereits belegt"| s2
+  s8 -->|"Andere Antwort kam zuerst"| s10
+  s10 -->|"Reine Bestätigung"| s2
+  s10 -->|"Neuer verbuchter Befund"| s5
+  s5 -->|"Erneutes done an bisherigen Seat"| s2
+  s10 -->|"Ausdrücklicher Folgeauftrag"| s9
+  s2 -->|"Keine Verpflichtungen"| s9
+  s2 -->|"Externe Arbeit offen"| s7
+  s7 -->|"Aufgaben anzeigen"| s1
+  s1 -->|"Schließen"| s7
+  s7 -->|"Erinnerung fällig"| s7
+  s7 -->|"Stand abfragen"| s3
+  s1 -->|"Stand abfragen"| s3
+  s3 -->|"Veraltet oder abgebrochen"| s7
+  s3 -->|"Kosten und Rechte bestätigt"| s4
+  s4 -->|"Kein neuer Beleg"| s7
+  s4 -->|"Prüfbeleg eingegangen"| s1
+  s1 -->|"Abnahme mit Restarbeit"| s7
+  s1 -->|"Letzten Auftrag abnehmen"| s0
+  s1 -->|"Letzte Abnahme und Fortsetzung bestätigt"| s9
+```
+
+| Prüfung | Erwartung und Grenze |
+|---|---|
+| [Empfängerregel](../tests/formal/DoneRelay.lean) | Sieben Beweise und 16 Vergleichsfälle. Die Zahl noch möglicher Schritte sinkt pro Pfad bei festem Teilnehmerkreis. Das Modell umfasst weder Provider noch den ganzen Koordinator. |
+| [Asynchrone Übergabe](../tests/test_done_relay.py) | Beide Reihenfolgen, gleichzeitige Antworten, dritter Seat, echte neue Arbeit, bereits bestätigter Empfang und Abbruch. Ein verbuchtes Ergebnis bleibt auch bei identischer Begründung von einer bloßen Bestätigung unterscheidbar. Weitere Revisionsnummern allein setzen den Stillstandszähler nicht zurück. Eine Folge aus Bestätigungen endet. |
+| [Früherer Entwurf](../tests/test_work_drafts.py) | Vollständige Projektion, richtige Richtung, identischer Ursprung und Abschluss der finalen Zustellbitte müssen zusammenpassen. Der Server prüft erneut beim Freigeben. Bei unsicherem Empfang bleibt eine menschliche Entscheidung möglich. |
+| [Statusabfrage](../tests/test_work_review_round.py) | Die Prüfsumme bindet Raum, Zugriffe, Teilnehmer, Auftragsrevisionen und Pause. Zwei gleichzeitige Freigaben starten zusammen eine Runde. Veraltete Daten dürfen keine Frage hinterlassen. Die ursprünglichen Teilnehmer bleiben für eine spätere Fortsetzung erhalten. |
+| [Bedienung](../tests/test_concile_ui_work.py) | Browser mit 390 Pixel Breite, echte HTTP-Schnittstelle und simulierte Provider. Zähler berücksichtigen den ganzen Raum. Hinweise zu Terminen auf der Karte beziehen sich auf die erste Seite. Kein externer Prozess wird per Uhrzeit als erfolgreich eingestuft. |
+
+```sh
+lean +leanprover/lean4:v4.36.0 --run tests/formal/DoneRelay.lean | cmp - tests/fixtures/done_relay.txt
+uv run --python 3.9 --no-project --with pytest pytest -q tests/test_done_relay.py tests/test_work_{drafts,review_round,wakes}.py tests/test_concile_ui_work.py
+```
+
+**Betrieb und Rücknahme.** Die Änderung verwendet Schema 10 und benötigt keine Umschreibung alter Sitzungen. Bereits beendete Runden werden nicht rückwirkend gestartet. Vor einer Rücknahme Aufrufe auslaufen lassen, unbestätigte Anfragen abgleichen und UI und Worker gemeinsam auf die vorige Schema-10-Fassung zurücksetzen.

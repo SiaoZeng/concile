@@ -253,6 +253,16 @@ class WorkScheduleRequest(WorkCheckRequest):
 
 
 @dataclass(frozen=True)
+class WorkReviewRequest(DispatchRequest):
+    work_review_digest: str = ""
+
+    def check(self) -> None:
+        digest = self.work_review_digest
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise DispatchInputError(t("work.review_denied"))
+
+
+@dataclass(frozen=True)
 class WorkUpdateRequest(WorkCheckRequest):
     work_state: str = ""
     work_detail: str = ""
@@ -646,6 +656,7 @@ REQUEST_TYPES: Dict[str, Type[DispatchRequest]] = {
     "confirm_goal": ConfirmGoalRequest,
     "work_create": WorkCreateRequest,
     "work_update": WorkUpdateRequest,
+    "work_review": WorkReviewRequest,
     "work_link": WorkLinkRequest,
     "work_forward": WorkForwardRequest,
     "work_check": WorkScheduleRequest,
@@ -857,7 +868,7 @@ class SendRequest:
     client_request_id: Optional[str] = None
     scheduled_limits: Optional[Dict[str, float]] = None
     work_check_id: str = ""
-    work_resume: Optional[WorkUpdateRequest] = None
+    work_resume: Optional[Union[WorkUpdateRequest, WorkReviewRequest]] = None
     confirmed_resume_revision: Optional[int] = None
     reserved_request: Optional[Tuple[str, str]] = None
     workflow_id: str = ""

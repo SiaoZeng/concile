@@ -57,23 +57,15 @@ export function mountShell(): void {
   root.innerHTML = '';
 
   // 1. Sidebar (Antigravity-style Projects tree + 8-item conversation menu)
-  D.elSidebar = document.createElement('aside');
-  D.elSidebar.className = 'sidebar';
+  D.elSidebar = mk('aside', 'sidebar');
   D.elSidebar.setAttribute('role', 'navigation');
   D.elSidebar.setAttribute('aria-label', t('a11y.sidebar'));
 
-  const sHead = document.createElement('div');
-  sHead.className = 'sidebar-head';
-  D.elBrand = document.createElement('span');
-  D.elBrand.className = 'brand';
-  D.elBrand.textContent = t('sidebar.projects');
+  const sHead = mk('div', 'sidebar-head');
+  D.elBrand = mk('span', 'brand', t('sidebar.projects'));
   // The release version, injected by ui/build.mjs from concile/__init__.py (`__CONCILE_VERSION__`).
-  D.elVersion = document.createElement('span');
-  D.elVersion.className = 'app-version';
-  D.elVersion.textContent = t('sidebar.version', { version: CONCILE_VERSION });
-  D.elNewChatBtn = document.createElement('button');
-  D.elNewChatBtn.className = 'sidebar-plus-btn';
-  D.elNewChatBtn.textContent = '+';
+  D.elVersion = mk('span', 'app-version', t('sidebar.version', { version: CONCILE_VERSION }));
+  D.elNewChatBtn = mk('button', 'sidebar-plus-btn', '+');
   D.elNewChatBtn.title = t('sidebar.newChatTitle');
   D.elNewChatBtn.onclick = () => {
     void H.createConversationInProject(ST.currentRoom?.workspace_path || ST.catalog?.workspaces?.[0] || '');
@@ -89,8 +81,7 @@ export function mountShell(): void {
   D.elImportBtn.onclick = () => pickImportFile();
   sHead.append(D.elBrand, D.elVersion, D.elSearchBtn, D.elImportBtn, D.elNewChatBtn);
 
-  D.elRoomList = document.createElement('div');
-  D.elRoomList.className = 'room-list';
+  D.elRoomList = mk('div', 'room-list');
   // Arrow keys move between conversations (each row is a focusable button).
   D.elRoomList.addEventListener('keydown', (e) => {
     const rows = Array.from(D.elRoomList.querySelectorAll<HTMLElement>('.room-item[data-room-id]'));
@@ -129,59 +120,44 @@ export function mountShell(): void {
   });
 
   // 2. Main grid
-  const main = document.createElement('div');
-  main.className = 'main';
+  const main = mk('div', 'main');
   main.setAttribute('role', 'main');
 
-  D.elHeader = document.createElement('header');
-  D.elHeader.className = 'header';
+  D.elHeader = mk('header', 'header');
 
-  D.elProviderSlot = document.createElement('div');
-  D.elProviderSlot.className = 'provider-slot';
+  D.elProviderSlot = mk('div', 'provider-slot');
 
-  D.elBannerSlot = document.createElement('div');
-  D.elBannerSlot.className = 'banner-slot';
-  D.elAlertSlot = document.createElement('div');
-  D.elAlertSlot.className = 'banner-alert-slot';
-  D.elInteractiveBannerSlot = document.createElement('div');
-  D.elInteractiveBannerSlot.className = 'banner-interactive-slot';
+  D.elBannerSlot = mk('div', 'banner-slot');
+  D.elAlertSlot = mk('div', 'banner-alert-slot');
+  D.elInteractiveBannerSlot = mk('div', 'banner-interactive-slot');
   D.elBannerSlot.append(D.elAlertSlot, D.elInteractiveBannerSlot);
 
   // 3. Persistent Scroll Canvas (Two-Zone DOM!)
-  const canvasWrap = document.createElement('div');
-  canvasWrap.className = 'canvas-wrap';
+  const canvasWrap = mk('div', 'canvas-wrap');
 
-  D.elCanvas = document.createElement('div');
-  D.elCanvas.className = 'canvas';
+  D.elCanvas = mk('div', 'canvas');
   D.elCanvas.tabIndex = -1;
 
-  D.elCanvasContent = document.createElement('div');
-  D.elCanvasContent.className = 'canvas-content';
+  D.elCanvasContent = mk('div', 'canvas-content');
 
-  D.elEmptyZone = document.createElement('div');
-  D.elEmptyZone.className = 'empty';
+  D.elEmptyZone = mk('div', 'empty');
   D.elEmptyZone.innerHTML = `<h2>${escapeHtml(t('empty.title'))}</h2><p>${t('empty.bodyHtml')}</p>`;
 
-  D.elHistoryZone = document.createElement('div');
-  D.elHistoryZone.className = 'history-zone';
+  D.elHistoryZone = mk('div', 'history-zone');
   // A log, announced selectively: new replies and seat status go to the polite live region (`announce`),
   // so a room switch or a re-layout never reads the whole history aloud.
   D.elHistoryZone.setAttribute('role', 'log');
   D.elHistoryZone.setAttribute('aria-live', 'off');
   D.elHistoryZone.setAttribute('aria-label', t('a11y.transcript'));
 
-  D.elLiveZone = document.createElement('div');
-  D.elLiveZone.className = 'live-zone';
+  D.elLiveZone = mk('div', 'live-zone');
   D.elLiveZone.setAttribute('role', 'region');
   D.elLiveZone.setAttribute('aria-label', t('a11y.liveZone'));
 
   D.elCanvasContent.append(D.elEmptyZone, D.elHistoryZone, D.elLiveZone);
   D.elCanvas.appendChild(D.elCanvasContent);
 
-  D.elJumpBtn = document.createElement('button');
-  D.elJumpBtn.type = 'button';
-  D.elJumpBtn.className = 'jump-bottom-btn';
-  D.elJumpBtn.textContent = t('canvas.jumpBottom');
+  D.elJumpBtn = mk('button', 'jump-bottom-btn', t('canvas.jumpBottom'));
   D.elJumpBtn.style.display = 'none';
   D.elJumpBtn.onclick = () => jumpToBottom();
 
@@ -220,24 +196,20 @@ export function mountShell(): void {
   canvasWrap.append(D.elCanvas, D.elJumpBtn);
 
   // 4. Permanent Composer (NEVER unmounted on ticks!)
-  const composer = document.createElement('div');
-  composer.className = 'composer';
+  const composer = mk('div', 'composer');
 
-  D.elSlashPopup = document.createElement('div');
-  D.elSlashPopup.className = 'slash-popup';
+  D.elSlashPopup = mk('div', 'slash-popup');
   D.elSlashPopup.id = 'concile-slash-popup';
   D.elSlashPopup.setAttribute('role', 'listbox');
   D.elSlashPopup.setAttribute('aria-label', t('a11y.slashCommands'));
   D.elSlashPopup.style.display = 'none';
 
-  D.elMentionBar = document.createElement('div');
-  D.elMentionBar.className = 'mention-bar';
+  D.elMentionBar = mk('div', 'mention-bar');
 
-  D.elAttachmentBar = document.createElement('div');
-  D.elAttachmentBar.className = 'attachment-bar';
+  D.elAttachmentBar = mk('div', 'attachment-bar');
   D.elAttachmentBar.style.display = 'none';
 
-  D.elAttachInput = document.createElement('input');
+  D.elAttachInput = mk('input');
   D.elAttachInput.type = 'file';
   D.elAttachInput.style.display = 'none';
   D.elAttachInput.onchange = () => {
@@ -246,13 +218,11 @@ export function mountShell(): void {
     if (file) void H.handleAttachmentFileSelected(file);
   };
 
-  D.elRoutePreview = document.createElement('span');
-  D.elRoutePreview.className = 'route-preview';
+  D.elRoutePreview = mk('span', 'route-preview');
 
-  const cBox = document.createElement('div');
-  cBox.className = 'composer-box';
+  const cBox = mk('div', 'composer-box');
 
-  D.elComposerTa = document.createElement('textarea');
+  D.elComposerTa = mk('textarea');
   D.elComposerTa.id = 'concile-composer';
   D.elComposerTa.placeholder = t('composer.placeholder');
   D.elComposerTa.setAttribute('aria-label', t('a11y.composer'));
@@ -297,8 +267,7 @@ export function mountShell(): void {
     }
   };
 
-  D.elComposerActions = document.createElement('div');
-  D.elComposerActions.className = 'composer-actions';
+  D.elComposerActions = mk('div', 'composer-actions');
 
   cBox.append(D.elComposerTa, D.elComposerActions);
   composer.append(D.elSlashPopup, D.elMentionBar, D.elAttachmentBar, D.elAttachInput, cBox);

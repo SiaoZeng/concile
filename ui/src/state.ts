@@ -17,6 +17,7 @@ import type {
   SlashCommandSpec,
   WorkDraft,
   WorkItem,
+  WorkReview,
   WorkflowRecord,
   WorktreePatchPreview,
   WorktreeRecord,
@@ -50,6 +51,7 @@ export interface AppState {
   workspaceRecoveryInteractions: PendingInteraction[];
   roomAttachments: AttachmentRecord[];
   workItems: WorkItem[];
+  workReview: WorkReview | null;
   workOpen: number;
   workBlockers: Record<string, number> | null;
   workTotal: number;
@@ -78,6 +80,7 @@ export const store = new Store<AppState>({
   workspaceRecoveryInteractions: [],
   roomAttachments: [],
   workItems: [],
+  workReview: null,
   workOpen: -1,
   workBlockers: null,
   workTotal: 0,

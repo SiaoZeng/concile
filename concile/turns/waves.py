@@ -28,9 +28,9 @@ import functools
 import itertools
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
-from concile.dispatch_models import WorkUpdateRequest
+from concile.dispatch_models import WorkReviewRequest, WorkUpdateRequest
 from concile.i18n import error_text, t, use_locale
 from concile.log import get_logger
 from concile.orchestrator_common import detect_dissent
@@ -133,7 +133,7 @@ class WaveSpec:
     durable_goal_run: bool = False
     scheduled_limits: Optional[Dict[str, float]] = None
     work_check_id: str = ""
-    work_resume: Optional[WorkUpdateRequest] = None
+    work_resume: Optional[Union[WorkUpdateRequest, WorkReviewRequest]] = None
     accepted_question: Optional[Dict[str, Any]] = None
     confirmed_resume_revision: Optional[int] = None
     workflow_verify_only: bool = False

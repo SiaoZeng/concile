@@ -5,7 +5,8 @@ import time
 from typing import Any, Dict, List
 
 from concile.i18n import keyed_error
-from concile.work_resume import resume_offer
+from concile.work_drafts import annotate_drafts
+from concile.work_resume import resume_offer, review_offer
 from concile.work_references import annotate_matches
 from concile.ledger_work import TERMINAL_WORK_STATES, WorkItemError, _as_item, _get, _ROOM, _SELECT, blocker_counts
 
@@ -31,24 +32,31 @@ def read_panel(log: Any, rid: str, page: int, candidates: List[Dict[str, Any]]) 
                 return {"work_total": 0, "work_stamp": 0, "work_blockers": {}, "work_open": 0, "work_page": page,
                         "work_items": [], "work_drafts": candidates}
             counts = blocker_counts(conn, rid)
+            offer = None
             if counts["job"]:
-                review, observing = conn.execute(
+                review, running, waiting = conn.execute(
                     """SELECT COUNT(CASE WHEN w.state='review' AND (w.depends_on IS NULL OR parent.state='completed')
                                          THEN 1 END),
-                              COUNT(CASE WHEN w.state IN ('running','waiting') THEN 1 END)
+                              COUNT(CASE WHEN w.state='running' THEN 1 END),
+                              COUNT(CASE WHEN w.state='waiting' THEN 1 END)
                        FROM work_items w LEFT JOIN work_items parent
                          ON parent.item_id=w.depends_on AND parent.room_id=w.room_id
                        WHERE w.room_id=? AND w.kind='job'""", (rid,)
                 ).fetchone()
                 if review:
                     counts["review"] = review
-                if observing:
-                    counts["observing"] = observing
+                if running or waiting:
+                    counts.update(observing=running + waiting, running=running, waiting=waiting)
             rows = conn.execute(_SELECT + """WHERE w.room_id=?
                 ORDER BY w.state IN ('completed','failed','cancelled'), w.state='draft',
                          w.kind!='decision', w.kind!='job', w.state!='review', w.created_at DESC, w.rowid DESC
                 LIMIT ? OFFSET ?""", (rid, _PAGE_SIZE, _PAGE_SIZE * page)).fetchall()
             items = [_as_item(row) for row in rows]
+            annotate_drafts(conn, rid, items)
+            if not page and counts.get("observing"):
+                candidate = review_offer(conn, log, rid)
+                if candidate and set(candidate["items"]).issubset(i["item_id"] for i in items):
+                    offer = candidate
             if counts["job"] > 1:
                 annotate_matches(conn, rid, items)
             elif counts.get("review") and not counts["decision"] and not counts["request"]:
@@ -61,7 +69,7 @@ def read_panel(log: Any, rid: str, page: int, candidates: List[Dict[str, Any]]) 
             ).fetchone()]
         finally:
             conn.rollback()
-    return {"work_blockers": counts, "work_total": total, "work_stamp": stamp, "work_open": opened,
+    return {"work_review": offer, "work_blockers": counts, "work_total": total, "work_stamp": stamp, "work_open": opened,
             "work_items": items, "work_drafts": drafts}
 
 

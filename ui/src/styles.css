@@ -1431,7 +1431,7 @@ html, body {
   min-width: 0;
 }
 
-.sys-note.autopilot-paused > .autopilot-pause-btn {
+.sys-note.autopilot-paused > .btn {
   flex-shrink: 0;
   margin-left: auto;
   padding: 3px 10px;
@@ -2162,6 +2162,8 @@ html, body {
   font-weight: 600;
 }
 .confirm-body {
+  max-height: 48vh;
+  overflow: auto;
   white-space: pre-wrap;
   unicode-bidi: plaintext;
   margin: 0 0 16px;
@@ -2170,6 +2172,7 @@ html, body {
   overflow-wrap: anywhere;
 }
 .confirm-actions {
+  flex-wrap: wrap;
   display: flex;
   flex-direction: row-reverse;
   justify-content: flex-start;
