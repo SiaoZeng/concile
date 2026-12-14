@@ -801,7 +801,8 @@ export async function sendPrompt(
       action: 'send',
       room_id: roomId,
       prompt: text,
-      ...(!isMeta && { expected_auto_mode: ST.currentRoom.auto_mode }),
+      ...(!isMeta && { expected_auto_mode: ST.currentRoom.auto_mode,
+        expected_auto_max_rounds: ST.currentRoom.auto_max_rounds }),
       ...(selected.length ? { attachment_ids: selected } : {}),
     });
     ok = true;

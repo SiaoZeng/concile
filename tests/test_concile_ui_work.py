@@ -131,7 +131,11 @@ def test_browser_work_decision_reference_and_tracking_only(tmp_path, monkeypatch
                                               "enabled": True, "access_mode": "read-only"}])
         cap = srv.session_manager.mint_capability()["capability"]
         _browser(r"""
-    await open();
+    await page.goto(url);
+    await page.locator('.room-runtime-bar').waitFor();
+    assert.equal(await page.locator('.header-right #concile-work-btn').count(), 0);
+    await page.locator('.room-runtime-bar #concile-work-btn').press('Enter');
+    await page.locator('.work-dialog').waitFor();
     async function create(kind, summary) {
       const section = page.locator('.work-create');
       await section.locator('summary').click();
@@ -149,6 +153,8 @@ def test_browser_work_decision_reference_and_tracking_only(tmp_path, monkeypatch
       await section.locator('[type=submit]').click();
       const item = page.locator('.work-item').filter({hasText:summary});
       await item.waitFor();
+      await page.locator('.header-right #concile-work-btn').waitFor({state:'attached'});
+      assert.equal(await page.locator('#concile-work-btn').count(), 1);
       await item.locator('summary').click();
       return item;
     }
@@ -211,7 +217,7 @@ def test_browser_work_decision_reference_and_tracking_only(tmp_path, monkeypatch
 def test_old_wait_note_opens_work_without_a_turn_and_reconciles_two_observations(tmp_path, monkeypatch):
     srv, orch, log, httpd, thread, base = _start_isolated_http_server(tmp_path, monkeypatch)
     try:
-        room = log.create_room(title="Wait", workspace_path=str(tmp_path / "workspace"))
+        room = log.create_room(title="Wait", auto_mode="complete", workspace_path=str(tmp_path / "workspace"))
         rid = room["room_id"]
         log.append_event(rid, author_seat="user", kind="system_note", content="Work is pending.",
                          metadata={"autopilot": True, "autopilot_event": "stop_andon",

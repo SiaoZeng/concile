@@ -44,6 +44,7 @@ const built = await esbuild.build({
   stdin: {
     contents: `
       export * from './src/provider_panel';
+      export { AUTO_ROUND_CHOICES, clampMaxRounds } from './src/composer';
       export { setLocale, t } from './src/i18n';
     `,
     resolveDir: process.cwd(),
@@ -62,7 +63,7 @@ const DRIVERS = __DRIVERS__;
 const form = (driver) => ui.driverForm(driver, DRIVERS);
 
 // Invalid values must never remove a safety cap through JavaScript coercion.
-assert.deepEqual(ui.AUTO_ROUND_CHOICES, [0, 12, 30, 60, 120]);
+assert.deepEqual(ui.AUTO_ROUND_CHOICES, [0, 3, 6, 12, 30, 60, 120]);
 for (const x of [null, undefined, true, false, '', ' ', ' 0', '0 ', '0.0', '0x0', '0e0', '0_0', [], [0], {}, 0.1, -0.9, NaN, Infinity]) {
   assert.equal(ui.clampMaxRounds(x), 12, String(x));
 }
@@ -543,8 +544,11 @@ const legacySecret = process.argv[6];
   // The room selector keeps an older saved cap until it changes, and sends numeric zero unchanged.
   const rounds = page.getByRole('combobox', { name: /next Autopilot run/ });
   assert.equal(await rounds.inputValue(), '20');
+  assert.match(await page.locator('.route-preview').textContent(), /paid follow-ups/);
+  assert.doesNotMatch(await page.locator('.route-preview').textContent(), /Group chat/);
+  assert.equal(await page.locator('.auto-quick-sel').inputValue(), 'complete');
   const choices = () => rounds.locator('option').evaluateAll((os) => os.map((o) => o.value));
-  assert.deepEqual(await choices(), ['0', '12', '20', '30', '60', '120']);
+  assert.deepEqual(await choices(), ['0', '3', '6', '12', '20', '30', '60', '120']);
   const updateRoom = async (field, expected, change) => {
     const updated = page.waitForResponse((r) => {
       if (!r.url().endsWith('/api/tool')) return false;
@@ -555,8 +559,10 @@ const legacySecret = process.argv[6];
     assert.equal((await updated).ok(), true);
   };
   const setRounds = (n) => updateRoom('auto_max_rounds', n, () => rounds.selectOption(String(n)));
+  await setRounds(3);
+  await setRounds(6);
   await setRounds(12);
-  assert.deepEqual(await choices(), ['0', '12', '30', '60', '120']);
+  assert.deepEqual(await choices(), ['0', '3', '6', '12', '30', '60', '120']);
   await setRounds(0);
   await updateRoom('auto_compact', false, () => page.locator('.room-runtime-bar button.auto-active').click());
   await page.reload();

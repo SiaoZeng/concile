@@ -5,7 +5,7 @@
 **獨立多模型 AI 群組協作聊天室與共識工作區**  
 支援 **Google Antigravity**、**ChatGPT / Codex Desktop**、**Claude Desktop** 與 **Hermes Desktop / CLI**
 
-[![版本](https://img.shields.io/badge/版本-1.4.1-1A73E8)](#)
+[![版本](https://img.shields.io/badge/版本-1.4.2-1A73E8)](#)
 [![授權: MIT](https://img.shields.io/badge/授權-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20純標準函式庫-3776AB)](#)
 [![協定](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
@@ -26,11 +26,24 @@
 
 **Concile** 讓你能在同一個同步群組對話視窗中，同時操作 **Antigravity**、**ChatGPT / Codex**、**Claude Code**、**Pi Coding Agent**、**OpenCode (ACP)**、**Antigravity / Hermes ACP**、**Hermes Agent**、你自己的 **ACP Agent** 與 **OpenAI 相容 HTTP 端點**（本機或遠端），共同針對本機專案工作區協作與達成共識。
 
-- **新聊天室預設使用群組對話。** 一般訊息會讓所有已啟用的席位依序回答，所有人都能閱讀對話。訊息開頭使用完整的 `@名稱` 即可指定先回答的席位。代理可在回覆開頭指定一個席位接續回答。文中的提及和 `@user` 都不會觸發其他代理。每次呼叫都可能產生費用，新群組對話預設不限輪數（∞）。傳送前可設定輪數上限，進行中可按「停止」結束接續呼叫。單輪請選手動模式，平行審查請用 `/discuss`。既有聊天室保留原模式。
+### 如何選擇對話模式？
+
+| 模式 | 送出訊息後會發生什麼事？ |
+|---|---|
+| **群組對話**（預設） | 已啟用的代理依序回答。訊息開頭的完整 `@名稱` 可指定收件者。代理在回覆開頭指定一位同伴時，該同伴會接續回答。即使選了 ∞，佇列清空後對話也會結束。 |
+| **手動** | 選定的代理只回答一輪。 |
+| **自動：至完成** | 系統會依進度要求接續回覆。即使選了 ∞，遇到待決事項、未完成的工作或進度停滯時仍可能暫停。 |
+
+可在模式旁選擇下次執行的輪數上限 ∞（新聊天室預設值）、3、6、12、30、60 或 120。群組對話也可選 1。聊天室會保留模式與上限，所有視窗共用這兩項設定。每次呼叫模型都可能產生費用。按「停止」即可結束接續回覆。
+
+有待辦事項時，工作清單會出現在頁首。清單空白時，可從供應商設定開啟。開啟清單或外部工作完成都不會自動開始下一輪。詳見[群組對話與接續方式](docs/GROUP-CHAT.md)。
+
+### 功能
+
 - **單層防遞迴與精簡 MCP 模式（Lean / Full MCPs）：** `concile` MCP 僅存在於宿主層（`CONCILE_CHILD_SEAT=1` 阻止子席次遞迴啟動 Concile 伺服器），聊天室預設啟用 `Lean MCPs`（可一鍵切換為 `Full MCPs`），並內建聊天室一鍵 Effort 切換與 `/compact` 上下文使用率徽章。
 - **跨宿主即時同步：** 所有桌面宿主共用一份本機 SQLite WAL 資料庫（`~/.concile/concile.db`，首次啟動時自動建立全新空白資料庫），並透過單一擁有者、使用者私有的 Worker（`~/.concile/run/worker.sock`，權限 `0700`/`0600`）連線。
-- **零外部 Python 執行期相依套件：** 後端完全以 **Python 3.9+ 標準函式庫** 運作，並內附預先編譯完成的單檔零連線 UI（`ui/dist/concile.html`，`509.5 KiB`，完全符合 `default-src 'none'` CSP）。
-- **Concile Autopilot 與原生 Auto-Compact：** 提供可選的自主共識／收斂迴圈（`concile/autopilot.py`）與長對話自動壓縮機制。 Codex 預設採用[混合式壓縮](docs/compaction-strategies.md)。Concile 會在傳送待處理訊息前確認對話串狀態，並追蹤執行中的原生目標。 下次自動駕駛可選擇 ∞、12、30、60 或 120 輪。∞ 只取消輪數上限，仍可手動停止，也會偵測進度停滯。
+- **零外部 Python 執行期相依套件：** 後端完全以 **Python 3.9+ 標準函式庫** 運作，並內附預先編譯完成的單檔零連線 UI（`ui/dist/concile.html`，`510.8 KiB`，完全符合 `default-src 'none'` CSP）。
+- **對話脈絡管理**支援長對話自動壓縮。Codex 預設採用[混合式壓縮](docs/compaction-strategies.md)。Concile 會在傳送待處理訊息前確認對話串狀態，並追蹤執行中的原生目標。
 - 自動駕駛等候工作完成時，可開啟**工作清單**查看聊天室中的工作、請求和待決事項。開啟清單不會呼叫模型。到期時間只用於提醒。請先確認兩筆紀錄屬於同一次外部執行，再連結重複的追蹤紀錄。
 - 清單會依特定服務的參照或相同的主機與路徑標示可能重複的工作。狀態未變時，可用「新增佐證」更新上次紀錄。工作未設定期限或已到期時，可確認由符合唯讀限制的席位檢查一次。
 - 席位可提交技術佐證，工作由你驗收。「僅驗收」只儲存結果，不會呼叫模型。暫停的聊天只剩最後一項待驗收工作時，選擇「驗收並繼續」即可在確認前查看參與席位和模型費用提醒。
@@ -180,6 +193,7 @@ uv run --python 3.9 --no-project python scripts/bump_version.py --check
 
 | 文件 | 說明 |
 |---|---|
+| **[docs/GROUP-CHAT.md](docs/GROUP-CHAT.md)** | 群組對話、輪數上限、自動執行暫停與接續方式 |
 | **[docs/INSTALLATION.md](docs/INSTALLATION.md)** | 系統需求、安裝腳本參數、手動 MCP 設定、Lean MCP 調校、HTTP 認證、升級回滾與疑難排解 |
 | **[docs/PROVIDERS_AND_SLASH.md](docs/PROVIDERS_AND_SLASH.md)** | Provider 驅動程式與實例（自訂 ACP Agent、OpenAI 相容 HTTP）、機密參照、重試策略、實測權限矩陣、完整 Slash 指令、Worktree 隔離與工作流說明 |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 套件總覽、請求生命週期、Autopilot 協調器、停止語意、持久化與遷移、安全模型、效能閘門 |

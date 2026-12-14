@@ -1416,7 +1416,7 @@ html, body {
 }
 
 .sys-note.group-notice,
-.sys-note.autopilot-paused {
+.sys-note.autopilot-paused:not(.superseded) {
   display: flex;
   align-items: center;
   gap: 8px 10px;

@@ -5,7 +5,7 @@
 **Standalone Multi-Provider AI Group Chat & Consensus Workspace**  
 for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and **Hermes Desktop / CLI**
 
-[![Version](https://img.shields.io/badge/version-1.4.1-1A73E8)](#)
+[![Version](https://img.shields.io/badge/version-1.4.2-1A73E8)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-3776AB)](#)
 [![Protocol](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
@@ -26,11 +26,24 @@ for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and
 
 **Concile** lets you run **Antigravity**, **ChatGPT / Codex**, **Claude Code**, **Pi Coding Agent**, **OpenCode (ACP)**, **Antigravity/Hermes ACP**, **Hermes Agent**, your own **ACP agents** and **OpenAI-compatible HTTP endpoints** (local or remote) side by side inside a single synchronized group-chat room on your local workspace.
 
-- **Group chat is the default for new rooms.** A plain message gives each enabled seat a turn in order. Everyone can read the shared history. Start with an exact `@handle` to select the first speaker. An agent can request another reply with one leading address. Later mentions and `@user` never start another agent. Each call can cost credits. New group chats default to ∞. Select a round limit before sending or use Stop to end a chain of calls. Use Manual for a single round or `/discuss` for parallel peer review. Existing rooms keep their mode.
+### Which mode should I use?
+
+| Mode | What happens after I send? |
+|---|---|
+| **Group chat** (default) | Active agents reply in order. Start with an exact `@handle` to choose the recipient. A reply starting with one peer address requests another turn. Once the queue is empty the chat goes idle, even at ∞. |
+| **Manual** | The selected agents answer for one round. |
+| **Auto: Until Done** | Autopilot evaluates progress and can ask for more replies. A human decision, unresolved work or lack of progress can pause the run even at ∞. |
+
+**Next run** sets a maximum. Choose ∞ (the new room default), 3, 6, 12, 30, 60 or 120 rounds. Group chat also offers 1. The room remembers both settings across clients. Each model call may cost credits. Use Stop to end a chain of replies.
+
+Open **Work** in the header when items are pending or in provider settings when the list is empty. Opening the list and finishing an external job both leave the chat idle. See [examples and recovery](docs/GROUP-CHAT.md).
+
+### Features
+
 - **Single-Layer Anti-Recursion & Lean MCP Diet:** `concile` MCP lives strictly on the host layer (`CONCILE_CHILD_SEAT=1` prevents child seats from spawning recursive Concile servers), and rooms default to `Lean MCPs` (toggleable to `Full MCPs` per room) with quick room-wide Effort & `/compact` controls.
 - **Shared Cross-Host State:** All desktop hosts share one local SQLite WAL database (`~/.concile/concile.db`, created empty on first launch) through a user-private single-owner worker (`~/.concile/run/worker.sock`, `0700`/`0600`).
-- **Zero External Python Runtime Dependencies:** Runs cleanly on pure **Python 3.9+ stdlib** and ships a pre-built, single-file, zero-network UI (`ui/dist/concile.html`, `509.5 KiB`, strict CSP `default-src 'none'`).
-- **Concile Autopilot & Native Auto-Compact:** Optional autonomous consensus/completion loops (`concile/autopilot.py`) and native context auto-compaction for long multi-seat sessions. Codex defaults to [hybrid compaction](docs/compaction-strategies.md). Concile checks the thread before sending waiting input and follows active native goals. Choose ∞, 12, 30, 60 or 120 rounds for the next Autopilot run. Only ∞ removes the round limit. Stop and stagnation checks remain active.
+- **Zero External Python Runtime Dependencies:** Runs cleanly on pure **Python 3.9+ stdlib** and ships a pre-built, single-file, zero-network UI (`ui/dist/concile.html`, `510.8 KiB`, strict CSP `default-src 'none'`).
+- **Context management** includes native auto-compaction for long sessions. Codex defaults to [hybrid compaction](docs/compaction-strategies.md). Concile checks the thread before sending waiting input and follows active native goals.
 - When Autopilot is waiting for tracked work, open **Work** to see outstanding jobs, requests and decisions. This action uses no model credits. A due date alone is a reminder. Link duplicate observations only after confirming the same external attempt.
 - The panel flags possible duplicates by scoped reference or matching host and path. A status records the last observation. Use **New evidence** to update an unchanged status. Eligible read-only seats can run one confirmed check for an undated or overdue job.
 - A seat can submit technical evidence. You accept the job. **Accept only** records the result without a model call. On the last review of a paused chat, **Accept and resume** asks you to confirm the participants and possible model charges.
@@ -180,6 +193,7 @@ uv run --python 3.9 --no-project python scripts/bump_version.py --check
 
 | Document | Contents |
 |---|---|
+| **[docs/GROUP-CHAT.md](docs/GROUP-CHAT.md)** | Group chat, round limits, Autopilot pauses and recovery |
 | **[docs/INSTALLATION.md](docs/INSTALLATION.md)** | Prerequisites, installer flags, manual MCP config, Lean MCP tuning, loopback HTTP auth, upgrades & troubleshooting |
 | **[docs/PROVIDERS_AND_SLASH.md](docs/PROVIDERS_AND_SLASH.md)** | Provider drivers and instances (custom ACP agents, OpenAI-compatible HTTP), secret references, retry policy, verified access-mode matrix, complete slash commands, worktrees & workflows |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Package map, request lifecycle, Autopilot coordinator, stop semantics, persistence & migrations, security model, performance gates |
