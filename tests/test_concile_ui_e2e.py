@@ -802,7 +802,7 @@ function signalAndWait(triggerName, ackName, timeoutMs = 8000) {
   signalAndWait('release_serial', 'serial_released');
   await page.waitForFunction(() => document.querySelectorAll('.live-zone .msg-card').length === 0, { timeout: 10000 });
 
-  // 6. Autopilot pause card lifecycle: stagnation -> primary ▶ Continue -> superseded after completion
+  // 6. Autopilot pause card lifecycle: stagnation -> focused reply -> superseded after completion
   const autoUpdPromise = page.waitForResponse(
     (r) => r.url().includes('/api/tool') && (r.request().postData() || '').includes('"auto_mode":"complete"'),
     { timeout: 5000 },
@@ -840,9 +840,19 @@ function signalAndWait(triggerName, ackName, timeoutMs = 8000) {
   assert.equal(await contBtn.isVisible(), true, 'Post-pause /btw must NOT hide Continue button');
   assert.equal(await contBtn.isDisabled(), false, 'Post-pause /btw must keep Continue enabled');
 
-  // Arm finish phase and click ▶ Continue
+  // A pause cannot silently broadcast a new task or discard a draft.
   signalAndWait('set_finish', 'finish_set');
+  const sends = [];
+  page.on('request', req => {
+    if (req.url().endsWith('/api/tool') && req.postDataJSON()?.arguments?.action === 'send')
+      sends.push(req.postDataJSON().arguments.prompt);
+  });
+  await composer.fill('@astra Verify only the missing step');
   await contBtn.click();
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'concile-composer');
+  assert.equal(await composer.inputValue(), '@astra Verify only the missing step');
+  assert.deepEqual(sends, []);
+  await page.locator('.composer-actions .btn-primary').click();
   // Wait for Autopilot completion and verify older stagnation pause card became superseded (button hidden!)
   await page.waitForFunction(() => {
     const pause = document.querySelector('.history-zone .sys-note.autopilot-paused[data-pause-reason="stagnation"]');
@@ -854,6 +864,7 @@ function signalAndWait(triggerName, ackName, timeoutMs = 8000) {
   // is visible before injecting the next pause so no late reply can supersede it.
   await page.locator('.history-zone .sys-note').filter({hasText:'[Autopilot] Completed'}).waitFor();
 
+  assert.deepEqual(sends, ['@astra Verify only the missing step']);
   // 7. `need_human` pause -> renders `✎ Reply` focusing composer WITHOUT auto-sending
   signalAndWait('inject_need_human', 'need_human_injected');
   const nhSel = '.history-zone .sys-note.autopilot-paused[data-pause-reason="need_human"]';

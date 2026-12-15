@@ -348,7 +348,7 @@ const EN = {
   'composer.autoOff': 'Manual · one round',
   'composer.autoConsensus': 'Auto: Consensus',
   'composer.autoComplete': 'Auto: Until Done',
-  'composer.untilHint': 'Autopilot may start paid follow-ups without @mentions.',
+  'composer.untilHint': 'Agents can continue or ask a peer with @name. Expect paid follow-ups until everyone finishes or pauses.',
   'composer.context': 'Context {value}',
   'composer.ctxCompacted': 'Compacted ✓',
   'composer.ctxReported': 'Last reported context window: {tokens} tokens',
@@ -372,11 +372,7 @@ const EN = {
   'composer.slashReview': '⚡ /review (Codex review/start + all) · ',
   'composer.slashBtw': '⚡ /btw (side question · keeps Autopilot running) · ',
   'composer.slashBtwIdle': '⚡ /btw (side question) · ',
-  'autopilot.continueBtn': '▶ New follow-up',
   'autopilot.replyBtn': '✎ Reply',
-  'autopilot.continuePrompt': 'Continue cleanly from the last completed step and execute the remaining tasks.',
-  'autopilot.continueConsensusPrompt': 'Continue the discussion from the last point and work toward consensus.',
-  'autopilot.continueOffHint': 'Autopilot is currently Off — sends a single follow-up round',
 
   // Messages & Live Cards
   'msg.you': 'You',
@@ -849,7 +845,7 @@ const ZH_TW: Record<UiKey, string> = {
   'composer.autoOff': '手動 · 單輪',
   'composer.autoConsensus': '自動：達共識',
   'composer.autoComplete': '自動：至完成',
-  'composer.untilHint': '即使未以 @ 指名，系統仍可能自動接續回覆並產生費用。',
+  'composer.untilHint': '代理可自行繼續或用 @名稱 請同伴接手。每輪可能收費，直到全員完成或暫停。',
   'composer.context': '上下文 {value}',
   'composer.ctxCompacted': '已壓縮 ✓',
   'composer.ctxReported': '上次回報的上下文視窗：{tokens} 個詞元',
@@ -873,11 +869,7 @@ const ZH_TW: Record<UiKey, string> = {
   'composer.slashReview': '⚡ /review（Codex review/start + 全部）· ',
   'composer.slashBtw': '⚡ /btw（旁白提問 · 不中斷自動駕駛）· ',
   'composer.slashBtwIdle': '⚡ /btw（旁白提問）· ',
-  'autopilot.continueBtn': '▶ 新增追問',
   'autopilot.replyBtn': '✎ 回覆',
-  'autopilot.continuePrompt': '請從上一步已完成進度繼續執行剩餘工作。',
-  'autopilot.continueConsensusPrompt': '請從上一個討論進度繼續，直到達成共識。',
-  'autopilot.continueOffHint': '目前自動駕駛已關閉 — 將送出單輪接續訊息',
 
   // Messages & Live Cards
   'msg.you': '你',
@@ -1347,7 +1339,7 @@ const DE: Record<UiKey, string> = {
   'composer.autoOff': 'Manuell · eine Runde',
   'composer.autoConsensus': 'Auto: Einigkeit',
   'composer.autoComplete': 'Auto: Bis fertig',
-  'composer.untilHint': 'Auch ohne @Nennung kann der Autopilot kostenpflichtige Folgerunden starten.',
+  'composer.untilHint': 'Agenten arbeiten selbst weiter oder übergeben mit @Name. Jede Runde kann kostenpflichtig sein.',
   'composer.context': 'Kontext {value}',
   'composer.ctxCompacted': 'Kompaktiert ✓',
   'composer.ctxReported': 'Zuletzt gemeldetes Kontextfenster: {tokens} Tokens',
@@ -1371,11 +1363,7 @@ const DE: Record<UiKey, string> = {
   'composer.slashReview': '⚡ /review (Codex review/start + alle) · ',
   'composer.slashBtw': '⚡ /btw (Seitenfrage · unterbricht Autopilot nicht) · ',
   'composer.slashBtwIdle': '⚡ /btw (Seitenfrage) · ',
-  'autopilot.continueBtn': '▶ Neue Anschlussfrage',
   'autopilot.replyBtn': '✎ Antworten',
-  'autopilot.continuePrompt': 'Bitte nahtlos am letzten abgeschlossenen Stand weitermachen und die offenen Schritte umsetzen.',
-  'autopilot.continueConsensusPrompt': 'Bitte die Diskussion am letzten Stand fortsetzen und auf eine gemeinsame Einigung hinarbeiten.',
-  'autopilot.continueOffHint': 'Autopilot ist derzeit aus — sendet eine einzelne Anschlussrunde',
 
   // Messages & Live Cards
   'msg.you': 'Du',

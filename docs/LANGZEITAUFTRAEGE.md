@@ -10,6 +10,10 @@ Ein langer Turn, ein Gespräch mit mehreren Runden und ein externer Prozess habe
 
 **Nächster Lauf** legt die Obergrenze fest. ∞ lässt beliebig viele Runden zu. Jede Modellanfrage kann Kosten verursachen und die jeweiligen Werkzeugrechte nutzen. Prüfe die Zugriffsrechte und setze bei Bedarf vor dem Senden eine feste Grenze. Eine echte Freigabeanfrage bleibt auch bei ∞ eine Entscheidung für dich.
 
+Bei einer Pause setzt **Antworten** den Fokus in den vorhandenen Entwurf. Erst **Senden** schickt eine Nachricht an die angezeigten Empfänger. Eine Rückfrage wie „@schnitt Bitte bestätige die Bildrate“ richtet sich an den genannten Agenten. Neue Ergebnisse zählen auch bei einer reinen Prüfung ohne Dateiänderungen.
+
+Ist ein Codex-Thread in einem anderen Client geöffnet, kann Concile im selben Raum mit einer geprüften Kopie bis zum letzten bestätigten Turn weiterarbeiten. Ein Hinweis im Verlauf kennzeichnet den Wechsel. Weicht der Stand ab oder läuft ein Ziel, prüfe zuerst die andere Sitzung. Entferne keine Schreibsperre von Hand.
+
 ## Woran erkenne ich den nächsten Schritt?
 
 | Beobachtung | Sinnvolle Aktion |

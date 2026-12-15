@@ -266,3 +266,85 @@ def test_managed_resume_preserves_specific_rpc_errors(monkeypatch, failure, expe
     monkeypatch.setattr(adapter, "run_codex_exec_fallback", lambda *a, **kw: pytest.fail("unexpected exec"))
     with pytest.raises(expected):
         driver.run_turn("next", **KW, compaction_strategy="hybrid")
+
+
+def test_busy_thread_has_an_explicit_pre_send_recovery_boundary(client, monkeypatch):
+    attempts = []
+
+    def reject(method, params, timeout):
+        attempts.append(method)
+        raise CodexRpcRejectedError(method, -32600, 'thread th already has an active writer')
+
+    monkeypatch.setattr(client, "_request", reject)
+    with pytest.raises(RuntimeError) as exc:
+        client.run_turn("next", **KW)
+    assert attempts == ["thread/resume"]
+    assert callable(getattr(exc.value, "fork_completed", None))
+
+
+@pytest.mark.parametrize("case", ["same", "foreign", "busy", "goal", "unknown_goal", "cancelled", "wrong_child",
+                                  "wrong_parent", "moved", "workspace"])
+def test_writer_fork_only_copies_the_confirmed_head(client, tmp_path, monkeypatch, case):
+    seen = []
+    parent_read = 0
+
+    def request(method, params, timeout):
+        nonlocal parent_read
+        thread = params.get("threadId")
+        if method == "thread/read":
+            return {"thread": {"id": thread, "cwd": str(tmp_path.parent if case == "workspace" else tmp_path),
+                               "status": {"type": "notLoaded"}}}
+        if method == "thread/goal/get":
+            return {} if case == "unknown_goal" else ACTIVE if case == "goal" else {"goal": None}
+        if method == "thread/turns/list":
+            parent_read += int(thread == "th")
+            drift = case == "foreign" or (case == "moved" and parent_read >= 2)
+            return {"data": [{"id": "later" if drift else "verified",
+                              "status": "inProgress" if case == "busy" else "completed"}]}
+        assert method == "thread/fork"
+        seen.append(params)
+        return {"thread": {"id": "th" if case == "wrong_child" else "copy", "status": {"type": "idle"},
+                           "forkedFromId": "other" if case == "wrong_parent" else "th"}}
+
+    monkeypatch.setattr(client, "_request", request)
+    config = {"cwd": str(tmp_path), "sandbox": "danger-full-access", "approvalPolicy": "on-request"}
+    if case == "same":
+        assert client.fork_completed("th", "verified", config) == "copy"
+    else:
+        with pytest.raises(RuntimeError):
+            client.fork_completed("th", "verified", config, lambda: case == "cancelled")
+    if case in ("same", "wrong_child", "wrong_parent", "moved"):
+        assert seen == [{**config, "threadId": "th", "lastTurnId": "verified", "excludeTurns": True}]
+    else:
+        assert not seen
+
+
+@pytest.mark.parametrize("method,code,message", [
+    ("thread/resume", -32603, "thread th already has an active writer"),
+    ("turn/start", -32600, "thread th already has an active writer"),
+    ("thread/resume", -32600, "thread another already has an active writer"),
+    ("thread/resume", -32600, "server log: thread th already has an active writer"),
+])
+def test_no_writer_recovery_on_ambiguous_or_unrelated_errors(client, monkeypatch, method, code, message):
+    def reject(*args, **kwargs):
+        raise CodexRpcRejectedError(method, code, message)
+
+    monkeypatch.setattr(client, "_request", reject)
+    with pytest.raises(CodexRpcRejectedError):
+        client.run_turn("next", **KW)
+
+
+def test_writer_conflict_never_escalates_to_exec(monkeypatch):
+    from concile.providers.base import SessionWriterConflict
+
+    driver = CodexAdapter(codex_bin="/bin/false")
+    monkeypatch.setattr(driver._client, "connect", lambda: "fixture")
+
+    def reject(method, params, timeout):
+        assert method == "thread/resume"
+        raise CodexRpcRejectedError(method, -32600, "thread th already has an active writer")
+
+    monkeypatch.setattr(driver._client, "_request", reject)
+    monkeypatch.setattr(adapter, "run_codex_exec_fallback", lambda *a, **kw: pytest.fail("unexpected exec"))
+    with pytest.raises(SessionWriterConflict):
+        driver.run_turn("next", **KW, compaction_strategy="hybrid")

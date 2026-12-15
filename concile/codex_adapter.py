@@ -57,6 +57,7 @@ from concile.providers.codex.cli import (
     Msg,
     find_codex_bin,
 )
+from concile.providers.base import SessionWriterConflict
 from concile.providers.codex.coordination import find_turn, has_item, occupancy, paginated_snapshot, working_turn
 from concile.providers.codex.policy import map_access_to_sandbox, resolve_codex_access_policy
 from concile.providers.codex.protocol import (
@@ -1178,6 +1179,35 @@ class CodexAppServerClient:
             params["cursor"] = cursor
         return self._request("thread/turns/list", params, timeout=15.0)
 
+    def fork_completed(self, source: str, turn: str, params: Dict[str, Any],
+                       cancelled: Optional[Callable[[], bool]] = None) -> str:
+        """Fork only the last recorded turn, never a second client's later input or active goal."""
+        def verified_head(tid: str) -> bool:
+            page = self._request("thread/turns/list", {"threadId": tid, "limit": 1,
+                                 "sortDirection": "desc", "itemsView": "notLoaded"}, timeout=15.0)
+            rows = page.get("data")
+            return bool(page.get("threadId", tid) == tid and isinstance(rows, list) and len(rows) == 1
+                        and isinstance(rows[0], dict)
+                        and rows[0].get("id") == turn and rows[0].get("status") == "completed"
+                        and self.get_goal(tid).get("goal", False) is None)
+
+        error = t("error.session_writer", current_locale())
+        meta = self.read_thread(source, include_turns=False).get("thread") or {}
+        if (not turn or meta.get("id") != source or not params.get("cwd") or not meta.get("cwd")
+                or not os.path.samefile(meta["cwd"], params["cwd"])
+                or (meta.get("status") or {}).get("type") not in ("idle", "notLoaded")
+                or not verified_head(source) or (cancelled and cancelled())):
+            raise RuntimeError(error)
+        result = self._request("thread/fork", {**params, "threadId": source, "lastTurnId": turn,
+                               "excludeTurns": True}, timeout=25.0)
+        thread = result.get("thread") or {}
+        child = thread.get("id")
+        if (not isinstance(child, str) or not child.strip() or child == source or thread.get("forkedFromId") != source
+                or (thread.get("status") or {}).get("type") != "idle"
+                or not verified_head(child) or not verified_head(source) or (cancelled and cancelled())):
+            raise RuntimeError(error)
+        return child
+
     def fork_thread(self, thread_id: str, *, model_context_window: Optional[int] = None) -> Dict[str, Any]:
         """Native `thread/fork` for `/fork` session lineage (P1-C3)."""
         self.connect()
@@ -1414,6 +1444,13 @@ class _TurnRun:
             except CodexRpcRejectedError as exc:
                 # A transport error may include unrelated stderr. Only a response to this
                 # resume request can authorize rebuilding the room on a different thread.
+                if (exc.method == "thread/resume" and exc.code == -32600
+                        and exc.rpc_message == f"thread {self.tid} already has an active writer"):
+                    raise SessionWriterConflict(
+                        t("error.session_writer", self.locale), self.tid,
+                        lambda turn: client.fork_completed(self.tid, turn, self._thread_params(),
+                                                          self.kw.get("cancellation_requested")),
+                    ) from exc
                 if is_session_not_found_error(exc.rpc_message, expected_session_id=self.tid):
                     raise SessionResumeError(t("error.session_not_found", self.locale, provider=LABEL, id=self.tid,
                                                detail=redact_text(str(exc)))) from exc
@@ -2301,7 +2338,7 @@ class _AdapterTurn:
         from concile.execution_ledger import LeaseError
 
         if isinstance(exc, (LeaseError, TurnExecutionError, CodexRpcRejectedError, TurnTimeoutError,
-                            SessionResumeError, TurnCancelledError)):
+                            SessionResumeError, SessionWriterConflict, TurnCancelledError)):
             return False
         if self.sent:
             try:

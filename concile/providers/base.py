@@ -399,6 +399,15 @@ ProviderEvent = Union[
 ]
 
 
+class SessionWriterConflict(RuntimeError):
+    """An explicit pre-send rejection. A provider can isolate a verified, completed turn."""
+
+    def __init__(self, message: str, session_id: str, fork_completed: Callable[[str], str]) -> None:
+        super().__init__(message)
+        self.session_id = session_id
+        self.fork_completed = fork_completed
+
+
 class SteerUnsupported(ValueError):
     """The instance cannot steer this turn (capability off, or not negotiated by the agent)."""
 

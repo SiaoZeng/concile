@@ -10,6 +10,7 @@ post-compact baseline tracking.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import time
 from dataclasses import dataclass
@@ -268,6 +269,9 @@ def parse_seat_signal(
             targets = _resolve_peer_handles(fields.get("to", ""), enabled_handles, handle)
             if direct and not fields.get("to") and norm_status in ("done", "handoff", "continue"):
                 targets = list(direct)
+                if norm_status == "done":
+                    # The sender is finished, but the opening address still requests a peer turn.
+                    norm_status = "handoff"
             if norm_status == "handoff" and not targets:
                 return {"status": "need_human", "to": [], "reason": t("group.invalid_target"), "explicit": True}
             reason = redact_text(fields.get("reason", ""))
@@ -288,6 +292,8 @@ def parse_seat_signal(
         if matched and matched != handle and matched not in mentioned_peers:
             mentioned_peers.append(matched)
 
+    if direct:
+        return {"status": "handoff", "to": list(direct), "reason": "", "explicit": True}
     if _NEED_HUMAN_RE.search(tail):
         return {"status": "need_human", "to": [], "reason": "human_question_detected", "explicit": False}
 
@@ -301,64 +307,30 @@ def parse_seat_signal(
         return {"status": "done", "to": [], "reason": "no_objection", "explicit": False}
 
     # A plain reply is final. Unstructured prose and inline mentions cannot buy another call.
-    if direct:
-        return {"status": "handoff", "to": list(direct), "reason": "", "explicit": True}
     return {"status": "done", "to": [], "reason": "completion_detected", "explicit": False}
 
 
 _ROUND_PREFIX_RE = re.compile(r"^\s*(?:round|runde|step|schritt)\s+\d+(?:\s*/\s*\d+)?\s*[:\-–—]?\s*", re.IGNORECASE)
 _STANDALONE_NUM_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
-_GENERIC_PROGRESS_REASONS = frozenset({
-    "",
-    "thinking",
-    "same blocker",
-    "open_discussion",
-    "next_work_detected",
-    "agreement_detected",
-    "no_objection",
-})
-
-
-def _normalize_progress_reason(reason: str) -> str:
-    cleaned = _ROUND_PREFIX_RE.sub("", str(reason or "").strip().lower())
-    # Collapse bare counters ("attempt 1" vs "attempt 2") so trivial counter bumps cannot bypass stagnation.
-    cleaned = _STANDALONE_NUM_RE.sub("#", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned[:160]
-
 
 def _build_progress_signature(
     signals: Dict[str, Dict[str, Any]],
     results: Sequence[Dict[str, Any]],
 ) -> Tuple[str, bool]:
-    """Build a compact per-round progress signature from active seat reasons and artifact basenames."""
-    refs_by_seat: Dict[str, List[str]] = {}
-    for item in results:
-        h = str(item.get("handle") or "")
-        ev = item["event"] if isinstance(item.get("event"), dict) else {}
-        meta = ev["metadata"] if isinstance(ev.get("metadata"), dict) else {}
-        raw_refs = meta.get("file_refs") if isinstance(meta.get("file_refs"), list) else []
-        if h and raw_refs:
-            names = sorted({str(p).replace("\\", "/").rsplit("/", 1)[-1] for p in raw_refs if p})[:16]
-            if names:
-                refs_by_seat[h] = names
-
-    parts: List[str] = []
-    has_substantive_reason = False
-    for h in sorted(signals):
-        sig = signals[h]
-        st = str(sig.get("status") or "")
-        norm_reason = _normalize_progress_reason(str(sig.get("reason") or ""))
-        if (
-            st in ("continue", "discuss")
-            and sig.get("explicit")
-            and len(norm_reason) >= 24
-            and norm_reason not in _GENERIC_PROGRESS_REASONS
-        ):
-            has_substantive_reason = True
-        ref_str = ",".join(refs_by_seat.get(h) or ())
-        parts.append(f"{h}:{st}:{norm_reason}:{ref_str}")
-    return "|".join(parts), has_substantive_reason
+    """Track requested work, ignoring counter bumps and cosmetic changes to the footer."""
+    bodies = {r.get("handle"): strip_control_footer(str(r.get("text") or "")).strip() for r in results}
+    parts = []
+    has_content = False
+    for handle, signal in sorted(signals.items()):
+        status = signal["status"]
+        body = bodies.get(handle, "")
+        if signal.get("explicit") and status in ("continue", "handoff") and body:
+            has_content = True
+        # Never retain a transcript in the cycle detector. Use the reason only for a bare control line.
+        text = _ROUND_PREFIX_RE.sub("", (body or str(signal.get("reason") or "")).strip().lower())
+        normalized = " ".join(_STANDALONE_NUM_RE.sub("#", text).split())
+        parts.append((handle, status, tuple(signal.get("to") or ()), normalized))
+    return hashlib.sha256(repr(parts).encode("utf-8", "replace")).hexdigest(), has_content
 
 
 def _usage_limit_text(limited: Mapping[str, Optional[float]], locale: Optional[str], key: str) -> Dict[str, Any]:
@@ -845,18 +817,19 @@ def _complete(r: _Round, route: _Routing, *, changed: bool, scan_capped: bool,
     work = _next_work(r, route)
     if work is None:
         return _wait(r, route)
-    signature, substantive = _build_progress_signature(r.signals, r.results)
+    signature, has_content = _build_progress_signature(r.signals, r.results)
     repeated = bool(signature and (signature == prev_sig or signature in r.history))
     progress = (
         changed or bool(r.late or route.idle_sync)
-        or (not repeated and any(item.get("answered_handoff") for item in r.results))
-        or (route.newly_done and (r.cap != UNLIMITED_AUTO_MAX_ROUNDS or not repeated))
-        or (r.phase != work.mode and not repeated)
+        or (not repeated and (
+            (has_content and bool(prev_sig or r.history)) or route.newly_done or r.phase != work.mode
+            or any(item.get("answered_handoff") for item in r.results)
+        ))
     )
     streak = 0 if progress else r.streak + 1
-    # Only new, substantive prose earns extra grace. A handoff loop never earns it.
-    limit = 2 if repeated or not substantive or route.handoffs else (4 if scan_capped else 3)
-    if streak >= limit:
+    # A control line can name the next step but cannot sustain a run by itself.
+    bare_step = not has_content and not repeated and not route.handoffs
+    if streak >= (3 if bare_step else 2):
         if r.inflight:
             return _wait(r, route, streak=streak)
         key = "autopilot.stop.stagnation_work_truncated" if scan_capped else "autopilot.stop.stagnation_work"

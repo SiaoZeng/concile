@@ -620,7 +620,7 @@ class AutopilotCoordinator:
         next_sig = str(decision.get("progress_sig") or "")
         # A phase switch alone must not erase evidence of a repeating cycle on uncapped runs.
         reset_history = st.no_progress_streak == 0
-        if self.max_rounds == 0:
+        if self.auto_mode == "complete" or self.max_rounds == 0:
             reset_history = bool(progress.ws_changed or progress.artifact_changed or sync_sources_now)
         st.history.record(next_sig, reset=reset_history, uncapped=self.max_rounds == 0)
         if next_sig:

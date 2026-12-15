@@ -1035,6 +1035,41 @@ class EventLogRoomsMixin:
                 return False
             return reserve_gap(conn, rid, handle, seq, revision)
 
+    def last_completed_turn(self, room_id: str, handle: str, thread: str) -> str:
+        """Only an actual completed provider turn in this room can anchor a native fork."""
+        with self._read() as conn:
+            row = conn.execute(
+                """SELECT e.event_id,r.seat_states_json FROM events e
+                   LEFT JOIN runs r ON r.room_id=e.room_id AND r.run_id=json_extract(e.metadata_json,'$.run_id')
+                   WHERE e.room_id=? AND e.author_seat=? AND e.kind IN ('proposal','critique')
+                   ORDER BY e.seq DESC LIMIT 1""", (room_id, handle)).fetchone()
+        if not row or not row["seat_states_json"]:
+            return ""
+        seat = json.loads(row["seat_states_json"]).get(handle, {})
+        if (seat.get("event_id") != row["event_id"] or seat.get("thread_id") != thread
+                or seat.get("status") != "completed"):
+            return ""
+        return str(seat.get("turn_id") or "")
+
+    def adopt_verified_fork(self, room_id: str, handle: str, parent: str, child: str, *,
+                            guard: Callable[[sqlite3.Connection], None], locale: str) -> None:
+        """Swap the exact parent only. Its fork already contains all confirmed deliveries."""
+        if not child or not parent or child == parent:
+            raise ValueError(t("session.fork_unconfirmed", locale))
+        now = time.time()
+        with self._write(guard) as conn:
+            changed = conn.execute(
+                """UPDATE seat_sessions SET external_thread_id=?, parent_thread_id=?, updated_at=?
+                   WHERE room_id=? AND seat_handle=? AND external_thread_id=?
+                   AND NOT EXISTS (SELECT 1 FROM seat_sessions WHERE external_thread_id=?)""",
+                (child, parent, now, room_id, handle, parent, child))
+            if changed.rowcount != 1:
+                raise ValueError(t("session.fork_unconfirmed", locale))
+            insert_event(conn, room_id=room_id, author_seat="user", kind="system_note", created_at=now,
+                         content=t("status.session_forked", locale, seat=handle),
+                         metadata={"session_forked": True, "seat_handle": handle})
+            conn.execute("UPDATE rooms SET updated_at=? WHERE room_id=?", (now, room_id))
+
     def upsert_seat_session(
         self,
         room_id: str,

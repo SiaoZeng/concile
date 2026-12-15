@@ -109,3 +109,55 @@ def test_divergent_prose_alone_does_not_buy_a_discussion(chat):
     result = chat.finish(chat.send_async("Check"))
     assert result["autopilot"]["stop_reason"] == "quorum_done"
     assert len(chat.providers["codex"].calls) == len(chat.providers["pi"].calls) == 1
+
+
+def test_addressed_peer_question_is_not_a_human_pause(chat):
+    chat.providers["codex"].script(text="@pi Please confirm the frame rate.")
+    out = chat.finish(chat.send_async("@codex Review"))
+    assert out["autopilot"]["stop_reason"] == "quorum_done"
+    assert len(chat.providers["pi"].calls) == 1
+
+
+def test_auto_follows_new_evidence_without_file_edits_or_long_reasons(chat):
+    for body in ("Audio checked", "Color checked", "Credits checked", "Subtitles checked"):
+        chat.providers["codex"].script(text=body + "\n[CONCILE_STATUS status=continue]")
+    out = chat.finish(chat.send_async("@codex Review"))
+    assert out["autopilot"]["stop_reason"] == "quorum_done"
+    assert len(chat.providers["codex"].calls) == 5
+    assert not chat.providers["pi"].calls
+
+
+def test_auto_follows_new_direct_handoffs_then_stops_on_final_reply(chat):
+    chat.providers["codex"].script(text="@pi Check exposure")
+    chat.providers["pi"].script(text="@codex Highlight clipping found. Compare source")
+    chat.providers["codex"].script(text="@pi Source confirmed. Check alternate take")
+    chat.providers["pi"].script(text="Alternate verified.")
+    out = chat.finish(chat.send_async("@codex Review"))
+    assert out["autopilot"]["stop_reason"] == "quorum_done"
+    assert len(chat.providers["codex"].calls) == len(chat.providers["pi"].calls) == 2
+
+
+def test_repeated_direct_handoffs_cannot_spin(chat):
+    for _ in range(4):
+        chat.providers["codex"].script(text="@pi Review")
+        chat.providers["pi"].script(text="@codex Review")
+    out = chat.finish(chat.send_async("@codex Review"))
+    assert out["autopilot"]["stop_reason"] == "stagnation"
+    assert out["autopilot"]["rounds"] <= 4
+
+
+def test_leading_peer_request_can_return_with_sender_done(chat):
+    chat.providers["codex"].script(text="@pi Inspect the export\n[CONCILE_STATUS status=done]")
+    chat.providers["pi"].script(text="@codex Missing track. Check source\n[CONCILE_STATUS status=done]")
+    out = chat.finish(chat.send_async("@codex Verify"))
+    assert out["autopilot"]["stop_reason"] == "quorum_done"
+    assert len(chat.providers["codex"].calls) == 2
+    assert "Missing track" in chat.providers["codex"].calls[-1]["prompt"]
+
+
+def test_status_only_counter_bumps_cannot_extend_a_run(chat):
+    for n in range(6):
+        chat.providers["codex"].script(text=f'Attempt {n}.\n[CONCILE_STATUS status=continue reason="try {n}"]')
+    out = chat.finish(chat.send_async("@codex Verify"))
+    assert out["autopilot"]["stop_reason"] == "stagnation"
+    assert len(chat.providers["codex"].calls) == 2

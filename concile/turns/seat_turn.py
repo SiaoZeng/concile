@@ -62,7 +62,7 @@ from concile.ledger_common import (
 )
 from concile.log import get_logger
 from concile.providers import registry
-from concile.providers.base import ProviderFailure, QuietActivity, SeatRef, TurnCallbacks, TurnInput, run_turn
+from concile.providers.base import ProviderFailure, QuietActivity, SeatRef, SessionWriterConflict, TurnCallbacks, TurnInput, run_turn
 from concile.providers.drivers import DRIVER_SPECS, EXEC_RESUME_SEND_METHOD, ROOM_FORK_PENDING_TRANSPORT
 from concile.providers.failure import classify_failure
 from concile.providers.registry import Instance
@@ -213,6 +213,7 @@ class SeatTurnState:
     context_delivered: bool = False
     mutating_sent: bool = False
     mutating_method: str = ""
+    writer_conflict: bool = False
     status_ts: float = 0.0
     status_text: str = ""
     # the driver's classification of the error the provider turn raised (`TurnCallbacks.on_failure`)
@@ -1177,22 +1178,56 @@ class SeatTurn:
                 )
             try:
                 return self._invoke(st.proj["text"], st.thread_id or None)
+            except SessionWriterConflict as conflict:
+                st.writer_conflict = True
+                return self._resume_verified_fork(conflict)
             except SessionResumeError:
                 if (st.mutating_sent or st.goal_id or st.isolated_command or st.ephemeral
                         or st.session.get("transport") == ROOM_FORK_PENDING_TRANSPORT):
                     raise
                 return self._retry_with_full_history()
 
-    def _retry_with_full_history(self) -> Dict[str, Any]:
-        """The provider confirmed the old thread is gone pre-execution: clear the seat's dead session and
-        rebuild the FULL chat history before retrying once."""
+    def _resume_verified_fork(self, conflict: SessionWriterConflict) -> Dict[str, Any]:
+        """Only ordinary, undelivered chat can continue from a confirmed native snapshot once."""
         st, w, host = self.st, self.w, self.host
+        facts = attempt_facts(conflict, context_delivered=st.context_delivered, mutating_sent=st.mutating_sent,
+                              trace=st.trace, cancelled=self.cancelled())
+        if (facts.prompt_delivered or facts.side_effects or facts.cancelled or st.goal_id or st.ephemeral
+                or st.isolated_command or self.req.parsed_slash or self.req.workflow_prompt is not None
+                or w.scheduled_limits is not None or w.mode != "chat" or st.observation
+                or not st.thread_id or conflict.session_id != st.thread_id or not st.leases.session_fence
+                or not dispatch_policy_current(host, w, st.handle)):
+            raise conflict
+        parent = st.thread_id
+        turn = host.log.last_completed_turn(w.room_id, st.handle, parent)
+        if not turn:
+            raise conflict
+        self._on_mutating_send("thread/fork")
+        child = conflict.fork_completed(turn)
+        self._assert_fences()
+        if self.cancelled() or not dispatch_policy_current(host, w, st.handle):
+            raise conflict
+        self._release_session()
+        self._bind_run_session(child)
+        host.log.adopt_verified_fork(w.room_id, st.handle, parent, child,
+                                     guard=self._assert_fences, locale=w.run_locale)
+        st.thread_id = child
+        st.session = dict(st.session, external_thread_id=child, parent_thread_id=parent)
+        return self._invoke_once(st.proj["text"], child)
+
+    def _release_session(self) -> None:
+        st, host = self.st, self.host
         if st.leases.session_lease is not None:
             old_sess_fence = st.leases.session_fence
             st.leases.session_lease = None
             st.leases.session_fence = None
             if old_sess_fence is not None:
                 host.ledger.release_lease(*old_sess_fence)
+
+    def _retry_with_full_history(self) -> Dict[str, Any]:
+        """Retry once with room history when the provider confirms that the thread is gone."""
+        st, w, host = self.st, self.w, self.host
+        self._release_session()
         host.log.clear_seat_session(w.room_id, st.handle, guard=self._assert_fences)
         st.session = {}
         host.log.coalescer.update_seat(w.run_id, st.handle, {"activity": t("status.session_reloading", w.run_locale)})
@@ -1215,6 +1250,8 @@ class SeatTurn:
         while True:
             try:
                 return self._invoke_once(prompt_text, tid)
+            except SessionWriterConflict:
+                raise  # Only the verified fork path may handle an ownership rejection.
             except Exception as exc:
                 retry = self._retry_decision(exc, attempt)
                 if retry is None:
@@ -1762,7 +1799,7 @@ class SeatTurn:
             "error": err.message,
             "text": "",
             "outcome_unknown": err.outcome_unknown,
-            **({"pause_autopilot": True} if getattr(exc, "pause_autopilot", False) else {}),
+            **({"pause_autopilot": True} if st.writer_conflict or getattr(exc, "pause_autopilot", False) else {}),
             "timed_out": is_timeout_exc,
             "user_stopped": is_user_stop_exc,
             # The driver's failure class (the Autopilot's usage-limit stop reads it, plan 5D) and reset time.

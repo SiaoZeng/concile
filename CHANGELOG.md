@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [1.5.1] — 2026-12-15
+
+### Fixed
+- Auto follows new results and direct requests across rounds without requiring file edits or long status reasons. An opening peer address routes a confirmation request to that peer. Repeated replies and counter-only loops can still pause the run.
+- Reply on a paused run focuses the composer and preserves drafts. Only Send submits another request.
+- An explicit Codex writer conflict before an ordinary chat turn can recover once from a verified native fork. Concile keeps the original thread, permissions and delivery receipts. An unverified or changed history stops recovery.
+
 ## [1.5.0] — 2026-12-15
 
 ### Changed
