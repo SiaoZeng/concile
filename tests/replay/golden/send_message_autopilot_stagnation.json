@@ -195,7 +195,7 @@
     },
     {
       "author_seat": "user",
-      "content": "[Autopilot] Paused — no workspace or status progress detected across 2 consecutive rounds. Please review.",
+      "content": "[Autopilot] Paused — no new progress detected. Check the last replies and specify the next step.",
       "event_id": "<evt#5>",
       "kind": "system_note",
       "metadata": {
