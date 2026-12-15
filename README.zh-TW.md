@@ -5,7 +5,7 @@
 **獨立多模型 AI 群組協作聊天室與共識工作區**  
 支援 **Google Antigravity**、**ChatGPT / Codex Desktop**、**Claude Desktop** 與 **Hermes Desktop / CLI**
 
-[![版本](https://img.shields.io/badge/版本-1.5.0-1A73E8)](#)
+[![版本](https://img.shields.io/badge/版本-1.5.1-1A73E8)](#)
 [![授權: MIT](https://img.shields.io/badge/授權-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20純標準函式庫-3776AB)](#)
 [![協定](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
@@ -37,6 +37,8 @@
 可在模式旁選擇下次執行的輪數上限 ∞（新聊天室預設值）、3、6、12、30、60 或 120。群組對話也可選 1。聊天室會保留模式與上限，所有視窗共用這兩項設定。每次呼叫模型都可能產生費用。按「停止」即可結束接續回覆。
 
 既有聊天室會保留原本的設定。送出前請檢查模式與存取權限。自動接續的回合也會使用各代理的權限。詳見[對話流程與接續方式](docs/GROUP-CHAT.md)。
+
+自動執行暫停時，選擇**回覆**即可編輯草稿並確認收件人。按下**傳送**才會開始下一次執行。即使代理已完成自己的部分，仍可將問題轉交給其他代理。
 
 ### 功能
 

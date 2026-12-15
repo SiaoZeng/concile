@@ -135,6 +135,10 @@ A seat names an `instance` (missing → its provider's default instance). Provid
 
 New rooms start in **Auto: Until Done** (`auto_mode=complete`, `auto_max_rounds=0`). Zero removes the round cap. An agent can request a continuation without mentioning a peer. A plain answer without a continuation signal or a direct peer request finishes that speaker. An outstanding handoff or an active peer keeps the conversation open. The coordinator evaluates completion independently of the historical work table.
 
+Auto compares normalized reply text, sender, status and recipients using bounded digests. A different status reason alone cannot mask repeated text. File and artifact changes also count as evidence. This loop guard cannot establish that the external task succeeded.
+
+An explicit Codex writer conflict on resume can trigger [one verified fork](../tests/test_writer_conflict.py). The latest completed turn must match the recorded seat, event and thread. The adapter checks the workspace, native goal and head before copying through that turn, then verifies source and copy. The seat changes its lease and atomically adopts the copy under the current policy and fences. The original binding becomes the parent. A fork preserves delivery receipts. A lost session instead rebuilds from room history. No automatic retry is allowed after a failed recovery.
+
 [Group chat](../concile/turns/group_chat.py) is an explicit alternative. The initial SERIAL wave passes settled replies to each following speaker. Each additional wave has one explicitly addressed recipient. [Routing](../concile/turns/group.py) uses exact handles, a FIFO queue and an optional round cap (0 means unlimited). It shares the existing owner, Stop, admission and lease lifecycle. No Autopilot state machine runs for group chat. The group uses the existing session effect and response envelope for compatibility. See [delivery and recovery](GROUP-CHAT.md).
 
 The composer sends `expected_auto_mode` and `expected_auto_max_rounds` for ordinary messages. A mismatch with the room settings rejects the send before provider dispatch and preserves the draft.

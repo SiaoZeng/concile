@@ -128,16 +128,16 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
         history.append(mk('summary', undefined, t('work.pastPause')), mk('p', undefined, ev.display_content ?? ev.content));
         return history;
       }
-      const eventRoomId = ev.room_id;
       const pauseAutoMode = String(ev.metadata?.auto_mode || '');
       const note = mk('div', 'sys-note autopilot-paused');
       note.dataset.pauseSeq = String(ev.seq);
-      note.dataset.pauseRoom = eventRoomId;
+      note.dataset.pauseRoom = ev.room_id;
       note.dataset.pauseReason = reasonCode;
       const txt = mk('span', undefined, ev.display_content ?? ev.content);
       note.appendChild(txt);
-      if (reasonCode === 'need_human') {
-        const replyBtn = mk('button', 'btn btn-primary autopilot-pause-btn', t('autopilot.replyBtn'));
+      if (pauseAutoMode !== 'group' && (reasonCode === 'need_human' || ev.metadata?.resumable !== false)) {
+        const primary = reasonCode === 'usage_limit' ? '' : ' btn-primary';
+        const replyBtn = mk('button', `btn${primary} autopilot-pause-btn`, t('autopilot.replyBtn'));
         replyBtn.dataset.pauseAction = 'reply';
         replyBtn.onclick = () => {
           D.elComposerTa?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -150,21 +150,6 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
           }
         };
         note.appendChild(replyBtn);
-      } else if (pauseAutoMode !== 'group' && ev.metadata?.resumable !== false) {
-        const isPrimary = reasonCode === 'stagnation' || reasonCode === 'max_rounds' || reasonCode === 'seat_timeout';
-        const contBtn = mk('button', `btn${isPrimary ? ' btn-primary' : ''} autopilot-pause-btn`, t('autopilot.continueBtn'));
-        contBtn.dataset.pauseAction = 'continue';
-        contBtn.onclick = () => {
-          if (!ST.currentRoom || ST.currentRoom.room_id !== eventRoomId || S.dispatching || hasRunningRun()) return;
-          const curMode = ST.currentRoom.auto_mode && ST.currentRoom.auto_mode !== 'off' ? ST.currentRoom.auto_mode : '';
-          const modeForPrompt = curMode || pauseAutoMode || 'complete';
-          const prompt =
-            modeForPrompt === 'consensus'
-              ? t('autopilot.continueConsensusPrompt')
-              : t('autopilot.continuePrompt');
-          void H.sendPrompt(prompt, { expectedRoomId: eventRoomId });
-        };
-        note.appendChild(contBtn);
       }
       return note;
     }
@@ -449,7 +434,6 @@ export function syncAutopilotPauseCards(): void {
       return false;
     });
   const busy = S.dispatching || hasRunningRun();
-  const autoOff = (ST.currentRoom?.auto_mode || 'off') === 'off';
 
   for (const note of Array.from(nodes)) {
     const seq = Number(note.dataset.pauseSeq || -1);
@@ -458,10 +442,7 @@ export function syncAutopilotPauseCards(): void {
     const btn = note.querySelector<HTMLButtonElement>('.autopilot-pause-btn');
     if (!btn) continue;
     btn.style.display = isActive ? '' : 'none';
-    if (btn.dataset.pauseAction === 'continue') {
-      btn.disabled = !isActive || busy;
-      btn.title = autoOff ? t('autopilot.continueOffHint') : '';
-    }
+    btn.disabled = !isActive || busy;
   }
 }
 

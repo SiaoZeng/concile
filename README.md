@@ -5,7 +5,7 @@
 **Standalone Multi-Provider AI Group Chat & Consensus Workspace**  
 for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and **Hermes Desktop / CLI**
 
-[![Version](https://img.shields.io/badge/version-1.5.0-1A73E8)](#)
+[![Version](https://img.shields.io/badge/version-1.5.1-1A73E8)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-3776AB)](#)
 [![Protocol](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
@@ -37,6 +37,8 @@ for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and
 **Next run** sets a maximum. Choose ∞ (the new room default), 3, 6, 12, 30, 60 or 120 rounds. Group chat also offers 1. The room remembers both settings across clients. Each model call may cost credits. Use Stop to end a chain of replies.
 
 Existing rooms keep their settings. Check the mode and access level before sending. Each automatic follow-up uses the selected agents’ permissions. For a single reply from each selected agent, choose Manual. See [examples and recovery](docs/GROUP-CHAT.md).
+
+When Auto pauses, choose **Reply** to edit your message and check the recipients. Only **Send** starts the next run. A peer can pass a question back even when its own part is done.
 
 ### Features
 

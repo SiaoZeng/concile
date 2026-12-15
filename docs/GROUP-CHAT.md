@@ -33,6 +33,10 @@ flowchart TD
   B -->|Stop or failure| K[Preserve available output]
 ```
 
+A peer request such as “@editor Please confirm the frame rate” goes to the editor. An explicit request for a human decision takes priority. Once the editor finishes, an opening address can pass a new question back. A plain acknowledgment closes that part of the conversation. New evidence in the response can sustain a review without local file edits. Repeated requests and changing only a round counter can pause it. A different answer alone cannot start another round.
+
+**Reply** on a pause focuses the composer. It leaves the draft intact. Select the recipient and use **Send** when ready. This is a new message in the room.
+
 ## Group chat
 
 | Input | Who answers |
@@ -72,6 +76,10 @@ flowchart TD
 - Stop prevents automatic follow-ups. It may leave an external process running. Verify its status and any output before requesting another attempt. A reconnect to a live worker reads its state. After a worker crash the worker reconciles orphaned claims and preserves available partial output. It does not replay an interrupted action.
 - If an external process finishes after the conversation ends, send a message with its existing reference. For example, “Check the existing export for revision 42. Do not start another export.” External completion alone does not prompt a model.
 - Slash commands, workflows, goals and scheduled runs keep their own routing rules.
+
+### A Codex thread is open elsewhere
+
+If another client holds the thread, Concile can continue ordinary chat in a native copy through the last verified turn. The room keeps its delivery receipts and identifies the change in the transcript. The original stays with its owner. If the histories differ, a native goal exists or the provider cannot verify the copy, review the latest turn in the other client. Release the original thread there before sending another request. Never remove a live writer lock.
 
 ## After upgrading from 1.4
 

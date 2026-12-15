@@ -5,7 +5,7 @@
 **Eigenständiger Multi-Provider-KI-Gruppenchat & Konsens-Arbeitsbereich**  
 für **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop** und **Hermes Desktop / CLI**
 
-[![Version](https://img.shields.io/badge/Version-1.5.0-1A73E8)](#)
+[![Version](https://img.shields.io/badge/Version-1.5.1-1A73E8)](#)
 [![Lizenz: MIT](https://img.shields.io/badge/Lizenz-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20nur%20Stdlib-3776AB)](#)
 [![Protokoll](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
@@ -37,6 +37,8 @@ Mit **Concile** arbeitest du mit **Antigravity**, **ChatGPT / Codex**, **Claude 
 **Nächster Lauf** setzt eine Obergrenze. Zur Wahl stehen ∞ (Standard für neue Räume), 3, 6, 12, 30, 60 oder 120 Runden. Der Gruppenchat bietet zusätzlich 1. Der Raum speichert Modus und Grenze für alle Fenster. Jeder Modellaufruf kann Kosten verursachen. Mit Stopp beendest du eine Folge von Antworten.
 
 Bestehende Räume behalten ihre Einstellungen. Prüfe vor dem Senden den Modus und die Zugriffsrechte. Auch automatische Folgerunden nutzen die Rechte der jeweiligen Agenten. Siehe [Gesprächsablauf](docs/GROUP-CHAT.md) und [Langzeitaufträge](docs/LANGZEITAUFTRAEGE.md).
+
+Bei einer Pause öffnet **Antworten** die Eingabe mit deinem Entwurf. Prüfe die Empfänger. Erst **Senden** startet den nächsten Lauf. Ein Agent kann eine Rückfrage übergeben, auch wenn sein eigener Teil erledigt ist.
 
 ### Funktionen
 
