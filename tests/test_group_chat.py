@@ -315,6 +315,7 @@ def test_withdraw_queued_group_does_not_stop_current_writer(busy_group):
     queued = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="Withdraw me", wait_seconds=0))
     h.gates.wait_passed("registered:Withdraw me")
     assert h.finish(h.send_async("@codex Also withdraw this note"))["queued_guidance"]
+    transcript = h.log.list_events(h.room_id)
     h.orch.stop_room_run(h.room_id, run_id=queued["run_id"])
     h.gates.wait_passed("run_finished")
     assert h.log.get_run(queued["run_id"])["status"] == "cancelled"
@@ -325,7 +326,11 @@ def test_withdraw_queued_group_does_not_stop_current_writer(busy_group):
     assert h.finish(h.send_async("@codex Fresh"))["autopilot"]["stop_reason"] == "idle"
     assert "Withdraw me" not in h.providers["codex"].calls[-1]["prompt"]
     assert "Also withdraw this note" not in h.providers["codex"].calls[-1]["prompt"]
-    assert any(e["content"] == "Withdraw me" for e in h.log.list_events(h.room_id))
+    assert h.log.list_events(h.room_id)[:len(transcript)] == transcript
+    cold = h.log.build_projection(h.room_id, target_seat="pi", force_full_history=True)
+    warm = h.log.build_projection(h.room_id, target_seat="pi")
+    for prompt in (cold["text"], warm["text"]):
+        assert "Withdraw me" not in prompt and "Also withdraw this note" not in prompt
 
 
 def test_overlapping_broadcast_finishes_the_previous_round_in_order(group):
@@ -402,3 +407,20 @@ def test_queue_in_one_group_leaves_other_rooms_free(busy_group, tmp_path):
     h.gates.release("pi:before_return")
     h.finish(first)
     assert h.finish(queued)["autopilot"]["stop_reason"] == "idle"
+
+
+def test_group_shutdown_withdraws_queue_before_next_speaker(group):
+    from concile.dispatch_models import SendRequest
+
+    h = group
+    h.providers["pi"].script("stream_until_cancel")
+    first = h.send_async("@pi Long")
+    h.gates.wait_passed("pi:streaming")
+    second = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="Queued", wait_seconds=0))
+    h.orch.close()
+    h.finish(first)
+    assert h.log.get_run(second["run_id"])["status"] in ("cancelled", "interrupted")
+    assert len(h.providers["pi"].calls) == 1
+    assert not h.providers["codex"].calls
+    with h.log._read() as conn:
+        assert not conn.execute("SELECT 1 FROM effects WHERE status IN ('pending','running')").fetchall()

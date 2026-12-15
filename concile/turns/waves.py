@@ -440,7 +440,7 @@ class WaveRunner:
                 err_text = t("error.cancelled_queued", run_locale)
                 log.coalescer.update_seat(
                     run_id, handle, {"status": "cancelled", "error": err_text, "activity": "", "queued_note_mode": "",
-                                     "duration_ms": 0})
+                                     "duration_ms": 0, **({"withdrawn_in_queue": True} if ctx.group_chat else {})})
                 with ctx.res_lock:
                     ctx.results.append({"handle": handle, "ok": False, "status": "cancelled", "error": err_text,
                                         "text": ""})
@@ -625,9 +625,7 @@ class WaveRunner:
                 or (workflow_status and any(not r.get("ok") for r in snap_results))
             ):
                 run_status = "error"
-            withdrawn = ctx.group_chat and self.session_root and all(
-                h in ctx.inflight.serial_cancelled_seats for h in self.handles)
-            host.log.finish_run(ctx.run_id, status=run_status, dissent=local_dissent, withdrawn_group=withdrawn)
+            host.log.finish_run(ctx.run_id, status=run_status, dissent=local_dissent)
             if ctx.run_request:
                 self._record_request_outcome(snap_results, run_status, workflow_error)
         finally:

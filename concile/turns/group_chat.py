@@ -57,7 +57,7 @@ class GroupChat:
             self._resolved = True
             self._granted = granted
             ctx.inflight.withdraw_group = None
-            if not granted:
+            if not granted or ctx.cancel_ev.is_set():
                 ctx.inflight.serial_cancelled_seats.update(self.root.handles)
         try:
             self.start_wave(self.root)

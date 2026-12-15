@@ -164,9 +164,37 @@ class EventLogRunsMixin:
         )
 
     @staticmethod
-    def _skip_context_event(kind: str, metadata: Any) -> bool:
-        """Exclude internal notices and withdrawn requests from prompts and receipt gaps."""
-        if kind not in ("question", "system_note"):
+    def _withdrawn_groups(conn: sqlite3.Connection, room_id: str) -> Dict[str, str]:
+        """Map fully withdrawn rounds to runs without changing the original chat history."""
+        rows = conn.execute(
+            "SELECT round_id, run_id, seat_states_json FROM runs WHERE room_id=? AND status='cancelled' "
+            "AND instr(seat_states_json, 'withdrawn_in_queue')>0",
+            (room_id,))
+        withdrawn = {}
+        for row in rows:
+            states = parse_status_states(row["seat_states_json"])
+            if states and all(isinstance(st, dict) and st.get("withdrawn_in_queue") is True for st in states.values()):
+                withdrawn[row["round_id"]] = row["run_id"]
+        return withdrawn
+
+    @staticmethod
+    def _withdrawn_input(withdrawn: Dict[str, str], kind: str, round_id: str, metadata: Any) -> bool:
+        if not withdrawn:
+            return False
+        if kind == "question":
+            return round_id in withdrawn
+        if kind != "system_note":
+            return False
+        if isinstance(metadata, str) and "queued_guidance" not in metadata:
+            return False
+        meta = json.loads(metadata) if isinstance(metadata, str) else metadata
+        return bool(isinstance(meta, dict) and meta.get("queued_guidance")
+                    and meta.get("target_run_id") in withdrawn.values())
+
+    @staticmethod
+    def _is_housekeeping_system_note(kind: str, metadata: Any) -> bool:
+        """Return True for internal Concile status notes (Autopilot/Auto-Compact/hints) that must not pollute prompts."""
+        if kind != "system_note":
             return False
         if isinstance(metadata, str):
             try:
@@ -177,9 +205,7 @@ class EventLogRunsMixin:
             meta = metadata
         else:
             meta = {}
-        if meta.get("group_withdrawn"):
-            return True
-        if kind == "question" or meta.get("partial_checkpoint") is True or meta.get("terminal_notice") is True:
+        if meta.get("partial_checkpoint") is True or meta.get("terminal_notice") is True:
             return False
         if meta.get("queued_guidance") or meta.get("steer"):
             return False
@@ -403,7 +429,6 @@ class EventLogRunsMixin:
         *,
         status: str,
         dissent: Optional[Dict[str, Any]] = None,
-        withdrawn_group: bool = False,
     ) -> Optional[Dict[str, Any]]:
         # Only a `running` run is finished (compare-and-set below); the target must be a terminal run status.
         if str(status) not in TERMINAL_RUN_STATUSES:
@@ -417,13 +442,6 @@ class EventLogRunsMixin:
             ).fetchone()
             stored_items: Optional[Dict[str, Dict[str, Dict[str, SeatItem]]]] = None
             if cur_row is not None:
-                if withdrawn_group and status == RunStatus.CANCELLED:
-                    # Keep the transcript, but never reactivate a withdrawn question or its attached notes.
-                    conn.execute(
-                        """UPDATE events SET metadata_json=json_set(metadata_json,'$.group_withdrawn',1)
-                           WHERE room_id=? AND ((round_id=? AND kind='question') OR
-                           (kind='system_note' AND json_extract(metadata_json,'$.target_run_id')=?))""",
-                        (cur_row["room_id"], cur_row["round_id"], run_id))
                 stored_items = load_seat_items(conn, [run_id])
                 before = compose_seat_states(parse_status_states(cur_row["seat_states_json"]), stored_items.get(run_id))
                 states = {h: dict(st) if isinstance(st, dict) else st for h, st in before.items()}
@@ -564,7 +582,8 @@ class EventLogRunsMixin:
         Page through metadata, including beyond housekeeping-only pages. Keep large sparse receipt
         sets out of SQL variable lists and fetch full bodies only for the selected window.
         """
-        query = "SELECT seq, kind, author_seat, metadata_json FROM events WHERE room_id=? AND seq>? AND kind!='decision'"
+        withdrawn = self._withdrawn_groups(conn, room_id)
+        query = "SELECT seq, kind, author_seat, round_id, metadata_json FROM events WHERE room_id=? AND seq>? AND kind!='decision'"
         args: List[Any] = [room_id, last_seq]
         if current_round_id:
             query += " AND round_id!=?"
@@ -576,7 +595,8 @@ class EventLogRunsMixin:
         while page := rows.fetchmany(48):
             for row in page:
                 seq = row["seq"]
-                if seq in delivered_above or self._skip_context_event(row["kind"], row["metadata_json"]):
+                if (seq in delivered_above or self._is_housekeeping_system_note(row["kind"], row["metadata_json"])
+                        or self._withdrawn_input(withdrawn, row["kind"], row["round_id"], row["metadata_json"])):
                     continue
                 gap = gaps.get(seq)
                 if gap and gap["requested"] and requested is None:
@@ -742,9 +762,11 @@ class EventLogRunsMixin:
         else:
             events = self.list_events(room_id, limit=250)
             max_seq = events[-1]["seq"] if events else 0
+            with self._read() as conn:
+                withdrawn = self._withdrawn_groups(conn, room_id)
+            events = [e for e in events if not self._withdrawn_input(withdrawn, e["kind"], e["round_id"], e["metadata"])]
             decisions = [e for e in events if e["kind"] == "decision"][-6:]
 
-            # Select recent peer/user events not yet seen by this seat (or recent window on first turn).
             if clean_mode in ("discuss", "critique"):
                 # Peer answers of the SAME concurrent round are excluded here too (`_is_same_round_peer_answer`).
                 relevant = [
@@ -757,7 +779,6 @@ class EventLogRunsMixin:
                             and (e["metadata"].get("partial_checkpoint") is True or e["metadata"].get("terminal_notice") is True)
                         )
                     )
-                    and not e["metadata"].get("group_withdrawn")
                     and not self._is_same_round_peer_answer(e, current_round_id, seat)
                     and not gaps.get(e["seq"], {}).get("deferred")
                 ][-12:]
@@ -770,7 +791,7 @@ class EventLogRunsMixin:
                 eligible = [
                     e for e in events
                     if e["kind"] != "decision"
-                    and not self._skip_context_event(e["kind"], e.get("metadata"))
+                    and not self._is_housekeeping_system_note(e["kind"], e.get("metadata"))
                     and not self._is_same_round_peer_answer(e, current_round_id, seat)
                 ]
                 if not has_warm_thread and last_seq == 0 and len(eligible) > 12:
