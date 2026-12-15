@@ -16,6 +16,8 @@ def test_browser_group_preview_limit_switch_and_literal_evidence():
       {seq:2,kind:'system_note',author_seat:'system',content:'Fallback',display_content:'Reached limit',
         metadata:{auto_mode:'group',reason_code:'max_rounds',resumable:false}},
     ].map(e => ({...e,room_id:'r',event_id:String(e.seq),created_at:1,target_seats:[]}));
+    const active = [{run_id:'busy',status:'running',seat_states:{
+      alpha:{status:'streaming',provider:'claude',auto_mode:'group'}}}];
     let release;
     const hold = new Promise(resolve => { release = resolve; });
     await page.route('**/*', async route => {
@@ -31,7 +33,7 @@ def test_browser_group_preview_limit_switch_and_literal_evidence():
           room.auto_mode=args.auto_mode;
         }
       }
-      return route.fulfill({json:{structuredContent:{room,rooms:[room],events,runs:[],locale:'en',active_runs:[]}}});
+      return route.fulfill({json:{structuredContent:{room,rooms:[room],events,runs:[],locale:'en',active_runs:active}}});
     });
     await page.goto(url);
     const mode = page.locator('.auto-quick-sel');
@@ -58,6 +60,10 @@ def test_browser_group_preview_limit_switch_and_literal_evidence():
       assert.deepEqual(content.match(/@(alpha|beta|disabled)\b/g) || [], names.map(s => '@'+s), content);
       if (!names.length) assert.ok(content.includes('⚠'));
     }
+    await box.fill('@beta Next task');
+    assert.match(await preview.textContent(), /join the room queue/);
+    await box.fill('For both');
+    assert.match(await preview.textContent(), /join the room queue/);
     if (!(await page.locator('.seat-cfg-card').count())) await page.locator('.header-right .btn').click();
     assert.equal(await page.locator('.room-runtime-bar .seg').count(), 1);
     const cap = page.locator('.mention-bar .rounds-quick-sel');

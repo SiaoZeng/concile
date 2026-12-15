@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [1.5.2] — 2026-12-15
+
+### Fixed
+- Group chat queues new messages per room. A broadcast sent during another agent’s turn waits for the current round to release the workspace. Other rooms can continue independently.
+- Each round sees its own question and settled replies. Later messages wait for their turn. Withdrawing a whole queued request keeps it in the transcript and excludes its instructions and attached notes from future prompts.
+
 ## [1.5.1] — 2026-12-15
 
 ### Fixed

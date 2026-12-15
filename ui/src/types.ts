@@ -145,6 +145,7 @@ export interface SeatRunState {
   quiet_since?: number;
   quiet_tool?: boolean;
   last_progress_at?: number;
+  auto_mode?: 'group';
   queued_note_mode?: 'both' | 'inline' | '';
   transport?: string;
   thread_id?: string;

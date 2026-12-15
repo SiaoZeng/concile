@@ -5,7 +5,7 @@
 **Eigenständiger Multi-Provider-KI-Gruppenchat & Konsens-Arbeitsbereich**  
 für **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop** und **Hermes Desktop / CLI**
 
-[![Version](https://img.shields.io/badge/Version-1.5.1-1A73E8)](#)
+[![Version](https://img.shields.io/badge/Version-1.5.2-1A73E8)](#)
 [![Lizenz: MIT](https://img.shields.io/badge/Lizenz-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20nur%20Stdlib-3776AB)](#)
 [![Protokoll](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
@@ -33,6 +33,8 @@ Mit **Concile** arbeitest du mit **Antigravity**, **ChatGPT / Codex**, **Claude 
 | **Auto: Bis fertig** (Standard) | Ein Agent kann ohne `@` an seiner Aufgabe weiterarbeiten oder eine Antwort von einem anderen Agenten anfordern. Der Lauf endet, sobald alle fertig sind und keine Übergabe aussteht. Rückfragen an dich oder fehlender Fortschritt können ihn anhalten. |
 | **Gruppenchat** | Die aktiven Agenten antworten nacheinander. Mit einem exakten `@Namen` am Anfang wählst du den Empfänger. Beginnt eine Antwort mit der Adresse eines anderen Agenten, kommt dieser zu Wort. Ist die Warteschlange leer, endet der Austausch auch bei ∞. |
 | **Manuell** | Die ausgewählten Agenten antworten eine Runde lang. |
+
+Im Gruppenchat warten neue Nachrichten in der Reihenfolge ihres Eingangs. Die aktuelle Runde endet zuerst. Danach hat deine nächste Nachricht Vorrang vor weiteren automatischen Übergaben. Bei einer direkten Ansprache zeigt das Eingabefeld an, ob der Text als Hinweis an einen wartenden oder aktiven Agenten geht.
 
 **Nächster Lauf** setzt eine Obergrenze. Zur Wahl stehen ∞ (Standard für neue Räume), 3, 6, 12, 30, 60 oder 120 Runden. Der Gruppenchat bietet zusätzlich 1. Der Raum speichert Modus und Grenze für alle Fenster. Jeder Modellaufruf kann Kosten verursachen. Mit Stopp beendest du eine Folge von Antworten.
 

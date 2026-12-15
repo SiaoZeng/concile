@@ -5,7 +5,7 @@
 **Standalone Multi-Provider AI Group Chat & Consensus Workspace**  
 for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and **Hermes Desktop / CLI**
 
-[![Version](https://img.shields.io/badge/version-1.5.1-1A73E8)](#)
+[![Version](https://img.shields.io/badge/version-1.5.2-1A73E8)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-3776AB)](#)
 [![Protocol](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
@@ -33,6 +33,8 @@ for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and
 | **Auto: Until Done** (default) | An agent can continue its own task without an `@` mention or ask a peer for a reply. The run ends when all participants finish and no requests remain. Human input or stalled progress can pause it. |
 | **Group chat** | Active agents reply in order. Start with an exact `@handle` to choose the recipient. A reply starting with one peer address requests another turn. Once the queue is empty the chat goes idle, even at ∞. |
 | **Manual** | The selected agents answer for one round. |
+
+New Group chat messages wait in room order. The current round finishes before the next message starts. A new message takes priority over further automatic handoffs. The composer shows when a targeted message will instead guide a waiting or active agent.
 
 **Next run** sets a maximum. Choose ∞ (the new room default), 3, 6, 12, 30, 60 or 120 rounds. Group chat also offers 1. The room remembers both settings across clients. Each model call may cost credits. Use Stop to end a chain of replies.
 
