@@ -1185,7 +1185,7 @@ class EventLogRoomsMixin:
                 if (
                     erow["kind"] == "decision"
                     or s in merged
-                    or self._is_housekeeping_system_note(str(erow["kind"] or ""), erow["metadata_json"])
+                    or self._skip_context_event(str(erow["kind"] or ""), erow["metadata_json"])
                 ):
                     new_watermark = s
                 else:

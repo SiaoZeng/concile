@@ -17,6 +17,7 @@ import re
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from operator import attrgetter
 from typing import Any, Callable, Dict, List, NoReturn, Optional, Sequence, Tuple, Union
 
@@ -324,8 +325,12 @@ class TurnService:
             early = self._prepare_turn(spec, explicit_targets)
         if early is not None:
             return early
-        wave = self.open_wave(spec)
-        coordinator = self._dispatch_wave(wave, timeout=req.timeout, explicit_auto_mode=auto_mode is not None)
+        # Order the persisted question and its queue reservation together, even across client windows.
+        # Never hold this short admission lock while waiting for a reply or steering a running agent.
+        group = cmd.auto_mode == "group" and route.mode == "chat" and not parsed_slash
+        with self.seat_locks.get(room_id, "#group-admission") if group else nullcontext():
+            wave = self.open_wave(spec)
+            coordinator = self._dispatch_wave(wave, timeout=req.timeout, explicit_auto_mode=auto_mode is not None)
         wait = max(0, min(int(req.wait_seconds), wave.ctx.timeout_clamped + 10))
         if wait > 0:
             wave.ctx.done_ev.wait(timeout=float(wait))
@@ -1200,6 +1205,8 @@ class TurnService:
         try:
             self.executors.coord.submit(job)
         except Exception as exc:
+            if isinstance(coordinator, GroupChat):
+                coordinator.withdraw()
             self._abort_dispatch(wave, exc)
             raise
         return coordinator

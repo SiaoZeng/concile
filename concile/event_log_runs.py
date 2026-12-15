@@ -164,9 +164,9 @@ class EventLogRunsMixin:
         )
 
     @staticmethod
-    def _is_housekeeping_system_note(kind: str, metadata: Any) -> bool:
-        """Return True for internal Concile status notes (Autopilot/Auto-Compact/hints) that must not pollute prompts."""
-        if kind != "system_note":
+    def _skip_context_event(kind: str, metadata: Any) -> bool:
+        """Exclude internal notices and withdrawn requests from prompts and receipt gaps."""
+        if kind not in ("question", "system_note"):
             return False
         if isinstance(metadata, str):
             try:
@@ -177,7 +177,9 @@ class EventLogRunsMixin:
             meta = metadata
         else:
             meta = {}
-        if meta.get("partial_checkpoint") is True or meta.get("terminal_notice") is True:
+        if meta.get("group_withdrawn"):
+            return True
+        if kind == "question" or meta.get("partial_checkpoint") is True or meta.get("terminal_notice") is True:
             return False
         if meta.get("queued_guidance") or meta.get("steer"):
             return False
@@ -401,6 +403,7 @@ class EventLogRunsMixin:
         *,
         status: str,
         dissent: Optional[Dict[str, Any]] = None,
+        withdrawn_group: bool = False,
     ) -> Optional[Dict[str, Any]]:
         # Only a `running` run is finished (compare-and-set below); the target must be a terminal run status.
         if str(status) not in TERMINAL_RUN_STATUSES:
@@ -414,6 +417,13 @@ class EventLogRunsMixin:
             ).fetchone()
             stored_items: Optional[Dict[str, Dict[str, Dict[str, SeatItem]]]] = None
             if cur_row is not None:
+                if withdrawn_group and status == RunStatus.CANCELLED:
+                    # Keep the transcript, but never reactivate a withdrawn question or its attached notes.
+                    conn.execute(
+                        """UPDATE events SET metadata_json=json_set(metadata_json,'$.group_withdrawn',1)
+                           WHERE room_id=? AND ((round_id=? AND kind='question') OR
+                           (kind='system_note' AND json_extract(metadata_json,'$.target_run_id')=?))""",
+                        (cur_row["room_id"], cur_row["round_id"], run_id))
                 stored_items = load_seat_items(conn, [run_id])
                 before = compose_seat_states(parse_status_states(cur_row["seat_states_json"]), stored_items.get(run_id))
                 states = {h: dict(st) if isinstance(st, dict) else st for h, st in before.items()}
@@ -566,7 +576,7 @@ class EventLogRunsMixin:
         while page := rows.fetchmany(48):
             for row in page:
                 seq = row["seq"]
-                if seq in delivered_above or self._is_housekeeping_system_note(row["kind"], row["metadata_json"]):
+                if seq in delivered_above or self._skip_context_event(row["kind"], row["metadata_json"]):
                     continue
                 gap = gaps.get(seq)
                 if gap and gap["requested"] and requested is None:
@@ -670,6 +680,20 @@ class EventLogRunsMixin:
                     sources.append(receipt)
         return {"projected_seqs": complete, "projected_ranges": partial, "projected_sources": sources}
 
+    def _pin_group_inputs(self, room_id: str, relevant: List[Dict[str, Any]],
+                          group_inputs: Tuple[int, ...]) -> List[Dict[str, Any]]:
+        if not group_inputs:
+            return relevant
+        # Serial predecessors have definitively settled. Pin the exact causal replies even across
+        # a cold retry, long warm backlog or concurrent notes. Never relabel a peer as the user.
+        with self._read() as conn:
+            pinned = [self._row_to_event(row) for row in conn.execute(
+                "SELECT * FROM events WHERE room_id=? AND seq IN (" + ",".join("?" for _ in group_inputs)
+                + ") ORDER BY seq", (room_id, *group_inputs))]
+        if len(pinned) != len(set(group_inputs)):
+            raise ValueError(t("group.group_blocked"))
+        return [e for e in relevant if e["seq"] not in group_inputs] + pinned
+
     def build_projection(
         self,
         room_id: str,
@@ -683,6 +707,7 @@ class EventLogRunsMixin:
         parallel_writers: int = 1,
         force_full_history: bool = False,
         group_inputs: Tuple[int, ...] = (),
+        group_question_seq: int = 0,
         room: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Build a compact group-chat context projection tailored for one seat."""
@@ -732,6 +757,7 @@ class EventLogRunsMixin:
                             and (e["metadata"].get("partial_checkpoint") is True or e["metadata"].get("terminal_notice") is True)
                         )
                     )
+                    and not e["metadata"].get("group_withdrawn")
                     and not self._is_same_round_peer_answer(e, current_round_id, seat)
                     and not gaps.get(e["seq"], {}).get("deferred")
                 ][-12:]
@@ -744,7 +770,7 @@ class EventLogRunsMixin:
                 eligible = [
                     e for e in events
                     if e["kind"] != "decision"
-                    and not self._is_housekeeping_system_note(e["kind"], e.get("metadata"))
+                    and not self._skip_context_event(e["kind"], e.get("metadata"))
                     and not self._is_same_round_peer_answer(e, current_round_id, seat)
                 ]
                 if not has_warm_thread and last_seq == 0 and len(eligible) > 12:
@@ -759,16 +785,13 @@ class EventLogRunsMixin:
             if current:
                 relevant = [e for e in relevant if e["seq"] != current[0]["seq"]] + current
 
-        if group_inputs:
-            # Serial predecessors have definitively settled. Pin the exact causal replies even across
-            # a cold retry, long warm backlog or concurrent notes. Never relabel a peer as the user.
-            with self._read() as conn:
-                pinned = [self._row_to_event(row) for row in conn.execute(
-                    "SELECT * FROM events WHERE room_id=? AND seq IN (" + ",".join("?" for _ in group_inputs)
-                    + ") ORDER BY seq", (room_id, *group_inputs))]
-            if len(pinned) != len(set(group_inputs)):
-                raise ValueError(t("group.group_blocked"))
-            relevant = [e for e in relevant if e["seq"] not in group_inputs] + pinned
+        if group_question_seq:
+            # Later messages already exist in the transcript. They belong to a different queue entry.
+            # Keep intervening peer evidence, and let SeatTurn inject the current seat's queued notes.
+            relevant = [e for e in relevant if e["seq"] <= group_question_seq or (
+                e["kind"] != "question" and not e["metadata"].get("queued_guidance"))]
+            cold_start_floor_seq = min(cold_start_floor_seq, group_question_seq - 1)
+        relevant = self._pin_group_inputs(room_id, relevant, group_inputs)
         peers = [f"@{c['handle']} ({c['provider']}/{c['model'] or 'default'})" for c in room["seat_configs"] if c.get("enabled")]
         lines: List[str] = [
             f"[Concile Group Chat: {room['title']} | You are @{seat}]",
