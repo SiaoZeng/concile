@@ -27,8 +27,38 @@ class GroupChat:
         self.max_rounds = ctx.ap_max_rounds
         self.summary = AutopilotSummary("group", True, 1, self.max_rounds)
         self.queue = Conversation(ctx.all_enabled_handles)
+        self.session.group_question_seq = int((ctx.question_ev or {}).get("seq") or 0)
+        # Reserve synchronously. Coordinator jobs can start in a different order.
+        self._lane = root.host.seat_locks.get(self.room_id, "#group")
+        self._ticket = self._lane.enqueue(ctx.queue_order)
+        self._granted = False
+        self._resolved = False
+
+    def withdraw(self) -> None:
+        self._lane.withdraw(self._ticket)
 
     def start(self) -> None:
+        """Park the whole group without occupying a worker or taking any seat or workspace lease."""
+        ctx = self.root.ctx
+        self._lane.when_ready(self._ticket, self._resume)
+        with ctx.serial_lock:
+            if self._resolved:
+                return
+            ctx.inflight.withdraw_group = self.withdraw
+        ctx.inflight.cancel_waiters()  # Stop may have raced registration.
+        self.host.log.coalescer.update_seat(
+            ctx.run_id, self.root.handles[0],
+            {"activity": t("status.queued_waiting", ctx.run_locale), "queued_note_mode": "both"},
+            only_if_status="queued")
+
+    def _resume(self, granted: bool) -> None:
+        ctx = self.root.ctx
+        with ctx.serial_lock:
+            self._resolved = True
+            self._granted = granted
+            ctx.inflight.withdraw_group = None
+            if not granted or ctx.cancel_ev.is_set():
+                ctx.inflight.serial_cancelled_seats.update(self.root.handles)
         try:
             self.start_wave(self.root)
         except Exception:
@@ -92,4 +122,9 @@ class GroupChat:
         except Exception:
             logger.warning("Could not save group notice", exc_info=True)
         finally:
-            self.host.end_autopilot_session(self)
+            try:
+                self.host.end_autopilot_session(self)
+            finally:
+                if self._granted:
+                    self._granted = False
+                    self._lane.release()

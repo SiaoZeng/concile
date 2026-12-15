@@ -1174,9 +1174,10 @@ class EventLogRoomsMixin:
                 old_watermark = int(floor_seq)
             merged = {s for s in (set(session.get("delivered_seqs") or []) | ack_set) if s > old_watermark}
             gaps = merge_receipts(conn, rid, previous_gaps, projected_ranges, merged, old_watermark)
+            withdrawn = self._withdrawn_groups(conn, rid)
             # Scan until the first unconfirmed room event. Do not fetch the rest of a long backlog.
             rows = conn.execute(
-                "SELECT seq, kind, metadata_json FROM events WHERE room_id = ? AND seq > ? ORDER BY seq ASC",
+                "SELECT seq, kind, round_id, metadata_json FROM events WHERE room_id = ? AND seq > ? ORDER BY seq ASC",
                 (rid, old_watermark),
             )
             new_watermark = old_watermark
@@ -1185,6 +1186,7 @@ class EventLogRoomsMixin:
                 if (
                     erow["kind"] == "decision"
                     or s in merged
+                    or self._withdrawn_input(withdrawn, erow["kind"], erow["round_id"], erow["metadata_json"])
                     or self._is_housekeeping_system_note(str(erow["kind"] or ""), erow["metadata_json"])
                 ):
                     new_watermark = s

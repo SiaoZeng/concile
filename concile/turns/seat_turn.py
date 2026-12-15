@@ -1016,6 +1016,7 @@ class SeatTurn:
         st.proj = host.log.build_projection(
             w.room_id, target_seat=st.handle, mode=w.mode, current_round_id=w.round_id,
             prompt_override=w.ap_prompt_override, extra_instruction=st.ap_instruction,
+            group_question_seq=w.ap_session.group_question_seq if w.group_chat and w.ap_session else 0,
             group_inputs=w.group_sources() + w.addressed.get(st.handle, ()), parallel_writers=w.effective_parallel, room=w.room)
         st.caps = host.instances.seat_caps(self.cfg)
         slash = req.parsed_slash
@@ -1236,6 +1237,7 @@ class SeatTurn:
         st.proj = host.log.build_projection(
             w.room_id, target_seat=st.handle, mode=w.mode, current_round_id=w.round_id,
             prompt_override=w.ap_prompt_override, extra_instruction=st.ap_instruction,
+            group_question_seq=w.ap_session.group_question_seq if w.group_chat and w.ap_session else 0,
             group_inputs=w.group_sources() + w.addressed.get(st.handle, ()), parallel_writers=w.effective_parallel, force_full_history=True, room=w.room)
         if not st.isolated_command and self.req.workflow_prompt is None:
             st.projected_seqs = list(st.proj.get("projected_seqs") or [])

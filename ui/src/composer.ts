@@ -237,13 +237,17 @@ export function updateRoutePreview(): void {
       return st === 'running' || st === 'streaming';
     });
   const skipBusy = Boolean(activeSlash && (activeSlash.cmd === 'steer' || activeSlash.cmd === 'stop' || activeSlash.cmd === 'btw'));
+  const groupQueued = group && targets.length > 0 && ST.activeRuns.some((r) =>
+    r.status === 'running' && Object.values(r.seat_states || {}).some((st) => st.auto_mode === 'group'));
   const statusSuffix = allTargetsQueued
     ? t('composer.routeQueuedNoteSuffix', { queued: names })
     : willLiveSteer
       ? t('composer.routeLiveSteerSuffix', { seat: names })
-      : !skipBusy && busyTargets.length > 0
-        ? t('composer.routeBusySuffix', { busy: busyTargets.join(', ') })
-        : '';
+      : groupQueued
+        ? t('composer.groupQueued')
+        : !skipBusy && busyTargets.length > 0
+          ? t('composer.routeBusySuffix', { busy: busyTargets.join(', ') })
+          : '';
   const until = !activeSlash && !statusSuffix && ST.currentRoom.auto_mode === 'complete';
   const nextText = `${base}${singleSeatHint}${goalSerialHint}${statusSuffix}`
     + (until ? ' · ' + t('composer.untilHint') : '');

@@ -77,12 +77,15 @@ class InflightRun:
     serial_current_seat: str = ""  # the serial writer the queued seats wait for
     cancelled_seats: Set[str] = field(default_factory=set)  # seats a seat-targeted Stop cancelled
     waiting: Dict[str, Callable[[], None]] = field(default_factory=dict)  # FIFO withdrawals under serial_lock
+    withdraw_group: Optional[Callable[[], None]] = None
 
     def cancel_waiters(self) -> None:
         """Called outside the registry lock after setting the run or seat cancellation flags."""
         with self.serial_lock:
             callbacks = [cb for h, cb in self.waiting.items()
                          if self.cancel_ev.is_set() or self.seat_cancel_evs[h].is_set()]
+            if self.withdraw_group and (self.cancel_ev.is_set() or all(e.is_set() for e in self.seat_cancel_evs.values())):
+                callbacks.append(self.withdraw_group)
         for cb in callbacks:
             cb()
 
@@ -140,6 +143,7 @@ class AutopilotSession:
     run_id: str = ""
     run_ids: Set[str] = field(default_factory=set)
     wakeup_cb: Optional[Callable[[], None]] = None  # re-enters the coordinator (stop, supersession, close)
+    group_question_seq: int = 0  # Keep later queued questions out of every turn of this conversation.
     rolling_multi_writer: bool = False  # parallel writers of a rolling session share the workspace
     late_continuations: Dict[str, List[str]] = field(default_factory=dict)  # receiving seat -> late sources
 
@@ -436,7 +440,7 @@ class WaveRunner:
                 err_text = t("error.cancelled_queued", run_locale)
                 log.coalescer.update_seat(
                     run_id, handle, {"status": "cancelled", "error": err_text, "activity": "", "queued_note_mode": "",
-                                     "duration_ms": 0})
+                                     "duration_ms": 0, **({"withdrawn_in_queue": True} if ctx.group_chat else {})})
                 with ctx.res_lock:
                     ctx.results.append({"handle": handle, "ok": False, "status": "cancelled", "error": err_text,
                                         "text": ""})

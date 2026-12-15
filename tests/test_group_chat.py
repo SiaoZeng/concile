@@ -247,3 +247,180 @@ def test_unconfirmed_output_never_drives_another_agent(group, monkeypatch, flags
     out = group.finish(group.send_async("@codex Check"))
     assert out["autopilot"]["stop_reason"] == "seat_error"
     assert not group.providers["pi"].calls
+
+
+@pytest.fixture
+def busy_group(group, monkeypatch):
+    """Hold the second speaker across another send. Observe admission without timing sleeps."""
+    from concile.turns.group_chat import GroupChat
+
+    start = GroupChat.start
+
+    def observed_start(chat):
+        start(chat)
+        group.gates.mark("registered:" + chat.root.ctx.prompt)
+
+    monkeypatch.setattr(GroupChat, "start", observed_start)
+    group.gates.add_gate("pi:before_return")
+    group.providers["pi"].script(text="@codex Earlier handoff")
+    first = group.send_async("@pi First")
+    group.gates.wait_reached("pi:before_return")
+    return group, first
+
+
+def test_broadcast_waits_for_current_group_writer(busy_group):
+    h, first = busy_group
+    h.providers["codex"].script(text="Peer evidence")
+    h.providers["pi"].script(text="All done")
+    second = h.send_async("Broadcast second")
+    h.gates.wait_passed("registered:Broadcast second")
+    with h.log._read() as conn:
+        # No seat effect, lease or provider call for a waiting message.
+        assert conn.execute("SELECT COUNT(*) FROM effects WHERE kind='seat.turn.start'").fetchone()[0] == 1
+    h.gates.release("pi:before_return")
+    assert h.finish(first)["autopilot"]["stop_reason"] == "superseded"
+    assert h.finish(second)["autopilot"]["stop_reason"] == "idle"
+    assert len(h.providers["codex"].calls) == 1
+    assert len(h.providers["pi"].calls) == 2
+    for name in ("codex", "pi"):
+        assert h.providers[name].calls[-1]["prompt"].count("Broadcast second") == 1
+    assert "Peer evidence" in h.providers["pi"].calls[-1]["prompt"]
+    with h.log._read() as conn:
+        assert not conn.execute("SELECT 1 FROM effects WHERE status IN ('pending','running')").fetchall()
+
+
+def test_group_fifo_keeps_later_questions_out_of_earlier_prompts(busy_group):
+    h, first = busy_group
+    for name in ("pi", "codex"):
+        h.providers[name].script(text="Second result")
+        h.providers[name].script(text="Third result")
+    second = h.send_async("Second task")
+    h.gates.wait_passed("registered:Second task")
+    third = h.send_async("Third task")
+    h.gates.wait_passed("registered:Third task")
+    h.gates.release("pi:before_return")
+    for box in (first, second, third):
+        assert h.finish(box)["autopilot"]["stop_reason"] in ("superseded", "idle")
+    for name in ("codex", "pi"):
+        a, b = h.providers[name].calls[-2:]
+        assert a["prompt"].count("Second task") == 1
+        assert "Third task" not in a["prompt"]
+        assert b["prompt"].count("Third task") == 1
+
+
+def test_withdraw_queued_group_does_not_stop_current_writer(busy_group):
+    from concile.dispatch_models import SendRequest
+
+    h, first = busy_group
+    queued = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="Withdraw me", wait_seconds=0))
+    h.gates.wait_passed("registered:Withdraw me")
+    assert h.finish(h.send_async("@codex Also withdraw this note"))["queued_guidance"]
+    transcript = h.log.list_events(h.room_id)
+    h.orch.stop_room_run(h.room_id, run_id=queued["run_id"])
+    h.gates.wait_passed("run_finished")
+    assert h.log.get_run(queued["run_id"])["status"] == "cancelled"
+    assert not h.providers["codex"].calls
+    assert not h.gates.passed("pi:returning")
+    h.gates.release("pi:before_return")
+    h.finish(first)
+    assert h.finish(h.send_async("@codex Fresh"))["autopilot"]["stop_reason"] == "idle"
+    assert "Withdraw me" not in h.providers["codex"].calls[-1]["prompt"]
+    assert "Also withdraw this note" not in h.providers["codex"].calls[-1]["prompt"]
+    assert h.log.list_events(h.room_id)[:len(transcript)] == transcript
+    cold = h.log.build_projection(h.room_id, target_seat="pi", force_full_history=True)
+    warm = h.log.build_projection(h.room_id, target_seat="pi")
+    for prompt in (cold["text"], warm["text"]):
+        assert "Withdraw me" not in prompt and "Also withdraw this note" not in prompt
+
+
+def test_overlapping_broadcast_finishes_the_previous_round_in_order(group):
+    """The last speaker of the previous round must not read the next question or its guidance."""
+    from concile.dispatch_models import SendRequest
+
+    h = group
+    h.gates.add_gate("codex:before_return")
+    h.providers["codex"].script(text="@pi Previous evidence")
+    h.providers["pi"].script(text="@codex Stale follow-up")
+    h.providers["codex"].script(text="Next evidence")
+    h.providers["pi"].script(text="Done")
+    first = h.send_async("First broadcast")
+    h.gates.wait_reached("codex:before_return")
+    second = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="Next broadcast", wait_seconds=0))
+    note = h.finish(h.send_async("@pi Extra guidance"))
+    assert note["queued_guidance"] and note["run_id"] == second["run_id"]
+    h.gates.release("codex:before_return")
+    assert h.finish(first)["autopilot"]["stop_reason"] == "superseded"
+    h.gates.wait_passed("run_finished#2")
+    assert h.log.get_run(second["run_id"])["status"] == "completed"
+    before, after = h.providers["pi"].calls
+    assert "Previous evidence" in before["prompt"]
+    assert "Next broadcast" not in before["prompt"] and "Extra guidance" not in before["prompt"]
+    assert after["prompt"].count("Next broadcast") == after["prompt"].count("Extra guidance") == 1
+    assert len(h.providers["codex"].calls) == 2
+
+
+def test_group_dispatch_rejection_releases_reservation(group, monkeypatch):
+    from concile.dispatch_models import SendRequest
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("coord rejected")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(group.orch.executors.coord, "submit", refuse)
+        with pytest.raises(RuntimeError, match="coord rejected"):
+            group.orch.send_message(SendRequest(room_id=group.room_id, prompt="Old", wait_seconds=0))
+    assert group.finish(group.send_async("@codex Retry"))["autopilot"]["stop_reason"] == "idle"
+    assert len(group.providers["codex"].calls) == 1
+
+
+def test_group_queue_reordered_coordinator_jobs_follow_chat_order(group, monkeypatch):
+    from concile.dispatch_models import SendRequest
+
+    jobs = []
+    h = group
+    with monkeypatch.context() as patch:
+        patch.setattr(h.orch.executors.coord, "submit", jobs.append)
+        for prompt in ("@pi Start here", "@codex Follow here"):
+            h.orch.send_message(SendRequest(room_id=h.room_id, prompt=prompt, wait_seconds=0))
+    first, second = jobs
+    second()
+    assert not h.providers["codex"].calls
+    first()
+    h.gates.wait_passed("run_finished#2")
+    assert h.gates.history.index("passed:pi:returning") < h.gates.history.index("passed:codex:entered")
+    assert "Follow here" not in h.providers["pi"].calls[0]["prompt"]
+
+
+def test_queue_in_one_group_leaves_other_rooms_free(busy_group, tmp_path):
+    from concile.dispatch_models import SendRequest
+
+    h, first = busy_group
+    queued = h.send_async("Queue first room")
+    h.gates.wait_passed("registered:Queue first room")
+    other = tmp_path / "another"
+    other.mkdir()
+    room = h.log.create_room(workspace_path=str(other), auto_mode="group",
+                             seat_configs=h.log.get_room(h.room_id)["seat_configs"])
+    response = h.orch.send_message(SendRequest(room_id=room["room_id"], prompt="@codex Independent", wait_seconds=5))
+    assert response["autopilot"]["stop_reason"] == "idle"
+    assert "Independent" in h.providers["codex"].calls[0]["prompt"]
+    h.gates.release("pi:before_return")
+    h.finish(first)
+    assert h.finish(queued)["autopilot"]["stop_reason"] == "idle"
+
+
+def test_group_shutdown_withdraws_queue_before_next_speaker(group):
+    from concile.dispatch_models import SendRequest
+
+    h = group
+    h.providers["pi"].script("stream_until_cancel")
+    first = h.send_async("@pi Long")
+    h.gates.wait_passed("pi:streaming")
+    second = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="Queued", wait_seconds=0))
+    h.orch.close()
+    h.finish(first)
+    assert h.log.get_run(second["run_id"])["status"] in ("cancelled", "interrupted")
+    assert len(h.providers["pi"].calls) == 1
+    assert not h.providers["codex"].calls
+    with h.log._read() as conn:
+        assert not conn.execute("SELECT 1 FROM effects WHERE status IN ('pending','running')").fetchall()

@@ -39,6 +39,10 @@ A peer request such as “@editor Please confirm the frame rate” goes to the e
 
 ## Group chat
 
+Each room has one queue for new Group chat messages. If you send a broadcast while an agent is working, the current round finishes with its selected speakers. Concile then takes your next message in arrival order, ahead of any further automatic handoffs from the previous message. A waiting message holds no workspace or agent lease. The composer previews this even when the recipient is free but a different agent is speaking.
+
+Existing targeted guidance still goes to the waiting speaker, and a supported live steer can reach an active speaker. The preview distinguishes these actions from starting another round. If you stop a whole request before any speaker starts, the transcript keeps the question and notes, and subsequent prompts omit those instructions. Stopping one speaker leaves the other selected speakers queued. Each room has its own queue. The workspace protection still applies across rooms sharing the same folder.
+
 | Input | Who answers |
 |---|---|
 | Plain user message or leading `@all` | Each enabled seat once, in room order |
@@ -54,13 +58,18 @@ The first round covers all initially selected seats. Each additional round calls
 
 ```mermaid
 flowchart TD
-  U[User message] --> Q[Select initial speakers]
-  Q --> A[Next speaker reads settled messages]
+  U[New group request] --> Q[Queue selected speakers together in room order]
+  Q --> R{Previous round finished?}
+  R -->|No| W[Wait without a workspace lease]
+  W -->|Released| A
+  W -->|Withdrawn| X[Keep transcript only]
+  R -->|Yes| A[Next speaker reads settled messages]
   A --> B[Save reply and delivery receipt]
   B --> C{Opening address}
   C -->|Peer| D[Queue peer once and retain all requests]
   C -->|Human or none| E{More speakers?}
   D --> E
+  E -->|New user message after current round| Q
   E -->|No| F[Idle]
   E -->|Yes| G{Allowed and in budget?}
   G -->|Yes| A
