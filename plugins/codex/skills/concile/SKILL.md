@@ -30,7 +30,7 @@ back into the conversation: the app result is not meant for the model.
 - New rooms start in Auto: Until Done with ∞. Agents can continue without a mention or
   request a reply from a peer. Calls may cost credits. Check access and the Next run limit.
   Human input or lack of progress can still pause a run. Existing rooms keep their settings.
-- Manual sends one round. Group chat answers in order. An agent requests another reply
+- Manual sends one round. Group chat opens in parallel or in sequence as set in the room. An agent requests another reply
   with a single leading @handle. An empty queue ends group chat even at ∞.
 - Provider settings show a read-only archive for rooms with earlier Work records.
   These records cannot block a run. External completion alone does not wake the chat.

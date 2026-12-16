@@ -714,6 +714,34 @@ class EventLogRunsMixin:
             raise ValueError(t("group.group_blocked"))
         return [e for e in relevant if e["seq"] not in group_inputs] + pinned
 
+    @staticmethod
+    def _projection_header(room: Dict[str, Any], seat: str, decisions: List[Dict[str, Any]],
+                           parallel_writers: int, group_question_seq: int) -> List[str]:
+        peers = [f"@{c['handle']} ({c['provider']}/{c['model'] or 'default'})" for c in room["seat_configs"] if c.get("enabled")]
+        lines: List[str] = [
+            f"[Concile Group Chat: {room['title']} | You are @{seat}]",
+            f"Participants: {', '.join(peers)}",
+        ]
+        if room["workspace_path"]:
+            lines.append(f"Workspace: {room['workspace_path']}")
+        if group_question_seq and parallel_writers > 1:
+            lines.append(
+                "Peers are working in parallel in this workspace. Edit only separate files. "
+                "If ownership overlaps, ask @user to assign files or switch to serial execution."
+            )
+        elif parallel_writers > 1:
+            lines.append(
+                "Coordination note: multiple agents are answering this group turn in parallel. "
+                "Do not overwrite the same project files concurrently unless the user addressed you directly with @mention; "
+                "inspect freely and propose or clearly scope any edits."
+            )
+
+        if decisions:
+            lines.append("\n## Active Decisions")
+            for d in decisions:
+                lines.append(f"- [@{d['author_seat']}] {truncate_text(d['content'], 500)}")
+        return lines
+
     def build_projection(
         self,
         room_id: str,
@@ -813,24 +841,7 @@ class EventLogRunsMixin:
                 e["kind"] != "question" and not e["metadata"].get("queued_guidance"))]
             cold_start_floor_seq = min(cold_start_floor_seq, group_question_seq - 1)
         relevant = self._pin_group_inputs(room_id, relevant, group_inputs)
-        peers = [f"@{c['handle']} ({c['provider']}/{c['model'] or 'default'})" for c in room["seat_configs"] if c.get("enabled")]
-        lines: List[str] = [
-            f"[Concile Group Chat: {room['title']} | You are @{seat}]",
-            f"Participants: {', '.join(peers)}",
-        ]
-        if room["workspace_path"]:
-            lines.append(f"Workspace: {room['workspace_path']}")
-        if parallel_writers > 1:
-            lines.append(
-                "Coordination note: multiple agents are answering this group turn in parallel. "
-                "Do not overwrite the same project files concurrently unless the user addressed you directly with @mention; "
-                "inspect freely and propose or clearly scope any edits."
-            )
-
-        if decisions:
-            lines.append("\n## Active Decisions")
-            for d in decisions:
-                lines.append(f"- [@{d['author_seat']}] {truncate_text(d['content'], 500)}")
+        lines = self._projection_header(room, seat, decisions, parallel_writers, group_question_seq)
 
         max_chars = max(1500, int(budget_chars))
         header = truncate_text(redact_text("\n".join(lines)), max_chars // 3)

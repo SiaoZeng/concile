@@ -14,7 +14,7 @@ Hermes side by side as seats of one local group chat.
 
 New rooms start in **Auto: Until Done** with ∞. An agent can continue without an `@` mention or ask a peer to reply. The run ends when everyone is done and no handoffs remain. Autopilot can pause for human input or lack of progress. Each call may cost credits. Check access and choose a limit under **Next run** before sending.
 
-For one round choose **Manual**. In **Group chat**, agents reply in order and can request another turn with a single leading `@handle`. Existing rooms retain their settings.
+For one round choose **Manual**. In **Group chat**, agents reply in parallel or in sequence and can request another turn with a single leading `@handle`. Existing rooms retain their settings.
 
 If the room contains older Work records, open the read-only **Work archive** in provider settings. Earlier entries cannot block completion. External completion alone does not restart the conversation.
 

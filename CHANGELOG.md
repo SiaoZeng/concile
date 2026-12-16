@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [1.5.3] — 2026-12-16
+
+### Changed
+- Group chat follows the room’s Parallel or Serial setting for the opening round. Existing rooms with Parallel selected now start all addressed agents together. Choose Serial for dependent tasks or edits to the same files.
+- Parallel peer requests wait for the opening round and reach the recipient once, subject to the round limit. The per-room message queue and targeted replies remain in place.
+- The composer previews the execution order and preserves drafts if another window changes it. Concurrent group writers share the workspace lease until the last writer finishes.
+
 ## [1.5.2] — 2026-12-15
 
 ### Fixed

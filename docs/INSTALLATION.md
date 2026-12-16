@@ -122,7 +122,7 @@ CONCILE_CODEX_MCP_ALLOWLIST="github,postgres" \
   /usr/bin/python3 concile_server.py --worker --data-dir "$HOME/.concile"
 ```
 
-- **Parallel vs. Serial Multi-Seat Execution (`serial_writers`):** New rooms use Auto: Until Done. This mode can run agents concurrently. Group chat always runs speakers in sequence. Toggle `Serial` per room in the Provider Panel whenever you want strict sequential writes on a shared workspace without worktrees.
+- **Parallel vs. Serial Multi-Seat Execution (`serial_writers`):** New rooms use Auto: Until Done. This mode can run agents concurrently. In Group chat the Provider Panel setting applies to all selected speakers, including readers. Choose **Parallel** for independent tasks and **Serial** for dependent replies or edits to the same files. The queue between messages remains active in both cases.
 
 ---
 

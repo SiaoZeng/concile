@@ -5,8 +5,8 @@ from test_concile_characterization import Harness
 
 
 @pytest.fixture
-def group(tmp_path, monkeypatch):
-    h = Harness(tmp_path, monkeypatch, auto_mode="group", auto_max_rounds=0)
+def group(tmp_path, monkeypatch, request):
+    h = Harness(tmp_path, monkeypatch, auto_mode="group", auto_max_rounds=0, serial_writers=getattr(request, "param", False))
     try:
         yield h
     finally:
@@ -31,6 +31,62 @@ def test_new_default_and_existing_mode(group):
     assert log.create_room(auto_mode="typo")["auto_mode"] == "off"
 
 
+def test_parallel_group_starts_both_before_either_finishes(group, monkeypatch):
+    from concile.dispatch_models import SendRequest
+    from concile.turns.seat_turn import SeatTurn
+
+    h = group
+    release = SeatTurn.release
+
+    def observed_release(turn):
+        release(turn)
+        h.gates.mark("released:" + turn.st.handle)
+
+    monkeypatch.setattr(SeatTurn, "release", observed_release)
+    for handle in ("codex", "pi"):
+        h.gates.add_gate(handle + ":before_return")
+        h.providers[handle].script(text="Done")
+    box = h.send_async("Independent work")
+    for handle in ("codex", "pi"):
+        h.gates.wait_reached(handle + ":before_return")
+    other = h.log.create_room(workspace_path=h.workspace, auto_mode="group",
+                              seat_configs=h.log.get_room(h.room_id)["seat_configs"])
+    request = SendRequest(room_id=other["room_id"], prompt="@pi Other room", wait_seconds=5)
+    h.gates.release("pi:before_return")
+    h.gates.wait_passed("released:pi")
+    # The first writer to leave must not release the other writer's protection.
+    assert h.orch.send_message(request)["autopilot"]["stop_reason"] == "seat_error"
+    assert len(h.providers["pi"].calls) == 1
+    h.gates.release("codex:before_return")
+    out = h.finish(box)
+    assert h.orch.send_message(request)["autopilot"]["stop_reason"] == "idle"
+    assert len(h.providers["pi"].calls) == 2
+    assert out["autopilot"]["stop_reason"] == "idle"
+    assert out["autopilot"]["rounds"] == 1
+
+
+@pytest.mark.parametrize("first,second", [("codex", "pi"), ("pi", "codex")])
+def test_parallel_group_delivers_request_once_after_opening_round(group, first, second):
+    h = group
+    gate = f"project:{second}#1"
+    h.gates.add_gate(gate)
+    h.providers[first].script(text=f"@{second} Verify E-9087")
+    h.providers[second].script(text="Independent result")
+    h.providers[second].script(text="Verified")
+    box = h.send_async("Compare")
+    h.gates.wait_reached(gate)
+    h.gates.wait_passed("event:" + first)
+    h.gates.release(gate)
+    out = h.finish(box)
+    assert out["autopilot"]["stop_reason"] == "idle"
+    assert out["autopilot"]["rounds"] == 2
+    opening, followup = h.providers[second].calls
+    assert "E-9087" not in opening["prompt"]
+    assert followup["prompt"].count("E-9087") == 1
+    assert len(h.providers[first].calls) == 1
+
+
+@pytest.mark.parametrize("group", [True], indirect=True)
 def test_group_broadcast_sees_predecessor_once_and_ignores_inline_mentions(group):
     h = group
     h.providers["codex"].script("reply", text="@pi Check the exact code FR-17/A")
@@ -42,6 +98,47 @@ def test_group_broadcast_sees_predecessor_once_and_ignores_inline_mentions(group
     assert prompt["prompt"].count("FR-17/A") == 1
     assert "CONCILE_STATUS" not in prompt["prompt"] and "CONCILE_WORK" not in prompt["prompt"]
     assert h.gates.history.index("passed:codex:returning") < h.gates.history.index("passed:pi:entered")
+
+
+@pytest.mark.parametrize("last", ["codex", "pi"])
+def test_parallel_reciprocal_requests_use_selection_order_at_cap(group, last):
+    h = group
+    h.log.ensure_room(room_id=h.room_id, auto_max_rounds=2)
+    h.gates.add_gate(last + ":before_return")
+    h.providers["codex"].script(text="@pi Review A")
+    h.providers["pi"].script(text="@codex Review B")
+    h.providers["pi"].script(text="Reviewed A")
+    box = h.send_async("@codex @pi Check both")
+    h.gates.wait_passed("event:" + ("pi" if last == "codex" else "codex"))
+    h.gates.release(last + ":before_return")
+    assert h.finish(box)["autopilot"]["stop_reason"] == "max_rounds"
+    assert len(h.providers["codex"].calls) == 1
+    assert len(h.providers["pi"].calls) == 2
+    assert h.providers["pi"].calls[1]["prompt"].count("Review A") == 1
+
+
+def test_partial_parallel_submission_failure_drains_before_next_message(group, monkeypatch):
+    from concile.turns.seat_turn import SeatTurn
+
+    h = group
+    submit = SeatTurn.submit
+    h.gates.add_gate("codex:before_return")
+
+    def fail_second(turn, done):
+        if turn.cfg["handle"] == "pi":
+            h.gates.mark("submission_failed")
+            raise RuntimeError("seat pool rejected submission")
+        submit(turn, done)
+
+    monkeypatch.setattr(SeatTurn, "submit", fail_second)
+    first = h.send_async("Both")
+    h.gates.wait_reached("codex:before_return")
+    h.gates.wait_passed("submission_failed")
+    assert not h.gates.passed("run_finished")
+    h.gates.release("codex:before_return")
+    assert h.finish(first)["autopilot"]["stop_reason"] == "seat_error"
+    assert not h.providers["pi"].calls
+    assert h.finish(h.send_async("@codex Next"))["autopilot"]["stop_reason"] == "idle"
 
 
 def test_group_can_return_to_origin_without_work_protocol_or_human_roundtrip(group):
@@ -80,7 +177,8 @@ def test_invalid_address_does_not_expand_and_has_visible_reason(group, reply):
 
 def test_reject_stale_mode_and_unknown_user_target_before_opening(group):
     h = group
-    for text, kw in [("Hi", {"expected_auto_mode": "off"}), ("@cod Hi", {}), ("@pi @missing Hi", {})]:
+    for text, kw in [("Hi", {"expected_auto_mode": "off"}), ("Hi", {"expected_serial_writers": True}),
+                      ("@cod Hi", {}), ("@pi @missing Hi", {})]:
         with pytest.raises(ValueError):
             h.finish(h.send_async(text, **kw))
     assert not h.log.list_events(h.room_id)
@@ -148,6 +246,7 @@ def test_no_automatic_privilege_increase(tmp_path, monkeypatch):
         h.close()
 
 
+@pytest.mark.parametrize("group", [True], indirect=True)
 def test_stop_during_long_turn_keeps_checkpoint_and_does_not_start_queued_peer(group):
     h = group
     h.providers["codex"].script("stream_until_cancel")
@@ -184,7 +283,7 @@ def test_long_direct_reply_survives_warm_backlog_and_is_acknowledged(group):
 
 
 def test_mode_change_while_running_prevents_followup(tmp_path, monkeypatch):
-    h = Harness(tmp_path, monkeypatch, auto_mode="group", gates=["codex:before_return"])
+    h = Harness(tmp_path, monkeypatch, auto_mode="group", serial_writers=True, gates=["codex:before_return"])
     try:
         h.providers["codex"].script(text="@pi Review")
         box = h.send_async("@codex Check")
@@ -223,7 +322,7 @@ def test_group_crash_recovers_without_replaying_a_provider(tmp_path, monkeypatch
 
 
 def test_queued_guidance_during_a_long_group_answer_delivered_once(tmp_path, monkeypatch):
-    h = Harness(tmp_path, monkeypatch, auto_mode="group", gates=["codex:before_return"])
+    h = Harness(tmp_path, monkeypatch, auto_mode="group", serial_writers=True, gates=["codex:before_return"])
     try:
         h.providers["codex"].script(text="@pi Verify first version")
         box = h.send_async("Check both")
@@ -268,6 +367,7 @@ def busy_group(group, monkeypatch):
     return group, first
 
 
+@pytest.mark.parametrize("group", [True, False], indirect=True)
 def test_broadcast_waits_for_current_group_writer(busy_group):
     h, first = busy_group
     h.providers["codex"].script(text="Peer evidence")
@@ -284,7 +384,7 @@ def test_broadcast_waits_for_current_group_writer(busy_group):
     assert len(h.providers["pi"].calls) == 2
     for name in ("codex", "pi"):
         assert h.providers[name].calls[-1]["prompt"].count("Broadcast second") == 1
-    assert "Peer evidence" in h.providers["pi"].calls[-1]["prompt"]
+    assert ("Peer evidence" in h.providers["pi"].calls[-1]["prompt"]) == h.log.get_room(h.room_id)["serial_writers"]
     with h.log._read() as conn:
         assert not conn.execute("SELECT 1 FROM effects WHERE status IN ('pending','running')").fetchall()
 
@@ -308,6 +408,7 @@ def test_group_fifo_keeps_later_questions_out_of_earlier_prompts(busy_group):
         assert b["prompt"].count("Third task") == 1
 
 
+@pytest.mark.parametrize("group", [True, False], indirect=True)
 def test_withdraw_queued_group_does_not_stop_current_writer(busy_group):
     from concile.dispatch_models import SendRequest
 
@@ -333,6 +434,7 @@ def test_withdraw_queued_group_does_not_stop_current_writer(busy_group):
         assert "Withdraw me" not in prompt and "Also withdraw this note" not in prompt
 
 
+@pytest.mark.parametrize("group", [True], indirect=True)
 def test_overlapping_broadcast_finishes_the_previous_round_in_order(group):
     """The last speaker of the previous round must not read the next question or its guidance."""
     from concile.dispatch_models import SendRequest

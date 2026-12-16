@@ -37,6 +37,7 @@ import random
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -945,6 +946,16 @@ class SeatTurn:
         cwd = st.workspace or os.getcwd()
         root = str(detect_git_root(cwd) or Path(cwd).resolve())
         writer_key = "workspace:" + hashlib.sha256(os.fsencode(root)).hexdigest()
+        if w.group_chat and w.parallel_shared_writers:
+            # Share only within this wave. Each active writer heartbeats and checks the same fence.
+            with w.group_writer_lock:
+                fence = next((f for f in w.group_writer_fences.values() if f[0] == writer_key), None)
+                if fence is None:
+                    fence = self._acquire_writer_fence(writer_key)
+                else:
+                    host.ledger.assert_fences([fence])
+                st.leases.writer_fence = w.group_writer_fences[st.handle] = fence
+            return
         with host.runs.lock:
             sibling_peer_active = any(
                 info.get("room_id") == w.room_id and info.get("seat_handle") != st.handle and bool(info.get("is_writer"))
@@ -966,6 +977,10 @@ class SeatTurn:
             # exclusive fence or an unrecovered expired fence.
             self._check_shared_workspace(writer_key, root)
             return
+        st.leases.writer_fence = self._acquire_writer_fence(writer_key)
+
+    def _acquire_writer_fence(self, writer_key: str) -> Fence:
+        st, w, host = self.st, self.w, self.host
         try:
             writer_lease = host.ledger.acquire_workspace_lease(
                 writer_key, room_id=w.room_id, seat_handle=st.handle, owner_id=host.owner_id,
@@ -975,7 +990,7 @@ class SeatTurn:
         except (LeaseConflictError, LeaseExpiredNeedsRecoveryError):
             self._finish_unstarted(False)
             raise
-        st.leases.writer_fence = (writer_key, host.owner_id, writer_lease["generation"])
+        return (writer_key, host.owner_id, writer_lease["generation"])
 
     def _check_shared_workspace(self, writer_key: str, root: str) -> None:
         host = self.host
@@ -1891,13 +1906,18 @@ class SeatTurn:
                     st.leases.heartbeat_stop.set()
                     if st.leases.hb_slot_id:
                         host.heartbeat.unregister(st.leases.hb_slot_id)
-                    to_release = st.leases.to_release(host.owner_id)
-                    # Lease release and the seat effect's outcome in one transaction (Anhang C.6); apart, with
-                    # bounded retries, if that transaction fails (`SeatTurnClaim.settle`).
-                    try:
-                        st.claim.settle(w.results, lambda g: host.ledger.release_leases(to_release, guard=g))
-                    except Exception:
-                        logger.warning("could not release the leases / settle the effect of a seat", exc_info=True)
+                    # Serialize the final release with a late writer joining the same group wave.
+                    shared = w.group_chat and w.parallel_shared_writers and st.leases.writer_fence is not None
+                    with w.group_writer_lock if shared else nullcontext():
+                        if shared and not st.leases.hold_for_recovery:
+                            fence = w.group_writer_fences.pop(st.handle)
+                            if fence in w.group_writer_fences.values():
+                                st.leases.writer_fence = None
+                        to_release = st.leases.to_release(host.owner_id)
+                        try:
+                            st.claim.settle(w.results, lambda g: host.ledger.release_leases(to_release, guard=g))
+                        except Exception:
+                            logger.warning("could not release the leases / settle the effect of a seat", exc_info=True)
                 finally:
                     # Still under the control lock: a Stop or steer that waited for it no longer finds this turn.
                     self._unregister_active_seat()

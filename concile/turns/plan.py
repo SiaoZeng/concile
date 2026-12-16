@@ -258,10 +258,10 @@ def plan_round(state: RoundState, cmd: SendCommand) -> RoundPlan:
     strict_serial = (bool(state.room_serial_writers) if cmd.serial_writers_override is None
                      else bool(cmd.serial_writers_override))
     workflow_cmd = bool(cmd.workflow_id) or route.is_workflow_slash
-    # Group chat is ordered even for readers. Other modes retain the existing writer policy.
+    # In group chat the room switch also orders readers and isolated worktrees.
     group = _group_chat(state, cmd, workflow_cmd)
-    serial_chat = group or (shared_writers and (strict_serial or route.is_goal) and not workflow_cmd
-                            and route.mode == "chat")
+    serial_chat = strict_serial if group else (shared_writers and (strict_serial or route.is_goal)
+                                                and not workflow_cmd and route.mode == "chat")
     parallel_shared_writers = (shared_writers and not serial_chat and not route.is_goal and not workflow_cmd
                                and route.mode in ("chat", "discuss"))
     workflow_serial = route.is_workflow_slash and not cmd.workflow_id

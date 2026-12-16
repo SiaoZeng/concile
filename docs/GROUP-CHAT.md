@@ -10,7 +10,7 @@ New rooms, including the first room, start in **Auto: Until Done** with ∞. A t
 
 **Next run** sets a maximum of 3, 6, 12, 30, 60 or 120 rounds. Choose ∞ to remove that limit. Group chat also offers 1. Manual hides the selector. Older custom limits and the current mode in saved Consensus rooms remain visible. After switching away from Consensus, the composer offers the three modes above.
 
-The room shares both settings across clients. If another window changes either setting before a send, review the updated selection and resend the preserved draft. A new limit applies to the next run. Changing mode can prevent further automatic turns in a running conversation. Use Stop to interrupt a running speaker.
+The room shares the mode, round limit and execution order across clients. If another window changes the mode, limit or Group chat execution order before a send, review the updated selection and resend the preserved draft. A new limit applies to the next run. Changing mode can prevent further automatic turns in a running conversation. Use Stop to interrupt a running speaker.
 
 ## Auto: Until Done
 
@@ -39,14 +39,21 @@ A peer request such as “@editor Please confirm the frame rate” goes to the e
 
 ## Group chat
 
+In the agent settings choose how the first round runs. The composer previews the selection when several agents will reply.
+
+- **Parallel** starts the chosen agents together as capacity allows. Each sees the question without any of the other replies from that round. A request from one agent to another is queued for a separate turn after all the replies arrive. Requests are processed in the order you selected the speakers, regardless of completion time.
+- **Serial** runs the speakers in order. A later speaker sees earlier replies and can answer an earlier request in its scheduled turn. Use this for dependent work or edits to the same files. A shared workspace does not isolate concurrent edits by peers.
+
+For example, if Alex asks Bea for a review in a two-person broadcast, Parallel requires a second round for Bea to see that request. With a limit of 1, the request stops at the limit. In Serial, if Alex speaks first, Bea can review in round one. A direct message to Bea starts only Bea in either setting.
+
 Each room has one queue for new Group chat messages. If you send a broadcast while an agent is working, the current round finishes with its selected speakers. Concile then takes your next message in arrival order, ahead of any further automatic handoffs from the previous message. A waiting message holds no workspace or agent lease. The composer previews this even when the recipient is free but a different agent is speaking.
 
 Existing targeted guidance still goes to the waiting speaker, and a supported live steer can reach an active speaker. The preview distinguishes these actions from starting another round. If you stop a whole request before any speaker starts, the transcript keeps the question and notes, and subsequent prompts omit those instructions. Stopping one speaker leaves the other selected speakers queued. Each room has its own queue. The workspace protection still applies across rooms sharing the same folder.
 
 | Input | Who answers |
 |---|---|
-| Plain user message or leading `@all` | Each enabled seat once, in room order |
-| User message starting with one or more exact handles | Those seats in the specified order |
+| Plain user message or leading `@all` | Each enabled seat once, using the selected execution order |
+| User message starting with one or more exact handles | Only those seats, in parallel or in the specified sequence |
 | Agent reply starting with one exact peer handle | That peer once, after any speakers already waiting |
 | Agent reply starting with `@user` | The human sees the message. It implies no approval, decision or further model call. |
 | Any other agent reply | Everyone can read it. No new speaker is requested. |
@@ -58,28 +65,27 @@ The first round covers all initially selected seats. Each additional round calls
 
 ```mermaid
 flowchart TD
-  U[New group request] --> Q[Queue selected speakers together in room order]
-  Q --> R{Previous round finished?}
-  R -->|No| W[Wait without a workspace lease]
-  W -->|Released| A
-  W -->|Withdrawn| X[Keep transcript only]
-  R -->|Yes| A[Next speaker reads settled messages]
-  A --> B[Save reply and delivery receipt]
-  B --> C{Opening address}
-  C -->|Peer| D[Queue peer once and retain all requests]
-  C -->|Human or none| E{More speakers?}
-  D --> E
-  E -->|New user message after current round| Q
-  E -->|No| F[Idle]
-  E -->|Yes| G{Allowed and in budget?}
-  G -->|Yes| A
-  G -->|No| H[Show reason and await new input]
-  A -->|Stop or interruption| I[Preserve available checkpoint]
+  U[New group request] --> Q[Enter the room queue]
+  Q -->|Withdrawn| X[Keep transcript only]
+  Q -->|Previous round finished| A{Room setting}
+  A -->|Parallel| B[Start selected agents on the same question]
+  A -->|Serial| C[Pass earlier replies to each next speaker]
+  B --> D[Wait for selected speakers to finish]
+  C --> D
+  D --> E{New user message waiting?}
+  E -->|Yes| Q
+  E -->|No| F{Undelivered peer request?}
+  F -->|No| G[Idle]
+  F -->|Yes| H{Allowed and within limit?}
+  H -->|Yes| I[One addressed agent replies]
+  I --> D
+  H -->|No| J[Show reason and await new input]
+  D -->|Stop or failure| K[Preserve available output]
 ```
 
 ## Long tasks, permissions and recovery
 
-- A long first turn in Group chat delays the next speaker. You can add guidance for a queued speaker. For independent concurrent replies, review the room’s writer settings and use Auto, Manual or `/discuss`. Active tools can keep a provider turn open. See [installation](INSTALLATION.md).
+- In Serial a long first turn delays the next speaker. In Parallel other opening speakers can work while it runs. Both settings wait for the round to finish before starting a new message or a peer follow-up. Active tools can keep a provider turn open. See [installation](INSTALLATION.md).
 - In Group chat, invitations are public. The next turn receives the corresponding stored messages in full after secret filtering, including beyond the normal history window. Other history remains incremental. A provider can still reject input beyond its own limit.
 - A Group chat peer cannot enlist a seat with higher access than the initial selection. Target identity, enabled state, workspace and effective policy are rechecked. A permission request still belongs to the human.
 - Stop prevents automatic follow-ups. It may leave an external process running. Verify its status and any output before requesting another attempt. A reconnect to a live worker reads its state. After a worker crash the worker reconciles orphaned claims and preserves available partial output. It does not replay an interrupted action.

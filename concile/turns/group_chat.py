@@ -1,4 +1,4 @@
-"""One serial group conversation. The last seat's completion drives the next turn."""
+"""One queued group conversation. The last seat's completion drives the next turn."""
 from __future__ import annotations
 
 import uuid
@@ -7,7 +7,7 @@ from typing import Any, Optional
 from concile.i18n import t
 from concile.log import get_logger
 from concile.turns.group import Conversation
-from concile.turns.waves import AutopilotSummary, WaveLaunch, WaveRunner
+from concile.turns.waves import AutopilotSummary, WaveLaunch, WaveRunner, WaveSubmitError
 
 logger = get_logger(__name__)
 
@@ -46,10 +46,11 @@ class GroupChat:
                 return
             ctx.inflight.withdraw_group = self.withdraw
         ctx.inflight.cancel_waiters()  # Stop may have raced registration.
-        self.host.log.coalescer.update_seat(
-            ctx.run_id, self.root.handles[0],
-            {"activity": t("status.queued_waiting", ctx.run_locale), "queued_note_mode": "both"},
-            only_if_status="queued")
+        for handle in self.root.handles[:1] if ctx.serial_chat else self.root.handles:
+            self.host.log.coalescer.update_seat(
+                ctx.run_id, handle,
+                {"activity": t("status.queued_waiting", ctx.run_locale), "queued_note_mode": "both"},
+                only_if_status="queued")
 
     def _resume(self, granted: bool) -> None:
         ctx = self.root.ctx
@@ -57,12 +58,16 @@ class GroupChat:
             self._resolved = True
             self._granted = granted
             ctx.inflight.withdraw_group = None
+            if not ctx.serial_chat:
+                ctx.inflight.pending_serial_seats.clear()
             if not granted or ctx.cancel_ev.is_set():
                 ctx.inflight.serial_cancelled_seats.update(self.root.handles)
         try:
             self.start_wave(self.root)
-        except Exception:
+        except Exception as exc:
             logger.warning("Group chat failed to start", exc_info=True)
+            if isinstance(exc, WaveSubmitError) and exc.submitted:
+                return  # The last submitted seat settles the wave and releases the room.
             self.aborted = True
             self._end("seat_error")
 
@@ -91,8 +96,10 @@ class GroupChat:
     def _next(self, wave: WaveRunner) -> str:
         if stopped := self._stopped():
             return stopped
-        for result in wave.ctx.results:
-            if reason := self.queue.accept(result):
+        # Completion order must not choose which peer gets the last allowed turn.
+        order = {handle: i for i, handle in enumerate(wave.handles)}
+        for result in sorted(wave.ctx.results, key=lambda r: order[r["handle"]]):
+            if reason := self.queue.accept(result, serial=wave.ctx.serial_chat):
                 return reason
         if not self.queue.pending:
             return "idle"

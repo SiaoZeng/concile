@@ -121,6 +121,7 @@ class SendChatRequest(DispatchRequest):
 
     prompt: str = field(default="", metadata=_meta(required="dispatch.app.prompt"))
     expected_auto_mode: Optional[str] = field(default=None, metadata=_meta(**_AUTO_MODE))
+    expected_serial_writers: Optional[bool] = None
     expected_auto_max_rounds: Optional[int] = field(default=None, metadata=_meta(**_AUTO_MAX_ROUNDS))
     targets: Optional[List[str]] = None
     attachment_ids: Optional[List[str]] = None
@@ -796,4 +797,5 @@ class SendRequest:
     workflow_verify_only: bool = False
     auto_mode: Optional[str] = None
     expected_auto_mode: Optional[str] = None
+    expected_serial_writers: Optional[bool] = None
     expected_auto_max_rounds: Optional[int] = None
