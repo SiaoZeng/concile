@@ -36,7 +36,7 @@ from concile.orchestrator_common import detect_dissent
 from concile.redaction import redact_text
 
 from concile.turns.plan import CommandRoute, SendCommand
-from concile.turns.seat_turn import SeatTurn, SeatTurnRequest
+from concile.turns.seat_turn import Fence, SeatTurn, SeatTurnRequest
 
 logger = get_logger(__name__)
 
@@ -69,7 +69,7 @@ class InflightRun:
     seat_cancel_evs: Dict[str, threading.Event]
     locale: str
     serial_lock: threading.Lock = field(default_factory=threading.Lock)
-    pending_serial_seats: Set[str] = field(default_factory=set)  # serial writers that have not started yet
+    pending_serial_seats: Set[str] = field(default_factory=set)  # waiting for a serial predecessor or the room queue
     unstarted_seats: Set[str] = field(default_factory=set)  # every seat before its projection (not workflows)
     serial_cancelled_seats: Set[str] = field(default_factory=set)  # queued serial seats a Stop cancelled
     pending_guidance: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)  # queued notes per seat
@@ -258,6 +258,8 @@ class WaveContext:
     queue_order: int = field(default_factory=lambda: next(_WAVE_ORDER))  # FIFO position of this run's seat turns
     results: List[Dict[str, Any]] = field(default_factory=list)
     res_lock: threading.Lock = field(default_factory=threading.Lock)
+    group_writer_lock: threading.Lock = field(default_factory=threading.Lock)
+    group_writer_fences: Dict[str, Fence] = field(default_factory=dict)  # participating handle -> live fence
 
     @property
     def group_chat(self) -> bool:
@@ -266,6 +268,8 @@ class WaveContext:
     def group_sources(self) -> Tuple[int, ...]:
         if not self.group_chat:
             return ()
+        if not self.serial_chat:
+            return self.group_inputs  # Parallel peers have no same-round predecessors.
         with self.res_lock:
             peers = tuple(r["event"]["seq"] for r in self.results if r.get("ok") and r.get("event")
                           and not r.get("coalesced_into") and not r.get("undelivered"))
@@ -368,6 +372,11 @@ class WaveRunner:
                 return
             done = self._streaming_future_done if self.kind is WaveKind.STREAMING else self._parallel_future_done
             for cfg in self.ctx.targets:
+                if self.ctx.group_chat and cfg["handle"] in self.ctx.inflight.serial_cancelled_seats:
+                    self._record_withdrawal(cfg["handle"])
+                    submitted += 1
+                    self._count_down(1)
+                    continue
                 turn = SeatTurn(self.host, self.ctx, cfg, self.ctx.seat_request())
                 turn.submit(functools.partial(done, cfg))
                 submitted += 1
@@ -421,6 +430,17 @@ class WaveRunner:
             self._record_unsubmitted(ctx.targets[idx + 1:], exc)
             self._settle()
 
+    def _record_withdrawal(self, handle: str) -> None:
+        ctx = self.ctx
+        log, run_id, run_locale = self.host.log, ctx.run_id, ctx.run_locale
+        err_text = t("error.cancelled_queued", run_locale)
+        log.coalescer.update_seat(
+            run_id, handle, {"status": "cancelled", "error": err_text, "activity": "", "queued_note_mode": "",
+                             "duration_ms": 0, **({"withdrawn_in_queue": True} if ctx.group_chat else {})})
+        with ctx.res_lock:
+            ctx.results.append({"handle": handle, "ok": False, "status": "cancelled", "error": err_text,
+                                "text": ""})
+
     def _run_serial(self, start: int, uncertain_writer: str) -> None:
         """Submit at most one writer. Its completion resumes here without holding a pool slot while queued."""
         ctx, log = self.ctx, self.host.log
@@ -437,13 +457,7 @@ class WaveRunner:
                 if not pre_cancelled:
                     inflight.serial_current_seat = handle
             if pre_cancelled:
-                err_text = t("error.cancelled_queued", run_locale)
-                log.coalescer.update_seat(
-                    run_id, handle, {"status": "cancelled", "error": err_text, "activity": "", "queued_note_mode": "",
-                                     "duration_ms": 0, **({"withdrawn_in_queue": True} if ctx.group_chat else {})})
-                with ctx.res_lock:
-                    ctx.results.append({"handle": handle, "ok": False, "status": "cancelled", "error": err_text,
-                                        "text": ""})
+                self._record_withdrawal(handle)
                 continue
             if uncertain_writer and handle in ctx.writers:
                 with inflight.serial_lock:

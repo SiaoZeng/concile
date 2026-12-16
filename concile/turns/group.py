@@ -1,4 +1,4 @@
-"""Conversation rules for sequential group turns. No status inference or provider calls."""
+"""Conversation rules for group turns. No status inference or provider calls."""
 from __future__ import annotations
 
 import re
@@ -78,7 +78,7 @@ class Conversation:
         self.seats = tuple(seats)
         self.pending: Dict[str, List[int]] = {}
 
-    def accept(self, result: Dict[str, Any]) -> str:
+    def accept(self, result: Dict[str, Any], *, serial: bool = True) -> str:
         author = result["handle"]
         if result.get("coalesced_into"):
             return ""
@@ -89,7 +89,8 @@ class Conversation:
                 or event.get("metadata", {}).get("incomplete") or not event.get("seq")):
             return "seat_error"
         # A later speaker in the opening serial round already received the earlier request.
-        self.pending.pop(author, None)
+        if serial:
+            self.pending.pop(author, None)
         try:
             targets = recipients(author, result.get("text") or "", self.seats)
         except RoutingError:

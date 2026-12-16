@@ -510,6 +510,7 @@ class ServerDispatchMixin:
         dispatched = self.orch.send_message(SendRequest(
             room_id=rid, prompt=request.prompt.strip(), mode="chat", explicit_targets=request.targets or None,
             attachment_ids=request.attachment_ids, reserved_request=reserved, wait_seconds=0,
+            expected_serial_writers=request.expected_serial_writers,
             expected_auto_mode=request.expected_auto_mode, expected_auto_max_rounds=request.expected_auto_max_rounds,
         ))
         snap_rid = str(dispatched.get("room_id") or rid) if dispatched.get("forked_room") else rid

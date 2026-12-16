@@ -304,6 +304,7 @@ class TurnService:
         )
         try:
             if ((req.expected_auto_mode is not None and req.expected_auto_mode != room.get("auto_mode"))
+                    or (req.expected_serial_writers is not None and req.expected_serial_writers != room.get("serial_writers"))
                     or (req.expected_auto_max_rounds is not None and req.expected_auto_max_rounds != room.get("auto_max_rounds"))):
                 raise ValueError(t("group.mode_changed", effective_locale(self.log)))
             self._validate_send_inputs(room["seat_configs"], parsed_slash, mode, explicit_targets, scheduled_limits,
@@ -935,10 +936,11 @@ class TurnService:
                     (int(spec.active_goal["budget_seconds"]), int(spec.active_goal.get("used_seconds") or 0))
                     if spec.active_goal is not None and spec.active_goal.get("budget_seconds") is not None else None),
             )
+            group_queue = plan.autopilot.active and plan.autopilot.mode == "group"
             inflight = InflightRun(
                 room_id=room_id, cancel_ev=threading.Event(),
                 seat_cancel_evs={c["handle"]: threading.Event() for c in targets}, locale=locale,
-                pending_serial_seats={c["handle"] for c in targets} if plan.serial_chat else set(),
+                pending_serial_seats={c["handle"] for c in targets} if plan.serial_chat or group_queue else set(),
                 unstarted_seats=set() if plan.is_workflow_run else {c["handle"] for c in targets},
                 native_slash_handles=set(plan.native_slash_handles),
                 serial_current_seat=targets[0]["handle"] if (plan.serial_chat and targets) else "",
