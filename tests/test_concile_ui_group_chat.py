@@ -30,7 +30,8 @@ def test_browser_group_preview_limit_switch_and_literal_evidence():
         actions.push(args);
         if (args.action==='update_room') {
           await hold;
-          room.auto_mode=args.auto_mode;
+          if (args.auto_mode) room.auto_mode=args.auto_mode;
+          if (args.serial_writers != null) room.serial_writers=args.serial_writers;
         }
       }
       return route.fulfill({json:{structuredContent:{room,rooms:[room],events,runs:[],locale:'en',active_runs:active}}});
@@ -65,12 +66,16 @@ def test_browser_group_preview_limit_switch_and_literal_evidence():
     await box.fill('For both');
     assert.match(await preview.textContent(), /join the room queue/);
     if (!(await page.locator('.seat-cfg-card').count())) await page.locator('.header-right .btn').click();
-    assert.equal(await page.locator('.room-runtime-bar .seg').count(), 1);
+    assert.equal(await page.locator('.room-runtime-bar .seg').count(), 2);
+    assert.match(await preview.textContent(), /Parallel/);
+    assert.equal(await page.getByRole('button', {name:/Parallel/, pressed:true}).count(), 1);
     const cap = page.locator('.mention-bar .rounds-quick-sel');
     assert.equal(await cap.inputValue(), '0');
     assert.match(await cap.locator('option:checked').textContent(), /∞/);
     assert.deepEqual(await cap.locator('option').evaluateAll(os=>os.map(o=>o.value)), ['0','1','3','6','12','30','60','120']);
     assert.equal(await page.locator('.room-runtime-bar select').count(), 0);
+    await page.getByRole('button', {name:'Serial',exact:true}).click();
+    await preview.filter({hasText:'Serial'}).waitFor();
     await mode.selectOption('off');
     await box.fill('Manual @beta');
     await box.press('Enter');
@@ -82,9 +87,10 @@ def test_browser_group_preview_limit_switch_and_literal_evidence():
     await sent;
     await page.waitForSelector('.composer-actions button:enabled');
     await page.waitForFunction(() => document.querySelector('.auto-quick-sel')?.value==='off');
-    assert.deepEqual(actions.map(a=>a.action), ['update_room','send']);
-    assert.equal(actions[1].prompt, 'Manual @beta');
-    assert.equal(actions[1].expected_auto_mode, 'off');
+    assert.deepEqual(actions.map(a=>a.action), ['update_room','update_room','send']);
+    assert.equal(actions[0].serial_writers, true);
+    assert.equal(actions[2].prompt, 'Manual @beta');
+    assert.equal(actions[2].expected_auto_mode, 'off');
     assert.equal(await cap.count(), 0);
     await box.fill('Manual @beta');
     assert.doesNotMatch(await preview.textContent(), /@alpha/);
@@ -116,6 +122,10 @@ def test_browser_group_routes_across_agents_then_recovers_from_bad_input(tmp_pat
         const box = page.locator('#concile-composer');
         const replies = page.locator('.history-zone .msg-card .md-root');
         assert.equal(await mode.inputValue(), 'group');
+        const preview = page.locator('.route-preview');
+        if (!(await page.locator('.seat-cfg-card').count())) await page.locator('.header-right .btn').click();
+        await page.getByRole('button', {name:'Serial',exact:true}).click();
+        await preview.filter({hasText:'Serial'}).waitFor();
         // Simulate a second client changing the cap after this window's last preview.
         async function stale(route) {
           const body = route.request().postDataJSON();
@@ -141,10 +151,14 @@ def test_browser_group_routes_across_agents_then_recovers_from_bad_input(tmp_pat
         await box.press('Enter');
         await replies.filter({hasText:'@user Verified FR-17/A'}).waitFor();
         assert.equal((await submitted).postDataJSON().arguments.expected_auto_max_rounds, 0);
+        assert.equal((await submitted).postDataJSON().arguments.expected_serial_writers, true);
         assert.deepEqual(await replies.allInnerTexts(), ['@pi Verify FR-17/A','@user Verified FR-17/A']);
         await page.reload();
         await replies.filter({hasText:'@user Verified FR-17/A'}).waitFor();
         assert.equal(await mode.inputValue(), 'group');
+        assert.match(await preview.innerText(), /Serial/);
+        await box.fill('@codex Check');
+        assert.doesNotMatch(await preview.innerText(), /Serial|Parallel/);
         assert.equal(await page.locator('.autopilot-paused').count(), 0);
         await box.fill('@codex Ask for a review');
         await box.press('Enter');

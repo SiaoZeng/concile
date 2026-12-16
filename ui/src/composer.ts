@@ -173,8 +173,11 @@ export function updateRoutePreview(): void {
   }
   const isUnmatchedMention = isMention && targets.length === 0;
   const limit = clampMaxRounds(ST.currentRoom.auto_max_rounds);
+  const groupNames = group && targets.length > 1
+    ? `${t(ST.currentRoom.serial_writers ? 'provider.groupSerial' : 'provider.roomModeParallel')} · ${names}`
+    : names;
   const base = group
-    ? (isUnmatchedMention ? t('composer.groupInvalid') : t('composer.groupHint', { names, rounds: limit === 0 ? '∞' : limit }))
+    ? (isUnmatchedMention ? t('composer.groupInvalid') : t('composer.groupHint', { names: groupNames, rounds: limit === 0 ? '∞' : limit }))
     : isMention
     ? `${isUnmatchedMention ? '⚠ ' : ''}${t('composer.routeTargeted', { slashTag, names })}`
     : t('composer.routeGroup', { slashTag, names });

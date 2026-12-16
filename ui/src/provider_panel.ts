@@ -801,13 +801,17 @@ export function updateProviderPanel(): void {
   const runtimeBar = mk('div', 'room-runtime-bar');
 
   const modeSeg = mk('div', 'seg');
-  modeSeg.title = t('provider.roomModeTitle');
+  const group = room.auto_mode === 'group';
+  modeSeg.title = t(group ? 'provider.groupExecution' : 'provider.roomModeTitle');
+  modeSeg.setAttribute('role', 'group');
+  modeSeg.setAttribute('aria-label', modeSeg.title);
   const isSerial = Boolean(room.serial_writers);
   for (const [serialVal, lbl] of [
     [false, t('provider.roomModeParallel')],
-    [true, t('provider.roomModeSerial')],
+    [true, t(group ? 'provider.groupSerial' : 'provider.roomModeSerial')],
   ] as const) {
     const b = mk('button', isSerial === serialVal ? 'active' : '', lbl);
+    b.setAttribute('aria-pressed', String(isSerial === serialVal));
     b.onclick = () => {
       const curRoom = ST.currentRoom;
       if (!curRoom || Boolean(curRoom.serial_writers) === serialVal) return;
@@ -835,8 +839,7 @@ export function updateProviderPanel(): void {
     mcpSeg.appendChild(b);
   }
 
-  if (room.auto_mode !== 'group') runtimeBar.append(modeSeg);
-  runtimeBar.append(mcpSeg);
+  runtimeBar.append(modeSeg, mcpSeg);
   if (room.auto_mode !== undefined) {
     const curAutoCompact = room.auto_compact !== false;
     const acBtn = mk('button', `effort-quick-sel${curAutoCompact ? ' auto-active' : ''}`,

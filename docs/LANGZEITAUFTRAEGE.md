@@ -6,7 +6,7 @@ Ein langer Turn, ein Gespräch mit mehreren Runden und ein externer Prozess habe
 
 **Auto: Bis fertig** ist der Standard in neuen Räumen. Ein Agent kann seine eigene Arbeit ohne `@` fortsetzen oder einen anderen Agenten direkt ansprechen. Dafür brauchst du keinen Eintrag im Aufgabenarchiv und keine Nachricht zwischen den Runden. Meldet sich niemand für einen weiteren Schritt und steht keine Übergabe mehr aus, endet der Austausch. Eine normale abschließende Antwort reicht dafür aus.
 
-**Gruppenchat** lässt die ausgewählten Agenten nacheinander antworten. Für eine weitere Antwort muss ein Agent seine Nachricht mit dem genauen `@Namen` eines anderen Agenten beginnen. **Manuell** begrenzt den Austausch auf eine Runde. Weitere Beispiele enthält der [Leitfaden zum Gesprächsablauf](GROUP-CHAT.md).
+**Gruppenchat** lässt die ausgewählten Agenten je nach Raumeinstellung parallel oder nacheinander antworten. Bei unabhängigen Aufgaben kann so ein zweiter Agent bereits während eines langen Turns arbeiten. Für eine weitere Antwort muss ein Agent seine Nachricht mit dem genauen `@Namen` eines anderen Agenten beginnen. **Manuell** begrenzt den Austausch auf eine Runde. Weitere Beispiele enthält der [Leitfaden zum Gesprächsablauf](GROUP-CHAT.md).
 
 **Nächster Lauf** legt die Obergrenze fest. ∞ lässt beliebig viele Runden zu. Jede Modellanfrage kann Kosten verursachen und die jeweiligen Werkzeugrechte nutzen. Prüfe die Zugriffsrechte und setze bei Bedarf vor dem Senden eine feste Grenze. Eine echte Freigabeanfrage bleibt auch bei ∞ eine Entscheidung für dich.
 

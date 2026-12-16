@@ -562,7 +562,7 @@ async function readOnlyDispatch(args: Record<string, any>): Promise<any> {
 
 // Seat, mode and limit edits affect routing. Keep their persistence order identical to the
 // user's edits, including blur commits. A rejected predecessor invalidates dependent edits.
-type SeatWrite = { patch: Pick<Room, 'seat_configs' | 'default_access_mode' | 'auto_mode' | 'auto_max_rounds'>; done: Promise<any>; stale?: boolean };
+type SeatWrite = { patch: Pick<Room, 'seat_configs' | 'default_access_mode' | 'auto_mode' | 'auto_max_rounds' | 'serial_writers'>; done: Promise<any>; stale?: boolean };
 const seatWrites = new Map<string, SeatWrite>();
 
 export async function dispatch(args: Record<string, any>): Promise<any> {
@@ -570,9 +570,9 @@ export async function dispatch(args: Record<string, any>): Promise<any> {
   const room = ST.currentRoom;
   const previous = seatWrites.get(args.room_id);
   if (room && room.room_id === args.room_id && (['update_seats', 'set_access_all'].includes(args.action)
-      || (args.action === 'update_room' && (args.auto_mode != null || args.auto_max_rounds != null)))) {
+      || (args.action === 'update_room' && (args.auto_mode != null || args.auto_max_rounds != null || args.serial_writers != null)))) {
     const patch = { seat_configs: args.seat_configs ?? room.seat_configs, default_access_mode: room.default_access_mode,
-      auto_mode: room.auto_mode, auto_max_rounds: room.auto_max_rounds };
+      auto_mode: room.auto_mode, auto_max_rounds: room.auto_max_rounds, serial_writers: room.serial_writers };
     const done = (previous?.done ?? Promise.resolve()).then(() => dispatchMutation(args, patch));
     seatWrites.set(args.room_id, { patch, done });
     try {
@@ -796,6 +796,7 @@ export async function sendPrompt(
       prompt: text,
       ...(!isMeta && { expected_auto_mode: ST.currentRoom.auto_mode,
         expected_auto_max_rounds: ST.currentRoom.auto_max_rounds }),
+      ...(!isMeta && ST.currentRoom.auto_mode === 'group' && { expected_serial_writers: Boolean(ST.currentRoom.serial_writers) }),
       ...(selected.length ? { attachment_ids: selected } : {}),
     });
     ok = true;
