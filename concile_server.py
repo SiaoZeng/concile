@@ -251,7 +251,8 @@ class ConcileServer(ServerDispatchMixin):
                         hit_fresh = True
                 if not hit_fresh:
                     # A poll for a deleted (or never created) room raises `RoomNotFoundError`; it never recreates it.
-                    snap = self.orch.get_snapshot(req_room or None, event_limit=limit, after_seq=after_seq)
+                    snap = self.orch.get_snapshot(req_room or None, event_limit=limit, after_seq=after_seq,
+                                                  compact_rooms=compact)
                     events = snap.get("events") or []
                     # Version encodes the cursor the client will send next; a possibly truncated
                     # incremental page keeps the request cursor so the client fetches the remainder.

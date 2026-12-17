@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Changed
+
+- Compact chat updates skip seat and provider settings for other rooms. Opening a room still loads its full configuration.
+
 ## [1.6.0] — 2026-12-17
 
 ### Changed

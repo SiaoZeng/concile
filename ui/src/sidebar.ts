@@ -1,7 +1,7 @@
 import { getLocale, t } from './i18n';
 import { icon } from './visual';
 import { D, H, revealConversation, S, ST, store } from './state';
-import type { Room } from './types';
+import type { RoomSummary } from './types';
 import { exportRoom } from './room_io_ui';
 import { mk, confirmDialog, deferPanelRefreshOnBlur, formatRelativeAge, formatTime, showToast } from './utils';
 
@@ -59,7 +59,7 @@ function bindMenuKeys(menu: HTMLElement): void {
 }
 
 
-function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
+function openRoomContextMenu(room: RoomSummary, anchorBtn: HTMLElement): void {
   if (S.openMenuRoomId === room.room_id && D.elContextMenu) {
     closeRoomMenu();
     return;
@@ -293,7 +293,7 @@ function openRoomContextMenu(room: Room, anchorBtn: HTMLElement): void {
   menuItems(menu)[0]?.focus();
 }
 
-function buildConversationRow(r: Room): HTMLDivElement {
+function buildConversationRow(r: RoomSummary): HTMLDivElement {
   const isActive = r.room_id === ST.currentRoom?.room_id;
   const isRunning = Boolean(
     r.has_running || (isActive && ST.activeRuns.some((run) => run.status === 'running')),
@@ -452,6 +452,7 @@ export function updateSidebar(): void {
       r.room_id,
       r.title,
       r.workspace_path,
+      r.layout,
       Boolean(r.pinned),
       Boolean(r.unread),
       Boolean(r.archived),
@@ -488,7 +489,7 @@ export function updateSidebar(): void {
   }
 
   // 2. Projects grouped by workspace_path (including discovered projects so `+` works everywhere!)
-  const grouped = new Map<string, Room[]>();
+  const grouped = new Map<string, RoomSummary[]>();
   const projectOrder: string[] = [];
   const ensureGroup = (wsPath: string) => {
     if (!grouped.has(wsPath)) {

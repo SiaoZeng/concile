@@ -111,7 +111,9 @@ TOOLS: List[Dict[str, Any]] = [
                 "wait_ms": {"type": "integer"},
                 "known_rooms_hash": {"type": "string"},
                 "known_runs_hash": {"type": "string"},
-                "compact": {"type": "boolean"},
+                "compact": {"type": "boolean", "description": (
+                    "With room_id, return sidebar summaries for other rooms. The selected room remains complete."
+                )},
             },
             "additionalProperties": False,
         },
