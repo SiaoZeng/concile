@@ -551,6 +551,17 @@ class CatalogService:
             matched.append(item)
         return matched
 
+    def live_room_fields(self, room: Dict[str, Any], sessions: Dict[str, Any], stored_locale: str) -> Dict[str, Any]:
+        """Provider capabilities and commands may change independently of SQLite."""
+        rid = room["room_id"]
+        eff_loc = resolve_locale(stored=stored_locale)
+        effective_policies = {cfg["handle"]: self._scopes.room_seat_policy(room, cfg, eff_loc)
+                              for cfg in room.get("seat_configs") or []}
+        return {
+            "effective_seat_policies": effective_policies,
+            SESSION_COMMANDS_REVISION_KEY: hashlib.sha256(repr(self._acp_commands(rid, room["seat_configs"], sessions)).encode()).hexdigest()[:16],
+        }
+
     def get_snapshot(
         self,
         room_id: Optional[str] = None,
@@ -590,9 +601,6 @@ class CatalogService:
         running_runs = [r for r in reversed(runs) if r["status"] == "running"]
         get_loc = getattr(self.log, "get_locale", None)
         stored_locale = get_loc() if callable(get_loc) else ""
-        eff_loc = resolve_locale(stored=stored_locale)
-        effective_policies = {cfg["handle"]: self._scopes.room_seat_policy(room, cfg, eff_loc)
-                              for cfg in room.get("seat_configs") or []}
         schedules = self.scheduler.list_schedules(room_id=rid)
         return {
             **archive_summary(self.log, rid),
@@ -602,8 +610,7 @@ class CatalogService:
             "room": room,
             "rooms": rooms,
             "seat_sessions": sessions,
-            "effective_seat_policies": effective_policies,
-            SESSION_COMMANDS_REVISION_KEY: hashlib.sha256(repr(self._acp_commands(rid, room["seat_configs"], sessions)).encode()).hexdigest()[:16],
+            **self.live_room_fields(room, sessions, stored_locale),
             "catalog_revision": self.catalog_revision(),
             "goals": self.ledger.list_goals(rid, include_all_open=True),
             "pending_interactions": self.ledger.list_pending_interactions(rid),

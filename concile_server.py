@@ -23,6 +23,7 @@ if str(_REPO_ROOT) not in sys.path:
 from concile.agy_adapter import AgyAdapter
 from concile.catalog_service import compact_catalog_payload
 from concile.claude_adapter import ClaudeCodeAdapter
+from concile.compact_poll import QuestionBase
 from concile.codex_adapter import CodexAdapter
 from concile.db_maintenance import BackupVerificationError, MaintenanceRefusedError, backup, maintenance
 from concile.db_schema import DatabaseNewerError, MigrationError, migrate_database
@@ -95,6 +96,7 @@ class ConcileServer(ServerDispatchMixin):
         self._admission = self.orch.scheduler.admission
         self._state_cache: "OrderedDict[Any, Any]" = OrderedDict()
         self._state_cache_lock = threading.Lock()
+        self._question_base: Optional[QuestionBase] = None
         self._state_build_locks: Dict[Any, threading.Lock] = {}
         self._warmed = False
         self._handlers: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
@@ -239,9 +241,16 @@ class ConcileServer(ServerDispatchMixin):
                     build_lock = threading.Lock()
                     self._state_build_locks[cache_key] = build_lock
             with build_lock:
-                # Re-read authoritative post-lock token so a waiting thread never overwrites a
-                # newer cached snapshot (T2) with an older pre-lock token (T1).
-                token = self._state_token()
+                base = self._question_base
+                updated = None
+                if compact and req_room and after_seq and known and base is not None:
+                    updated = base.advance(self.orch, req_room, after_seq, token, prefix, known, self._compact_snapshot)
+                # Revalidate after acquiring the lock AND checking live fields. A racing write
+                # invalidates the projection, and a waiting tab can reuse a newer cache entry.
+                latest = self._state_token()
+                if latest != token:
+                    updated = None
+                    token = latest
                 now_build = time.time()
                 with self._state_cache_lock:
                     hit2 = self._state_cache.get(cache_key)
@@ -250,37 +259,46 @@ class ConcileServer(ServerDispatchMixin):
                         structured = hit2[1]
                         hit_fresh = True
                 if not hit_fresh:
-                    # A poll for a deleted (or never created) room raises `RoomNotFoundError`; it never recreates it.
-                    snap = self.orch.get_snapshot(req_room or None, event_limit=limit, after_seq=after_seq,
-                                                  compact_rooms=compact)
-                    events = snap.get("events") or []
-                    # Version encodes the cursor the client will send next; a possibly truncated
-                    # incremental page keeps the request cursor so the client fetches the remainder.
-                    truncated = after_seq > 0 and len(events) >= limit
-                    next_cursor = after_seq if truncated or not events else max(after_seq, int(events[-1]["seq"]))
-                    if compact:
-                        self._compact_snapshot(snap, events)
-                    structured = redact_nested(snap)
-                    # Versions are always scoped to the RESOLVED room so the follow-up poll (which names
-                    # that room explicitly) can be answered with `unchanged` right away.
-                    resolved_room = str((snap.get("room") or {}).get("room_id") or req_room)
-                    structured["state_version"] = f"{resolved_room}|{limit}|{next_cursor}|{'c' if compact else 'f'}|{token}"
-                    structured["rooms_hash"] = hashlib.sha1(
-                        json.dumps(structured.get("rooms") or [], sort_keys=True, ensure_ascii=False).encode("utf-8")
-                    ).hexdigest()[:16]
-                    structured["runs_hash"] = hashlib.sha1(
-                        json.dumps(structured.get("runs") or [], sort_keys=True, ensure_ascii=False).encode("utf-8")
-                    ).hexdigest()[:16]
-                    expiries = [
-                        float(it["expires_at"])
-                        for it in (
-                            (structured.get("pending_interactions") or [])
-                            + (structured.get("workspace_recovery_interactions") or [])
-                        )
-                        if isinstance(it, dict) and isinstance(it.get("expires_at"), (int, float))
-                    ]
-                    earliest_expiry = min(expiries) if expiries else None
+                    if updated is not None:
+                        structured = updated.snapshot
+                        structured["state_version"] = f"{req_room}|{limit}|{structured['events'][0]['seq']}|c|{token}"
+                        earliest_expiry = None
+                    else:
+                        # A poll for a deleted (or never created) room raises `RoomNotFoundError`; it never recreates it.
+                        snap = self.orch.get_snapshot(req_room or None, event_limit=limit, after_seq=after_seq,
+                                                      compact_rooms=compact)
+                        events = snap.get("events") or []
+                        # Version encodes the cursor the client will send next; a possibly truncated
+                        # incremental page keeps the request cursor so the client fetches the remainder.
+                        truncated = after_seq > 0 and len(events) >= limit
+                        next_cursor = after_seq if truncated or not events else max(after_seq, int(events[-1]["seq"]))
+                        if compact:
+                            self._compact_snapshot(snap, events)
+                        structured = redact_nested(snap)
+                        # Versions are always scoped to the RESOLVED room so the follow-up poll (which names
+                        # that room explicitly) can be answered with `unchanged` right away.
+                        resolved_room = str((snap.get("room") or {}).get("room_id") or req_room)
+                        structured["state_version"] = f"{resolved_room}|{limit}|{next_cursor}|{'c' if compact else 'f'}|{token}"
+                        rooms_json = json.dumps(structured.get("rooms") or [], sort_keys=True, ensure_ascii=False).encode("utf-8")
+                        structured["rooms_hash"] = hashlib.sha1(rooms_json).hexdigest()[:16]
+                        structured["runs_hash"] = hashlib.sha1(
+                            json.dumps(structured.get("runs") or [], sort_keys=True, ensure_ascii=False).encode("utf-8")
+                        ).hexdigest()[:16]
+                        expiries = [
+                            float(it["expires_at"])
+                            for it in (
+                                (structured.get("pending_interactions") or [])
+                                + (structured.get("workspace_recovery_interactions") or [])
+                            )
+                            if isinstance(it, dict) and isinstance(it.get("expires_at"), (int, float))
+                        ]
+                        earliest_expiry = min(expiries) if expiries else None
+                        updated = None
+                        if compact and req_room and not truncated and isinstance(self.orch.log, EventLog):
+                            updated = QuestionBase.seed(self.orch.log, token, snap, structured, rooms_json)
                     with self._state_cache_lock:
+                        if compact and req_room:
+                            self._question_base = updated
                         self._state_cache[cache_key] = (token, structured, earliest_expiry)
                         self._state_cache.move_to_end(cache_key)
                         while len(self._state_cache) > self._STATE_CACHE_MAX:

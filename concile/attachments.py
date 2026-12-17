@@ -524,30 +524,37 @@ class AttachmentStore:
         except ValueError as exc:
             raise AttachmentValidationError(str(exc)) from exc
 
-    def _verify_storage_chain(self, room_id: str, *, create: bool = False) -> Path:
+    def _ensure_room_dir(self, room_id: str) -> Path:
         _assert_not_symlink(self.data_dir, label="data_dir")
-        if create:
-            if not self.data_dir.exists():
-                self.data_dir.mkdir(parents=True, exist_ok=True)
-                try:
-                    os.chmod(self.data_dir, 0o700)
-                except OSError:
-                    logger.debug("could not tighten data directory permissions", exc_info=True)
-            _ensure_private_dir(self.data_dir, label="data_dir")
-            _ensure_private_dir(self.root_dir, label="attachments root_dir")
-            room_dir = self.root_dir / room_id
-            _ensure_private_dir(room_dir, label=f"room_dir ({room_id})")
-            return room_dir
+        if not self.data_dir.exists():
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(self.data_dir, 0o700)
+            except OSError:
+                logger.debug("could not tighten data directory permissions", exc_info=True)
+        _ensure_private_dir(self.data_dir, label="data_dir")
+        _ensure_private_dir(self.root_dir, label="attachments root_dir")
+        room_dir = self.root_dir / room_id
+        _ensure_private_dir(room_dir, label=f"room_dir ({room_id})")
+        return room_dir
 
+    def _existing_room_dir(self, room_id: str) -> Optional[Path]:
+        """Validate each existing component once. A missing parent implies no room index."""
         st_data = _assert_not_symlink(self.data_dir, label="data_dir")
-        if st_data is not None and not stat.S_ISDIR(st_data.st_mode):
+        if st_data is None:
+            return None
+        if not stat.S_ISDIR(st_data.st_mode):
             raise AttachmentSecurityError(f"data_dir is not a directory: {self.data_dir}")
         st_root = _assert_not_symlink(self.root_dir, label="attachments root_dir")
-        if st_root is not None and not stat.S_ISDIR(st_root.st_mode):
+        if st_root is None:
+            return None
+        if not stat.S_ISDIR(st_root.st_mode):
             raise AttachmentSecurityError(f"attachments root_dir is not a directory: {self.root_dir}")
         room_dir = self.root_dir / room_id
         st_room = _assert_not_symlink(room_dir, label=f"room_dir ({room_id})")
-        if st_room is not None and not stat.S_ISDIR(st_room.st_mode):
+        if st_room is None:
+            return None
+        if not stat.S_ISDIR(st_room.st_mode):
             raise AttachmentSecurityError(f"room_dir is not a directory: {room_dir}")
         return room_dir
 
@@ -626,8 +633,8 @@ class AttachmentStore:
     def room_usage_bytes(self, room_id: str) -> int:
         rid = self._validate_room_id(room_id)
         with self._lock:
-            room_dir = self._verify_storage_chain(rid, create=False)
-            if not room_dir.exists():
+            room_dir = self._existing_room_dir(rid)
+            if room_dir is None:
                 return 0
             items = self._read_index_locked(room_dir)
             return self._unique_room_bytes(items)
@@ -669,7 +676,7 @@ class AttachmentStore:
         with self._lock:
             if not self.is_enabled():
                 raise AttachmentDisabledError("Attachment uploads are disabled.")
-            room_dir = self._verify_storage_chain(rid, create=True)
+            room_dir = self._ensure_room_dir(rid)
             items = self._read_index_locked(room_dir)
             blob_path = room_dir / blob_name
             blob_st = _assert_not_symlink(blob_path, label="attachment blob")
@@ -768,8 +775,8 @@ class AttachmentStore:
         rid = self._validate_room_id(room_id)
         seat = self._validate_seat(seat_handle) if seat_handle is not None else None
         with self._lock:
-            room_dir = self._verify_storage_chain(rid, create=False)
-            if not room_dir.exists():
+            room_dir = self._existing_room_dir(rid)
+            if room_dir is None:
                 return []
             items = self._read_index_locked(room_dir)
             out: List[Dict[str, Any]] = []
@@ -793,8 +800,8 @@ class AttachmentStore:
         aid = self._validate_attachment_id(attachment_id)
         req_seat = self._validate_seat(seat_handle) if seat_handle is not None else None
         with self._lock:
-            room_dir = self._verify_storage_chain(rid, create=False)
-            if not room_dir.exists():
+            room_dir = self._existing_room_dir(rid)
+            if room_dir is None:
                 return None
             items = self._read_index_locked(room_dir)
             for item in items:
@@ -830,7 +837,9 @@ class AttachmentStore:
             blob_name = str(record.get("blob_name") or "")
             if not blob_name or "/" in blob_name or "\\" in blob_name or ".." in blob_name:
                 raise AttachmentSecurityError(f"Invalid stored blob name for attachment {aid!r}.")
-            room_dir = self._verify_storage_chain(rid, create=False)
+            room_dir = self._existing_room_dir(rid)
+            if room_dir is None:
+                raise AttachmentNotFoundError(f"Stored blob missing for attachment {aid!r}.")
             blob_path = room_dir / blob_name
             try:
                 fd = _open_nofollow_read(blob_path, label="stored attachment blob")
@@ -898,8 +907,8 @@ class AttachmentStore:
         aid = self._validate_attachment_id(attachment_id)
         req_seat = self._validate_seat(seat_handle) if seat_handle is not None else None
         with self._lock:
-            room_dir = self._verify_storage_chain(rid, create=False)
-            if not room_dir.exists():
+            room_dir = self._existing_room_dir(rid)
+            if room_dir is None:
                 return False
             items = self._read_index_locked(room_dir)
             target_item: Optional[Dict[str, Any]] = None
@@ -934,8 +943,8 @@ class AttachmentStore:
         """Cascade-delete all attachments and directory for `room_id` without following symlinks."""
         rid = self._validate_room_id(room_id)
         with self._lock:
-            room_dir = self._verify_storage_chain(rid, create=False)
-            if not room_dir.exists():
+            room_dir = self._existing_room_dir(rid)
+            if room_dir is None:
                 return 0
             items = self._read_index_locked(room_dir, strict=False)
             removed_count = len(items)
