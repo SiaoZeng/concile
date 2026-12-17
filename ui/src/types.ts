@@ -118,6 +118,10 @@ export interface Room {
   updated_at: number;
 }
 
+// Compact state polls only promise sidebar fields for rooms other than the selected one.
+export type RoomSummary = Pick<Room, 'room_id' | 'title' | 'workspace_path' | 'layout' | 'pinned' |
+  'unread' | 'archived' | 'has_running' | 'updated_at'>;
+
 export interface ConcileEvent {
   display_content?: string;
   seq: number;
@@ -317,7 +321,7 @@ export interface Snapshot {
   incremental?: boolean;
   after_seq?: number;
   room: Room;
-  rooms: Room[];
+  rooms: RoomSummary[];
   seat_sessions?: SeatSessionRecord[] | Record<string, SeatSessionRecord>;
   events: ConcileEvent[];
   runs: ConcileRun[];

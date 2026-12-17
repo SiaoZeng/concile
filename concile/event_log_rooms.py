@@ -43,6 +43,24 @@ from concile.workspace_evidence import capture_rewind_base
 _ROOM_SELECT = "SELECT rooms.*, (SELECT value FROM meta WHERE key = 'design:' || rooms.room_id) AS design FROM rooms"
 
 
+def _room_summary(row: sqlite3.Row, has_running: bool) -> Dict[str, Any]:
+    """Fields used by sidebar actions, notifications and workspace recovery."""
+    keys = row.keys()
+    return {
+        "room_id": row["room_id"],
+        "title": row["title"],
+        "workspace_path": row["workspace_path"],
+        "layout": row["layout"] if row["layout"] in VALID_LAYOUTS else "stream",
+        "pinned": bool(row["pinned"]) if "pinned" in keys else False,
+        "unread": bool(row["unread"]) if "unread" in keys else False,
+        "archived": bool(row["archived"]) if "archived" in keys else False,
+        "worktree_enabled": bool(row["worktree_enabled"]) if "worktree_enabled" in keys else False,
+        "primary_writer": str(row["primary_writer"] or "") if "primary_writer" in keys else "",
+        "has_running": bool(has_running),
+        "updated_at": row["updated_at"],
+    }
+
+
 def _room_row(conn: sqlite3.Connection, rid: str) -> Optional[sqlite3.Row]:
     return conn.execute(_ROOM_SELECT + " WHERE room_id = ?", (rid,)).fetchone()
 
@@ -211,7 +229,8 @@ class EventLogRoomsMixin:
             is not None
         )
 
-    def list_rooms(self, limit: int = 80) -> List[Dict[str, Any]]:
+    def list_rooms(self, limit: int = 80, *, detail_room_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Keep complete rooms by default. Compact polls need seat data only for the selected room."""
         limit = max(1, min(int(limit), 200))
         with self._read() as conn:
             running_ids = {
@@ -222,7 +241,12 @@ class EventLogRoomsMixin:
                 _ROOM_SELECT + " ORDER BY archived ASC, pinned DESC, updated_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
-        return [self._row_to_room(r, has_running=(r["room_id"] in running_ids)) for r in rows]
+        return [
+            self._row_to_room(r, has_running=r["room_id"] in running_ids)
+            if detail_room_id is None or r["room_id"] == detail_room_id
+            else _room_summary(r, r["room_id"] in running_ids)
+            for r in rows
+        ]
 
     def get_room(self, room_id: str) -> Optional[Dict[str, Any]]:
         rid = validate_id(room_id, "room_id")

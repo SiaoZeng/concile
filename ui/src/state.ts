@@ -12,6 +12,7 @@ import type {
   LiveCardRefs,
   PendingInteraction,
   Room,
+  RoomSummary,
   SeatConfig,
   SeatSessionRecord,
   SlashCommandSpec,
@@ -37,7 +38,7 @@ export type StatusErrorSource = '' | 'poll' | 'action';
  */
 export interface AppState {
   currentRoom: Room | null;
-  allRooms: Room[];
+  allRooms: RoomSummary[];
   latestRuns: ConcileRun[];
   activeRun: ConcileRun | null;
   activeRuns: ConcileRun[];

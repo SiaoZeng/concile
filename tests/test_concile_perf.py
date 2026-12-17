@@ -216,6 +216,45 @@ def _call(srv, name, args):
     return reply["result"]["structuredContent"]
 
 
+def test_compact_poll_limits_seat_decoding_to_selected_room(tmp_path, monkeypatch):
+    log = EventLog(db_path=tmp_path / "sidebar.db")
+    orch = ConcileOrchestrator(event_log=log)
+    srv = concile_server.ConcileServer(orch)
+    try:
+        selected = log.create_room(title="Active", workspace_path=str(tmp_path))
+        other = log.create_room(title="Another", layout="split", workspace_path=str(tmp_path))
+        rid, oid = selected["room_id"], other["room_id"]
+        log.set_room_flags(oid, pinned=True, unread=True)
+        decoded = []
+        decode = log._row_to_room
+
+        def tracked(row, *, has_running=False):
+            decoded.append(row["room_id"])
+            return decode(row, has_running=has_running)
+
+        monkeypatch.setattr(log, "_row_to_room", tracked)
+        args = {"room_id": rid, "compact": True}
+        compact = _call(srv, "concile_app_state", args)
+        assert rid in decoded and oid not in decoded
+        full = _call(srv, "concile_app_state", {"room_id": rid})
+        assert compact["room"] == full["room"] and compact["room"]["seat_configs"]
+        summary, complete = compact["rooms"][0], full["rooms"][0]
+        assert summary["room_id"] == oid and complete["seat_configs"]
+        fields = {"room_id", "title", "workspace_path", "layout", "updated_at", "pinned", "unread",
+                  "archived", "has_running", "worktree_enabled", "primary_writer"}
+        assert summary == {key: complete[key] for key in fields}
+        assert "rooms" not in _call(srv, "concile_app_state", dict(args, known_rooms_hash=compact["rooms_hash"]))
+        log.set_room_flags(oid, unread=False)
+        changed = _call(srv, "concile_app_state", dict(args, known_rooms_hash=compact["rooms_hash"]))
+        assert changed["rooms"][0]["unread"] is False
+        switched = _call(srv, "concile_app_state", dict(args, room_id=oid))
+        assert switched["room"]["seat_configs"] == complete["seat_configs"]
+        assert switched["room"]["layout"] == "split"
+    finally:
+        orch.close()
+        log.close()
+
+
 def test_state_poll_versions_unchanged_long_poll_compact_and_rooms_hash(tmp_path):
     log = EventLog(db_path=tmp_path / "concile.db")
     orch = ConcileOrchestrator(event_log=log, agy=_QuietAdapter(), codex=_QuietAdapter(), claude=_QuietAdapter(), hermes=_QuietHermes())

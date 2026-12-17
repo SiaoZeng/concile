@@ -557,8 +557,10 @@ class CatalogService:
         *,
         event_limit: int = 150,
         after_seq: int = 0,
+        compact_rooms: bool = False,
     ) -> Dict[str, Any]:
-        rooms = self.log.list_rooms(limit=80)
+        rooms = (self.log.list_rooms(limit=80, detail_room_id=room_id)
+                 if compact_rooms and room_id else self.log.list_rooms(limit=80))
         if room_id:
             room = next((r for r in rooms if r["room_id"] == room_id), None) or self.log.get_room(room_id)
             if room is None:
