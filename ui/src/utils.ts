@@ -259,13 +259,6 @@ export function stripModelPath(raw: string): string {
   return s;
 }
 
-export function shortModelTag(cfg: SeatConfig): string {
-  const m = stripModelPath(cfg.model || cfg.profile || cfg.provider || '');
-  if (!m) return cfg.provider;
-  const parts = m.split(/[-_/]/).filter(Boolean);
-  return parts.length >= 2 ? parts.slice(-1)[0] : m;
-}
-
 const DEFAULT_AUTO_HANDLES = new Set([
   'antigravity', 'codex', 'claude', 'hermes', 'opencode', 'pi', 'acp', 'hermes_acp', 'hermes-acp', 'agent', 'seat',
 ]);
@@ -391,19 +384,19 @@ export function providerClass(provider?: string, handle?: string): string {
   if (p === 'pi' || p.startsWith('pi-') || p.startsWith('pi_')) return 'prov-pi';
   if (p === 'hermes_acp') return 'prov-hermes_acp';
   if (p === 'acp' || p.startsWith('acp-') || p.startsWith('acp_')) return 'prov-acp';
-  return 'prov-hermes';
+  if (p === 'hermes') return 'prov-hermes';
+  return 'prov-other';
 }
 
-export function providerBadgeMeta(provider?: string): { icon: string; short: string; cls: string } {
-  const p = (provider || '').toLowerCase();
-  if (p === 'antigravity') return { icon: '✦', short: 'AGY', cls: 'prov-antigravity' };
-  if (p === 'codex') return { icon: '◈', short: 'Codex', cls: 'prov-codex' };
-  if (p === 'claude') return { icon: '✳', short: 'Claude', cls: 'prov-claude' };
-  if (p === 'opencode') return { icon: '⌘', short: 'OpenCode', cls: 'prov-opencode' };
-  if (p === 'pi') return { icon: 'π', short: 'Pi', cls: 'prov-pi' };
-  if (p === 'hermes_acp') return { icon: '⚡⇄', short: 'Hermes ACP', cls: 'prov-hermes_acp' };
-  if (p === 'acp') return { icon: '⇄', short: 'ACP', cls: 'prov-acp' };
-  return { icon: '⚡', short: 'Hermes', cls: 'prov-hermes' };
+const providerLabels = new Map([
+  ['antigravity', 'AGY'], ['codex', 'Codex'], ['claude', 'Claude'], ['hermes', 'Hermes'],
+  ['opencode', 'OpenCode'], ['pi', 'Pi'], ['hermes_acp', 'Hermes ACP'], ['acp', 'ACP'],
+  ['openai_http', 'HTTP'],
+]);
+
+export function providerBadgeMeta(provider?: string): { short: string; cls: string } {
+  const id = (provider || '').toLowerCase();
+  return { short: providerLabels.get(id) || provider || '', cls: providerClass(id) };
 }
 
 export function accessLabel(provider: string, mode: string): string {

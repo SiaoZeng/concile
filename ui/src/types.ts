@@ -101,6 +101,7 @@ export interface Room {
   active_seats: string[];
   seat_configs: SeatConfig[];
   layout: 'stream' | 'split';
+  design?: 'matte' | 'metal';
   default_access_mode: string;
   worktree_enabled?: boolean;
   primary_writer?: string;
@@ -138,6 +139,7 @@ export interface SeatRunState {
   model?: string;
   effort?: string;
   access_mode?: string;
+  effective_access_mode?: string;
   slash?: string;
   partial_text?: string;
   partial_thinking?: string;

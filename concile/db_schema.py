@@ -81,6 +81,7 @@ def _allocate_event_caps(
 VALID_PROVIDERS = frozenset({"antigravity", "codex", "claude", "hermes", "opencode", "pi", "acp", "hermes_acp"})
 VALID_ACCESS_MODES = frozenset({"read-only", "workspace-edit", "full-access", "turbo"})
 VALID_LAYOUTS = frozenset({"stream", "split"})
+ROOM_DESIGNS = ("matte", "metal")
 VALID_CHAT_MODES = frozenset({"chat", "discuss", "blind", "critique", "direct"})
 VALID_MCP_PROFILES = frozenset({"lean", "full"})
 VALID_AUTO_MODES = frozenset({"off", "group", "consensus", "complete"})

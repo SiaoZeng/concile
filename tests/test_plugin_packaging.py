@@ -50,3 +50,22 @@ def test_logo_svg_is_self_contained():
     svg = (AGY / "assets" / "logo.svg").read_text(encoding="utf-8")
     assert svg.lstrip().startswith("<svg") and "viewBox" in svg
     assert "http://" not in svg.replace("http://www.w3.org/2000/svg", "") and "https://" not in svg
+
+
+def test_concile_mark_matches_plugins_app_and_mcp():
+    import base64
+
+    from concile.mcp_protocol import TOOLS, UI_RESOURCE, initialize_result
+
+    logo = (ROOT / "concile/logo.svg").read_bytes()
+    assert b'#c54d6b' in logo and b'#e4bc72' in logo
+    assert (AGY / "assets/logo.svg").read_bytes() == logo
+    codex = ROOT / "plugins/codex"
+    interface = json.loads((codex / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))["interface"]
+    for key in ("logo", "composerIcon"):
+        assert (codex / interface[key]).read_bytes() == logo
+    uri = "data:image/svg+xml;base64," + base64.b64encode(logo).decode("ascii")
+    opener = next(tool for tool in TOOLS if tool["name"] == "concile_open")
+    for surface in (initialize_result({})["serverInfo"], opener, UI_RESOURCE):
+        assert surface["icons"][0]["src"] == uri
+    assert uri in (ROOT / "ui/dist/concile.html").read_text(encoding="utf-8")

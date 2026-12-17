@@ -401,6 +401,8 @@ export async function buildUi({ write = true } = {}) {
   const distDir = path.join(__dirname, 'dist');
   if (write) fs.mkdirSync(distDir, { recursive: true });
 
+  const marks = fs.readFileSync(path.join(__dirname, 'assets', 'providers.webp')).toString('base64');
+  const logo = fs.readFileSync(path.join(__dirname, '..', 'concile', 'logo.svg'), 'utf8');
   const jsResult = await esbuild.build({
     entryPoints: [path.join(__dirname, 'src', 'main.ts')],
     bundle: true,
@@ -411,7 +413,10 @@ export async function buildUi({ write = true } = {}) {
     format: 'iife',
     target: ['es2022'],
     plugins: [createKatexMathmlOnlyPlugin(), createCompactI18nPlugin()],
-    define: { __CONCILE_VERSION__: JSON.stringify(readConcileVersion()) },
+    define: {
+      __CONCILE_VERSION__: JSON.stringify(readConcileVersion()),
+      __CONCILE_LOGO__: JSON.stringify(logo.trim()),
+    },
     metafile: true,
     write: false,
   });
@@ -427,9 +432,10 @@ export async function buildUi({ write = true } = {}) {
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Concile</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,${Buffer.from(logo).toString('base64')}" />
 <style>${cssCode}</style>
 </head>
-<body>
+<body style="--provider-marks:url('data:image/webp;base64,${marks}')">
 <div id="app"></div>
 <script>${jsCode}</script>
 </body>

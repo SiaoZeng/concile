@@ -65,16 +65,17 @@ def test_browser_group_preview_limit_switch_and_literal_evidence():
     assert.match(await preview.textContent(), /join the room queue/);
     await box.fill('For both');
     assert.match(await preview.textContent(), /join the room queue/);
-    if (!(await page.locator('.seat-cfg-card').count())) await page.locator('.header-right .btn').click();
-    assert.equal(await page.locator('.room-runtime-bar .seg').count(), 2);
     assert.match(await preview.textContent(), /Parallel/);
-    assert.equal(await page.getByRole('button', {name:/Parallel/, pressed:true}).count(), 1);
-    const cap = page.locator('.mention-bar .rounds-quick-sel');
+    const cap = page.locator('.run-mode .rounds-quick-sel');
     assert.equal(await cap.inputValue(), '0');
     assert.match(await cap.locator('option:checked').textContent(), /∞/);
     assert.deepEqual(await cap.locator('option').evaluateAll(os=>os.map(o=>o.value)), ['0','1','3','6','12','30','60','120']);
+    await page.locator('#concile-providers').click();
+    assert.equal(await page.locator('.room-runtime-bar .seg').count(), 2);
+    assert.equal(await page.getByRole('button', {name:/Parallel/, pressed:true}).count(), 1);
     assert.equal(await page.locator('.room-runtime-bar select').count(), 0);
     await page.getByRole('button', {name:'Serial',exact:true}).click();
+    await page.locator('#concile-providers').click();
     await preview.filter({hasText:'Serial'}).waitFor();
     await mode.selectOption('off');
     await box.fill('Manual @beta');
@@ -123,8 +124,9 @@ def test_browser_group_routes_across_agents_then_recovers_from_bad_input(tmp_pat
         const replies = page.locator('.history-zone .msg-card .md-root');
         assert.equal(await mode.inputValue(), 'group');
         const preview = page.locator('.route-preview');
-        if (!(await page.locator('.seat-cfg-card').count())) await page.locator('.header-right .btn').click();
+        await page.locator('#concile-providers').click();
         await page.getByRole('button', {name:'Serial',exact:true}).click();
+        await page.locator('#concile-providers').click();
         await preview.filter({hasText:'Serial'}).waitFor();
         // Simulate a second client changing the cap after this window's last preview.
         async function stale(route) {
@@ -177,7 +179,7 @@ def test_browser_group_routes_across_agents_then_recovers_from_bad_input(tmp_pat
         assert.equal(await page.locator('#concile-work-btn, #concile-work-archive').count(), 0);
         // The next-run control is accessible while settings are closed.
         assert.equal(await page.locator('.room-runtime-bar').count(), 0);
-        const rounds = page.locator('.mention-bar .rounds-quick-sel');
+        const rounds = page.locator('.run-mode .rounds-quick-sel');
         assert.equal(await rounds.inputValue(), '0');
         await mode.selectOption('group');
         await page.waitForFunction(() => document.querySelector('.route-preview')?.textContent.includes('Round limit ∞'));

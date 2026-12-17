@@ -58,7 +58,7 @@ PROVIDER_LITERAL_ALLOWLIST: Dict[str, int] = {
 OVER_BUDGET_FUNCTIONS: Dict[str, int] = {
     "concile/agy_adapter.py::AgyAdapter._run_warm_slot_turn": 399,
     "concile/agy_adapter.py::_AgyBrainMonitor._poll_locked": 187,
-    "concile/event_log_rooms.py::EventLogRoomsMixin.ensure_room": 229,
+    "concile/event_log_rooms.py::EventLogRoomsMixin.ensure_room": 227,
     "concile/hermes_adapter.py::_parse_hermes_config": 164,
     "concile/http_transport.py::make_http_server": 271,
     "concile/ledger_leases.py::LedgerLeaseMixin._acquire_lease_key": 172,

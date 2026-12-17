@@ -1119,7 +1119,7 @@ const built = await esbuild.build({
   write: false,
 });
 const modUrl = 'data:text/javascript;base64,' + Buffer.from(built.outputFiles[0].text).toString('base64');
-const { App, PostMessageTransport, LATEST_PROTOCOL_VERSION, applyDocumentTheme, applyHostStyleVariables } = await import(modUrl);
+const { App, PostMessageTransport, LATEST_PROTOCOL_VERSION, applyDocumentTheme, applyHostStyleVariables, chooseTheme } = await import(modUrl);
 
 assert.equal(LATEST_PROTOCOL_VERSION, '2026-01-26');
 
@@ -1245,6 +1245,20 @@ assert.equal(attrs['data-theme'], 'dark');
 assert.equal(globalThis.document.documentElement.style.colorScheme, 'dark');
 applyHostStyleVariables({ '--color-text-primary': '#fff', '--unused': undefined });
 assert.deepEqual(props, { '--color-text-primary': '#fff' });
+// Manual choice survives host changes even when the sandbox denies persistent storage.
+chooseTheme('light');
+assert.equal(attrs['data-theme'], 'light');
+assert.equal(props['--color-text-primary'], '');
+applyDocumentTheme('dark');
+applyHostStyleVariables({ '--color-text-primary': '#eee' });
+assert.equal(attrs['data-theme'], 'light');
+assert.equal(props['--color-text-primary'], '');
+chooseTheme('system');
+assert.equal(attrs['data-theme'], 'dark');
+assert.equal(props['--color-text-primary'], '#eee');
+applyDocumentTheme('light');
+assert.equal(attrs['data-theme'], 'light');
+
 
 await app.close();
 console.log('OK');

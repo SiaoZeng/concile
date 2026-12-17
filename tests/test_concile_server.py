@@ -970,3 +970,36 @@ def test_retired_work_check_is_journaled_as_failed_without_scheduling(tmp_path):
     finally:
         orch.close()
         log.close()
+
+
+def test_room_design_is_shared_per_room_and_removed_on_delete(tmp_path):
+    path = tmp_path / "design.db"
+    log = EventLog(path)
+    orch = ConcileOrchestrator(event_log=log)
+    srv = concile_server.ConcileServer(orch)
+    try:
+        first = log.create_room(title="First")
+        second = log.create_room(title="Second")
+        rid = first["room_id"]
+        assert first["design"] == second["design"] == "matte"
+        # Rooms from the preview may still carry the retired palette in metadata.
+        log.set_meta("design:" + rid, "classic")
+        assert log.get_room(rid)["design"] == "matte"
+        for design in ("metal", "matte", "metal"):
+            result = srv.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "concile_app_dispatch", "arguments": {"room_id": rid, "action": "update_room", "design": design},
+            }})["result"]
+            assert not result["isError"], result["structuredContent"]
+            assert result["structuredContent"]["room"]["design"] == design
+        assert log.ensure_room(room_id=rid, layout="split", design="unknown")["design"] == "metal"
+        assert log.get_room(second["room_id"])["design"] == "matte"
+    finally:
+        orch.close()
+        log.close()
+    reopened = EventLog(path)
+    try:
+        assert reopened.get_room(rid)["design"] == "metal"
+        assert reopened.delete_room(rid)
+        assert reopened.get_meta("design:" + rid) == ""
+    finally:
+        reopened.close()

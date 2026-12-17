@@ -18,6 +18,7 @@ from concile.mcp_protocol import (
     LATEST_PROTOCOL_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,
     TOOLS,
+    UI_RESOURCE,
     negotiate_protocol_version,
 )
 from concile.orchestrator import ConcileOrchestrator
@@ -62,7 +63,9 @@ def test_initialize_reports_version_capabilities_and_instructions(server):
     reply = server.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
     result = reply["result"]
     assert result["protocolVersion"] == "2025-06-18"
-    assert result["serverInfo"] == {"name": "concile", "title": "Concile", "version": __version__}
+    assert result["serverInfo"] == {
+        "name": "concile", "title": "Concile", "version": __version__, "icons": UI_RESOURCE["icons"],
+    }
     assert "tools" in result["capabilities"] and "resources" in result["capabilities"]
     assert "concile_open" in result["instructions"]
 

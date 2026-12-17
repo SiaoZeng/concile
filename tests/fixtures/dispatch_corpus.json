@@ -1501,6 +1501,13 @@
    "expect": "accept"
   },
   {
+   "source": "ui/src/provider_panel.ts:design",
+   "action": "update_room",
+   "args": {"room_id": "room_0a1b2c3d", "action": "update_room", "design": "metal"},
+   "legacy_validated": false,
+   "expect": "accept"
+  },
+  {
    "source": "tests",
    "action": "update_room",
    "args": {

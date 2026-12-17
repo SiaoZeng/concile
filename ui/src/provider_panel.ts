@@ -1,5 +1,7 @@
 import { archiveButton } from './work_archive';
 import { instanceAction } from './actions';
+import { accessControls } from './header';
+import { avatar, roomDesign } from './visual';
 import { contextEditor, contextRows, type ContextRow, saveContextRows } from './context_profiles';
 import { getLocale, isSharedKey, localizedAccessModeOption, localizedProviderLabel, t } from './i18n';
 import { escapeHtml } from './markdown';
@@ -411,7 +413,9 @@ function buildInstanceRow(inst: ProviderInstance): HTMLLIElement {
     !inst.enabled ? t('instance.status.disabled') : inst.available ? t('instance.status.ready') : t('access.unavailable'),
   );
   status.dataset.status = !inst.enabled ? 'disabled' : inst.available ? 'ready' : 'unavailable';
-  li.append(cb, name, id, status);
+  // Built-ins can share a driver (OpenCode and Hermes both use ACP).
+  // Custom instance IDs are user-defined, so use the driver for those.
+  li.append(cb, avatar(inst.default ? inst.instance_id : inst.driver), name, id, status);
   // Every state is editable (3K): a disabled or broken instance comes with its displayable config and env.
   const edit = mk('button', 'btn btn-xs', t('instance.edit'));
   edit.style.marginLeft = 'auto';
@@ -751,6 +755,9 @@ function buildInstancesSection(): HTMLDetailsElement {
   return sec;
 }
 
+let panelRoom = '';
+let expandedSeat = 0;
+
 export function updateProviderPanel(): void {
   if (!ST.currentRoom) return;
   if (!S.showConfigPanel) {
@@ -761,6 +768,10 @@ export function updateProviderPanel(): void {
     return;
   }
   const room = ST.currentRoom;
+  if (panelRoom !== room.room_id) {
+    panelRoom = room.room_id;
+    expandedSeat = 0;
+  }
   const lockedSeats = room.seat_configs.map((c) => isSeatHandleLocked(c.handle));
   if (S.editingSeatHandle && isSeatHandleLocked(S.editingSeatHandle)) {
     S.editingSeatHandle = null;
@@ -769,6 +780,9 @@ export function updateProviderPanel(): void {
   const key = JSON.stringify({
     loc: getLocale(),
     roomId: room.room_id,
+    design: roomDesign(room),
+    title: room.title,
+    access: room.default_access_mode,
     show: S.showConfigPanel,
     hasArchive: ST.workTotal > 0,
     seats: room.seat_configs,
@@ -796,6 +810,9 @@ export function updateProviderPanel(): void {
 
   // A catalog refresh after saving a strategy can otherwise drop keyboard focus from the reopened editor.
   instFocus ||= D.elProviderSlot.querySelector<HTMLElement>('[data-ifocus]:focus')?.dataset.ifocus || '';
+  // Focusing a select again would defer the server's access-policy refresh until blur.
+  const seatFocus = D.elProviderSlot.querySelector('.seat-cfg-card:focus-within .seat-expand')?.getAttribute('aria-controls');
+  const scroll = D.elProviderSlot.scrollTop;
   D.elProviderSlot.innerHTML = '';
 
   const runtimeBar = mk('div', 'room-runtime-bar');
@@ -823,12 +840,15 @@ export function updateProviderPanel(): void {
 
   const mcpSeg = mk('div', 'seg');
   mcpSeg.title = t('provider.mcpTitle');
+  mcpSeg.setAttribute('role', 'group');
+  mcpSeg.setAttribute('aria-label', mcpSeg.title);
   const curMcp = room.mcp_profile === 'full' ? 'full' : 'lean';
   for (const [mcpVal, lbl] of [
     ['lean', t('provider.mcpLean')],
     ['full', t('provider.mcpFull')],
   ] as const) {
     const b = mk('button', curMcp === mcpVal ? 'active' : '', lbl);
+    b.setAttribute('aria-pressed', String(curMcp === mcpVal));
     b.onclick = () => {
       const curRoom = ST.currentRoom;
       const activeMcp = curRoom?.mcp_profile === 'full' ? 'full' : 'lean';
@@ -845,6 +865,7 @@ export function updateProviderPanel(): void {
     const acBtn = mk('button', `effort-quick-sel${curAutoCompact ? ' auto-active' : ''}`,
       t(curAutoCompact ? 'provider.autoCompactOn' : 'provider.autoCompactOff'));
     acBtn.title = t('provider.autoCompactTitle');
+    acBtn.setAttribute('aria-pressed', String(curAutoCompact));
     acBtn.onclick = () => {
       const curRoom = ST.currentRoom;
       if (!curRoom) return;
@@ -855,10 +876,7 @@ export function updateProviderPanel(): void {
     runtimeBar.append(acBtn);
   }
   if (ST.workTotal > 0) runtimeBar.append(archiveButton(room.room_id));
-  D.elProviderSlot.appendChild(runtimeBar);
-
-  const pbar = document.createElement('div');
-  pbar.className = 'provider-bar';
+  const pbar = mk('div', 'provider-bar');
 
   const liveSeats = () => ST.currentRoom?.seat_configs || room.seat_configs;
   const seatAt = (handle: string, fallbackIdx: number) => {
@@ -873,27 +891,25 @@ export function updateProviderPanel(): void {
     const activeModel = findActiveModelEntry(cfg, models);
     const locked = lockedSeats[idx];
 
-    const card = document.createElement('div');
-    card.className = `seat-cfg-card prov-${cfg.provider} ${cfg.enabled ? '' : 'disabled'}`;
-
-    const top = document.createElement('div');
-    top.className = 'seat-cfg-top';
+    const card = mk('div', `seat-cfg-card prov-${cfg.provider} ${cfg.enabled ? '' : 'disabled'}`);
+    const top = mk('div', 'seat-cfg-top');
 
     const cb = document.createElement('input');
     cb.type = 'checkbox';
     cb.checked = cfg.enabled;
-    cb.setAttribute('aria-label', `@${cfg.handle}`);
+    cb.setAttribute('aria-label', `@${cfg.handle} ${t('provider.active')}`);
     cb.onchange = () => {
       const { seats, i } = seatAt(cfg.handle, idx);
       void H.saveSeats(seats.map((s, j) => (j === i ? { ...s, enabled: cb.checked } : s)));
     };
-    top.appendChild(cb);
+    const identity = mk('div', 'seat-id');
+    top.append(cb, avatar(cfg.provider), identity);
 
     const makeHandleBtn = (handleText: string, isLocked: boolean) => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'seat-handle-btn';
-      btn.textContent = `${isLocked ? '🔒 ' : ''}@${handleText}`;
+      btn.textContent = `@${handleText}`;
       btn.disabled = isLocked;
       btn.title = isLocked ? t('provider.handleLockedTitle') : t('provider.renameHandleTitle');
       if (!isLocked) {
@@ -999,27 +1015,48 @@ export function updateProviderPanel(): void {
         }
       };
       inp.onblur = () => commit(false, true);
-      top.appendChild(inp);
+      identity.appendChild(inp);
       queueMicrotask(() => {
         inp.focus();
         inp.select();
       });
     } else {
-      top.appendChild(makeHandleBtn(cfg.handle, locked));
+      identity.appendChild(makeHandleBtn(cfg.handle, locked));
     }
 
-    const pMeta = providerBadgeMeta(cfg.provider);
-    const pBadge = document.createElement('span');
-    pBadge.className = `provider-badge ${pMeta.cls}`;
-    pBadge.textContent = `${pMeta.icon} ${pMeta.short}`;
-    top.appendChild(pBadge);
+    identity.appendChild(mk('small', '', providerBadgeMeta(cfg.provider).short));
+    const seatPol = ST.effectiveSeatPolicies[cfg.handle];
+    const effective = cfg.enabled && seatPol?.enforceable && !seatPol.blocked &&
+      seatPol.configured_access_mode === cfg.access_mode && seatPol.effective_access_mode;
+    const mode = effective || requestedMode(cfg.provider, cfg.access_mode);
+    const access = mk('span', seatPol?.blocked || (cfg.enabled && mode === defaultMode(cfg.provider)) ? 'warn' : '',
+      seatPol?.blocked ? t('access.unavailable') : localizedAccessModeOption(cfg.provider, mode));
+    access.appendChild(mk('small', '', seatPol?.blocked ? localizedAccessModeOption(cfg.provider, mode)
+      : t(effective ? 'provider.effective' : 'provider.configured')));
+    const expand = mk('button', 'seat-expand');
+    const model = mk('span', '', activeModel?.displayName || cfg.model || cfg.label);
+    model.title = model.textContent || '';
+    expand.append(model, mk('span', '', cfg.effort), access);
+    expand.title = t('provider.details', { handle: cfg.handle });
+    expand.setAttribute('aria-label', [expand.title, model.title, cfg.effort, access.firstChild?.textContent,
+      access.lastChild?.textContent].join(', '));
+    expand.setAttribute('aria-expanded', String(expandedSeat === idx));
+    const details = mk('div', 'seat-details');
+    details.id = `seat-details-${idx}`;
+    expand.setAttribute('aria-controls', details.id);
+    expand.onclick = () => {
+      expandedSeat = expandedSeat === idx ? -1 : idx;
+      pbar.querySelectorAll('.seat-expand').forEach((b, i) => b.setAttribute('aria-expanded', String(i === expandedSeat)));
+      expand.focus({ preventScroll: true });
+      card.scrollIntoView({ block: 'nearest' });
+    };
+    top.appendChild(expand);
+    const grid = mk('div', 'seat-cfg-grid');
+    details.appendChild(grid);
+    if (locked) details.appendChild(mk('small', '', t('provider.handleLockedTitle')));
 
     if (room.seat_configs.length > 1) {
-      const rem = document.createElement('button');
-      rem.type = 'button';
-      rem.className = 'icon-btn';
-      rem.style.marginLeft = 'auto';
-      rem.textContent = '×';
+      const rem = mk('button', 'icon-btn', t('provider.removeSeat'));
       rem.disabled = locked;
       rem.title = locked ? t('provider.handleLockedTitle') : t('provider.removeSeat');
       rem.setAttribute('aria-label', rem.title);
@@ -1027,15 +1064,13 @@ export function updateProviderPanel(): void {
         rem.onclick = () => {
           const { seats, i } = seatAt(cfg.handle, idx);
           if (seats.length <= 1 || isSeatHandleLocked(seats[i]?.handle || cfg.handle)) return;
+          expandedSeat = -1;
           void H.saveSeats(seats.filter((_, j) => j !== i));
         };
       }
-      top.appendChild(rem);
+      details.appendChild(rem);
     }
-    card.appendChild(top);
-
-    const grid = document.createElement('div');
-    grid.className = 'seat-cfg-grid';
+    card.append(top, details);
 
     const autoIdentity = (
       curSeat: SeatConfig,
@@ -1268,10 +1303,25 @@ export function updateProviderPanel(): void {
       opt.selected = a.id === selectedMode;
       accSel.appendChild(opt);
     }
-    accSel.onchange = () => {
+    const changeAccess = async (next: string) => {
+      accSel.value = selectedMode;
+      if (next === selectedMode) return;
+      if (next !== 'read-only' && !(next === 'workspace-edit' && selectedMode === defaultMode(cfg.provider))) {
+        const label = localizedAccessModeOption(cfg.provider, next);
+        const ok = await confirmDialog({
+          title: t('provider.raise'),
+          scope: `@${cfg.handle}`,
+          body: `${localizedAccessModeOption(cfg.provider, selectedMode)} → ${label}`,
+          confirmLabel: t('policy.switchModeBtn', { mode: label }),
+          danger: true,
+        });
+        if (!ok || ST.currentRoom?.room_id !== room.room_id ||
+            JSON.stringify(ST.currentRoom.seat_configs[idx]) !== JSON.stringify(cfg)) return;
+      }
       const { seats, i } = seatAt(cfg.handle, idx);
-      void H.saveSeats(seats.map((s, j) => (j === i ? { ...s, access_mode: accSel.value } : s)));
+      void H.saveSeats(seats.map((s, j) => (j === i ? { ...s, access_mode: next } : s)));
     };
+    accSel.onchange = () => void changeAccess(accSel.value);
     accField.appendChild(accSel);
 
     grid.append(provField, modelField, effField, accField);
@@ -1281,8 +1331,6 @@ export function updateProviderPanel(): void {
       void H.saveSeats(seats.map((s, j) => (j === i ? { ...s, instance: instanceId } : s)));
     });
     if (instField) grid.appendChild(instField);
-    card.appendChild(grid);
-    const seatPol = ST.effectiveSeatPolicies[cfg.handle];
     if (seatPol && seatPol.blocked) {
       const warn = document.createElement('div');
       warn.className = 'seat-policy-warn';
@@ -1308,10 +1356,7 @@ export function updateProviderPanel(): void {
         fixBtn.textContent = t('policy.switchModeBtn', {
           mode: localizedAccessModeOption(cfg.provider, fix.id, fix.label),
         });
-        fixBtn.onclick = () => {
-          const { seats, i } = seatAt(cfg.handle, idx);
-          void H.saveSeats(seats.map((s, j) => (j === i ? { ...s, access_mode: fix.id } : s)));
-        };
+        fixBtn.onclick = () => void changeAccess(fix.id);
         warn.appendChild(fixBtn);
       }
       card.appendChild(warn);
@@ -1324,12 +1369,8 @@ export function updateProviderPanel(): void {
     pbar.appendChild(card);
   });
 
-  const addTile = document.createElement('div');
-  addTile.className = 'add-seat-tile';
-  const addBtn = document.createElement('button');
-  addBtn.type = 'button';
-  addBtn.className = 'btn';
-  addBtn.textContent = t('provider.addModel');
+  const addTile = mk('div', 'add-seat-tile');
+  const addBtn = mk('button', 'btn btn-primary', t('provider.addModel'));
   addBtn.onclick = () => {
     const seats = liveSeats();
     const existingHandles = new Set(seats.map((s) => s.handle.toLowerCase()));
@@ -1358,22 +1399,81 @@ export function updateProviderPanel(): void {
         effort: pickedEntry?.defaultEffort || ST.catalog?.providers?.[addProv]?.defaultEffort || 'medium',
         access_mode: requestedMode(addProv, (ST.currentRoom || room).default_access_mode || 'read-only'),
         profile: '',
-        enabled: true,
+        // Review inherited access and model selection before joining a live room.
+        enabled: false,
       },
     ];
-    void H.saveSeats(next);
+    expandedSeat = seats.length;
+    void H.saveSeats(next).then(() => {
+      if (panelRoom !== room.room_id) return;
+      const added = D.elProviderSlot.querySelector('.seat-cfg-card:last-child');
+      added?.querySelector<HTMLElement>('.seat-expand')?.focus();
+      added?.scrollIntoView({ block: 'nearest' });
+    });
   };
-  const refreshCatBtn = document.createElement('button');
-  refreshCatBtn.className = 'btn';
-  refreshCatBtn.textContent = t('provider.reloadCatalog');
+  const refreshCatBtn = mk('button', 'btn', t('provider.reloadCatalog'));
   refreshCatBtn.onclick = () => {
     void H.fetchCatalog(true); // also refreshes the provider instances and their model listings
   };
-  addTile.append(addBtn, refreshCatBtn);
-  pbar.appendChild(addTile);
-  pbar.appendChild(buildInstancesSection());
-
-  D.elProviderSlot.appendChild(pbar);
+  addTile.append(mk('h1', '', t('provider.labelProvider')), addBtn, refreshCatBtn);
+  const page = mk('div', 'provider-page');
+  const heading = mk('div', 'seat-heading');
+  const bulk = mk('div');
+  bulk.id = 'bulk-access';
+  bulk.append(accessControls());
+  heading.append(mk('h2', '', room.title), mk('small', '', t('provider.activeCount', {
+    n: room.seat_configs.filter((c) => c.enabled).length,
+    total: room.seat_configs.length,
+  })), bulk);
+  const labels = mk('div', 'seat-labels');
+  labels.append(mk('span', '', t('provider.active')), mk('span', '', t('provider.seat')),
+    mk('span', '', t('provider.labelModel')), mk('span', '', t('provider.labelThinking')),
+    mk('span', '', t('provider.labelAccess')));
+  const instances = buildInstancesSection();
+  const settings = mk('h2', '', t('provider.settings'));
+  const designs = mk('div', 'design-picker');
+  designs.setAttribute('role', 'group');
+  designs.setAttribute('aria-label', t('design.title'));
+  designs.append(mk('strong', '', t('design.title')));
+  for (const [design, label] of [
+    ['matte', t('design.matte')], ['metal', t('design.metal')],
+  ] as const) {
+    const button = mk('button', 'btn', label);
+    button.dataset.ifocus = 'design-' + design;
+    button.setAttribute('aria-pressed', String(roomDesign(room) === design));
+    button.onclick = () => {
+      const current = ST.currentRoom;
+      if (!current || current.room_id !== room.room_id || roomDesign(current) === design) return;
+      if (current.design === undefined) {
+        roomDesign(current, design);
+        H.updateHeader();
+        H.updateProviderPanel();
+        return;
+      }
+      H.optimisticRoomPatch(current.room_id, { design });
+      void H.dispatch({ action: 'update_room', room_id: current.room_id, design }).catch(H.handleActionError);
+    };
+    designs.append(button);
+  }
+  const nav = mk('nav', 'seat-nav');
+  for (const [label, target] of [
+    [t('provider.roomSeats'), heading],
+    [t('provider.instances'), instances.querySelector('summary')!],
+    [t('provider.settings'), settings],
+  ] as const) {
+    const jump = mk('button', '', label);
+    if (target !== instances.firstChild) target.tabIndex = -1;
+    jump.onclick = () => {
+      if (target === instances.firstChild) instances.open = true;
+      target.focus();
+      target.scrollIntoView({ block: 'start' });
+    };
+    nav.appendChild(jump);
+  }
+  page.append(addTile, nav, heading, labels, pbar, settings, designs, runtimeBar, instances);
+  D.elProviderSlot.appendChild(page);
+  D.elProviderSlot.scrollTop = scroll;
+  if (seatFocus) page.querySelector<HTMLElement>(`[aria-controls="${seatFocus}"]`)?.focus({ preventScroll: true });
   if (instFocus) {
     const target = D.elProviderSlot.querySelector<HTMLElement>(`[data-ifocus="${instFocus}"]`);
     instFocus = '';

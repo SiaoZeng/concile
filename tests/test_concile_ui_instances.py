@@ -349,11 +349,20 @@ const legacySecret = process.argv[6];
   page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text()); });
   await page.goto(startUrl);
 
+  const chip = page.locator('.ctx-chip').filter({ hasText: 'neon:' });
+  assert.match(await chip.innerText({ timeout: 5000 }), /Compacted ✓ \/ 1.0M/);
+  assert.match(await chip.getAttribute('title'), /Last reported context window: 1048576 tokens/);
+  await page.locator('#concile-providers').click();
   const sec = page.locator('#provider-instances');
   await sec.locator('li[data-instance-id="codex"]').waitFor({ state: 'attached', timeout: 15000 });
   await sec.locator('summary').click();
   const row = (id) => sec.locator(`li[data-instance-id="${id}"]`);
   const status = (id) => row(id).locator('[data-status]').getAttribute('data-status');
+  const mark = (id) => row(id).locator('.provider-mark').evaluate(el => el.style.backgroundPosition);
+  const providers = ['antigravity', 'codex', 'claude', 'hermes', 'pi', 'opencode', 'acp'];
+  assert.equal(new Set(await Promise.all(providers.map(mark))).size, providers.length);
+  assert.equal(await mark('hermes_acp'), await mark('hermes'));
+  assert.equal(await mark('pi-work'), await mark('pi'));
 
   // 1. List (from the catalog, no `instance_action list`): status and the localized reason of the code.
   assert.equal(await status('codex'), 'ready');
@@ -365,9 +374,6 @@ const legacySecret = process.argv[6];
   assert.equal(await status('pi-legacy'), 'unavailable');
   assert.equal(await row('pi-legacy').locator('[data-reason="secret_literal"]').count(), 1);
   assert.equal(await row('codex').getByRole('button', { name: /Delete/ }).count(), 0, 'default instances cannot be deleted');
-  const chip = page.locator('.ctx-chip').filter({ hasText: 'neon:' });
-  assert.match(await chip.innerText({ timeout: 5000 }), /Compacted ✓ \/ 1.0M/);
-  assert.match(await chip.getAttribute('title'), /Last reported context window: 1048576 tokens/);
   await row('antigravity').getByRole('button', { name: 'Edit instance antigravity' }).click();
   const compact = sec.getByRole('combobox', { name: 'Context compaction' });
   assert.equal(await compact.inputValue(), 'concile_managed');
@@ -517,6 +523,7 @@ const legacySecret = process.argv[6];
   await page.waitForFunction(() => document.querySelector('li[data-instance-id="pi-off"] [data-status]')?.dataset.status === 'ready', null, { timeout: 8000 });
 
   // 5. Seat dialog: instance choice for the pi seat; unavailable instances are disabled with their reason.
+  await page.locator('.seat-cfg-card.prov-pi .seat-expand').click();
   const seatSel = page.locator('select[data-seat-instance="pi"]');
   await seatSel.waitFor({ timeout: 8000 });
   const opts = await seatSel.locator('option').evaluateAll((os) => os.map((o) => [o.value, o.disabled, o.textContent]));
@@ -541,6 +548,7 @@ const legacySecret = process.argv[6];
     assert.equal(leaked, false);
   }
 
+  await page.locator('#concile-providers').click();
   // The room selector keeps an older saved cap until it changes, and sends numeric zero unchanged.
   const rounds = page.getByRole('combobox', { name: /next Autopilot run/ });
   assert.equal(await rounds.inputValue(), '20');
@@ -564,7 +572,9 @@ const legacySecret = process.argv[6];
   await setRounds(12);
   assert.deepEqual(await choices(), ['0', '3', '6', '12', '30', '60', '120']);
   await setRounds(0);
+  await page.locator('#concile-providers').click();
   await updateRoom('auto_compact', false, () => page.locator('.room-runtime-bar button.auto-active').click());
+  await page.locator('#concile-providers').click();
   await page.reload();
   assert.equal(await rounds.inputValue(), '0');
   assert.match(await rounds.locator('option:checked').textContent(), /∞/);

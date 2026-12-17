@@ -1,4 +1,6 @@
-# Conversation modes in Concile 1.5
+# Conversation modes in Concile
+
+Select the mode above the conversation. **Providers → Room settings** controls the room design and whether seats write in parallel or serially. Changing the design or switching between Chat and Split preserves the draft and leaves the conversation mode unchanged.
 
 New rooms, including the first room, start in **Auto: Until Done** with ∞. A turn is one agent reply. One message can lead to several rounds and several paid calls. Review the selected agents, their effective access and the limit before sending. Existing and forked rooms keep their settings. Imported rooms open in quarantine with manual replies and read-only access.
 

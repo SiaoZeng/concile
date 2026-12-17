@@ -1,15 +1,17 @@
 <div align="center">
 
+<img src="concile/logo.svg" width="76" height="76" alt="" />
+
 # Concile
 
 **Eigenständiger Multi-Provider-KI-Gruppenchat & Konsens-Arbeitsbereich**  
 für **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop** und **Hermes Desktop / CLI**
 
-[![Version](https://img.shields.io/badge/Version-1.5.3-1A73E8)](#)
+[![Version](https://img.shields.io/badge/Version-1.6.0-1A73E8)](#)
 [![Lizenz: MIT](https://img.shields.io/badge/Lizenz-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20nur%20Stdlib-3776AB)](#)
 [![Protokoll](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
-[![UI-Bundle](https://img.shields.io/badge/UI--Bundle-475.6%20KiB%20CSP--sicher-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc--26-acyclic-typescript-modules)
+[![UI-Bundle](https://img.shields.io/badge/UI--Bundle-513.9%20KiB%20CSP--sicher-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc)
 [![CI](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml)
 
 <p>
@@ -25,6 +27,8 @@ für **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop** und
 ## Überblick
 
 Mit **Concile** arbeitest du mit **Antigravity**, **ChatGPT / Codex**, **Claude Code**, **Pi Coding Agent**, **OpenCode (ACP)**, **Antigravity-/Hermes-ACP**, **Hermes Agent**, eigenen **ACP-Agents** und **OpenAI-kompatiblen HTTP-Endpunkten** (lokal oder entfernt) gleichzeitig in einem gemeinsamen, synchronisierten Gruppenchat direkt auf deinem lokalen Projektverzeichnis.
+
+![Beispiel für einen Gruppenchat in Matt mit geöffneter Aktivitätsleiste](docs/images/room-matte.png)
 
 ### Welcher Modus passt?
 
@@ -46,6 +50,10 @@ Bei einer Pause öffnet **Antworten** die Eingabe mit deinem Entwurf. Prüfe die
 
 ### Funktionen
 
+- Neben der Sprachauswahl stehen **System**, **Hell** und **Dunkel**. System folgt der Darstellung des Hosts, sonst dem Betriebssystem. Der Browser speichert die Wahl lokal, sofern er das zulässt.
+- Unter **Provider → Raumeinstellungen → Raumdesign** wählst du **Matt** (Standard) oder **Metall**. Alle Clients mit derselben Concile-Datenbank teilen sich die Auswahl pro Raum. Hell und Dunkel bleiben unabhängig davon.
+- **Chat** und **Split** teilen sich den Entwurf. Unter **Aktivität** siehst du wartende Sitze, gemeldete Kontextwerte und bestätigte Zugriffsrechte. **Provider** öffnet die Sitzliste, die Instanzen und die Raumeinstellungen. Klappe einen Sitz auf, um ihn zu bearbeiten. Prüfe Modell und Zugriff, bevor du einen neu hinzugefügten Sitz aktivierst.
+- Mit **@** wählst du Empfänger. Die Schaltfläche zeigt, ob du sendest, einreihst oder einen Hinweis gibst. Modus und Rundenlimit wählst du über dem Verlauf. Direkt an einer Antwort kannst du einen einzelnen Sitz steuern oder stoppen.
 - **Single-Layer Anti-Recursion & Lean MCP-Diät:** `concile` MCP läuft ausschließlich auf der Host-Ebene (`CONCILE_CHILD_SEAT=1` verhindert rekursive Child-Server), und Räume starten im schnellen `Lean MCPs`-Profil (pro Raum auf `Full MCPs` umschaltbar) inkl. 1-Klick-Effort-Wahl & `/compact`-Kontextanzeige.
 - **Host-übergreifend synchronisiert:** Alle Desktop-Clients teilen sich eine lokale SQLite-WAL-Datenbank (`~/.concile/concile.db`, wird beim ersten Start sauber neu angelegt) über einen langlebigen, benutzerprivaten Worker (`~/.concile/run/worker.sock`, Rechte `0700`/`0600`).
 - **Keine externen Python-Laufzeitabhängigkeiten:** Läuft vollständig auf der **Python 3.9+ Standardbibliothek** und liefert ein vorgebautes, netzwerkfreies Single-File-UI-Bundle (`ui/dist/concile.html`, strikte CSP `default-src 'none'`).
@@ -54,18 +62,24 @@ Bei einer Pause öffnet **Antworten** die Eingabe mit deinem Entwurf. Prüfe die
 - **Modellkontext** — Pro Instanz und Modell lassen sich das angefragte Codex-Fenster, ein lokales Budget für Antigravity ACP und die [Komprimierungsschwellen](docs/compaction-strategies.md) einstellen. Die Kontextanzeige zeigt die zuletzt gemeldete Fenstergröße.
 - Bei interaktiven ACP-Autopilot-Runden erscheint nach fünf Minuten ohne Fortschritt ein Hinweis. Nach 15 Minuten pausiert der Autopilot. Laufende Werkzeuge und offene Freigaben sind ausgenommen. Mit `CONCILE_IDLE_TIMEOUT=0` ist längere Stille erlaubt.
 - Bei einer ausdrücklichen Bitte um Diskussion oder Übergabe an einen beschäftigten Seat aus einer anderen Runde versucht der Autopilot nach Möglichkeit Live-Steering. Nach 15 Minuten meldet er die Verzögerung oder erlaubt dem fragenden Seat einen unabhängigen Schritt innerhalb des Rundenlimits. Der laufende Turn bleibt aktiv. Mit `CONCILE_AUTOPILOT_DISCUSS_WAIT_S=0` lässt sich diese Frist abschalten.
-- **Live-Mehrsprachigkeit (`EN` / `DE` / `zh-TW`):** Sofort umschaltbar im Header (`🌐 EN` / `🌐 DE` / `🌐 繁中`), über `?lang=de|en|zh-TW`, in Hermes per `/concile lang de` oder per Umgebungsvariable `CONCILE_LANG=de`.
+- **Live-Mehrsprachigkeit (`EN` / `DE` / `zh-TW`):** Sofort umschaltbar im Header (`EN` / `DE` / `繁中`), über `?lang=de|en|zh-TW`, in Hermes per `/concile lang de` oder per Umgebungsvariable `CONCILE_LANG=de`.
 
 ---
 
 **In Entwicklung** · Beim Raumwechsel bleiben Entwürfe und ausgewählte Anhänge bis zum Schließen der Oberfläche erhalten. Blockiert ein Kontingent die letzte Übergabe, kannst du die Sitzung nach der Pause fortsetzen. [Änderungen](CHANGELOG.md#unreleased)
 
-## Neu in 1.3.0
+## Neu in 1.6.0
+
+**Matt** kombiniert einfarbige Flächen in Bordeaux und Gold. **Metall** ergänzt Glanzkanten, eine lackierte Kopfzeile und geometrische Verzierungen. [Metall in den Raumeinstellungen ansehen](docs/images/room-metal.png). Beim Wechsel der Desktop-App bleibt das Raumdesign erhalten. System, Hell und Dunkel stellst du lokal ein.
+
+Unter **Provider** prüfst du Sitze und Zugriffsrechte. Die Originalsymbole der Anbieter sind offline verfügbar. Seitenleiste, App-Icon und Plugins verwenden das gleiche Concile-Logo. [Bestehende Installation aktualisieren](docs/INSTALLATION.md#updating-the-desktop-plugins) oder [CLI-Kompatibilität prüfen](docs/PROVIDERS_AND_SLASH.md#cli-compatibility-checks).
+
+## Suche, Export und weitere Werkzeuge
 
 - **Volltextsuche:** `Ctrl+K` (`Cmd+K` unter macOS) oder der ⌕-Button durchsucht diesen Chat oder alle Chats, mit hervorgehobenen Ausschnitten; die Teilwortsuche findet auch Wörter in deutschen Komposita und chinesischem Text.
 - **Raum-Export & -Import:** Einen Chat über das Raummenü als JSON-Dokument exportieren (in Teilstücken übertragen, sodass auch Hosts, die Tool-Ergebnisse auf 1 MiB begrenzen, Räume bis 8 MiB exportieren; Secrets werden maskiert); über die Seitenleiste (⇪) als neuen Raum **in Quarantäne** importieren: jeder Seat `read-only`, Autopilot aus, kein Arbeitsverzeichnis (du wählst eines), Lean-MCP-Profil.
 - **Benachrichtigungen & Barrierefreiheit:** In-App-Hinweise (Toast und Screenreader), wenn ein Turn endet oder ein Seat auf dich wartet, optionale Browser-Benachrichtigungen über die Glocke (🔔) im Header; Landmarks, Live-Regionen, per Tastatur bedienbare Menüs, Tabs und Dialoge.
-- **Kosten-Dashboard & Diff-Ansicht:** Der Header-Button ¤ zeigt Antworten, Tokens und gemeldete Kosten pro Seat und pro Provider-Instanz; die Patch-Vorschau der Worktrees zeigt Diffs pro Datei, inline oder nebeneinander, und große Dateien müssen vor **Apply** geöffnet werden.
+- **Kosten-Dashboard & Diff-Ansicht:** Das Diagrammsymbol in der Kopfzeile zeigt Antworten, Tokens und gemeldete Kosten pro Seat und pro Provider-Instanz; die Patch-Vorschau der Worktrees zeigt Diffs pro Datei, inline oder nebeneinander, und große Dateien müssen vor **Apply** geöffnet werden.
 - **Provider-Instanzen:** Mehrere Instanzen pro Treiber (z. B. zwei Pi-Seats mit unterschiedlichen Einstellungen), **eigene ACP-Agents** (eigener Befehl und Argumente) und der **OpenAI-kompatible HTTP-Treiber** für llama.cpp, MLX, Ollama, vLLM oder gehostete `/v1`-APIs (Read-only-Seats). Secrets werden nur als Referenzen gespeichert (`env:NAME`, `keychain:SERVICE:ACCOUNT`); Umgebungsvariablen, über die Code eingeschleust werden könnte (z. B. `LD_PRELOAD`, `DYLD_*`, `NODE_OPTIONS`, `GIT_CONFIG_*`), werden abgelehnt.
 - **Wiederholungen & Nutzungslimits:** Fehlgeschlagene Provider-Turns werden nach der Richtlinie der Instanz wiederholt (`openai_http`: 3 Versuche, `Retry-After` wird beachtet; CLI-Treiber: standardmäßig aus); der Autopilot stoppt bei einem vom Provider gemeldeten Nutzungslimit und nennt die Rücksetzzeit, sofern bekannt.
 - **Datenbankpflege:** Versionierte Schema-Migrationen mit vorheriger automatischer Sicherung, `--backup`, `--maintenance [--vacuum]` und das optionale `--maintenance --reredact-events`, das die heutige Secret-Maskierung auf ältere gespeicherte Nachrichten anwendet.
@@ -158,7 +172,7 @@ Vollständige Provider-Matrix, Provider-Instanzen, Wiederholungsrichtlinie und a
 
 | Kennzahl (Benchmark-Baseline von 1.3.0) | Wert |
 |---|---:|
-| Single-File-UI-Bundle (`ui/dist/concile.html`) | **`475.6 KiB`** (Budget `512 KiB`) |
+| Single-File-UI-Bundle (`ui/dist/concile.html`) | **`513.9 KiB`** (Budget `520 KiB`) |
 | 2-Seat-Parallel-Turn, Overhead (Mock-Provider) | **`4,0 ms`** / `25` Schreibtransaktionen |
 | 4-Seat-Parallel-Turn, Overhead (Mock-Provider) | **`7,8 ms`** / `46` Schreibtransaktionen |
 | Autopilot, 2 Seats × 2 Runden | **`10,0 ms`** / `52` Schreibtransaktionen |

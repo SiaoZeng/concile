@@ -14145,6 +14145,7 @@
         "enabled": true
        }
       ],
+      "design": "matte",
       "layout": "stream",
       "default_access_mode": "full-access",
       "pinned": false,
@@ -14278,6 +14279,7 @@
         "enabled": true
        }
       ],
+      "design": "matte",
       "layout": "stream",
       "default_access_mode": "full-access",
       "pinned": false,
@@ -14408,6 +14410,7 @@
         "enabled": true
        }
       ],
+      "design": "matte",
       "layout": "stream",
       "default_access_mode": "full-access",
       "pinned": false,

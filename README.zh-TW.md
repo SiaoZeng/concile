@@ -1,15 +1,17 @@
 <div align="center">
 
+<img src="concile/logo.svg" width="76" height="76" alt="" />
+
 # Concile
 
 **獨立多模型 AI 群組協作聊天室與共識工作區**  
 支援 **Google Antigravity**、**ChatGPT / Codex Desktop**、**Claude Desktop** 與 **Hermes Desktop / CLI**
 
-[![版本](https://img.shields.io/badge/版本-1.5.3-1A73E8)](#)
+[![版本](https://img.shields.io/badge/版本-1.6.0-1A73E8)](#)
 [![授權: MIT](https://img.shields.io/badge/授權-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20純標準函式庫-3776AB)](#)
 [![協定](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
-[![UI 封裝](https://img.shields.io/badge/UI%20單檔-475.6%20KiB%20CSP%20安全-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc--26-acyclic-typescript-modules)
+[![UI 封裝](https://img.shields.io/badge/UI%20單檔-513.9%20KiB%20CSP%20安全-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc)
 [![CI](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml)
 
 <p>
@@ -25,6 +27,8 @@
 ## 專案簡介
 
 **Concile** 讓你能在同一個同步群組對話視窗中，同時操作 **Antigravity**、**ChatGPT / Codex**、**Claude Code**、**Pi Coding Agent**、**OpenCode (ACP)**、**Antigravity / Hermes ACP**、**Hermes Agent**、你自己的 **ACP Agent** 與 **OpenAI 相容 HTTP 端點**（本機或遠端），共同針對本機專案工作區協作與達成共識。
+
+![霧面風格的群組對話範例，右側顯示活動面板](docs/images/room-matte.png)
 
 ### 如何選擇對話模式？
 
@@ -46,6 +50,10 @@
 
 ### 功能
 
+- 在語言選單旁選擇 **系統**、**淺色** 或 **深色**。系統會優先採用主機的外觀設定，否則依照作業系統設定。瀏覽器允許時會在本機儲存偏好設定。
+- 在 **供應商 → 聊天室設定 → 聊天室風格** 選擇 **霧面**（預設）或 **金屬**。使用同一個 Concile 資料庫的用戶端會共用各聊天室的風格。淺色和深色模式可獨立設定。
+- 在聊天與並排檢視之間切換時，草稿會保留。**活動** 顯示等待中的席位、已回報的上下文用量與已確認的權限。**供應商** 可管理席位、執行個體及聊天室設定。展開席位即可編輯。新增的席位預設停用，請先確認模型與權限再啟用。
+- 使用 **@** 選取收件人。傳送按鈕會依照傳送方式更新。可在對話上方選擇模式與回合上限，並在各則回覆旁個別引導或停止該席位。
 - **單層防遞迴與精簡 MCP 模式（Lean / Full MCPs）：** `concile` MCP 僅存在於宿主層（`CONCILE_CHILD_SEAT=1` 阻止子席次遞迴啟動 Concile 伺服器），聊天室預設啟用 `Lean MCPs`（可一鍵切換為 `Full MCPs`），並內建聊天室一鍵 Effort 切換與 `/compact` 上下文使用率徽章。
 - **跨宿主即時同步：** 所有桌面宿主共用一份本機 SQLite WAL 資料庫（`~/.concile/concile.db`，首次啟動時自動建立全新空白資料庫），並透過單一擁有者、使用者私有的 Worker（`~/.concile/run/worker.sock`，權限 `0700`/`0600`）連線。
 - **零外部 Python 執行期相依套件：** 後端完全以 **Python 3.9+ 標準函式庫** 運作，並內附預先編譯完成的單檔零連線 UI（`ui/dist/concile.html`，完全符合 `default-src 'none'` CSP）。
@@ -54,18 +62,24 @@
 - **模型上下文** — 可依執行個體與模型設定向 Codex 要求的視窗大小、Antigravity ACP 本機預算及[自動壓縮門檻](docs/compaction-strategies.md)。上下文指標顯示供應商上次回報的視窗大小。
 - 互動式 ACP 自動駕駛回合若五分鐘沒有進展就會顯示提示，十五分鐘後暫停。工具執行中或等待核准時不受此限制。設定 `CONCILE_IDLE_TIMEOUT=0` 可允許長時間沒有輸出。
 - 若席位明確要求討論或將工作交給另一輪仍在執行的席位，自動駕駛會在支援時嘗試即時引導。等候 15 分鐘後，系統會提示延遲，或在輪數上限內讓提問的席位先獨立執行一個步驟。原本的回合會繼續執行。設定 `CONCILE_AUTOPILOT_DISCUSS_WAIT_S=0` 可停用這項期限。
-- **內建即時多語系切換（`EN` / `DE` / `zh-TW`）：** 可在標頭列即時切換（`🌐 EN` / `🌐 繁中` / `🌐 DE`），或透過網址參數 `?lang=zh-TW`、Hermes 指令 `/concile lang zh-TW` 與環境變數 `CONCILE_LANG=zh-TW` 設定。
+- **內建即時多語系切換（`EN` / `DE` / `zh-TW`）：** 可在標頭列即時切換（`EN` / `繁中` / `DE`），或透過網址參數 `?lang=zh-TW`、Hermes 指令 `/concile lang zh-TW` 與環境變數 `CONCILE_LANG=zh-TW` 設定。
 
 ---
 
 **開發中** · 切換聊天室時，系統會保留草稿與已選取的附件，直到關閉介面。若最後一次交接因用量限制而暫停，可稍後繼續。 [更新紀錄](CHANGELOG.md#unreleased)
 
-## 1.3.0 新功能
+## 1.6.0 新功能
+
+**霧面**採用酒紅與金色的純色設計。**金屬**加入光澤、金色漸層與幾何裝飾。[查看聊天室設定中的金屬風格](docs/images/room-metal.png)。切換桌面應用程式時，聊天室會保留原有風格。系統、淺色與深色模式則由各用戶端自行設定。
+
+在**供應商**中檢視席位和存取權限。供應商原廠圖示可離線使用。側邊欄、應用程式與外掛程式共用相同的 Concile 標誌。[更新現有安裝](docs/INSTALLATION.md#updating-the-desktop-plugins)或[檢查 CLI 相容性](docs/PROVIDERS_AND_SLASH.md#cli-compatibility-checks)。
+
+## 搜尋、匯出與其他工具
 
 - **全文搜尋：** 按 `Ctrl+K`（macOS 為 `Cmd+K`）或 ⌕ 按鈕，即可搜尋目前聊天室或所有聊天室，並標示命中片段；子字串比對也能找到德文複合字內的單字與中文內容。
 - **聊天室匯出與匯入：** 可從聊天室選單將對話匯出為 JSON 文件（分段傳輸，因此即使主機將工具結果限制在 1 MiB，也能匯出最大 8 MiB 的聊天室；機密資訊會遮蔽）；可從側邊欄（⇪）匯入為新的**隔離**聊天室：所有席次皆為 `read-only`、Autopilot 關閉、不綁定工作區（由你自行選擇）、使用 Lean MCP 設定檔。
 - **通知與無障礙：** 回合結束或席次等待你回應時，會以應用程式內通知（Toast 與螢幕閱讀器）提示，並可透過標頭列的鈴鐺（🔔）啟用瀏覽器通知；提供地標區域、即時播報區域，以及可用鍵盤操作的選單、分頁與對話框。
-- **費用儀表板與差異檢視器：** 標頭列的 ¤ 按鈕會依席次與 Provider 實例顯示回覆數、Token 數與回報的費用；Worktree 補丁預覽可逐檔顯示差異（行內或並排），大型檔案必須先展開檢視才能 **Apply**。
+- **費用儀表板與差異檢視器：** 標頭列的圖表按鈕會依席次與 Provider 實例顯示回覆數、Token 數與回報的費用；Worktree 補丁預覽可逐檔顯示差異（行內或並排），大型檔案必須先展開檢視才能 **Apply**。
 - **Provider 實例：** 每種驅動程式可建立多個實例（例如兩個設定不同的 Pi 席次）、**自訂 ACP Agent**（自訂指令與參數），以及適用於 llama.cpp、MLX、Ollama、vLLM 或託管 `/v1` API 的 **OpenAI 相容 HTTP 驅動程式**（唯讀席次）。機密資訊僅以參照形式儲存（`env:NAME`、`keychain:SERVICE:ACCOUNT`）；可能注入程式碼的環境變數（例如 `LD_PRELOAD`、`DYLD_*`、`NODE_OPTIONS`、`GIT_CONFIG_*`）一律拒絕。
 - **重試與用量上限：** 失敗的 Provider 回合會依實例的重試策略重試（`openai_http`：3 次並遵循 `Retry-After`；CLI 驅動程式：預設關閉）；Provider 回報用量上限時，Autopilot 會停止，並在已知時標示重置時間。
 - **資料庫維護：** 版本化結構描述遷移（遷移前自動備份）、`--backup`、`--maintenance [--vacuum]`，以及選用的 `--maintenance --reredact-events`，可將目前的機密遮蔽規則套用到較舊的已儲存訊息。
@@ -158,7 +172,7 @@ chmod +x scripts/install.sh
 
 | 指標項目（1.3.0 基準測試基線） | 數值 |
 |---|---:|
-| 單檔 UI 封裝大小（`ui/dist/concile.html`） | **`475.6 KiB`**（預算 `512 KiB`） |
+| 單檔 UI 封裝大小（`ui/dist/concile.html`） | **`513.9 KiB`**（預算 `520 KiB`） |
 | 雙席次平行回合開銷（Mock Provider） | **`4.0 ms`** / `25` 次寫入交易 |
 | 四席次平行回合開銷（Mock Provider） | **`7.8 ms`** / `46` 次寫入交易 |
 | Autopilot，2 席次 × 2 輪 | **`10.0 ms`** / `52` 次寫入交易 |

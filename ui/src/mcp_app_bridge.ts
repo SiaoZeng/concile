@@ -525,10 +525,29 @@ export class App {
   }
 }
 
-export function applyDocumentTheme(theme: string): void {
+let hostTheme = '';
+const hostColors = new Map<string, string>();
+export let themePreference = 'system';
+try {
+  const saved = localStorage.getItem('concile.theme');
+  if (saved === 'light' || saved === 'dark') themePreference = saved;
+} catch { /* Storage is optional in embedded apps. */ }
+
+export function chooseTheme(choice: string): void {
+  themePreference = choice;
+  try { localStorage.setItem('concile.theme', choice); } catch { /* Session only. */ }
+  applyDocumentTheme();
+}
+
+export function applyDocumentTheme(theme?: string): void {
+  if (theme === 'dark' || theme === 'light') hostTheme = theme;
   const root = document.documentElement;
-  root.setAttribute('data-theme', theme);
-  root.style.colorScheme = theme;
+  const system = themePreference === 'system';
+  const active = system ? hostTheme : themePreference;
+  if (active) root.setAttribute('data-theme', active);
+  else root.removeAttribute('data-theme');
+  root.style.colorScheme = active;
+  for (const [key, value] of hostColors) root.style.setProperty(key, system ? value : '');
 }
 
 export function applyHostStyleVariables(
@@ -536,8 +555,11 @@ export function applyHostStyleVariables(
   root: HTMLElement = document.documentElement,
 ): void {
   for (const [key, value] of Object.entries(vars)) {
-    if (value !== undefined) {
-      root.style.setProperty(key, value);
+    if (value === undefined || !key.startsWith('--')) continue;
+    if (key.startsWith('--color-')) {
+      hostColors.set(key, value);
+      if (themePreference !== 'system') continue;
     }
+    root.style.setProperty(key, value);
   }
 }

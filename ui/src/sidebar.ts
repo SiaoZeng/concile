@@ -1,9 +1,9 @@
 import { getLocale, t } from './i18n';
-import { escapeHtml } from './markdown';
-import { D, H, S, ST, store } from './state';
+import { icon } from './visual';
+import { D, H, revealConversation, S, ST, store } from './state';
 import type { Room } from './types';
 import { exportRoom } from './room_io_ui';
-import { confirmDialog, deferPanelRefreshOnBlur, formatRelativeAge, formatTime, showToast } from './utils';
+import { mk, confirmDialog, deferPanelRefreshOnBlur, formatRelativeAge, formatTime, showToast } from './utils';
 
 /**
  * Focuses the row of `roomId`, or its ⋮ trigger (rows are rebuilt, so both are looked up). The row takes the
@@ -307,6 +307,7 @@ function buildConversationRow(r: Room): HTMLDivElement {
   item.setAttribute('role', 'button');
   const activateRow = () => {
     if (S.renamingRoomId === r.room_id) return;
+    revealConversation();
     if (r.unread) {
       // set_room_flags returns the snapshot of this room -> single round-trip switches + marks read.
       if (!isActive) H.markSwitchingRoom(r.room_id);
@@ -377,10 +378,11 @@ function buildConversationRow(r: Room): HTMLDivElement {
   }
   item.appendChild(tb);
 
-  // Idle right-side indicator (running 4-dot glyph or age like "6h")
+  // Activity or last update at the right edge.
   const metaRight = document.createElement('span');
   metaRight.className = `room-age${isRunning ? ' running' : ''}`;
-  metaRight.textContent = isRunning ? '⣿' : formatRelativeAge(r.updated_at);
+  if (isRunning) metaRight.append(icon('pulse'));
+  else metaRight.textContent = formatRelativeAge(r.updated_at);
   metaRight.title = isRunning ? t('sidebar.agentsWorking') : formatTime(r.updated_at);
   item.appendChild(metaRight);
 
@@ -519,7 +521,8 @@ export function updateSidebar(): void {
     const toggle = document.createElement('button');
     toggle.type = 'button';
     toggle.className = 'proj-toggle';
-    toggle.innerHTML = `<span class="proj-folder">${isCollapsed ? '▸' : '▾'} 📁</span><span class="proj-name">${escapeHtml(projName)}</span>`;
+    toggle.setAttribute('aria-expanded', String(!isCollapsed));
+    toggle.append(mk('span', 'proj-folder', isCollapsed ? '▸' : '▾'), icon('folder'), mk('span', 'proj-name', projName));
     toggle.onclick = () => {
       if (S.collapsedProjects.has(wsPath)) S.collapsedProjects.delete(wsPath);
       else S.collapsedProjects.add(wsPath);

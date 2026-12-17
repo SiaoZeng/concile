@@ -1,3 +1,6 @@
+import { icon } from './visual';
+import { submitComposer } from './composer';
+import { mountActivity } from './activity';
 import { getLocale, normalizeLocale, readStoredLocale, setLocale, t } from './i18n';
 import { escapeHtml } from './markdown';
 import { ScrollController } from './scroll';
@@ -6,16 +9,22 @@ import { pickImportFile } from './room_io_ui';
 import { openSearch } from './search';
 import { copyTextToClipboard, mk } from './utils';
 
+function renderEmptyRoom(): void {
+  D.elEmptyZone.innerHTML = `<h2>${escapeHtml(t('empty.title'))}</h2><p>${t('empty.bodyHtml')}</p>`;
+  D.elEmptyZone.prepend(icon('logo'));
+}
+
 export function updateShellLocale(): void {
   if (!S.shellMounted) return;
   D.elBrand.textContent = t('sidebar.projects');
   D.elVersion.textContent = t('sidebar.version', { version: CONCILE_VERSION });
   D.elNewChatBtn.title = t('sidebar.newChatTitle');
+  D.elSearchBtn.replaceChildren(icon('search'), t('shell.search'), mk('kbd', '', '⌘ K'));
   D.elSearchBtn.title = t('search.open');
   D.elSearchBtn.setAttribute('aria-label', t('search.open'));
   D.elImportBtn.title = t('roomio.import');
   D.elImportBtn.setAttribute('aria-label', t('roomio.import'));
-  D.elEmptyZone.innerHTML = `<h2>${escapeHtml(t('empty.title'))}</h2><p>${t('empty.bodyHtml')}</p>`;
+  renderEmptyRoom();
   D.elJumpBtn.textContent = t('canvas.jumpBottom');
   D.elComposerTa.placeholder = t('composer.placeholder');
   D.elComposerTa.setAttribute('aria-label', t('a11y.composer'));
@@ -56,7 +65,15 @@ export function mountShell(): void {
   if (!root) return;
   root.innerHTML = '';
 
-  // 1. Sidebar (Antigravity-style Projects tree + 8-item conversation menu)
+  // Keep project navigation out of the way when the host narrows the app.
+  matchMedia('(min-width: 1000px)').addEventListener('change', e => {
+    S.sidebarOpen = e.matches;
+    if (ST.currentRoom) {
+      H.updateSidebar();
+      H.updateHeader();
+    }
+  });
+  // 1. Project navigation
   D.elSidebar = mk('aside', 'sidebar');
   D.elSidebar.setAttribute('role', 'navigation');
   D.elSidebar.setAttribute('aria-label', t('a11y.sidebar'));
@@ -71,6 +88,7 @@ export function mountShell(): void {
     void H.createConversationInProject(ST.currentRoom?.workspace_path || ST.catalog?.workspaces?.[0] || '');
   };
   D.elSearchBtn = mk('button', 'sidebar-plus-btn sidebar-search-btn', '⌕');
+  D.elSearchBtn.replaceChildren(icon('search'), t('shell.search'), mk('kbd', '', '⌘ K'));
   D.elSearchBtn.title = t('search.open');
   D.elSearchBtn.setAttribute('aria-label', t('search.open'));
   D.elSearchBtn.setAttribute('aria-keyshortcuts', 'Control+K Meta+K');
@@ -79,7 +97,9 @@ export function mountShell(): void {
   D.elImportBtn.title = t('roomio.import');
   D.elImportBtn.setAttribute('aria-label', t('roomio.import'));
   D.elImportBtn.onclick = () => pickImportFile();
-  sHead.append(D.elBrand, D.elVersion, D.elSearchBtn, D.elImportBtn, D.elNewChatBtn);
+  const wordmark = mk('div', 'wordmark');
+  wordmark.append(icon('logo'), t('shell.brand'));
+  sHead.append(D.elBrand, D.elImportBtn, D.elNewChatBtn);
 
   D.elRoomList = mk('div', 'room-list');
   // Arrow keys move between conversations (each row is a focusable button).
@@ -93,7 +113,7 @@ export function mountShell(): void {
     e.preventDefault();
     rows[next]?.focus();
   });
-  D.elSidebar.append(sHead, D.elRoomList);
+  D.elSidebar.append(wordmark, D.elSearchBtn, sHead, D.elRoomList, D.elVersion);
 
   // Close floating 3-dot context menu on outside click or Escape
   document.addEventListener('click', (e) => {
@@ -141,7 +161,7 @@ export function mountShell(): void {
   D.elCanvasContent = mk('div', 'canvas-content');
 
   D.elEmptyZone = mk('div', 'empty');
-  D.elEmptyZone.innerHTML = `<h2>${escapeHtml(t('empty.title'))}</h2><p>${t('empty.bodyHtml')}</p>`;
+  renderEmptyRoom();
 
   D.elHistoryZone = mk('div', 'history-zone');
   // A log, announced selectively: new replies and seat status go to the polite live region (`announce`),
@@ -265,16 +285,18 @@ export function mountShell(): void {
     }
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && (e as any).keyCode !== 229) {
       e.preventDefault();
-      void H.handleSend();
+      submitComposer();
     }
   };
 
   D.elComposerActions = mk('div', 'composer-actions');
 
-  cBox.append(D.elComposerTa, D.elComposerActions);
-  composer.append(D.elSlashPopup, D.elMentionBar, D.elAttachmentBar, D.elAttachInput, cBox);
+  cBox.append(D.elMentionBar, D.elComposerTa, D.elComposerActions);
+  composer.append(D.elSlashPopup, D.elAttachmentBar, D.elAttachInput, cBox);
 
-  main.append(D.elHeader, D.elProviderSlot, D.elBannerSlot, canvasWrap, composer);
+  main.append(D.elHeader);
+  mountActivity(main);
+  main.append(D.elBannerSlot, D.elProviderSlot, canvasWrap, composer);
   D.elLiveRegion = mk('div', 'sr-only');
   D.elLiveRegion.setAttribute('role', 'status');
   D.elLiveRegion.setAttribute('aria-live', 'polite');

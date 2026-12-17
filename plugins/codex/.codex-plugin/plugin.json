@@ -1,6 +1,6 @@
 {
   "name": "concile",
-  "version": "1.5.3",
+  "version": "1.6.0",
   "description": "Standalone Multi-Provider Chat (Antigravity + ChatGPT/Codex + Claude Code + Hermes) with shared workspace access and synchronized history.",
   "author": {
     "name": "Jan"
@@ -22,6 +22,9 @@
       "開啟 Concile 多模型協作對話",
       "Öffne den Concile Multi-Provider Chat"
     ],
-    "brandColor": "#1A73E8"
+    "brandColor": "#872D46",
+    "brandColorDark": "#E4BC72",
+    "composerIcon": "./assets/logo.svg",
+    "logo": "./assets/logo.svg"
   }
 }

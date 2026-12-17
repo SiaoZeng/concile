@@ -101,7 +101,9 @@ const downloadPath = process.argv[4];
   await page.waitForFunction(() => !document.querySelector('dialog.search-dialog'));
   assert.ok(await page.evaluate(() => document.activeElement?.classList.contains('room-item')), 'focus returned to the opener');
 
-  // 4b. Jump to a hit in this chat: the revealed message keeps the focus (the dialog's focus return runs first).
+  // 4b. Searching from Providers must reveal the conversation and focus the matching message.
+  await page.locator('#concile-providers').click();
+  assert.equal(await page.locator('#concile-composer').isVisible(), false);
   await page.keyboard.press('ControlOrMeta+k');
   await dlg.waitFor({ timeout: 5000 });
   await page.keyboard.type('needle');

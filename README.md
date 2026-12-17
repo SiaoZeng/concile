@@ -1,15 +1,17 @@
 <div align="center">
 
+<img src="concile/logo.svg" width="76" height="76" alt="" />
+
 # Concile
 
 **Standalone Multi-Provider AI Group Chat & Consensus Workspace**  
 for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and **Hermes Desktop / CLI**
 
-[![Version](https://img.shields.io/badge/version-1.5.3-1A73E8)](#)
+[![Version](https://img.shields.io/badge/version-1.6.0-1A73E8)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-3776AB)](#)
 [![Protocol](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
-[![UI Bundle](https://img.shields.io/badge/UI%20bundle-475.6%20KiB%20CSP--safe-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc--26-acyclic-typescript-modules)
+[![UI Bundle](https://img.shields.io/badge/UI%20bundle-513.9%20KiB%20CSP--safe-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc)
 [![CI](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml)
 
 <p>
@@ -25,6 +27,8 @@ for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and
 ## Overview
 
 **Concile** lets you run **Antigravity**, **ChatGPT / Codex**, **Claude Code**, **Pi Coding Agent**, **OpenCode (ACP)**, **Antigravity/Hermes ACP**, **Hermes Agent**, your own **ACP agents** and **OpenAI-compatible HTTP endpoints** (local or remote) side by side inside a single synchronized group-chat room on your local workspace.
+
+![Sample group chat in Matte with the activity panel open](docs/images/room-matte.png)
 
 ### Which mode should I use?
 
@@ -46,6 +50,10 @@ When Auto pauses, choose **Reply** to edit your message and check the recipients
 
 ### Features
 
+- Choose **System**, **Light** or **Dark** beside the language switch. System follows the host theme when available and otherwise uses the operating system. The browser saves your preference locally when permitted.
+- Under **Providers → Room settings → Room design**, choose **Matte** (default) or **Metal**. The design is shared across clients using the same Concile database. Light and dark mode remain independent.
+- Switch between **Chat** and **Split** without losing your draft. **Activity** shows waiting seats, their reported context and effective access where known. **Providers** opens the seat list, instances and room settings. Expand a row to edit it. Review the model and access before enabling a newly added seat.
+- Pick recipients with **@**. The send button reflects the current route. Choose the conversation mode and round limit above the transcript. Use the control on an individual response to steer or stop just that seat.
 - **Single-Layer Anti-Recursion & Lean MCP Diet:** `concile` MCP lives strictly on the host layer (`CONCILE_CHILD_SEAT=1` prevents child seats from spawning recursive Concile servers), and rooms default to `Lean MCPs` (toggleable to `Full MCPs` per room) with quick room-wide Effort & `/compact` controls.
 - **Shared Cross-Host State:** All desktop hosts share one local SQLite WAL database (`~/.concile/concile.db`, created empty on first launch) through a user-private single-owner worker (`~/.concile/run/worker.sock`, `0700`/`0600`).
 - **Zero External Python Runtime Dependencies:** Runs cleanly on pure **Python 3.9+ stdlib** and ships a pre-built, single-file, zero-network UI (`ui/dist/concile.html`, strict CSP `default-src 'none'`).
@@ -54,18 +62,24 @@ When Auto pauses, choose **Reply** to edit your message and check the recipients
 - **Model context** — Set the requested Codex window, an Antigravity ACP budget and [automatic compaction thresholds](docs/compaction-strategies.md) by provider instance and model. The context indicator shows the last window reported by the provider.
 - Interactive ACP Autopilot turns warn after five quiet minutes and pause after fifteen without progress. Active tools and pending approvals are exempt. Set `CONCILE_IDLE_TIMEOUT=0` to allow extended silence.
 - When a seat explicitly requests discussion or hands work to a busy peer in a different round, Autopilot tries live steering where supported. After 15 minutes it reports the delay or lets the requester take one independent step within the round limit. The busy turn keeps running. Set `CONCILE_AUTOPILOT_DISCUSS_WAIT_S=0` to disable this deadline.
-- **Built-in Live Multilingual UI (`EN` / `DE` / `zh-TW`):** Instant language switching in the header (`🌐 EN` / `🌐 DE` / `🌐 繁中`), via `?lang=en|de|zh-TW`, Hermes `/concile lang <locale>`, or `CONCILE_LANG`.
+- **Built-in Live Multilingual UI (`EN` / `DE` / `zh-TW`):** Instant language switching in the header (`EN` / `DE` / `繁中`), via `?lang=en|de|zh-TW`, Hermes `/concile lang <locale>`, or `CONCILE_LANG`.
 
 ---
 
 **Unreleased** · Switching rooms preserves drafts and selected attachments until you close the UI. A quota-blocked final handoff offers a pause you can resume. [Changelog](CHANGELOG.md#unreleased)
 
-## What's New in 1.3.0
+## What's new in 1.6.0
+
+**Matte** uses solid burgundy and gold. **Metal** adds a lacquered header, gold highlights and geometric details. [See Metal in room settings](docs/images/room-metal.png). Your room keeps the same design when you switch hosts. System, Light and Dark follow your local preference.
+
+Use **Providers** to review seats and access. The original provider icons are embedded in the app and work offline. The sidebar, app icon and plugin manifests now share the same Concile mark. [Update an existing installation](docs/INSTALLATION.md#updating-the-desktop-plugins) or [check CLI compatibility](docs/PROVIDERS_AND_SLASH.md#cli-compatibility-checks).
+
+## Search, export and other tools
 
 - **Full-text search:** `Ctrl+K` (`Cmd+K` on macOS) or the ⌕ button searches this chat or all chats, with highlighted snippets; substring matching also finds words inside German compounds and Chinese text.
 - **Room export & import:** export a chat as a JSON document from the room menu (sent in chunks, so hosts that cap tool results at 1 MiB still export rooms up to 8 MiB; secrets are redacted); import it from the sidebar (⇪) as a new, **quarantined** room: every seat `read-only`, Autopilot off, no workspace (you pick one), lean MCP profile.
 - **Notifications & accessibility:** in-app notices (toast and screen reader) when a turn ends or a seat waits for you, optional browser notifications from the header bell (🔔); landmarks, live regions, keyboard-operable menus, tabs and dialogs.
-- **Cost dashboard & diff viewer:** the header button ¤ shows replies, tokens and reported cost per seat and per provider instance; the worktree patch preview shows per-file diffs, inline or side by side, and large files must be opened before **Apply**.
+- **Cost dashboard & diff viewer:** the chart button in the header shows replies, tokens and reported cost per seat and per provider instance; the worktree patch preview shows per-file diffs, inline or side by side, and large files must be opened before **Apply**.
 - **Provider instances:** several instances per driver (e.g. two Pi seats with different settings), **custom ACP agents** (your own command and arguments), and the **OpenAI-compatible HTTP driver** for llama.cpp, MLX, Ollama, vLLM or hosted `/v1` APIs (read-only seats). Secrets are stored only as references (`env:NAME`, `keychain:SERVICE:ACCOUNT`); environment variables that could inject code (e.g. `LD_PRELOAD`, `DYLD_*`, `NODE_OPTIONS`, `GIT_CONFIG_*`) are refused.
 - **Retries & usage limits:** failed provider turns are retried per instance policy (`openai_http`: 3 attempts, honouring `Retry-After`; CLI drivers: off by default); the Autopilot stops on a usage limit reported by the provider and names the reset time when it is known.
 - **Database care:** versioned schema migrations with an automatic backup first, `--backup`, `--maintenance [--vacuum]` and the opt-in `--maintenance --reredact-events`, which applies today's secret redaction to older stored messages.
@@ -158,7 +172,7 @@ Full provider capability matrix, provider instances, retry policy and every slas
 
 | Metric (benchmark baseline of 1.3.0) | Value |
 |---|---:|
-| Single-file UI bundle (`ui/dist/concile.html`) | **`475.6 KiB`** (budget `512 KiB`) |
+| Single-file UI bundle (`ui/dist/concile.html`) | **`513.9 KiB`** (budget `520 KiB`) |
 | 2-seat parallel turn overhead (mock providers) | **`4.0 ms`** / `25` write transactions |
 | 4-seat parallel turn overhead (mock providers) | **`7.8 ms`** / `46` write transactions |
 | Autopilot, 2 seats × 2 rounds | **`10.0 ms`** / `52` write transactions |

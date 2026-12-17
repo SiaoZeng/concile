@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" width="56" height="56" alt="" />
+
 # Concile: Antigravity plugin
 
 Concile adds a **full-page "Concile" tab in the Antigravity sidebar** and an entry in the
@@ -9,6 +11,10 @@ Hermes side by side as seats of one local group chat.
 - **Runtime:** `runtime/` holds the stdlib-only Python server. The installer either symlinks it
   to your checkout or copies it there with `--copy-runtime`.
 - **Data:** the database is shared across all hosts in `~/.concile` (SQLite WAL, private `0700`).
+
+## Appearance
+
+Choose **Providers → Room settings → Room design** for Matte (default) or Metal. System, Light and Dark in the header apply independently. After an update, rerun the plugin installer with your original flags to refresh the sidebar icon and version. Reopen Concile to load the new bundle.
 
 ## Starting a conversation
 
