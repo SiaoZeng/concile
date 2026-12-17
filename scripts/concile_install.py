@@ -220,6 +220,8 @@ def install_codex(opts: Options) -> str:
     }}}
     if not opts.dry_run:
         (dest / ".codex-plugin").mkdir(parents=True, exist_ok=True)
+    atomic_write(dest / "assets" / "logo.svg", (src / "assets" / "logo.svg").read_text(encoding="utf-8"),
+                 backup=False, dry_run=opts.dry_run)
     atomic_write(dest / ".codex-plugin" / "plugin.json", versioned_manifest(src / ".codex-plugin" / "plugin.json"),
                  backup=False, dry_run=opts.dry_run)
     atomic_write(dest / "skills" / "concile" / "SKILL.md",

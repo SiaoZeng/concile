@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
 from concile.context_coverage import merge_receipts, remap_receipts, reserve_gap, rewind_coverage
 from concile.db_schema import (
+    ROOM_DESIGNS,
     UNLIMITED_AUTO_MAX_ROUNDS,
     VALID_ACCESS_MODES,
     VALID_AUTO_MODES,
@@ -35,6 +36,28 @@ from concile.redaction import (
     validate_id,
 )
 from concile.workspace_evidence import capture_rewind_base
+
+
+# UI preference, scoped to the local room (excluded from exports). Read in the
+# same statement as the room so listing many rooms needs no extra round trips.
+_ROOM_SELECT = "SELECT rooms.*, (SELECT value FROM meta WHERE key = 'design:' || rooms.room_id) AS design FROM rooms"
+
+
+def _room_row(conn: sqlite3.Connection, rid: str) -> Optional[sqlite3.Row]:
+    return conn.execute(_ROOM_SELECT + " WHERE room_id = ?", (rid,)).fetchone()
+
+
+def _latest_room_row(conn: sqlite3.Connection) -> Optional[sqlite3.Row]:
+    return conn.execute(_ROOM_SELECT + " ORDER BY updated_at DESC LIMIT 1").fetchone()
+
+
+def _save_design(conn: sqlite3.Connection, rid: str, design: Optional[str], now: float) -> None:
+    if design in ROOM_DESIGNS:
+        conn.execute(
+            "INSERT INTO meta(key,value,updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            ("design:" + rid, design, now),
+        )
 
 
 class RoomNotFoundError(ValueError):
@@ -133,6 +156,7 @@ class EventLogRoomsMixin:
             "conversation_id": row["conversation_id"],
             "active_seats": active_seats,
             "seat_configs": seat_configs,
+            "design": row["design"] if "design" in keys and row["design"] in ROOM_DESIGNS else "matte",
             "layout": row["layout"] if row["layout"] in VALID_LAYOUTS else "stream",
             # Fail closed like `sanitize_seat_configs`: an unknown stored mode never widens access.
             "default_access_mode": row["default_access_mode"] if row["default_access_mode"] in VALID_ACCESS_MODES else "read-only",
@@ -195,7 +219,7 @@ class EventLogRoomsMixin:
                 for r in conn.execute("SELECT DISTINCT room_id FROM runs WHERE status = 'running'").fetchall()
             }
             rows = conn.execute(
-                "SELECT * FROM rooms ORDER BY archived ASC, pinned DESC, updated_at DESC LIMIT ?",
+                _ROOM_SELECT + " ORDER BY archived ASC, pinned DESC, updated_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
         return [self._row_to_room(r, has_running=(r["room_id"] in running_ids)) for r in rows]
@@ -205,7 +229,7 @@ class EventLogRoomsMixin:
         if not rid:
             return None
         with self._read() as conn:
-            row = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+            row = _room_row(conn, rid)
             if not row:
                 return None
             has_run = self._has_running(conn, rid)
@@ -242,7 +266,7 @@ class EventLogRoomsMixin:
 
     def latest_room(self) -> Optional[Dict[str, Any]]:
         with self._read() as conn:
-            row = conn.execute("SELECT * FROM rooms ORDER BY updated_at DESC LIMIT 1").fetchone()
+            row = _latest_room_row(conn)
             return self._row_to_room(row, has_running=self._has_running(conn, row["room_id"])) if row else None
 
     @staticmethod
@@ -254,7 +278,7 @@ class EventLogRoomsMixin:
 
     def set_plan_mode(self, room_id: str, handles: Sequence[str], enabled: bool) -> None:
         with self._write() as conn:
-            row = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (room_id,)).fetchone()
+            row = _room_row(conn, room_id)
             if row is None:
                 raise ValueError(f"Unknown room: {room_id}")
             configs = self._row_to_room(row)["seat_configs"]
@@ -276,7 +300,7 @@ class EventLogRoomsMixin:
         if not rid:
             return None
         with self._write() as conn:
-            row = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+            row = _room_row(conn, rid)
             if not row:
                 return None
             new_pinned = int(row["pinned"]) if pinned is None else (1 if pinned else 0)
@@ -288,7 +312,7 @@ class EventLogRoomsMixin:
                 "UPDATE rooms SET pinned = ?, unread = ?, archived = ? WHERE room_id = ?",
                 (new_pinned, new_unread, new_archived, rid),
             )
-            updated = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+            updated = _room_row(conn, rid)
             has_run = self._has_running(conn, rid)
         return self._row_to_room(updated, has_running=has_run)
 
@@ -350,7 +374,7 @@ class EventLogRoomsMixin:
             raise ValueError(f"Directory does not exist: {extra_dir!r}")
         now = time.time()
         with self._write() as conn:
-            row = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+            row = _room_row(conn, rid)
             if row is None:
                 raise ValueError(f"Unknown room_id: {rid}")
             room = self._row_to_room(row)
@@ -361,7 +385,7 @@ class EventLogRoomsMixin:
                 "UPDATE rooms SET extra_dirs_json = ?, updated_at = ? WHERE room_id = ?",
                 (json.dumps(dirs, ensure_ascii=False), now, rid),
             )
-            updated = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+            updated = _room_row(conn, rid)
             return self._row_to_room(updated, has_running=self._has_running(conn, rid))
 
     def worktree_binding(self, room_id: str, seat: str) -> str:
@@ -407,7 +431,7 @@ class EventLogRoomsMixin:
                 "UPDATE rooms SET worktree_enabled=?, primary_writer=?, updated_at=? WHERE room_id=?",
                 (int(enabled), primary_writer, now, rid),
             )
-            row = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+            row = _room_row(conn, rid)
             if row is None:
                 raise ValueError(f"Unknown room_id: {rid}")
             return self._row_to_room(row, has_running=self._has_running(conn, rid))
@@ -475,6 +499,7 @@ class EventLogRoomsMixin:
         workspace_path: Optional[str] = None,
         seat_configs: Optional[Sequence[Dict[str, Any]]] = None,
         layout: Optional[str] = None,
+        design: Optional[str] = None,
         default_access_mode: Optional[str] = None,
         serial_writers: Optional[bool] = None,
         mcp_profile: Optional[str] = None,
@@ -505,11 +530,7 @@ class EventLogRoomsMixin:
         clean_cfgs = sanitize_seat_configs(seat_configs) if seat_configs is not None else None
 
         with self._write() as conn:
-            existing: Optional[sqlite3.Row] = None
-            if rid:
-                existing = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
-            else:
-                existing = conn.execute("SELECT * FROM rooms ORDER BY updated_at DESC LIMIT 1").fetchone()
+            existing = _room_row(conn, rid) if rid else _latest_room_row(conn)
 
             now = time.time()
             if existing is not None:
@@ -612,6 +633,7 @@ class EventLogRoomsMixin:
                                 (room["room_id"],),
                             )
                 new_active = [c["handle"] for c in new_cfgs if c.get("enabled")]
+                _save_design(conn, room["room_id"], design, now)
                 new_layout = clean_layout or room["layout"]
                 new_access = clean_access or room["default_access_mode"]
                 new_serial = bool(serial_writers) if serial_writers is not None else bool(room.get("serial_writers", False))
@@ -643,7 +665,7 @@ class EventLogRoomsMixin:
                         room["room_id"],
                     ),
                 )
-                row = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (room["room_id"],)).fetchone()
+                row = _room_row(conn, room["room_id"])
                 has_run = self._has_running(conn, room["room_id"])
                 return self._row_to_room(row, has_running=has_run)
 
@@ -693,7 +715,8 @@ class EventLogRoomsMixin:
                     now,
                 ),
             )
-            row = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (new_rid,)).fetchone()
+            _save_design(conn, new_rid, design, now)
+            row = _room_row(conn, new_rid)
             return self._row_to_room(row)
 
     def create_room(
@@ -792,6 +815,7 @@ class EventLogRoomsMixin:
             return False
         with self._write() as conn:
             conn.execute("DELETE FROM seat_leases WHERE room_id = ?", (rid,))
+            conn.execute("DELETE FROM meta WHERE key = ?", ("design:" + rid,))
             cur = conn.execute("DELETE FROM rooms WHERE room_id = ?", (rid,))
             deleted = cur.rowcount > 0
         if deleted:

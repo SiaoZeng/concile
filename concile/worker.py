@@ -59,7 +59,7 @@ def compute_code_fingerprint(root: Optional[Path] = None) -> str:
     # (e.g. `compat.json`) included; relative paths keep equally named files in subpackages apart.
     runtime = sorted(
         path for path in package.rglob("*")
-        if path.suffix in (".py", ".json") and "__pycache__" not in path.parts and path.is_file()
+        if path.suffix in (".py", ".json", ".svg") and "__pycache__" not in path.parts and path.is_file()
     )
     candidates = [base / "concile_server.py", *runtime]
     for path in candidates:

@@ -1,6 +1,7 @@
 import type { Room } from './types';
 import { getLocale, t } from './i18n';
-import { canAttachComposerQueuedNote, D, editDraft, getBusySeats, H, pruneStoppingRoom, reportDraftError, roomDraft, S, ST } from './state';
+import { icon } from './visual';
+import { composerQueuedNoteRun, D, editDraft, getBusySeats, H, pruneStoppingRoom, reportDraftError, roomDraft, S, ST } from './state';
 import {
   confirmDialog,
   decodeHtmlEntities,
@@ -11,8 +12,8 @@ import {
   providerBadgeMeta,
   resolvePreviewTargets,
   seatSupportsLiveSteer,
-  shortModelTag,
   showToast,
+  stripModelPath,
 } from './utils';
 
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
@@ -143,6 +144,36 @@ export function updateAttachmentBar(): void {
   }
 }
 
+// A hint drafted against a running or waiting seat must not silently turn into a
+// fresh request when the seat finishes, starts, or moves to a different turn.
+const bindings = new WeakMap<ReturnType<typeof roomDraft>, { names: string; key: string }>();
+let submitLabel = '';
+let reviewRoute = false;
+
+export function submitComposer(): void {
+  if (!ST.currentRoom || S.dispatching) return;
+  updateRoutePreview();
+  if (!reviewRoute) {
+    void H.handleSend();
+    return;
+  }
+  const roomId = ST.currentRoom.room_id;
+  const draft = roomDraft(roomId);
+  const revision = draft.revision;
+  const preview = S.lastRoutePreviewText;
+  void confirmDialog({
+    title: t('composer.recheck'),
+    body: D.elRoutePreview.textContent || '',
+    confirmLabel: t('composer.recheck'),
+  }).then(ok => {
+    if (ok && ST.currentRoom?.room_id === roomId && S.drafts.get(roomId) === draft &&
+      draft.revision === revision && preview === S.lastRoutePreviewText) {
+      bindings.delete(draft);
+      updateRoutePreview();
+      D.elComposerTa.focus();
+    }
+  });
+}
 
 export function updateRoutePreview(): void {
   if (!ST.currentRoom) return;
@@ -222,23 +253,26 @@ export function updateRoutePreview(): void {
   const hasDraftAttachments = Boolean(
     draftIds && draftIds.size > 0 && ST.roomAttachments.some((a) => draftIds.has(a.attachment_id)),
   );
-  const allTargetsQueued =
-    isMention &&
-    !activeSlash &&
-    !hasDraftAttachments &&
-    targets.length > 0 &&
-    canAttachComposerQueuedNote(targets.map((cfg) => cfg.handle));
-  const willLiveSteer =
-    isMention &&
-    !activeSlash &&
-    !hasDraftAttachments &&
-    !allTargetsQueued &&
-    targets.length === 1 &&
-    seatSupportsLiveSteer(targets[0].handle, targets[0].provider) &&
-    ST.activeRuns.some((r) => {
-      const st = r.seat_states?.[targets[0].handle]?.status;
-      return st === 'running' || st === 'streaming';
-    });
+  const canGuide = isMention && !activeSlash && !hasDraftAttachments;
+  const queuedRun = canGuide && composerQueuedNoteRun(targets.map((cfg) => cfg.handle));
+  const allTargetsQueued = Boolean(queuedRun);
+  const guidanceRun = queuedRun || (
+    canGuide && targets.length === 1 && seatSupportsLiveSteer(targets[0].handle, targets[0].provider) &&
+    ST.activeRuns.find((r) => {
+      const status = r.seat_states?.[targets[0].handle]?.status;
+      return r.status === 'running' && (status === 'running' || status === 'streaming');
+    })
+  );
+  const willLiveSteer = guidanceRun && !allTargetsQueued;
+  const draft = roomDraft(ST.currentRoom.room_id);
+  const bound = bindings.get(draft);
+  const key = guidanceRun ? JSON.stringify([guidanceRun.run_id, allTargetsQueued,
+    targets.map(({ handle }) => guidanceRun.seat_states[handle]?.turn_id)]) : '';
+  reviewRoute = !activeSlash && isMention && bound?.names === names && bound.key !== key;
+  if (!reviewRoute) {
+    if (key) bindings.set(draft, { names, key });
+    else bindings.delete(draft);
+  }
   const skipBusy = Boolean(activeSlash && (activeSlash.cmd === 'steer' || activeSlash.cmd === 'stop' || activeSlash.cmd === 'btw'));
   const groupQueued = group && targets.length > 0 && ST.activeRuns.some((r) =>
     r.status === 'running' && Object.values(r.seat_states || {}).some((st) => st.auto_mode === 'group'));
@@ -254,11 +288,17 @@ export function updateRoutePreview(): void {
   const until = !activeSlash && !statusSuffix && ST.currentRoom.auto_mode === 'complete';
   const nextText = `${base}${singleSeatHint}${goalSerialHint}${statusSuffix}`
     + (until ? ' · ' + t('composer.untilHint') : '');
-  const tone = isUnmatchedMention || isSerialGoalWarn ? 'warn' : allTargetsQueued || willLiveSteer ? 'info' : 'normal';
-  const cacheKey = `${tone}|${nextText}`;
+  const tone = reviewRoute || isUnmatchedMention || isSerialGoalWarn ? 'warn' : allTargetsQueued || willLiveSteer ? 'info' : 'normal';
+  submitLabel = reviewRoute ? t('composer.recheck')
+    : allTargetsQueued ? t('msg.queuedNoteBtn')
+    : willLiveSteer ? t('msg.steerBtn')
+    : !activeSlash && (groupQueued || busyTargets.length) ? t('composer.enqueue') : t('composer.send');
+  const button = D.elComposerActions.querySelector('.btn-primary');
+  if (button && !S.dispatching && button.textContent !== submitLabel) button.textContent = submitLabel;
+  const cacheKey = `${tone}|${reviewRoute}|${nextText}`;
   if (cacheKey !== S.lastRoutePreviewText) {
     S.lastRoutePreviewText = cacheKey;
-    D.elRoutePreview.textContent = nextText;
+    D.elRoutePreview.textContent = reviewRoute ? `${t('composer.turnChanged')} ${nextText}` : nextText;
     D.elRoutePreview.style.color =
       tone === 'warn'
         ? 'var(--color-text-warning, #9a6700)'
@@ -274,7 +314,7 @@ function formatCompactTokens(n: number): string {
   return String(Math.round(n));
 }
 
-export function summarizeSeatContext(usage: Record<string, any> | undefined, ctxWin: number): { label: string; level: 'ok' | 'warn' | 'danger' } | null {
+export function summarizeSeatContext(usage: Record<string, any> | undefined, ctxWin: number): { label: string; level: 'ok' | 'warn' | 'danger'; percent?: number } | null {
   if (!usage || typeof usage !== 'object') return null;
   const context = (value: string) => t('composer.context', { value });
   const lastObj = usage.last && typeof usage.last === 'object' ? usage.last : null;
@@ -286,7 +326,7 @@ export function summarizeSeatContext(usage: Record<string, any> | undefined, ctx
   if (ctxWin > 0 && lastTok > 0) {
     const pct = Math.min(999, Math.round((lastTok / ctxWin) * 100));
     const level = pct >= 80 ? 'danger' : pct >= 65 ? 'warn' : 'ok';
-    return { label: context(`${formatCompactTokens(lastTok)}/${formatCompactTokens(ctxWin)} · ${pct}%`), level };
+    return { label: context(`${formatCompactTokens(lastTok)}/${formatCompactTokens(ctxWin)} · ${pct}%`), level, percent: pct };
   }
   if (usage.token_scope === 'thread') {
     return lastTok > 0 ? { label: context(formatCompactTokens(lastTok)), level: 'ok' } : null;
@@ -372,8 +412,9 @@ export function updateMentionBar(): void {
   S.lastMentionKey = key;
 
   D.elMentionBar.innerHTML = '';
+  D.elRunMode.replaceChildren();
   const insertMention = (token: string) => {
-    const cur = D.elComposerTa.value;
+    const cur = D.elComposerTa.value.replace(/^\s*@all[:,]?(?:\s+|$)/i, '');
     const activeSlash = detectActiveSlash(cur);
     const matchedSlash = activeSlash
       ? H.getSlashCatalog().find((c) => c.name === `${activeSlash.cmd} ${activeSlash.sub}`) ||
@@ -389,7 +430,9 @@ export function updateMentionBar(): void {
     updateRoutePreview();
   };
 
-  const slashChip = mk('button', 'mention-chip slash-chip', t('composer.commandsChip'));
+  const slashChip = mk('button', 'mention-chip slash-chip');
+  slashChip.append(icon('cmd'), mk('span', '', t('composer.commandsChip')));
+  slashChip.setAttribute('aria-label', t('composer.commandsChip'));
   slashChip.title = t('composer.commandsTitle');
   slashChip.onclick = () => {
     if (S.slashPopupOpen) {
@@ -408,40 +451,39 @@ export function updateMentionBar(): void {
       H.updateSlashPopup(true);
     }
   };
-  D.elMentionBar.appendChild(slashChip);
 
-  const attachChip = mk('button', 'mention-chip attach-chip', t('composer.attachChip'));
+  const attachChip = mk('button', 'mention-chip attach-chip');
+  attachChip.append(icon('clip'));
+  attachChip.setAttribute('aria-label', t('composer.attachChip'));
   attachChip.title = t('composer.attachTitle');
   attachChip.onclick = () => D.elAttachInput.click();
-  D.elMentionBar.appendChild(attachChip);
 
-  const allChip = mk('button', 'mention-chip', t('composer.allChip'));
-  allChip.onclick = () => {
-    editDraft(D.elComposerTa.value.replace(/^\s*(@[A-Za-z0-9\u4e00-\u9fff._-]+[:,]?(?:\s+|$))+/, ''));
-    D.elComposerTa.focus();
-    updateRoutePreview();
-  };
-  D.elMentionBar.appendChild(allChip);
-
+  const recipients = mk('select', 'recipient-select');
+  recipients.title = t('composer.recipients');
+  recipients.setAttribute('aria-label', recipients.title);
+  recipients.add(new Option('@', ''));
+  recipients.add(new Option(t('composer.allChip'), '@all'));
   for (const cfg of room.seat_configs) {
-    const chip = mk('button', 'mention-chip');
-    if (!cfg.enabled) chip.style.opacity = '0.5';
-    const tag = shortModelTag(cfg);
-    const hRaw = cfg.handle.toLowerCase();
-    const hBase = hRaw.replace(/-\d+$/, '');
-    const tLow = tag.toLowerCase();
-    const useCli =
-      !tag ||
-      tLow === 'default' ||
-      hRaw === tLow ||
-      hBase === tLow ||
-      hRaw.endsWith(`-${tLow}`) ||
-      hRaw.endsWith(`.${tLow}`) ||
-      hBase.endsWith(`-${tLow}`);
-    chip.textContent = useCli ? `@${cfg.handle} · ${providerBadgeMeta(cfg.provider).short}` : `@${cfg.handle} (${tag})`;
-    chip.onclick = () => insertMention(`@${cfg.handle}`);
-    D.elMentionBar.appendChild(chip);
+    if (!cfg.enabled) continue;
+    const token = '@' + cfg.handle;
+    const tag = stripModelPath(cfg.model || '') || cfg.label || providerBadgeMeta(cfg.provider).short;
+    recipients.add(new Option(`${token} · ${tag}`, token));
   }
+  recipients.onchange = () => {
+    const token = recipients.value;
+    recipients.value = '';
+    if (token === '@all') {
+      editDraft(D.elComposerTa.value.replace(/^\s*(@[A-Za-z0-9\u4e00-\u9fff._-]+[:,]?(?:\s+|$))+/, ''));
+      D.elComposerTa.focus();
+      updateRoutePreview();
+    } else if (token) insertMention(token);
+  };
+  const route = mk('div', 'route-line');
+  route.append(recipients, D.elRoutePreview);
+  const tools = mk('div', 'compose-tools');
+  tools.append(attachChip, slashChip);
+  const settings = mk('div', 'compose-settings');
+  D.elMentionBar.append(route, tools, settings);
 
   // Quick room-wide thinking effort switcher
   const enabledSeats = room.seat_configs.filter((c) => c.enabled);
@@ -478,7 +520,7 @@ export function updateMentionBar(): void {
       const next = curRoom.seat_configs.map((s) => (s.enabled ? { ...s, effort: nextEffort } : s));
       void H.saveSeats(next);
     };
-    D.elMentionBar.appendChild(effSel);
+    settings.appendChild(effSel);
   }
 
   // Only show the conversation mode when the server provides it.
@@ -506,8 +548,8 @@ export function updateMentionBar(): void {
       if (curRoom?.room_id !== room.room_id || (curRoom.auto_mode || 'off') === nextAuto) return;
       saveNextRun(curRoom.room_id, { auto_mode: nextAuto });
     };
-    D.elMentionBar.appendChild(autoSel);
-    if (curAuto !== 'off') D.elMentionBar.appendChild(nextRunSelect(room));
+    D.elRunMode.appendChild(autoSel);
+    if (curAuto !== 'off') D.elRunMode.appendChild(nextRunSelect(room));
   }
 
   // Compact context-usage chips with 1-click `/compact`
@@ -542,7 +584,7 @@ export function updateMentionBar(): void {
         prompt: `@${seatHandle} /compact`,
       }).catch(H.handleActionError);
     };
-    D.elMentionBar.appendChild(ctxBtn);
+    settings.appendChild(ctxBtn);
   }
 
   const review = (seat: string, label: string, body: () => string, submit: () => Promise<unknown>, disabled = false) => {
@@ -564,7 +606,7 @@ export function updateMentionBar(): void {
         button.disabled = disabled || getBusySeats().has(seat);
       }
     };
-    D.elMentionBar.appendChild(button);
+    settings.appendChild(button);
   };
   for (const ss of ST.seatSessions) {
     const seat = ss.seat_handle;
@@ -585,7 +627,6 @@ export function updateMentionBar(): void {
     ].join('\n\n'), () => H.dispatch({ action: 'confirm_goal', room_id: room.room_id, goal_id: goal.goal_id,
       expected_goal_revision: goal.revision }));
   }
-  D.elMentionBar.appendChild(D.elRoutePreview);
   updateRoutePreview();
 }
 
@@ -606,8 +647,8 @@ export function updateComposerActions(): void {
   const sendBtn = document.createElement('button');
   sendBtn.className = 'btn btn-primary';
   sendBtn.disabled = S.dispatching;
-  sendBtn.textContent = S.dispatching ? t('composer.sending') : t('composer.send');
-  sendBtn.onclick = () => void H.handleSend();
+  sendBtn.textContent = S.dispatching ? t('composer.sending') : submitLabel || t('composer.send');
+  sendBtn.onclick = submitComposer;
   D.elComposerActions.appendChild(sendBtn);
 
   if (isRunning) {

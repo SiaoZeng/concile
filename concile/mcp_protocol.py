@@ -7,6 +7,8 @@ entrypoint extension).
 
 from __future__ import annotations
 
+import base64
+from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
 from concile import __version__
@@ -14,6 +16,8 @@ from concile.dispatch_models import dispatch_input_schema
 
 SERVER_NAME = "concile"
 SERVER_TITLE = "Concile"
+_LOGO = base64.b64encode(Path(__file__).with_name("logo.svg").read_bytes()).decode("ascii")
+_ICONS = [{"src": f"data:image/svg+xml;base64,{_LOGO}", "mimeType": "image/svg+xml", "sizes": ["any"]}]
 APP_URI = "ui://concile/app.html"
 MIME_MCP_APP = "text/html;profile=mcp-app"
 
@@ -44,7 +48,7 @@ def initialize_result(params: Dict[str, Any], *, tools_enabled: bool = True) -> 
     result: Dict[str, Any] = {
         "protocolVersion": negotiate_protocol_version(params.get("protocolVersion")),
         "capabilities": capabilities,
-        "serverInfo": {"name": SERVER_NAME, "title": SERVER_TITLE, "version": __version__},
+        "serverInfo": {"name": SERVER_NAME, "title": SERVER_TITLE, "version": __version__, "icons": _ICONS},
     }
     if tools_enabled:
         result["instructions"] = SERVER_INSTRUCTIONS
@@ -57,6 +61,7 @@ _OBJECT_OUTPUT: Dict[str, Any] = {"type": "object"}
 TOOLS: List[Dict[str, Any]] = [
     {
         "name": "concile_open",
+        "icons": _ICONS,
         "title": "Concile",
         "description": (
             "Open the Concile multi-provider group chat (Antigravity, Codex, Claude Code, Pi, OpenCode/ACP, "
@@ -154,6 +159,7 @@ TOOLS: List[Dict[str, Any]] = [
 UI_RESOURCE: Dict[str, Any] = {
     "uri": APP_URI,
     "name": "concile-app",
+    "icons": _ICONS,
     "title": "Concile Multi-Provider Chat",
     "description": "Full-page multi-provider group chat (MCP App).",
     "mimeType": MIME_MCP_APP,

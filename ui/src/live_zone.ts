@@ -1,3 +1,5 @@
+import { updateActivity } from './activity';
+import { avatar } from './visual';
 import { getLocale, localizedSeatStatus, t } from './i18n';
 import { escapeHtml, StreamingMarkdownView } from './markdown';
 import { D, editDraft, H, pruneStoppingRoom, reportDraftError, S, ST } from './state';
@@ -22,10 +24,10 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
 
   const head = mk('div', 'msg-head');
 
-  const dot = mk('span', `dot ${providerClass(prov, handle)}`);
+  const dot = avatar(prov);
   const sp = mk('span', 'speaker', `@${handle}`);
   const pMeta = providerBadgeMeta(prov);
-  const pb = mk('span', `provider-badge ${pMeta.cls}`, `${pMeta.icon} ${pMeta.short}`);
+  const pb = mk('span', `provider-badge ${pMeta.cls}`, pMeta.short);
   head.append(dot, sp, pb);
 
   if (st.slash === 'btw') {
@@ -50,6 +52,7 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
   seatStopBtn.style.marginLeft = 'auto';
   seatStopBtn.textContent = '⏹';
   seatStopBtn.title = `${t('menu.stop')} @${handle}`;
+  seatStopBtn.setAttribute('aria-label', seatStopBtn.title);
   seatStopBtn.onclick = () => {
     const stopKey = `${refs.runId}:${handle}`;
     S.stoppingSeats.add(stopKey);
@@ -187,7 +190,14 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
     }
   };
   btn.onclick = sendSteer;
-  steerRow.append(inp, btn);
+  const toggle = mk('button', 'steer-toggle', t('shell.hint', { seat: handle }));
+  toggle.setAttribute('aria-expanded', 'false');
+  toggle.onclick = () => {
+    const open = toggle.getAttribute('aria-expanded') !== 'true';
+    toggle.setAttribute('aria-expanded', String(open));
+    if (open) inp.focus();
+  };
+  steerRow.append(toggle, inp, btn);
   card.appendChild(steerRow);
   refs.steerRow = steerRow;
   refs.steerInput = inp;
@@ -263,6 +273,9 @@ export function reconcileLiveZone(room: Room): void {
   // Remove cards for seats that finished (their committed event is already appended above!)
   for (const [key, refs] of S.liveCards.entries()) {
     if (!activeKeys.has(key)) {
+      if (refs.steerInput?.value) {
+        rescueDraftToComposer(room.room_id, key.slice(refs.runId.length + 1), refs.steerInput.value);
+      }
       refs.card.remove();
       S.liveCards.delete(key);
       S.stoppingSeats.delete(key);
@@ -278,6 +291,10 @@ export function reconcileLiveZone(room: Room): void {
       S.liveCards.set(key, refs);
       D.elLiveZone.appendChild(refs.card);
       announce(t('a11y.seatStatus', { seat: handle, status: localizedSeatStatus(st.status) }), 'seatStatus');
+    }
+    if (st.turn_id && refs.lastTurnId && refs.lastTurnId !== st.turn_id && refs.steerInput?.value) {
+      rescueDraftToComposer(room.room_id, handle, refs.steerInput.value);
+      refs.steerInput.value = '';
     }
     refs.lastTurnId = st.turn_id || refs.lastTurnId;
     refs.lastRawStatus = st.status || refs.lastRawStatus;
@@ -343,7 +360,7 @@ export function reconcileLiveZone(room: Room): void {
       refs.lastThinking = think;
       if (think) {
         refs.thinkingDetails.style.display = 'block';
-        if (wasEmpty && !st.partial_text) refs.thinkingDetails.open = true;
+        if (wasEmpty && !st.partial_text && !st.activity) refs.thinkingDetails.open = true;
         if (refs.thinkingDetails.open) {
           const tb = refs.thinkingBody;
           const nearBottom = tb.scrollHeight - tb.scrollTop - tb.clientHeight < 28;
@@ -390,8 +407,8 @@ export function reconcileLiveZone(room: Room): void {
       refs.isQueued = isQueued;
       const queuedAllowsNote = isQueued && (st.queued_note_mode === 'both' || st.queued_note_mode === 'inline');
       const showSteer = !isStopping && (queuedAllowsNote || (isActive && Boolean(refs.supportsLiveSteer)));
-      // Rescue any unsent inline draft when a non-live-steer seat transitions out of `queued`.
-      if (!showSteer && prevQueued && refs.steerInput && refs.steerInput.value.trim()) {
+      // Never silently repurpose an unsent queue note as an instruction to a running turn.
+      if ((!showSteer || (prevQueued && !isQueued)) && refs.steerInput?.value) {
         const draft = refs.steerInput.value;
         refs.steerInput.value = '';
         rescueDraftToComposer(room.room_id, handle, draft);
@@ -417,6 +434,7 @@ export function reconcileLiveZone(room: Room): void {
     }
   }
   pruneStoppingRoom(room.room_id);
+  updateActivity(room);
   // Batch thinking DOM writes and scroll-to-bottom after all read phases to avoid per-card reflow thrashing.
   for (const item of thinkingScrollUpdates) {
     item.tb.textContent = item.think;

@@ -5,6 +5,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [1.6.0] — 2026-12-17
+
+### Changed
+
+- Choose Matte (default) or Metal in **Providers → Room settings → Room design**. Clients sharing a database share the design per room. The header controls System, Light and Dark independently. Rooms from the Classic preview open in Matte.
+- The same burgundy and gold mark appears in the sidebar, plugin manifests and MCP resources. Provider icons ship inside the offline UI.
+- Chat and Split preserve the draft. The activity panel shows queued seats, reported context usage and effective access when known.
+- Providers has a dedicated view for seats, model settings, instances and room defaults. Newly added seats start disabled. Raising access requires confirmation.
+- The composer previews recipients and distinguishes sending, queueing and steering. A changed steering target requires a new review before submission.
+
+### Fixed
+
+- An explicit room selection takes precedence over a late startup response.
+- Primary actions keep a legible foreground and background when an embedded host provides translucent colors.
+
 ## [1.5.3] — 2026-12-16
 
 ### Changed

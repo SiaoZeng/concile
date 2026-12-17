@@ -128,15 +128,19 @@ bindSearchShortcut();
 bindNotifications();
 
 // Register handlers BEFORE connect()
-app.ontoolinput = () => {
+app.ontoolinput = (input) => {
   mountShell();
+  // Some hosts deliver the opening arguments but only a text result.
+  const target = input?.arguments?.room_id;
+  if (typeof target === 'string' && target.trim()) switchRoom(target.trim());
 };
 
 app.ontoolresult = (result: any) => {
-  if (result?.structuredContent?.room) {
-    applySnapshot(result.structuredContent, 'other');
+  const snap = result?.structuredContent;
+  if (snap?.room?.room_id && Array.isArray(snap.events)) {
+    applySnapshot(snap, 'other');
   } else {
-    void fetchState(undefined, true);
+    void fetchState(snap?.room?.room_id, true);
   }
 };
 
@@ -148,6 +152,7 @@ app.onhostcontextchanged = (ctx: any) => {
 };
 
 async function boot(): Promise<void> {
+  applyDocumentTheme();
   H.mountShell();
   const isHttpPage = window.location.protocol === 'http:' || window.location.protocol === 'https:';
   const isStandaloneWindow = window.parent === window;

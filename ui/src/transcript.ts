@@ -1,3 +1,4 @@
+import { avatar } from './visual';
 import { turnUsage } from './costs';
 import { localizedSeatStatus, t } from './i18n';
 import { escapeHtml, renderMarkdownHtml } from './markdown';
@@ -75,10 +76,10 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
 
       const head = mk('div', 'msg-head');
 
-      const dot = mk('span', `dot ${providerClass(prov, ev.author_seat)}`);
+      const dot = avatar(prov);
       const sp = mk('span', 'speaker', `@${ev.author_seat}`);
       const pMeta = providerBadgeMeta(prov);
-      const pb = mk('span', `provider-badge ${pMeta.cls}`, `${pMeta.icon} ${pMeta.short}`);
+      const pb = mk('span', `provider-badge ${pMeta.cls}`, pMeta.short);
       head.append(dot, sp, pb);
 
       const badge = mk('span', 'pill warn', hasPartial ? t('msg.partialCheckpoint') : t('msg.terminalErrorNotice'));
@@ -163,10 +164,10 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
 
   const head = mk('div', 'msg-head');
 
-  const dot = mk('span', `dot ${providerClass(prov, ev.author_seat)}`);
+  const dot = avatar(prov);
   const sp = mk('span', 'speaker', `@${ev.author_seat}`);
   const pMeta = providerBadgeMeta(prov);
-  const pb = mk('span', `provider-badge ${pMeta.cls}`, `${pMeta.icon} ${pMeta.short}`);
+  const pb = mk('span', `provider-badge ${pMeta.cls}`, pMeta.short);
   head.append(dot, sp, pb);
 
   if (ev.metadata?.slash === 'btw') {

@@ -383,6 +383,7 @@ class ServerDispatchMixin:
         rid = room["room_id"]
         self.orch.log.ensure_room(
             room_id=rid, title=request.title, workspace_path=request.workspace, layout=request.layout,
+            design=request.design,
             default_access_mode=request.access_mode, serial_writers=request.serial_writers,
             mcp_profile=request.mcp_profile, auto_mode=request.auto_mode, auto_max_rounds=request.auto_max_rounds,
             auto_compact=request.auto_compact, must_exist=True,

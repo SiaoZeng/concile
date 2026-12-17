@@ -8,6 +8,7 @@ import {
   jumpToBottom,
   pruneStoppingRoom,
   reportDraftError,
+  revealConversation,
   roomDraft,
   S,
   scrollToEndIfFollowing,
@@ -66,7 +67,7 @@ export async function createConversationInProject(
   H.closeRoomMenu();
   const defaultTitle = t('sidebar.newMultiChatTitle');
   const baseName = workspacePath ? workspacePath.split('/').filter(Boolean).pop() || 'Multi-Chat' : defaultTitle;
-  S.showConfigPanel = false;
+  revealConversation();
   try {
     await dispatch({
       action: 'create_room',
@@ -281,6 +282,11 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
     if (Array.isArray(next.rooms) && typeof next.rooms_hash === 'string') S.roomsHash = next.rooms_hash;
     if (Array.isArray(next.runs) && typeof (next as any).runs_hash === 'string') S.runsHash = (next as any).runs_hash;
   } else {
+    // Both an opening tool result and a dispatch supersede earlier polls,
+    // including the unscoped request issued during MCP initialization.
+    S.stateReqSeq++;
+    S.pollAbort?.abort();
+    S.pollAbort = null;
     // Dispatch/tool-result snapshots carry no cursor token: next poll re-syncs version + rooms + runs.
     S.stateVersion = '';
     S.roomsHash = '';
@@ -715,12 +721,6 @@ async function dispatchMutation(args: Record<string, any>, patch?: SeatWrite['pa
       H.updateSidebar();
     }
   } else if (sc?.room) {
-    // Authoritative snapshot: drop any in-flight (now stale) poll result.
-    S.stateReqSeq++;
-    if (S.pollAbort) {
-      S.pollAbort.abort();
-      S.pollAbort = null;
-    }
     applySnapshot(sc, 'other');
   }
   return sc;

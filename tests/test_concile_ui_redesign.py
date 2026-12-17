@@ -1,0 +1,286 @@
+"""Real bundled UI with deterministic snapshots, no provider calls."""
+
+from test_concile_ui_work import _browser
+
+
+def test_themes_navigation_and_turn_identity():
+    _browser(r"""
+    const html = fs.readFileSync(file, 'utf8');
+    const seats = ['alpha', 'beta', 'dormant'].map((handle, i) => ({
+      handle, provider: 'codex', model: 'example', effort: 'medium',
+      enabled: i !== 2, access_mode: 'read-only'
+    }));
+    const room = {room_id:'r', layout:'stream', title:'Test', workspace_path:'Example',
+      seat_configs:seats, auto_mode:'group', auto_max_rounds:6, default_access_mode:'full-access'};
+    const events = Array.from({length:30}, (_, i) => ({
+      room_id:'r', seq:i+1, event_id:String(i), kind:'question', author_seat:'user',
+      content:'Question ' + i, created_at:1700000000+i, target_seats:[], metadata:{}
+    }));
+    const active = {status:'running',run_id:'a',seat_states:{
+      alpha:{...seats[0],status:'streaming',partial_text:'Reviewing',turn_id:'one'},
+      beta:{...seats[1],status:'queued',queued_note_mode:'both'}
+    }};
+    const actions = [];
+    await page.route('**/*', route => {
+      const req = route.request();
+      if (req.resourceType() === 'document') return route.fulfill({contentType:'text/html',body:html});
+      if (!req.url().endsWith('/api/tool')) return route.abort();
+      const {name,arguments:a} = req.postDataJSON();
+      if (a.action) actions.push(a);
+      if (a.layout) room.layout = a.layout;
+      return route.fulfill({json:{structuredContent:name==='concile_app_catalog'
+        ? {providers:{},workspaces:['Example']}
+        : {room,rooms:[room],events,runs:[],active_runs:[active],locale:'en'}}});
+    });
+    await page.emulateMedia({colorScheme:'dark'});
+    await page.goto(url);
+    const theme = page.locator('.theme-select');
+    const box = page.locator('#concile-composer');
+    const bg = () => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+    const dark = 'rgb(20, 20, 24)', light = 'rgb(255, 252, 247)';
+    assert.equal(await theme.inputValue(), 'system');
+    assert.equal(await bg(), dark);
+    await theme.selectOption('light');
+    assert.equal(await bg(), light);
+    await page.reload();
+    assert.equal(await theme.inputValue(), 'light');
+    assert.equal(await bg(), light);
+    await page.emulateMedia({colorScheme:'light'});
+    await theme.selectOption('dark');
+    assert.equal(await bg(), dark);
+    await theme.selectOption('system');
+    assert.equal(await bg(), light);
+    await page.emulateMedia({colorScheme:'dark'});
+    assert.equal(await bg(), dark);
+    const panel = page.locator('#concile-providers');
+    const rail = page.locator('#activity');
+    assert.equal(await rail.isVisible(), false);
+    await page.setViewportSize({width:1400,height:850});
+    await rail.waitFor();
+    await page.locator('.rail-toggle').click();
+    assert.equal(await rail.isVisible(), false);
+    await page.locator('.rail-toggle').click();
+    await box.fill('Preserve me');
+    const canvas = page.locator('.canvas');
+    await canvas.hover();
+    await page.mouse.wheel(0,-1200);
+    await page.waitForFunction(() => {
+      const el=document.querySelector('.canvas');
+      return el.scrollHeight-el.scrollTop-el.clientHeight>500;
+    });
+    // Off-screen messages use estimated heights. Compare the visible anchor after layout settles.
+    const anchor = () => canvas.evaluate(async el => {
+      for (let i=0;i<5;i++) await new Promise(requestAnimationFrame);
+      const y = el.getBoundingClientRect().top;
+      const item = [...el.querySelectorAll('.user-msg')].find(node=>node.getBoundingClientRect().top>=y);
+      return [item.querySelector('.md-root').textContent,Math.round(item.getBoundingClientRect().top-y)];
+    });
+    const top=await anchor();
+    await panel.click();
+    const mark=page.locator('.seat-cfg-card.prov-codex .provider-mark').first();
+    await mark.evaluate(async el=>{
+      const img=new Image();
+      img.src=getComputedStyle(el).backgroundImage.slice(5,-2);
+      await img.decode();
+      if (img.naturalWidth!==308 || img.naturalHeight!==44) throw new Error('Invalid provider strip');
+    });
+    assert.equal(await mark.locator('..').getAttribute('aria-hidden'),'true');
+    assert.equal(await page.locator('.seat-cfg-card.prov-codex img').count(),0);
+    assert.equal(await box.isVisible(), false);
+    await page.locator('#bulk-access button').last().click();
+    assert.match(await page.locator('.confirm-scope').innerText(), /@dormant/);
+    await page.keyboard.press('Escape');
+    await page.locator('dialog').waitFor({state:'detached'});
+    assert.ok(!actions.some(a=>a.action==='set_access_all'));
+    await panel.click();
+    assert.equal(await box.inputValue(), 'Preserve me');
+    assert.deepEqual(await anchor(),top);
+    await page.locator('.header-right .seg button').last().click();
+    await page.locator('.live-zone.split').waitFor();
+    assert.equal(await box.inputValue(), 'Preserve me');
+    await page.locator('.header-right .seg button').first().click();
+    await page.locator('.live-zone:not(.split)').waitFor();
+    const input=page.locator('.msg-card:not(.queued) .steer-row input');
+    assert.equal(await input.isVisible(),false);
+    await page.locator('.steer-toggle:visible').click();
+    await input.fill('Check totals');
+    const sent=page.waitForResponse(r=>r.url().endsWith('/api/tool') && r.request().postDataJSON().arguments.action==='steer_seat');
+    await input.press('Enter');
+    await sent;
+    const hint=actions.find(a=>a.action==='steer_seat');
+    assert.equal(hint.expected_turn_id, 'one');
+    assert.equal(hint.seat_handle,'alpha');
+    assert.equal(hint.run_id,'a');
+    assert.equal(await page.locator('.queued .steer-row input').isVisible(),true);
+    assert.equal(await box.inputValue(), 'Preserve me');
+    """)
+
+
+def test_embedded_host_theme_updates_with_storage_disabled():
+    _browser(r"""
+    const html = fs.readFileSync(file, 'utf8');
+    const host = `<!doctype html><body>
+      <script>
+      const room={room_id:'r',layout:'stream',title:'Test',workspace_path:'',seat_configs:[]};
+      window.addEventListener('message', ({data:m,source}) => {
+        if (!m || m.id===undefined) return;
+        const result = m.method==='ui/initialize' ? {
+          protocolVersion:'2026-01-26',hostInfo:{name:'Test', version:'1'},hostCapabilities:{serverTools:{}},
+          hostContext:{theme:'dark',locale:'en',styles:{variables:{
+            '--color-background-primary':'#171819','--color-background-info':'#192430',
+            '--color-text-inverse':'#0d1117'
+          }}}
+        } : {structuredContent:m.params?.name==='concile_app_catalog' ? {providers:{},workspaces:[]} :
+          {room,rooms:[room],events:[],runs:[],active_runs:[]}};
+        source.postMessage({jsonrpc:'2.0',id:m.id,result},'*');
+      });
+      </script>
+      <iframe sandbox="allow-scripts" src="/app" width="370" height="740"></iframe>`;
+    await page.route('**/*', r=>r.fulfill({contentType:'text/html',body:r.request().url()===url?host:html}));
+    await page.emulateMedia({colorScheme:'light'});
+    await page.goto(url);
+    const frame=page.frameLocator('iframe');
+    const theme=frame.locator('.theme-select');
+    const bg=()=>frame.locator('body').evaluate(el=>getComputedStyle(el).backgroundColor);
+    const notify=async (theme,color)=>page.evaluate(([theme,color])=>{
+      document.querySelector('iframe').contentWindow.postMessage({
+        jsonrpc:'2.0',method:'ui/notifications/host-context-changed',
+        params:{theme,styles:{variables:{'--color-background-primary':color}}}
+      },'*');
+    },[theme,color]);
+    assert.equal(await theme.inputValue(),'system');
+    assert.equal(await bg(),'rgb(20, 20, 24)');
+    await frame.locator('#concile-providers').click();
+    assert.equal(await frame.locator('.design-picker button').count(),2);
+    await frame.locator('[data-ifocus="design-metal"]').click();
+    await frame.locator('body[data-design=metal]').waitFor();
+    await frame.locator('[data-ifocus="design-matte"]').click();
+    await frame.locator('#concile-providers').click();
+    assert.equal(await bg(),'rgb(20, 20, 24)');
+    const send=frame.locator('.composer-actions .btn-primary');
+    const actionColors=()=>send.evaluate(el=>{
+      const style=getComputedStyle(el);
+      return [style.backgroundColor,style.color];
+    });
+    assert.deepEqual(await actionColors(),['rgb(228, 188, 114)','rgb(38, 26, 14)']);
+    await send.evaluate(el=>{el.disabled=true});
+    assert.deepEqual(await actionColors(),['rgb(201, 185, 149)','rgb(81, 66, 57)']);
+    assert.equal(await send.evaluate(el=>getComputedStyle(el).opacity),'1');
+    await send.evaluate(el=>{el.disabled=false});
+    await theme.selectOption('light');
+    assert.deepEqual(await actionColors(),['rgb(228, 188, 114)','rgb(38, 26, 14)']);
+    assert.equal(await bg(),'rgb(255, 252, 247)');
+    await notify('dark','#202122');
+    await theme.selectOption('system');
+    assert.equal(await bg(),'rgb(20, 20, 24)');
+    await theme.selectOption('dark');
+    await notify('light','#f7f7f7');
+    assert.equal(await bg(),'rgb(20, 20, 24)');
+    await theme.selectOption('system');
+    assert.equal(await bg(),'rgb(255, 252, 247)');
+    """)
+
+
+def test_embedded_open_targets_room_even_with_late_boot_response():
+    _browser(r"""
+    const html = fs.readFileSync(file, 'utf8');
+    const host = `<!doctype html><body>
+      <script>
+      function snapshot(id) {
+        const room={room_id:id,layout:'stream',title:id,workspace_path:'',seat_configs:[]};
+        return {room,rooms:[room],events:[],runs:[],active_runs:[]};
+      }
+      const notify=(kind,params)=>document.querySelector('iframe').contentWindow.postMessage({
+        jsonrpc:'2.0',method:'ui/notifications/'+kind,params
+      },'*');
+      window.addEventListener('message', ({data:m,source}) => {
+        if (!m || m.id===undefined) return;
+        const reply=result=>source.postMessage({jsonrpc:'2.0',id:m.id,result},'*');
+        if (m.method==='ui/initialize') return reply({
+          protocolVersion:'2026-01-26',hostInfo:{name:'Test',version:'1'},hostCapabilities:{serverTools:{}}
+        });
+        if (m.params?.name==='concile_app_state') {
+          const target=m.params.arguments?.room_id;
+          if (target) return reply({structuredContent:snapshot(target)});
+          notify('tool-result',{structuredContent:snapshot('requested')});
+          reply({structuredContent:snapshot('latest')});
+          return;
+        }
+        reply({structuredContent:{providers:{},workspaces:[]}});
+      });
+      </script>
+      <iframe sandbox="allow-scripts" src="/app" width="370" height="740"></iframe>`;
+    await page.route('**/*',r=>r.fulfill({contentType:'text/html',body:r.request().url()===url?host:html}));
+    await page.goto(url);
+    const title=page.frameLocator('iframe').locator('.title-input');
+    await title.waitFor();
+    await title.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.equal(await title.inputValue(),'requested');
+    await page.evaluate(()=>{
+      notify('tool-input',{arguments:{room_id:'another'}});
+      notify('tool-result',{content:[{type:'text',text:'Opened'}]});
+    });
+    const app=page.frames().find(f=>f.parentFrame());
+    await app.waitForFunction(()=>document.querySelector('.title-input')?.value==='another');
+    assert.equal(await title.inputValue(),'another');
+    """)
+
+
+def test_design_switches_per_room_without_losing_drafts_or_host_mode(tmp_path, monkeypatch):
+    from test_concile_ui_e2e import _start_isolated_http_server
+
+    srv, orch, log, httpd, thread, base = _start_isolated_http_server(tmp_path, monkeypatch)
+    try:
+        other, active = [log.create_room(title=name, workspace_path=str(tmp_path / "workspace"))["room_id"]
+                         for name in ("Other", "Review")]
+        cap = srv.session_manager.mint_capability()["capability"]
+        _browser(r"""
+        await page.setViewportSize({width:1400,height:870});
+        await page.goto(url);
+        const panel = page.locator('#concile-providers');
+        const pick = name => page.locator('[data-ifocus="design-'+name+'"]');
+        const design = name => page.locator('body[data-design="'+name+'"]').waitFor();
+        const switchTo = name => page.locator('.room-item-title').filter({hasText:name}).click();
+        const draft = page.locator('#concile-composer');
+        await design('matte');
+        await page.locator('.theme-select').selectOption('light');
+        await draft.fill('Keep this draft');
+        await panel.click();
+        await page.getByRole('button',{name:'Room settings'}).click();
+        assert.equal(await pick('matte').getAttribute('aria-pressed'),'true');
+        assert.equal(await page.locator('.design-picker button').count(),2);
+        for (const id of ['metal','matte','metal']) {
+          const reply = page.waitForResponse(r=>r.url().endsWith('/api/tool') &&
+            r.request().postDataJSON()?.arguments?.design===id);
+          await pick(id).focus();
+          await page.keyboard.press('Enter');
+          assert.equal((await (await reply).json()).structuredContent.room.design,id);
+          await design(id);
+          assert.equal(await pick(id).getAttribute('aria-pressed'),'true');
+          assert.equal(await page.locator('.design-picker [aria-pressed=true]').count(),1);
+          assert.equal(await page.locator('.theme-select').inputValue(),'light');
+          assert.equal(await pick(id).evaluate(el=>el===document.activeElement),true);
+        }
+        await page.setViewportSize({width:320,height:750});
+        assert.ok(await page.locator('.design-picker').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+        await page.setViewportSize({width:1400,height:870});
+        await panel.click();
+        assert.equal(await draft.inputValue(),'Keep this draft');
+        assert.match(await page.locator('.header').evaluate(el=>getComputedStyle(el).backgroundImage), /gradient/);
+        await switchTo('Other');
+        await design('matte');
+        await switchTo('Review');
+        await design('metal');
+        assert.equal(await draft.inputValue(),'Keep this draft');
+        await page.reload();
+        await design('metal');
+        """, url=f"{base}/#cap={cap}", secret=cap)
+        assert log.get_room(active)["design"] == "metal"
+        assert log.get_room(other)["design"] == "matte"
+        assert not log.list_runs(active)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=3)
+        orch.close()
+        log.close()

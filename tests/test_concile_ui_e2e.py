@@ -670,6 +670,7 @@ function signalAndWait(triggerName, ackName, timeoutMs = 8000) {
 
   await page.goto(startUrl, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('#concile-composer', { timeout: 10000 });
+  await page.locator('#concile-providers').click();
   await page.waitForSelector('.seat-cfg-card', { timeout: 10000 });
 
   // 1. Capability token MUST be stripped from URL hash after exchange
@@ -731,6 +732,7 @@ function signalAndWait(triggerName, ackName, timeoutMs = 8000) {
   await neonSaved;
   assert.deepEqual(saved, ['carbon', 'planner', 'carbon', 'neon']);
   await page.unroute('**/api/tool', saveSeats);
+  await page.locator('#concile-providers').click();
   // 3. Composer route previews: /goal serial warning + /btw leading-mention scoping & auto_mode context
   const composer = page.locator('#concile-composer');
   const routePreview = page.locator('.route-preview');
@@ -768,7 +770,7 @@ function signalAndWait(triggerName, ackName, timeoutMs = 8000) {
   await page.locator('.auto-quick-sel').selectOption('off');
   await offUpd1;
   // Toggle Serial room mode in provider panel
-  await page.locator('.header-right .btn').click();
+  await page.locator('#concile-providers').click();
   await page.waitForSelector('.room-runtime-bar', { timeout: 3000 });
   const serialUpd = page.waitForResponse(
     (r) => r.url().includes('/api/tool') && (r.request().postData() || '').includes('"serial_writers":true'),
@@ -776,6 +778,7 @@ function signalAndWait(triggerName, ackName, timeoutMs = 8000) {
   );
   await page.locator('.room-runtime-bar .seg').nth(0).locator('button').nth(1).click();
   await serialUpd;
+  await page.locator('#concile-providers').click();
   signalAndWait('arm_serial', 'serial_armed');
 
   await composer.fill('HOLD_SERIAL_TURN verify queued note');
@@ -1007,7 +1010,7 @@ const { url, prompts } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
       await page.fill('#concile-composer', msg);
       previews.push(await page.locator('.route-preview').textContent());
     }
-    if (!(await page.locator('.seat-cfg-card').count())) await page.locator('.header-right .btn').click();
+    await page.locator('#concile-providers').click();
     const field = page.locator('.seat-cfg-card.prov-claude .seat-cfg-field').first().locator('select');
     const reply = page.waitForResponse(r => r.url().endsWith('/api/tool') &&
         JSON.parse(r.request().postData() || '{}').arguments?.action === 'update_seats');

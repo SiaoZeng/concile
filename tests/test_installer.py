@@ -116,4 +116,6 @@ def test_staged_manifests_take_the_version_from_the_single_source(tmp_path, monk
     assert json.loads(inst.versioned_manifest(src)) == {"name": "concile", "version": concile.__version__}
     dest = tmp_path / ".codex" / "plugins" / "concile" / ".codex-plugin" / "plugin.json"
     inst.install_codex(_opts(tmp_path, ["codex"]))
-    assert json.loads(dest.read_text())["version"] == concile.__version__
+    manifest = json.loads(dest.read_text())
+    assert manifest["version"] == concile.__version__
+    assert (dest.parent.parent / manifest["interface"]["logo"]).read_bytes() == (inst.REPO_ROOT / "concile/logo.svg").read_bytes()

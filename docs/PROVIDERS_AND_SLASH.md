@@ -4,6 +4,20 @@
 
 ---
 
+## CLI compatibility checks
+
+[Concile’s compatibility manifest](../concile/providers/compat.json) covers Antigravity, Codex, Claude Code, Hermes, OpenCode and Pi. The [version checker](../concile/providers/compat.py) reads the first non-empty version line. A matching `broken` or `unsupported` range blocks that instance. An unrecognized version is `unknown`. Passing the version gate alone gives no evidence that a provider turn works.
+
+For a team using all six CLIs, a practical maintenance schedule is to review stable releases twice a week, for example on Monday and Thursday. Compare installed versions with upstream release notes. Check changed options, model identifiers, permissions, MCP and ACP handshakes, streaming, session recovery and cancellation. Record which versions and platforms were actually tested. Review pre-releases separately.
+
+Run the offline contract tests from the repository root.
+
+```bash
+uv run --python 3.9 --no-project --with pytest pytest tests/test_concile_providers_contract.py -q
+```
+
+Run affected adapter tests as well. Keep live provider calls opt-in. Investigate regressions in access enforcement, delivery or session recovery immediately. Batch routine changes for a monthly release when needed. This is a suggested review cadence. Installing Concile does not schedule reviews or upgrade any CLI.
+
 ## 1. Supported AI Providers & Verified Access-Mode Matrix
 
 Concile enforces **fail-closed access policies**: restricted modes (`read-only`, `workspace-edit`) are ONLY permitted when the underlying provider CLI/transport enforces an actual tool/path boundary.

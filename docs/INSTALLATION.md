@@ -43,6 +43,14 @@ chmod +x scripts/install.sh
 ./scripts/install.sh --hermes --no-build        # Hermes Desktop & CLI (/concile & concile_open)
 ```
 
+### Updating the desktop plugins
+
+Update the checkout and rerun the installer for the hosts you already use. Keep your original install flags, including `--copy-runtime` if applicable. Plugin manifests and logos are copied separately even when the runtime is linked. Reopen the app after installation. If the host still shows the previous icon, restart that host when there are no unsaved drafts. Check the version at the bottom of the Concile sidebar.
+
+An idle worker updates on the next connection. A busy worker finishes its active runs and goals first. A worker restart ends existing HTTP sessions. Reopen Concile from the host to reconnect. See [CLI compatibility checks](PROVIDERS_AND_SLASH.md#cli-compatibility-checks) before upgrading provider CLIs.
+
+Open **Providers → Room settings → Room design** and choose **Matte** (default) or **Metal**. Each room remembers its choice across clients sharing the database. Use **System**, **Light** or **Dark** in the header to control this client. The [room settings screenshot](images/room-metal.png) shows the two controls.
+
 ### Custom Data Directory
 
 By default, all hosts share a single user-private directory at `~/.concile` (mode `0700`) containing `concile.db` and `run/worker.sock` (mode `0600`). Override via:

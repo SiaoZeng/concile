@@ -1,4 +1,6 @@
-# Lange Aufgaben in Concile 1.5
+# Lange Aufgaben in Concile
+
+Den Modus und das Rundenlimit wählst du oberhalb des Chats. Unter **Provider → Raumeinstellungen** legst du die Schreibreihenfolge und das Raumdesign fest. Der Wechsel zwischen Matt und Metall verändert weder laufende Aufgaben noch das Rundenlimit.
 
 Ein langer Turn, ein Gespräch mit mehreren Runden und ein externer Prozess haben unterschiedliche Endpunkte. Prüfe zuerst, wo die Arbeit gerade läuft. So kannst du im selben Raum weiterarbeiten, ohne einen zweiten Versuch zu starten.
 

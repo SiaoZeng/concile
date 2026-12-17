@@ -34,7 +34,7 @@ import typing
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Type, TypeVar, Union
 
-from concile.db_schema import MAX_AUTO_MAX_ROUNDS, MIN_AUTO_MAX_ROUNDS, VALID_ACCESS_MODES
+from concile.db_schema import MAX_AUTO_MAX_ROUNDS, MIN_AUTO_MAX_ROUNDS, ROOM_DESIGNS, VALID_ACCESS_MODES
 from concile.i18n import normalize_locale, t
 from concile.log import get_logger
 from concile.providers.drivers import DRIVER_SPECS, ROOM_STEER_DISPATCH_ACTION, is_valid_instance_id
@@ -170,6 +170,7 @@ class UpdateRoomRequest(DispatchRequest):
 
     title: Optional[str] = None
     workspace: Optional[str] = None
+    design: Optional[str] = field(default=None, metadata=_meta(enum=list(ROOM_DESIGNS)))
     layout: Optional[str] = field(default=None, metadata=_meta(**_LAYOUT))
     access_mode: Optional[str] = field(default=None, metadata=_meta(**_ACCESS_MODE))
     serial_writers: Optional[bool] = None

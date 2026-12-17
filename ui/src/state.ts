@@ -178,9 +178,9 @@ export const S = {
   lastRenderedLayout: 'stream' as 'stream' | 'split',
   lastEventSeq: 0,
 
-  // The 256px sidebar leaves too little room for the transcript in a narrow host panel.
-  sidebarOpen: globalThis.innerWidth >= 640,
-  showConfigPanel: true,
+  // The project sidebar leaves too little room for the transcript in a narrow host panel.
+  sidebarOpen: globalThis.innerWidth >= 1000,
+  showConfigPanel: false,
   customWsEditing: false,
   customWsDraft: '',
   dispatching: false,
@@ -253,6 +253,7 @@ export const D = {
   elHistoryZone: null as unknown as HTMLDivElement,
   elLiveZone: null as unknown as HTMLDivElement,
   elJumpBtn: null as unknown as HTMLButtonElement,
+  elRunMode: null as unknown as HTMLDivElement,
   elMentionBar: null as unknown as HTMLDivElement,
   elAttachmentBar: null as unknown as HTMLDivElement,
   elAttachInput: null as unknown as HTMLInputElement,
@@ -319,6 +320,19 @@ export function registerUiHooks(hooks: UiHooks): void {
   Object.assign(H, hooks);
 }
 
+// A room selection or search result always targets the conversation, even from settings.
+export function revealConversation(): void {
+  const closeNav = globalThis.innerWidth < 1000 && S.sidebarOpen;
+  if (!closeNav && !S.showConfigPanel) return;
+  if (closeNav) {
+    S.sidebarOpen = false;
+    H.updateSidebar();
+  }
+  S.showConfigPanel = false;
+  H.updateHeader();
+  H.updateProviderPanel();
+}
+
 export function updateJumpButton(): void {
   S.scrollCtrl?.updateJumpButton();
 }
@@ -336,18 +350,13 @@ export function getBusySeats(): Set<string> {
   return selectBusySeats(ST);
 }
 
-export function canAttachComposerQueuedNote(handles: string[]): boolean {
-  if (!handles.length) return false;
-  for (const r of ST.activeRuns) {
-    if (r.status !== 'running') continue;
-    const states = r.seat_states || {};
-    if (handles.every((h) => states[h]?.status === 'queued' && states[h]?.queued_note_mode === 'both')) {
-      return true;
-    }
-  }
-  return false;
+export function composerQueuedNoteRun(handles: string[]): ConcileRun | undefined {
+  if (!handles.length) return;
+  return ST.activeRuns.find(r => r.status === 'running' && handles.every(h => {
+    const state = r.seat_states?.[h];
+    return state?.status === 'queued' && state.queued_note_mode === 'both';
+  }));
 }
-
 
 export function updateEmptyStateFlag(hasPending = S.pendingUserBubbles.length > 0): void {
   const showEmpty = S.allEvents.length === 0 && !hasPending && !ST.activeRuns.some((r) => r.status === 'running');

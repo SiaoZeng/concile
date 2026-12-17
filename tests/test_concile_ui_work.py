@@ -85,7 +85,7 @@ def test_browser_preserves_costs_focus_and_live_clocks_without_draft_actions():
     assert.doesNotMatch(first,/Unsent request/);
     await page.waitForFunction(v => document.querySelector('.peer-progress').textContent !== v, first);
     assert.equal(await page.locator('.activity-line:visible').filter({hasText:'stale message'}).count(),0);
-    if (!(await page.locator('.seat-cfg-card').count())) await page.locator('.header-right .btn').click();
+    await page.locator('#concile-providers').click();
     assert.equal(await page.locator('#concile-work-btn, #concile-work-archive, .work-draft').count(),0);
     assert.deepEqual(actions, []);
     """)
@@ -121,7 +121,7 @@ def test_browser_archive_is_lazy_paginated_and_read_only(tmp_path, monkeypatch):
     });
     await page.goto(url);
     await page.locator('.auto-quick-sel').waitFor();
-    if (!(await page.locator('.seat-cfg-card').count())) await page.locator('.header-right .btn').click();
+    await page.locator('#concile-providers').click();
     const btn = page.locator('.room-runtime-bar #concile-work-archive');
     await btn.waitFor();
     assert.equal(await page.locator('.header-right #concile-work-archive, #concile-work-btn').count(),0);
@@ -194,7 +194,7 @@ def test_archive_rejects_partial_or_stale_pages_before_display():
     });
     await page.goto(url);
     await page.locator('.auto-quick-sel').waitFor();
-    if (!(await page.locator('.seat-cfg-card').count())) await page.locator('.header-right .btn').click();
+    await page.locator('#concile-providers').click();
     await page.locator('#concile-work-archive').click();
     const dlg = page.locator('dialog.work-archive');
     await dlg.locator('[role=alert]').filter({hasText:'Failed to load'}).waitFor();

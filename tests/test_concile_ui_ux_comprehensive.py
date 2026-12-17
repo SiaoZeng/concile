@@ -1035,17 +1035,15 @@ function signalAndWait(trigger, ack, timeoutMs = 8000) {
   await page.waitForSelector('.header .ws-picker select', { timeout: 3000 });
 
   // Switch layout to Split & verify live-zone gets `.split`
-  await page.locator('.header-right .seg').nth(1).locator('button').nth(1).click();
+  await page.locator('.header-right .seg').locator('button').nth(1).click();
   await page.waitForFunction(() => document.querySelector('.live-zone')?.classList.contains('split'), undefined, { timeout: 5000 });
   // Switch back to Stream
-  await page.locator('.header-right .seg').nth(1).locator('button').nth(0).click();
+  await page.locator('.header-right .seg').locator('button').nth(0).click();
   await page.waitForFunction(() => !document.querySelector('.live-zone')?.classList.contains('split'), undefined, { timeout: 5000 });
 
-  // --- 2. Provider Panel: add seat, handle Enter-commit live DOM focus (F-08), policy warning 1-click fix, remove seat ---
-  if ((await page.locator('.seat-cfg-card').count()) === 0) {
-    await page.locator('.header-right .btn').click();
-    await page.waitForSelector('.seat-cfg-card', { timeout: 4000 });
-  }
+  // --- 2. Provider Panel: add seat, handle Enter-commit live DOM focus (F-08), policy warning fix with confirmation, remove seat ---
+  await page.locator('#concile-providers').click();
+  await page.waitForSelector('.seat-cfg-card', { timeout: 4000 });
   // F-08: inline @handle Enter commit must restore focus to live DOM `.seat-handle-btn`
   await page.locator('.seat-cfg-card').first().locator('.seat-handle-btn').click();
   await page.waitForSelector('.seat-cfg-card .seat-handle-input', { timeout: 3000 });
@@ -1061,20 +1059,27 @@ function signalAndWait(trigger, ack, timeoutMs = 8000) {
   const initialSeatCount = await page.locator('.seat-cfg-card').count();
   await page.locator('.add-seat-tile .btn').first().click();
   await page.waitForFunction((n) => document.querySelectorAll('.seat-cfg-card').length === n + 1, initialSeatCount, { timeout: 5000 });
-  // Remove the newly added seat
-  await page.locator('.seat-cfg-card').last().locator('.icon-btn').click();
+  // Remove the newly added seat, then inspect the Codex policy.
+  const added = page.locator('.seat-cfg-card').last();
+  assert.equal(await added.locator('.seat-expand').getAttribute('aria-expanded'), 'true');
+  await added.locator('.seat-details .icon-btn').click();
   await page.waitForFunction((n) => document.querySelectorAll('.seat-cfg-card').length === n, initialSeatCount, { timeout: 5000 });
 
-  // Switch Codex seat (index 1) to read-only -> triggers blocked policy warning + 1-click switch button
-  const codexAccSel = page.locator('.seat-cfg-card').nth(1).locator('.seat-cfg-field').nth(3).locator('select');
+  // Switch Codex to read-only and explicitly confirm the proposed access increase.
+  const codex = page.locator('.seat-cfg-card.prov-codex');
+  await codex.locator('.seat-expand').click();
+  const codexAccSel = codex.locator('.seat-cfg-field').nth(3).locator('select');
   await codexAccSel.selectOption('read-only');
-  await page.waitForSelector('.seat-cfg-card:nth-child(2) .seat-policy-warn .btn-xs', { timeout: 5000 });
-  await page.locator('.seat-cfg-card').nth(1).locator('.seat-policy-warn .btn-xs').click();
-  await page.waitForFunction(
-    () => !document.querySelector('.seat-cfg-card:nth-child(2) .seat-policy-warn'),
-    undefined,
-    { timeout: 5000 },
-  );
+  const blocked = codex.locator('.seat-policy-warn');
+  await blocked.locator('.btn-xs').click({ timeout: 5000 });
+  const escalation = page.locator('dialog.confirm-dialog');
+  assert.equal(await escalation.locator('.confirm-scope').textContent(), '@astra');
+  await escalation.locator('button[value="cancel"]').click();
+  await escalation.waitFor({ state: 'detached' });
+  assert.equal(await codexAccSel.inputValue(), 'read-only');
+  await blocked.locator('.btn-xs').click();
+  await escalation.locator('button[value="confirm"]').click();
+  await blocked.waitFor({ state: 'detached', timeout: 5000 });
 
   // Room runtime bar: Lean/Full MCP + Auto-Compact toggle
   const mcp = page.locator('.room-runtime-bar .seg').last().locator('button').nth(1);
@@ -1084,6 +1089,8 @@ function signalAndWait(trigger, ack, timeoutMs = 8000) {
     undefined,
     { timeout: 4000 },
   );
+
+  await page.locator('#concile-providers').click();
 
   // --- 3. Sidebar: F-06 Theme + Context Menu clamping (F-11d), F-05 unread click single-flight, Pin & Archive ---
   const row2 = page.locator(`.room-item[data-room-id="${rid2}"]`);
@@ -1111,7 +1118,7 @@ function signalAndWait(trigger, ack, timeoutMs = 8000) {
     document.documentElement.setAttribute('data-theme', 'light');
     return bg;
   });
-  assert.equal(darkBg, 'rgb(22, 24, 29)', `Expected dark theme body background rgb(22, 24, 29), got ${darkBg}`);
+  assert.equal(darkBg, 'rgb(20, 20, 24)', `Expected dark Matte body background rgb(20, 20, 24), got ${darkBg}`);
 
   // F-05: Mark room2 unread via context menu, click it -> single set_room_flags request clears unread & switches room
   await row2.hover();

@@ -6,7 +6,7 @@
  * text nodes and `<mark>` elements and never parsed as HTML.
  */
 import { t } from './i18n';
-import { D, H, S, ST, store } from './state';
+import { D, H, revealConversation, S, ST, store } from './state';
 import { shallowEqual } from './store';
 import type { SearchHit, SearchPage } from './types';
 import { formatRelativeAge, mk, openModal, showToast } from './utils';
@@ -74,6 +74,7 @@ let cancelPendingJump: (() => void) | null = null;
  */
 export function jumpTo(hit: SearchHit): void {
   cancelPendingJump?.();
+  revealConversation();
   if (ST.currentRoom?.room_id === hit.room_id) {
     revealEvent(hit.seq);
     return;
