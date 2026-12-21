@@ -259,7 +259,9 @@ def test_design_switches_per_room_without_losing_drafts_or_host_mode(tmp_path, m
           assert.equal(await pick(id).getAttribute('aria-pressed'),'true');
           assert.equal(await page.locator('.design-picker [aria-pressed=true]').count(),1);
           assert.equal(await page.locator('.theme-select').inputValue(),'light');
-          assert.equal(await pick(id).evaluate(el=>el===document.activeElement),true);
+          // An authoritative refresh can replace the optimistic button between locator resolution
+          // and evaluation. Check the focused element and its identity in one browser task.
+          assert.equal(await page.evaluate(() => document.activeElement?.dataset.ifocus), 'design-' + id);
         }
         await page.setViewportSize({width:320,height:750});
         assert.ok(await page.locator('.design-picker').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
