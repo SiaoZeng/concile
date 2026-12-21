@@ -163,6 +163,7 @@ Full provider capability matrix, provider instances, retry policy and every slas
   - Inspection & Config: `/plan`, `/grill-me`, `/boost`, `/diff`, `/context`, `/usage`, `/tasks`, `/add-dir`, `/worktree`, `/model`, `/effort`, `/mode`, `/skills`, `/agents`, `/mcp`, `/hooks`
   - Structured Workflows: `/teamwork`, `/swarm`, `/research`, `/brainstorm`, `/learn`, `/alien-science`
 - **Per-Seat Git Worktree Isolation:** Parallel writers work in detached Git worktrees on identical `base_commit`, with SHA-256 verified `preview_patch` → `apply_patch` drift protection and clean-only pruning.
+- After **Stop**, use **Resume from checkpoint** for a confirmed Antigravity cancellation. Then send a regular message in the same room. [How to recover and check queued hints](docs/PROVIDERS_AND_SLASH.md#recovering-after-stop).
 - **Bidirectional Approvals, Cross-Room Recovery & Verifier Workflows:** Scoped `pending_interactions` (`approval`, `user_input`, `reconcile_confirm`, `rewind_confirm`, `handover_confirm`) with policy-hash verification, cross-room `workspace_recovery_interactions` banners for sibling rooms sharing a workspace, symmetric single/parallel workspace fencing, and fail-closed timeouts.
 - **Attachments & Durable Scheduler:** Per-message attachments up to `10 MiB` and journaled one-shot/cron scheduling with budget & conflict admission gates.
 

@@ -1142,6 +1142,16 @@ class AgyAdapter:
         return {**res, "transport": "agy_stream_json_sidecar", "btw_sidecar": True,
                 "thread_id": "", "prompt_delivered": False}
 
+    def stopped_goal_transport(self, run_key: str) -> str:
+        """Local idle check only. The ledger must also verify the stopped turn and its session."""
+        with self._acp_lock:
+            if run_key in self._acp_active_sessions:
+                return ""
+        client = self._acp.peek(run_key)
+        if client is not None and client.has_open_continuation():
+            return ""
+        return _ACP_TRANSPORT
+
     def steer_turn(self, text: str, *, run_key: str = "", session_id: str = "") -> Dict[str, Any]:
         """Mid-turn steering for an active Antigravity ACP turn (`steersWithPrompt`, zero `session/cancel`)."""
         if not self._prefer_acp:

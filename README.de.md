@@ -163,6 +163,7 @@ Vollständige Provider-Matrix, Provider-Instanzen, Wiederholungsrichtlinie und a
   - Inspektion & Konfiguration: `/plan`, `/grill-me`, `/boost`, `/diff`, `/context`, `/usage`, `/tasks`, `/add-dir`, `/worktree`, `/model`, `/effort`, `/mode`, `/skills`, `/agents`, `/mcp`, `/hooks`
   - Strukturierte Workflows: `/teamwork`, `/swarm`, `/research`, `/brainstorm`, `/learn`, `/alien-science`
 - **Per-Seat Git-Worktree-Isolation:** Parallele Schreib-Seats arbeiten in isolierten detached Git-Worktrees auf demselben `base_commit` — inkl. SHA-256-verifiziertem `preview_patch` → `apply_patch` mit Drift-Schutz und sauberem Prunen.
+- Nach **Stop** kannst du einen bestätigten Antigravity-Abbruch mit **Ab Checkpoint fortsetzen** freigeben. Schreibe anschließend eine normale Nachricht im selben Raum. [Wiederherstellung und vorgemerkte Hinweise](docs/PROVIDERS_AND_SLASH.md#recovering-after-stop).
 - **Bidirektionale Freigaben, Cross-Room-Recovery & Verifier-Workflows:** Gehashte `pending_interactions` (`approval`, `user_input`, `reconcile_confirm`, `rewind_confirm`, `handover_confirm`) mit striktem Room-/Seat-/Policy-Scoping, raumübergreifenden `workspace_recovery_interactions`-Bannern für denselben Workspace, symmetrischem Single-/Parallel-Workspace-Fencing und Fail-Closed-Timeout.
 - **Anhänge & Scheduler:** Composer-Anhänge bis `10 MiB` pro Datei sowie journalisierte Einmal- und Cron-Zeitpläne mit Budget- und Konfliktprüfung.
 

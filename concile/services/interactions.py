@@ -19,6 +19,7 @@ from concile.dispatch_models import SendRequest
 from concile.execution_ledger import LeaseConflictError, StaleInteractionError
 from concile.i18n import t
 from concile.log import get_logger
+from concile.providers.registry import Instance
 from concile.redaction import normalize_seat_handle, redact_text
 from concile.services.ports import AutopilotSessions, Goals, Instances, RoomStopper, SeatScopes, TurnDispatcher
 from concile.services.runtime import ShutdownGate, effective_locale
@@ -582,6 +583,20 @@ class InteractionService:
         )
         return {"interaction": resolved_inter, "event": ev}
 
+    def _local_stop_transport(self, room, goal):
+        """Only a local, non-resumable goal with the same enabled owner can use Stop evidence."""
+        handle = goal["seat_handle"]
+        seat = next((s for s in room["seat_configs"] if s["handle"] == handle and s["enabled"]), None)
+        if not seat or seat["provider"] != goal["provider"]:
+            return ""
+        inst = self._instances.seat_instance(seat)
+        if not isinstance(inst, Instance) or inst.instance_id != goal["provider"] or inst.capabilities.native_goal != "none":
+            return ""
+        check = getattr(inst.adapter, "stopped_goal_transport", None)
+        if not callable(check) or not self._goals.wait_for_seat_idle(room["room_id"], handle, timeout=0):
+            return ""
+        return check(f"{room['room_id']}:{handle}")
+
     def _resolve_reconcile_interaction(
         self, *, room_id: str, interaction_id: str, inter: Dict[str, Any], decision: str, resume_now: bool,
         expected_goal_revision: Optional[int], expected_attempt_id: Optional[str],
@@ -633,8 +648,11 @@ class InteractionService:
         provider_stopped = not tid and not (att or {}).get("external_effects", {}).get("mutating_sent")
         if tid and (goal_api := self._goals.thread_goal_api(goal["provider"])) is not None:
             provider_stopped = self._goals.prior_turn_stopped(self._goals.probe_codex_readonly(tid, att, goal_api=goal_api), att)
+        local_transport = ""
         if decision == "resume_from_checkpoint" and not provider_stopped:
-            raise LeaseConflictError(t("goal.prior_turn_unconfirmed", run_locale))
+            local_transport = self._local_stop_transport(room, goal) if tid and room and att else ""
+            if not local_transport:
+                raise LeaseConflictError(t("goal.prior_turn_unconfirmed", run_locale))
         effective_resume_now = bool(resume_now and self._goals.goal_resumes_natively(str(goal.get("provider") or "")))
         resume_request_id = "recovery/" + interaction_id if effective_resume_now else ""
         if effective_resume_now:
@@ -652,7 +670,7 @@ class InteractionService:
             },
             apply_in_transaction=lambda conn: self.ledger.apply_recovery_decision(
                 conn, goal=goal, attempt_id=att_id, decision=decision, anchor_hash=live_hash,
-                resume_request_id=resume_request_id,
+                resume_request_id=resume_request_id, local_transport=local_transport,
             ),
             expected_goal_revision=expected_goal_revision if expected_goal_revision is not None else goal["revision"],
             expected_attempt_id=expected_attempt_id,
@@ -662,12 +680,14 @@ class InteractionService:
         run_locale = effective_locale(self.log)
         if decision == "resume_from_checkpoint":
             updated_goal = self.ledger.get_goal(gid)
+            note = "goal.reconcile_continue_note" if effective_resume_now else "goal.reconcile_resumed_note"
+            if not self._goals.goal_resumes_natively(str(goal.get("provider") or "")):
+                note = "goal.reconcile_chat_note"
             ev = self.log.append_event(
                 room_id,
                 author_seat="user",
                 kind="system_note",
-                content=t("goal.reconcile_continue_note" if effective_resume_now else "goal.reconcile_resumed_note",
-                          run_locale, seat=f"@{goal['seat_handle']}", goal_id=gid),
+                content=t(note, run_locale, seat=f"@{goal['seat_handle']}", goal_id=gid),
                 target_seats=[goal["seat_handle"]],
                 metadata={"goal_id": gid, "reconcile_decision": decision, "interaction_id": interaction_id},
             )

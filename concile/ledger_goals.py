@@ -450,27 +450,63 @@ class LedgerGoalMixin:
 
     def finish_unstarted_attempt(self, attempt_id, *, run_id, cancelled, resume):
         """Settle a reserved attempt without acquiring a lease or affecting another run."""
-        now = time.time()
         with self.log._write() as conn:
-            attempt = conn.execute(
-                "SELECT goal_id FROM goal_attempts WHERE attempt_id=? AND run_id=? AND status='reserved'",
-                (attempt_id, run_id),
+            self._finish_unstarted_locked(conn, attempt_id, run_id, cancelled, resume)
+
+    def reconcile_unstarted_attempt(self, goal: Dict[str, Any], attempt: Dict[str, Any]) -> bool:
+        """Settle a first reservation withdrawn by Stop on older workers.
+
+        SeatTurn must persist active/running before provider execution. A sibling writer may have
+        changed the workspace, so use this seat's own dispatch evidence under the writer lock.
+        """
+        if goal["status"] != "created" or attempt["status"] != "reserved":
+            return False
+        with self.log._write() as conn:
+            row = conn.execute(
+                """SELECT a.external_effects_json, r.seat_states_json, g.seat_handle
+                   FROM goals g JOIN goal_attempts a ON a.goal_id=g.goal_id AND a.seat_handle=g.seat_handle
+                   JOIN runs r ON r.run_id=a.run_id AND r.room_id=g.room_id
+                   WHERE g.goal_id=? AND g.revision=? AND g.status='created'
+                     AND g.external_thread_id='' AND g.provider_goal_id=''
+                     AND a.attempt_id=? AND a.run_id=? AND a.status='reserved'
+                     AND a.external_thread_id='' AND a.external_turn_id='' AND a.partial_event_id=''
+                     AND r.status='cancelled' AND r.completed_at IS NOT NULL
+                     AND NOT EXISTS (SELECT 1 FROM goal_attempts WHERE goal_id=g.goal_id AND attempt_id!=a.attempt_id)
+                     AND NOT EXISTS (SELECT 1 FROM seat_leases WHERE attempt_id=a.attempt_id)""",
+                (goal["goal_id"], goal["revision"], attempt["attempt_id"], attempt["run_id"]),
             ).fetchone()
-            if attempt is None:
-                return
-            attempt_status = transition(StatusEntity.ATTEMPT, AttemptStatus.RESERVED,
-                                        AttemptStatus.CANCELLED if cancelled else AttemptStatus.FAILED, subject=attempt_id)
-            conn.execute("UPDATE goal_attempts SET status=?, ended_at=? WHERE attempt_id=?",
-                         (attempt_status, now, attempt_id))
-            # Compare-and-set below: only a `created`/`active` goal whose latest attempt this is settles.
-            status = (GoalStatus.PAUSED if resume else (GoalStatus.CANCELLED if cancelled else GoalStatus.FAILED)).value
-            conn.execute(
-                """UPDATE goals SET status=?, revision=revision+1, updated_at=?, completed_at=?
-                   WHERE goal_id=? AND status IN ('created','active') AND ? = (
-                       SELECT attempt_id FROM goal_attempts WHERE goal_id=goals.goal_id
-                       ORDER BY started_at DESC, rowid DESC LIMIT 1)""",
-                (status, now, None if resume else now, attempt["goal_id"], attempt_id),
-            )
+            if row is None or _safe_json_loads(row["external_effects_json"], {}).get("mutating_sent") is not False:
+                return False
+            seat = _safe_json_loads(row["seat_states_json"], {}).get(row["seat_handle"])
+            if not isinstance(seat, dict) or seat.get("status") != "cancelled" or any(
+                seat.get(key) for key in ("transport", "thread_id", "turn_id", "outcome_unknown")
+            ):
+                return False
+            self._finish_unstarted_locked(conn, attempt["attempt_id"], attempt["run_id"], cancelled=True, resume=False)
+            return True
+
+    @staticmethod
+    def _finish_unstarted_locked(conn, attempt_id, run_id, cancelled, resume):
+        now = time.time()
+        attempt = conn.execute(
+            "SELECT goal_id FROM goal_attempts WHERE attempt_id=? AND run_id=? AND status='reserved'",
+            (attempt_id, run_id),
+        ).fetchone()
+        if attempt is None:
+            return
+        attempt_status = transition(StatusEntity.ATTEMPT, AttemptStatus.RESERVED,
+                                    AttemptStatus.CANCELLED if cancelled else AttemptStatus.FAILED, subject=attempt_id)
+        conn.execute("UPDATE goal_attempts SET status=?, ended_at=? WHERE attempt_id=?",
+                     (attempt_status, now, attempt_id))
+        # Compare-and-set below: only a `created`/`active` goal whose latest attempt this is settles.
+        status = (GoalStatus.PAUSED if resume else (GoalStatus.CANCELLED if cancelled else GoalStatus.FAILED)).value
+        conn.execute(
+            """UPDATE goals SET status=?, revision=revision+1, updated_at=?, completed_at=?
+               WHERE goal_id=? AND status IN ('created','active') AND ? = (
+                   SELECT attempt_id FROM goal_attempts WHERE goal_id=goals.goal_id
+                   ORDER BY started_at DESC, rowid DESC LIMIT 1)""",
+            (status, now, None if resume else now, attempt["goal_id"], attempt_id),
+        )
 
     def latest_attempt(self, goal_id: str) -> Optional[Dict[str, Any]]:
         items = self.list_attempts(goal_id, limit=1)

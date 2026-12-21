@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Fixed
+
+- A confirmed Stop can release a cancelled Antigravity ACP goal after checkpoint review. The next regular chat can include the interrupted answer within the normal context budget. Seats stopped before their first turn no longer leave a reserved goal blocking recovery.
+
 ### Changed
 
 - Compact chat updates skip seat and provider settings for other rooms. Opening a room still loads its full configuration.
