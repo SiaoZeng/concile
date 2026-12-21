@@ -685,7 +685,38 @@ class LedgerLeaseMixin:
             cur = conn.execute(self._RELEASE_LEASE + "WHERE owner_id = ? AND attempt_id = ''", (str(owner_id),))
             return int(cur.rowcount or 0)
 
-    def apply_recovery_decision(self, conn, *, goal, attempt_id, decision, anchor_hash, resume_request_id=""):
+    @staticmethod
+    def _require_local_stop(conn, goal, attempt_id, transport):
+        """Check Stop evidence in the transaction that releases the exact attempt's leases.
+
+        A dead owner can leave a cancelled seat, too. Only a normally settled, process-bound
+        effect of this attempt proves the local handler returned. External effects remain unknown.
+        """
+        rid, seat, tid = goal["room_id"], goal["seat_handle"], goal["external_thread_id"]
+        row = conn.execute(
+            """SELECT r.seat_states_json, r.cancel_requested, r.cancel_seats_json
+               FROM goal_attempts a JOIN runs r ON r.run_id=a.run_id
+               JOIN seat_sessions s ON s.room_id=r.room_id AND s.seat_handle=a.seat_handle
+               JOIN effects e ON e.room_id=r.room_id AND e.seat_handle=a.seat_handle
+               WHERE a.attempt_id=? AND a.goal_id=? AND r.room_id=? AND a.seat_handle=?
+                 AND a.status='outcome_unknown' AND a.ended_at IS NOT NULL
+                 AND a.external_thread_id=? AND s.external_thread_id=? AND s.transport=?
+                 AND r.status='cancelled' AND r.completed_at IS NOT NULL
+                 AND e.kind='seat.turn.start' AND e.process_bound=1 AND e.status='cancelled'
+                 AND e.claimed_at IS NOT NULL AND e.finished_at IS NOT NULL AND e.error IS NULL
+                 AND json_extract(e.payload_json,'$.run_id')=r.run_id
+                 AND NOT EXISTS (SELECT 1 FROM effects live WHERE live.room_id=r.room_id
+                     AND live.seat_handle=a.seat_handle AND live.status IN ('pending','running'))""",
+            (attempt_id, goal["goal_id"], rid, seat, tid, tid, transport),
+        ).fetchone()
+        state = _safe_json_loads(row["seat_states_json"], {}).get(seat) if row else None
+        if not (tid and isinstance(state, dict) and state.get("status") == "cancelled"
+                and state.get("thread_id") == tid and state.get("transport") == transport
+                and (row["cancel_requested"] or seat in _safe_json_loads(row["cancel_seats_json"], []))):
+            raise keyed_error(LeaseConflictError, "goal.prior_turn_unconfirmed")
+
+    def apply_recovery_decision(self, conn, *, goal, attempt_id, decision, anchor_hash, resume_request_id="",
+                                local_transport=""):
         """Consume the bound recovery barrier in the interaction CAS transaction."""
         gid = goal["goal_id"]
         latest = conn.execute(
@@ -702,6 +733,9 @@ class LedgerLeaseMixin:
         checkpoint = {"decision": decision, "attempt_id": attempt_id,
                       "workspace_anchor_hash": anchor_hash, "confirmed_at": now}
         next_status = "paused" if decision == "resume_from_checkpoint" else "clear_requested"
+        if local_transport:
+            self._require_local_stop(conn, goal, attempt_id, local_transport)
+            checkpoint["stopped_transport"] = local_transport
         if resume_request_id:
             checkpoint["resume_request_id"] = resume_request_id
             next_status = "created"

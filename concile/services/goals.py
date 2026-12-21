@@ -596,16 +596,16 @@ class GoalService:
             att = self.ledger.latest_attempt(gid)
             att_run_id = str((att or {}).get("run_id") or "")
 
-            # Skip goals currently running in THIS live worker process.
+            # Skip both local and peer-owned live runs.
             with self._runs.lock:
                 if att_run_id and att_run_id in self._runs.inflight_runs:
                     continue
-
-            # If a peer live PID still owns the run row, do not interfere!
-            if att_run_id:
-                run_row = self.log.get_run(att_run_id)
-                if run_row and run_row.get("status") == "running":
-                    continue
+            run_row = self.log.get_run(att_run_id) if att_run_id else None
+            if run_row and run_row.get("status") == "running":
+                continue
+            if att and self.ledger.reconcile_unstarted_attempt(goal, att):
+                reconciled.append({"goal_id": gid, "stage": 3, "status": "cancelled", "reason": "withdrawn_before_start"})
+                continue
 
             room = self.log.get_room(rid)
             workspace = str((room or {}).get("workspace_path") or "")

@@ -77,13 +77,17 @@ def test_themes_navigation_and_turn_identity():
     });
     const top=await anchor();
     await panel.click();
-    const mark=page.locator('.seat-cfg-card.prov-codex .provider-mark').first();
-    await mark.evaluate(async el=>{
+    const markSelector='.seat-cfg-card.prov-codex .provider-mark';
+    const mark=page.locator(markSelector).first();
+    await mark.waitFor({state:'attached'});
+    // Opening the panel fetches the catalog and replaces the cards. Read the current
+    // element's computed style synchronously before awaiting image decoding.
+    await page.evaluate(async selector=>{
       const img=new Image();
-      img.src=getComputedStyle(el).backgroundImage.slice(5,-2);
+      img.src=getComputedStyle(document.querySelector(selector)).backgroundImage.slice(5,-2);
       await img.decode();
       if (img.naturalWidth!==308 || img.naturalHeight!==44) throw new Error('Invalid provider strip');
-    });
+    },markSelector);
     assert.equal(await mark.locator('..').getAttribute('aria-hidden'),'true');
     assert.equal(await page.locator('.seat-cfg-card.prov-codex img').count(),0);
     assert.equal(await box.isVisible(), false);
@@ -259,7 +263,9 @@ def test_design_switches_per_room_without_losing_drafts_or_host_mode(tmp_path, m
           assert.equal(await pick(id).getAttribute('aria-pressed'),'true');
           assert.equal(await page.locator('.design-picker [aria-pressed=true]').count(),1);
           assert.equal(await page.locator('.theme-select').inputValue(),'light');
-          assert.equal(await pick(id).evaluate(el=>el===document.activeElement),true);
+          // An authoritative refresh can replace the optimistic button between locator resolution
+          // and evaluation. Check the focused element and its identity in one browser task.
+          assert.equal(await page.evaluate(() => document.activeElement?.dataset.ifocus), 'design-' + id);
         }
         await page.setViewportSize({width:320,height:750});
         assert.ok(await page.locator('.design-picker').evaluate(el=>el.scrollWidth<=el.clientWidth+1));

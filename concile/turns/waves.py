@@ -430,9 +430,20 @@ class WaveRunner:
             self._record_unsubmitted(ctx.targets[idx + 1:], exc)
             self._settle()
 
+    def _finish_unstarted(self, handle: str, *, cancelled: bool) -> None:
+        """A seat skipped by the scheduler never reaches SeatTurn's cleanup."""
+        ctx = self.ctx
+        attempt = ctx.seat_attempts.get(handle)
+        if attempt:
+            self.host.ledger.finish_unstarted_attempt(
+                attempt["attempt_id"], run_id=ctx.run_id, cancelled=cancelled,
+                resume=bool(ctx.parsed_slash and ctx.parsed_slash.action == "resume"),
+            )
+
     def _record_withdrawal(self, handle: str) -> None:
         ctx = self.ctx
         log, run_id, run_locale = self.host.log, ctx.run_id, ctx.run_locale
+        self._finish_unstarted(handle, cancelled=True)
         err_text = t("error.cancelled_queued", run_locale)
         log.coalescer.update_seat(
             run_id, handle, {"status": "cancelled", "error": err_text, "activity": "", "queued_note_mode": "",
@@ -463,6 +474,7 @@ class WaveRunner:
                 with inflight.serial_lock:
                     inflight.unstarted_seats.discard(handle)
                     inflight.pending_guidance.pop(handle, None)
+                self._finish_unstarted(handle, cancelled=False)
                 message = t("worktree.writer_unconfirmed", run_locale, seat="@" + uncertain_writer)
                 log.coalescer.update_seat(run_id, handle, {"status": "error", "error": message, "activity": "",
                                                            "queued_note_mode": ""})
@@ -583,12 +595,7 @@ class WaveRunner:
             with ctx.serial_lock:
                 ctx.unstarted_seats.discard(seat_h)
                 ctx.pending_guidance.pop(seat_h, None)
-            dropped_attempt = ctx.seat_attempts.get(seat_h)
-            if dropped_attempt:
-                self.host.ledger.finish_unstarted_attempt(
-                    dropped_attempt["attempt_id"], run_id=ctx.run_id, cancelled=False,
-                    resume=bool(ctx.parsed_slash and ctx.parsed_slash.action == "resume"),
-                )
+            self._finish_unstarted(seat_h, cancelled=False)
             self.host.log.coalescer.update_seat(ctx.run_id, seat_h, {
                 "status": "interrupted", "error": err_text, "activity": "", "queued_note_mode": "", "duration_ms": 0})
         except Exception:
