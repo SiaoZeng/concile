@@ -632,8 +632,15 @@ class EventLogRunsMixin:
             meta = event.get("metadata") or {}
             if event["author_seat"] != seat or not meta.get("partial_checkpoint") or not meta.get("run_id"):
                 continue
-            row = conn.execute("SELECT seat_states_json FROM runs WHERE room_id=? AND run_id=?",
-                               (room_id, meta["run_id"])).fetchone()
+            # After explicit local recovery the partial may never have entered native history.
+            # Keep it under the regular context budget instead of abbreviating it to 384 chars.
+            row = conn.execute(
+                """SELECT seat_states_json FROM runs r WHERE room_id=? AND run_id=?
+                   AND NOT EXISTS (SELECT 1 FROM goal_attempts a JOIN goals g ON g.goal_id=a.goal_id
+                       WHERE a.run_id=r.run_id AND a.seat_handle=?
+                         AND json_extract(g.checkpoint_json,'$.attempt_id')=a.attempt_id
+                         AND json_extract(g.checkpoint_json,'$.stopped_transport') IS NOT NULL)""",
+                (room_id, meta["run_id"], seat)).fetchone()
             state = parse_status_states(row[0]).get(seat) if row else None
             if isinstance(state, dict) and state.get("thread_id") == thread_id:
                 own.add(event["seq"])

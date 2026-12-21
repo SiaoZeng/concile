@@ -163,6 +163,7 @@ chmod +x scripts/install.sh
   - 檢視與設定：`/plan`、`/grill-me`、`/boost`、`/diff`、`/context`、`/usage`、`/tasks`、`/add-dir`、`/worktree`、`/model`、`/effort`、`/mode`、`/skills`、`/agents`、`/mcp`、`/hooks`
   - 結構化工作流：`/teamwork`、`/swarm`、`/research`、`/brainstorm`、`/learn`、`/alien-science`
 - **每席次獨立 Git Worktree 隔離：** 多個可寫入席次可在相同 `base_commit` 上各自於獨立 detached Git Worktree 平行開發，並透過 SHA-256 驗證的 `preview_patch` → `apply_patch` 防漂移合併與乾淨清理。
+- 按下**停止**後，若已確認 Antigravity 回合結束，請選擇**從檢查點繼續**，再於同一聊天室傳送一般訊息。[復原步驟與待傳提示](docs/PROVIDERS_AND_SLASH.md#recovering-after-stop)。
 - **雙向核准、跨聊天室復原與 Verifier 工作流：** 所有 `pending_interactions`（`approval`、`user_input`、`reconcile_confirm`、`rewind_confirm`、`handover_confirm`）皆綁定聊天室、席次與政策雜湊，共用工作區的跨聊天室 `workspace_recovery_interactions` 復原橫幅可直接就地處理，並具對稱式單席次／平行工作區鎖保護與逾時自動 Fail-Closed。
 - **附件與持久化排程器：** 單檔上限 `10 MiB` 的訊息附件，以及具備日誌紀錄、預算與衝突檢查的單次／Cron 排程引擎。
 
