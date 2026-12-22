@@ -273,6 +273,7 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
     : next;
   const room = snap.room;
   const roomChanged = room.room_id !== S.lastRenderedRoomId;
+  const scopeChanged = roomChanged || room.workspace_path !== ST.currentRoom?.workspace_path;
   const layoutChanged = !roomChanged && room.layout !== S.lastRenderedLayout;
   S.desiredRoomId = room.room_id;
   if (D.elCanvas.classList.contains('loading')) D.elCanvas.classList.remove('loading');
@@ -379,10 +380,10 @@ export function applySnapshot(next: any, source: 'poll' | 'other' = 'other'): vo
   H.reconcileLiveZone(room);
   updateEmptyState();
   H.updateSidebar();
-  if (!deferPanelRefreshOnBlur(D.elHeader, () => { S.lastHeaderKey = ''; H.updateHeader(); })) {
+  if (scopeChanged || !deferPanelRefreshOnBlur(D.elHeader, () => { S.lastHeaderKey = ''; H.updateHeader(); })) {
     H.updateHeader();
   }
-  if (!deferPanelRefreshOnBlur(D.elProviderSlot, () => { S.lastProviderKey = ''; H.updateProviderPanel(); })) {
+  if (scopeChanged || !deferPanelRefreshOnBlur(D.elProviderSlot, () => { S.lastProviderKey = ''; H.updateProviderPanel(); })) {
     H.updateProviderPanel();
   }
   H.updateMentionBar();

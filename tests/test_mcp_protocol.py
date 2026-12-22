@@ -92,6 +92,38 @@ def test_unknown_resource_uses_mcp_resource_not_found_code(server):
     assert reply["error"]["code"] == jsonrpc.RESOURCE_NOT_FOUND
 
 
+def test_desktop_entrypoints_and_display_mode_contract(server, monkeypatch):
+    monkeypatch.setattr(server, "warm_catalog", lambda: None)
+
+    def rpc(method, **params):
+        return server.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})["result"]
+
+    tools = rpc("tools/list")["tools"]
+    opener, = [tool for tool in tools if tool["name"] == "concile_open"]
+    assert not opener["inputSchema"].get("required")
+    assert "visibility" not in opener["_meta"]["ui"]
+    for namespace in ("ui", "openai/ui"):
+        assert opener["_meta"][namespace]["entrypoints"] == [{"type": "global"}, {"type": "thread"}]
+        assert all("entrypoints" not in tool["_meta"].get(namespace, {}) for tool in tools if tool != opener)
+    assert opener["_meta"]["com.google.antigravity/ui"]["entrypoints"] == [
+        {"type": "global", "title": "Concile"}, {"type": "aux_pane", "title": "Concile"},
+    ]
+    item, = rpc("resources/read", uri=opener["_meta"]["ui"]["resourceUri"])["contents"]
+    assert item["_meta"]["ui"]["preferredDisplayMode"] == "fullscreen"
+    assert item["_meta"]["openai/ui"] == {
+        "availableDisplayModes": ["inline", "fullscreen"], "preferredDisplayMode": "inline",
+    }
+    assert server.orch.log.list_rooms() == []
+    first = rpc("tools/call", name="concile_open", arguments={})
+    assert not first["isError"]
+    rid = first["structuredContent"]["room"]["room_id"]
+    assert json.loads(first["content"][0]["text"])["room_id"] == rid
+    again = rpc("tools/call", name="concile_open", arguments={})["structuredContent"]
+    assert again["room"]["room_id"] == rid
+    assert len(again["rooms"]) == 1
+    assert again["events"] == again["runs"] == []
+
+
 def test_client_responses_and_notifications_are_not_answered(server):
     assert server.handle_rpc({"jsonrpc": "2.0", "id": 3, "result": {}}) is None
     assert server.handle_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None

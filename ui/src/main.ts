@@ -10,6 +10,7 @@
  */
 import { applyDocumentTheme, applyHostStyleVariables } from './mcp_app_bridge';
 import { t } from './i18n';
+import { openModal } from './utils';
 import {
   app,
   H,
@@ -127,28 +128,61 @@ bindBanners();
 bindSearchShortcut();
 bindNotifications();
 
-// Register handlers BEFORE connect()
+// Register handlers BEFORE connect(). The initial unscoped poll may complete
+// while the host is still resolving an explicit project in this view.
+const view = document.getElementById('app')!;
+let requestedRoom = '';
 app.ontoolinput = (input) => {
   mountShell();
-  // Some hosts deliver the opening arguments but only a text result.
-  const target = input?.arguments?.room_id;
-  if (typeof target === 'string' && target.trim()) switchRoom(target.trim());
+  const args = input?.arguments;
+  requestedRoom = typeof args?.room_id === 'string' ? args.room_id.trim() : '';
+  view.inert = Boolean(requestedRoom || (typeof args?.workspace === 'string' && args.workspace.trim()));
+};
+
+app.ontoolcancelled = () => {
+  requestedRoom = '';
+  view.inert = false;
 };
 
 app.ontoolresult = (result: any) => {
+  const scoped = view.inert;
+  const fallbackRoom = requestedRoom;
+  requestedRoom = '';
+  view.inert = false;
   const snap = result?.structuredContent;
-  if (snap?.room?.room_id && Array.isArray(snap.events)) {
+  if (!result?.isError && snap?.room?.room_id && Array.isArray(snap.events)) {
     applySnapshot(snap, 'other');
-  } else {
-    void fetchState(snap?.room?.room_id, true);
+    return;
   }
+  // A text-only host can still return the exact room resolved by a project or empty launch.
+  let target = snap?.room?.room_id;
+  const text = result?.content?.[0]?.text;
+  if (!target && typeof text === 'string' && text.startsWith('{')) {
+    try {
+      target = JSON.parse(text)?.room_id;
+    } catch {
+      // Legacy servers return prose. Retain the room from tool-input if available.
+    }
+  }
+  if (typeof target !== 'string' || !target.trim()) target = fallbackRoom || undefined;
+  if (result?.isError || (scoped && !target)) {
+    // Keep the failure visible even if a delayed boot snapshot replaces the current room.
+    openModal({
+      title: t('error.openRoom'), className: 'room-open-error',
+      build: body => body.append(snap?.error || t('error.loadFailed')),
+    });
+    return;
+  }
+  if (target && target !== ST.currentRoom?.room_id) markSwitchingRoom(target);
+  void fetchState(target, true);
 };
 
 app.onhostcontextchanged = (ctx: any) => {
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   maybeAdoptHostLocale(ctx);
-  applyHostDimensions(ctx);
+  // Host notifications may carry just the changed fields.
+  applyHostDimensions(app.getHostContext());
 };
 
 async function boot(): Promise<void> {

@@ -30,6 +30,8 @@
 
 ![霧面風格的群組對話範例，右側顯示活動面板](docs/images/room-matte.png)
 
+**[在桌面版開啟 Concile](docs/desktop-entrypoints.md)**。支援的應用程式可從側邊欄或對話中的分頁開啟。使用 Claude Desktop 時，請 Claude 在對話旁開啟 Concile。直接開啟時若未指定專案，系統會從所有專案選取最近更新且未封存的聊天室。傳送前請確認頂端顯示的專案資料夾。
+
 ### 如何選擇對話模式？
 
 | 模式 | 送出訊息後會發生什麼事？ |

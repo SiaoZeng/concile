@@ -207,6 +207,7 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         ),
         "dispatch.app.room_deleted_cleanup_failed": "Deleted room {room}, but some cleanup steps failed: {steps}",
         "dispatch.app.room_updated": "Updated room {room}.",
+        "dispatch.app.invalid_workspace": "Choose an existing project directory.",
         "dispatch.app.workspace_busy": "Finish pending runs and goals and disable worktrees before changing this room's workspace.",
         "dispatch.app.workspace_changed": "The room's workspace changed while the request was being prepared. Reopen the room and verify the workspace.",
         "dispatch.app.flags": "Updated room flags for {room}.",
@@ -668,6 +669,7 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
         ),
         "dispatch.app.room_deleted_cleanup_failed": "已刪除聊天室 {room}，但部分清理步驟失敗：{steps}",
         "dispatch.app.room_updated": "已更新聊天室 {room}。",
+        "dispatch.app.invalid_workspace": "請選擇現有的專案資料夾。",
         "dispatch.app.workspace_busy": "請先完成進行中的執行與目標，並停用工作樹，再變更此聊天室的工作區。",
         "dispatch.app.workspace_changed": "準備請求時聊天室的工作區已變更。請重新開啟聊天室並確認工作區。",
         "dispatch.app.flags": "已更新聊天室 {room} 的標記。",
@@ -1131,6 +1133,7 @@ _MESSAGES: Dict[str, Dict[str, str]] = {
             "Raum {room} gelöscht, aber einige Aufräumschritte sind fehlgeschlagen: {steps}"
         ),
         "dispatch.app.room_updated": "Raum {room} aktualisiert.",
+        "dispatch.app.invalid_workspace": "Wähle einen vorhandenen Projektordner.",
         "dispatch.app.workspace_busy": "Vor dem Workspace-Wechsel laufende Runs und offene Ziele abschließen und Worktrees deaktivieren.",
         "dispatch.app.workspace_changed": "Der Workspace wurde während der Vorbereitung geändert. Bitte den Raum neu öffnen und den Workspace prüfen.",
         "dispatch.app.flags": "Raumkennzeichnungen für {room} aktualisiert.",

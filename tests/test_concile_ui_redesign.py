@@ -185,6 +185,78 @@ def test_embedded_host_theme_updates_with_storage_disabled():
     """)
 
 
+def test_desktop_panel_keeps_room_and_composer_visible_when_host_context_changes():
+    _browser(r"""
+    const html = fs.readFileSync(file, 'utf8');
+    const host = `<!doctype html><body>
+      <script>
+      const paths = ['/first/gh/demo','/second/gh/demo'];
+      window.calls = [];
+      window.notify = (kind,params) => document.querySelector('iframe').contentWindow.postMessage({
+        jsonrpc:'2.0',method:'ui/notifications/'+kind,params
+      },'*');
+      window.addEventListener('message', ({data:m,source}) => {
+        if (!m || m.id===undefined) return;
+        const reply = result => source.postMessage({jsonrpc:'2.0',id:m.id,result},'*');
+        if (m.method==='ui/initialize') {
+          window.modes = m.params.appCapabilities.availableDisplayModes;
+          return reply({protocolVersion:m.params.protocolVersion,hostCapabilities:{serverTools:{}},
+            hostContext:{displayMode:'fullscreen',containerDimensions:{maxHeight:900}}});
+        }
+        window.calls.push(m.params.name);
+        if (m.params.name==='concile_app_state') {
+          const id=m.params.arguments.room_id || 'initial';
+          const room={room_id:id,title:id,layout:'stream',seat_configs:[],
+            workspace_path:paths[id==='chosen'?1:0]};
+          return reply({structuredContent:{room,rooms:[room],events:[],runs:[],active_runs:[]}});
+        }
+        reply({structuredContent:{providers:{},workspaces:paths}});
+      });
+      </script>
+      <iframe sandbox="allow-scripts" src="/view" width="360" height="900"></iframe>`;
+    await page.route('**/*',r=>r.fulfill({contentType:'text/html',body:r.request().url()===url?host:html}));
+    await page.goto(url);
+    const view = page.frames().find(f=>f.parentFrame());
+    const ws = view.locator('.ws-picker select');
+    await ws.waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.modes),['inline','fullscreen']);
+    await view.waitForFunction(()=>document.querySelector('.ws-picker select')?.options.length===4);
+    assert.equal(await ws.getAttribute('title'),'/first/gh/demo');
+    assert.deepEqual((await ws.locator('option').allTextContents()).slice(1,3),['/first/gh/demo','/second/gh/demo']);
+    await ws.focus();
+    await page.evaluate(()=>notify('tool-input',{arguments:{workspace:'/second/gh/demo'}}));
+    await view.waitForFunction(()=>document.querySelector('#app').inert);
+    await page.evaluate(()=>notify('tool-result',{content:[{type:'text',text:JSON.stringify({room_id:'chosen'})}]}));
+    await view.waitForFunction(()=>document.querySelector('.title-input')?.value==='chosen');
+    assert.equal(await ws.inputValue(),'/second/gh/demo');
+    assert.equal(await ws.getAttribute('title'),'/second/gh/demo');
+    const context = delta=>page.evaluate(d=>notify('host-context-changed',d),delta);
+    const height = n=>view.waitForFunction(h=>document.getElementById('app').clientHeight===h,n);
+    await height(900);
+    await context({'openai/occludingRects':[{x:10,y:812,width:330,height:80}]});
+    await height(812);
+    assert.ok(await view.locator('#concile-composer').evaluate(el=>el.getBoundingClientRect().bottom<=812));
+    await context({displayMode:'inline'});
+    await height(760);
+    await context({displayMode:'fullscreen','openai/occludingRects':[]});
+    await height(900);
+    assert.equal(await ws.inputValue(),'/second/gh/demo');
+    await page.evaluate(()=>notify('tool-input',{arguments:{workspace:'/absent'}}));
+    await view.waitForFunction(()=>document.querySelector('#app').inert);
+    await page.evaluate(()=>notify('tool-result',{isError:true,structuredContent:{error:'Unknown project'}}));
+    const failure = view.locator('dialog.room-open-error');
+    await failure.waitFor();
+    assert.equal(await failure.locator('.modal-body').textContent(),'Unknown project');
+    await failure.locator('.modal-close').click();
+    await page.evaluate(()=>notify('tool-input',{arguments:{room_id:'cancelled'}}));
+    await view.waitForFunction(()=>document.querySelector('#app').inert);
+    await page.evaluate(()=>notify('tool-cancelled',{}));
+    await view.waitForFunction(()=>!document.querySelector('#app').inert);
+    assert.equal(await ws.inputValue(),'/second/gh/demo');
+    assert.ok((await page.evaluate(()=>window.calls)).every(name=>['concile_app_state','concile_app_catalog'].includes(name)));
+    """)
+
+
 def test_embedded_open_targets_room_even_with_late_boot_response():
     _browser(r"""
     const html = fs.readFileSync(file, 'utf8');
@@ -220,6 +292,7 @@ def test_embedded_open_targets_room_even_with_late_boot_response():
     await title.waitFor();
     await title.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
     assert.equal(await title.inputValue(),'requested');
+    await page.frameLocator('iframe').locator('.ws-picker select').focus();
     await page.evaluate(()=>{
       notify('tool-input',{arguments:{room_id:'another'}});
       notify('tool-result',{content:[{type:'text',text:'Opened'}]});

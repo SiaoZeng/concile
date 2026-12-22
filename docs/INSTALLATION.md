@@ -45,6 +45,8 @@ chmod +x scripts/install.sh
 
 ### Updating the desktop plugins
 
+See [Desktop navigation](desktop-entrypoints.md) for sidebar and thread support, the local Claude side panel, and how project selection works when a host supplies no arguments.
+
 Update the checkout and rerun the installer for the hosts you already use. Keep your original install flags, including `--copy-runtime` if applicable. Plugin manifests and logos are copied separately even when the runtime is linked. Reopen the app after installation. If the host still shows the previous icon, restart that host when there are no unsaved drafts. Check the version at the bottom of the Concile sidebar.
 
 An idle worker updates on the next connection. A busy worker finishes its active runs and goals first. A worker restart ends existing HTTP sessions. Reopen Concile from the host to reconnect. See [CLI compatibility checks](PROVIDERS_AND_SLASH.md#cli-compatibility-checks) before upgrading provider CLIs.

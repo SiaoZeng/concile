@@ -65,8 +65,14 @@ def _room_row(conn: sqlite3.Connection, rid: str) -> Optional[sqlite3.Row]:
     return conn.execute(_ROOM_SELECT + " WHERE room_id = ?", (rid,)).fetchone()
 
 
-def _latest_room_row(conn: sqlite3.Connection) -> Optional[sqlite3.Row]:
-    return conn.execute(_ROOM_SELECT + " ORDER BY updated_at DESC LIMIT 1").fetchone()
+def _latest_room_row(conn: sqlite3.Connection, workspace: Optional[str] = None) -> Optional[sqlite3.Row]:
+    """Select independently of sidebar pins and pagination. Only an unscoped open can fall back to the archive."""
+    if workspace is not None:
+        return conn.execute(
+            _ROOM_SELECT + " WHERE workspace_path = ? AND archived = 0 ORDER BY updated_at DESC, room_id LIMIT 1",
+            (workspace,),
+        ).fetchone()
+    return conn.execute(_ROOM_SELECT + " ORDER BY archived, updated_at DESC, room_id LIMIT 1").fetchone()
 
 
 def _save_design(conn: sqlite3.Connection, rid: str, design: Optional[str], now: float) -> None:
@@ -238,7 +244,7 @@ class EventLogRoomsMixin:
                 for r in conn.execute("SELECT DISTINCT room_id FROM runs WHERE status = 'running'").fetchall()
             }
             rows = conn.execute(
-                _ROOM_SELECT + " ORDER BY archived ASC, pinned DESC, updated_at DESC LIMIT ?",
+                _ROOM_SELECT + " ORDER BY archived ASC, pinned DESC, updated_at DESC, room_id LIMIT ?",
                 (limit,),
             ).fetchall()
         return [
@@ -288,9 +294,9 @@ class EventLogRoomsMixin:
 
         register_filter_trust_source(f"event_log:{self.db_path}", provider)
 
-    def latest_room(self) -> Optional[Dict[str, Any]]:
+    def latest_room(self, workspace: Optional[str] = None) -> Optional[Dict[str, Any]]:
         with self._read() as conn:
-            row = _latest_room_row(conn)
+            row = _latest_room_row(conn, workspace)
             return self._row_to_room(row, has_running=self._has_running(conn, row["room_id"])) if row else None
 
     @staticmethod
@@ -515,6 +521,17 @@ class EventLogRoomsMixin:
             out.append(f"## {who}\n\n{ev['content']}\n")
         return "\n".join(out).strip()
 
+    def _prepare_workspace_change(self, conn: sqlite3.Connection, room: Dict[str, Any]) -> None:
+        """Release the old workspace's bindings in the same transaction as the explicit change."""
+        rid = room["room_id"]
+        if self._has_running(conn, rid) or room.get("worktree_enabled") or conn.execute(
+            "SELECT 1 FROM goals WHERE room_id=? AND status NOT IN ('completed','cancelled','failed') LIMIT 1",
+            (rid,),
+        ).fetchone():
+            raise ValueError(t("dispatch.app.workspace_busy"))
+        conn.execute("DELETE FROM seat_sessions WHERE room_id=?", (rid,))
+        conn.execute("UPDATE rooms SET extra_dirs_json='[]' WHERE room_id=?", (rid,))
+
     def ensure_room(
         self,
         *,
@@ -532,16 +549,19 @@ class EventLogRoomsMixin:
         auto_compact: Optional[bool] = None,
         must_exist: bool = False,
         separate_access_changes: bool = False,
+        bootstrap: bool = False,
     ) -> Dict[str, Any]:
         """Update the room `room_id` (or the most recent room when no id is given), creating it when absent.
 
         `must_exist=True` turns this into a pure update of an existing room: an unknown `room_id` raises
         `RoomNotFoundError` inside the same write transaction instead of inserting a new row. Every path
-        that addresses an existing room must pass it; only explicit creation (`create_room`, first-run
-        bootstrap without a room id) may insert.
+        that addresses an existing room must pass it. With `bootstrap`, recheck the opening target
+        under the write lock and reuse a concurrently created room without modifying it.
         """
         rid = validate_id(room_id, "room_id")
         ws = normalize_workspace_path(workspace_path) if workspace_path is not None else None
+        if (bootstrap or must_exist) and workspace_path and not ws:
+            raise keyed_error(ValueError, "dispatch.app.invalid_workspace")
         clean_title = redact_text(str(title or "").strip())[:160]
         clean_layout = layout if layout in VALID_LAYOUTS else None
         clean_access = default_access_mode if default_access_mode in VALID_ACCESS_MODES else None
@@ -554,7 +574,9 @@ class EventLogRoomsMixin:
         clean_cfgs = sanitize_seat_configs(seat_configs) if seat_configs is not None else None
 
         with self._write() as conn:
-            existing = _room_row(conn, rid) if rid else _latest_room_row(conn)
+            existing = _room_row(conn, rid) if rid else _latest_room_row(conn, ws if bootstrap else None)
+            if bootstrap and existing is not None:
+                return self._row_to_room(existing, has_running=self._has_running(conn, existing["room_id"]))
 
             now = time.time()
             if existing is not None:
@@ -562,13 +584,7 @@ class EventLogRoomsMixin:
                 new_title = clean_title or room["title"]
                 new_ws = room["workspace_path"] if ws is None else ws
                 if new_ws != room["workspace_path"]:
-                    if (self._has_running(conn, room["room_id"]) or room.get("worktree_enabled") or conn.execute(
-                        "SELECT 1 FROM goals WHERE room_id=? AND status NOT IN ('completed','cancelled','failed') LIMIT 1",
-                        (room["room_id"],),
-                    ).fetchone()):
-                        raise ValueError(t("dispatch.app.workspace_busy"))
-                    conn.execute("DELETE FROM seat_sessions WHERE room_id=?", (room["room_id"],))
-                    conn.execute("UPDATE rooms SET extra_dirs_json='[]' WHERE room_id=?", (room["room_id"],))
+                    self._prepare_workspace_change(conn, room)
                 new_cfgs = clean_cfgs if clean_cfgs is not None else room["seat_configs"]
                 if clean_cfgs is not None:
                     old_list = list(room.get("seat_configs") or [])

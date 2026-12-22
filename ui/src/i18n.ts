@@ -452,6 +452,7 @@ const EN = {
 
   // Errors & Auth
   'error.loadFailed': 'Failed to load.',
+  'error.openRoom': 'Could not open the requested room. Check the project before sending.',
   'error.mcpConnectFailed': 'MCP-App host connection failed.',
   'auth.requiredTitle': 'Local host session required',
   'auth.requiredBody': 'Open Concile via your local host (/concile in Hermes or MCP sidebar) to establish a worker-bound session.',
@@ -983,6 +984,7 @@ const ZH_TW: Record<UiKey, string> = {
 
   // Errors & Auth
   'error.loadFailed': '載入失敗。',
+  'error.openRoom': '無法開啟指定的聊天室。傳送前請確認專案。',
   'error.mcpConnectFailed': 'MCP-App 主機連線失敗。',
   'auth.requiredTitle': '需要本機主機授權工作階段',
   'auth.requiredBody': '請從本機主機（Hermes 的 /concile 或 MCP 側邊欄）開啟 Concile 以建立綁定 Worker 的安全工作階段。',
@@ -1511,6 +1513,7 @@ const DE: Record<UiKey, string> = {
 
   // Errors & Auth
   'error.loadFailed': 'Laden fehlgeschlagen.',
+  'error.openRoom': 'Der gewünschte Raum konnte nicht geöffnet werden. Prüfe vor dem Senden das Projekt.',
   'error.mcpConnectFailed': 'MCP-App Host-Verbindung fehlgeschlagen.',
   'auth.requiredTitle': 'Lokale Host-Sitzung erforderlich',
   'auth.requiredBody': 'Öffne Concile über deinen lokalen Host (/concile in Hermes oder MCP-Sidebar), um eine Worker-gebundene Web-Sitzung herzustellen.',

@@ -306,12 +306,23 @@ export function mountShell(): void {
 
 
 export function applyHostDimensions(ctx: any): void {
+  const root = document.documentElement;
+  const full = ctx?.displayMode === 'fullscreen';
   const maxH = ctx?.containerDimensions?.maxHeight;
-  if (typeof maxH === 'number' && maxH > 200) {
-    document.documentElement.style.height = `${Math.min(maxH, 760)}px`;
-  } else {
-    document.documentElement.style.height = '100%';
+  root.style.height = !full && typeof maxH === 'number' && maxH > 200
+    ? `${Math.min(maxH, 760)}px` : '100%';
+  // Keep the composer above a floating host input in the lower half of the view.
+  let bottom = 0;
+  const rects = ctx?.['openai/occludingRects'];
+  if (full && Array.isArray(rects)) {
+    for (const rect of rects) {
+      if (rect?.width > 0 && rect.height > 0 && rect.y >= window.innerHeight / 2 &&
+          rect.x < window.innerWidth && rect.x + rect.width > 0) {
+        bottom = Math.max(bottom, window.innerHeight - rect.y);
+      }
+    }
   }
+  root.style.paddingBottom = bottom ? `${bottom}px` : '';
 }
 
 export function maybeAdoptHostLocale(ctx: any): void {
