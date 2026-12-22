@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Dict, Iterator, List, Optional, Set
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 from concile.log import get_logger
 from concile.redaction import normalize_workspace_path  # noqa: F401 (re-exported)
 from concile.db_schema import (  # noqa: F401 (re-exported)
@@ -27,7 +27,7 @@ from concile.db_schema import (  # noqa: F401 (re-exported)
     migrate_database,
     sanitize_seat_configs,
 )
-from concile.event_log_rooms import EventLogRoomsMixin
+from concile.event_log_rooms import EventLogRoomsMixin, QuestionAppend
 from concile.event_log_runs import EventLogRunsMixin
 from concile.ledger_work import LedgerWorkMixin
 from concile.turns.coalescer import SeatCoalescer
@@ -54,6 +54,8 @@ class EventLog(EventLogRoomsMixin, EventLogRunsMixin, LedgerWorkMixin):
         self._closed = False
         self._change_cond = threading.Condition()
         self._local_version = 0
+        # One committed, unguarded question can advance an otherwise stable UI snapshot.
+        self._append_transition: Optional[Tuple[str, str, sqlite3.Row]] = None
         self._last_stream_notify = 0.0
         self._watch_lock = threading.Lock()
         self._watch_conn: Optional[sqlite3.Connection] = None
@@ -155,6 +157,7 @@ class EventLog(EventLogRoomsMixin, EventLogRunsMixin, LedgerWorkMixin):
         *,
         guard: Optional[Callable[[sqlite3.Connection], None]] = None,
         notify: bool = True,
+        question: Optional[QuestionAppend] = None,
     ) -> Iterator[sqlite3.Connection]:
         did_mutate = False
         with self._lock:
@@ -163,11 +166,31 @@ class EventLog(EventLogRoomsMixin, EventLogRunsMixin, LedgerWorkMixin):
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 before_changes = conn.total_changes
+                writer_dv = None
+                if question is not None and guard is None and notify:
+                    # BEGIN IMMEDIATE excludes other writers. Only compare data_version
+                    # readings made on the same connection, never across the pool.
+                    before_dv = self._data_version()
+                    with self._change_cond:
+                        before_local = self._local_version
+                    if before_dv >= 0:
+                        writer_dv = self._writer_version(conn)
                 if guard is not None:
                     guard(conn)
                 yield conn
                 did_mutate = conn.total_changes > before_changes
                 conn.execute("COMMIT")
+                if did_mutate:
+                    self._append_transition = None
+                if writer_dv is not None and question is not None and question.row is not None:
+                    # The watcher sees our commit. The writer only sees foreign commits.
+                    # Check the writer last to catch a peer racing the watch read. The
+                    # notification below must also be the only local change.
+                    dv = self._data_version()
+                    if dv >= 0 and dv != before_dv and writer_dv == self._writer_version(conn):
+                        self._append_transition = (
+                            f"{before_dv}.{before_local}", f"{dv}.{before_local + 1}", question.row,
+                        )
             except BaseException as exc:
                 if isinstance(exc, sqlite3.Error):
                     broken = True
@@ -185,6 +208,24 @@ class EventLog(EventLogRoomsMixin, EventLogRunsMixin, LedgerWorkMixin):
                 self._watch_ts = 0.0
             if notify:
                 self._notify_change()
+
+    @staticmethod
+    def _writer_version(conn: sqlite3.Connection) -> Optional[int]:
+        try:
+            return int(conn.execute("PRAGMA data_version").fetchone()[0])
+        except sqlite3.Error:
+            logger.debug("could not verify append isolation", exc_info=True)
+            return None
+
+    def has_pending_interactions(self) -> bool:
+        with self._read() as conn:
+            return conn.execute("SELECT 1 FROM pending_interactions WHERE status='pending' LIMIT 1").fetchone() is not None
+
+    def appended_question(self, rid: str, previous: str, current: str) -> Optional[Dict[str, Any]]:
+        transition = self._append_transition
+        if transition is None or transition[:2] != (previous, current) or transition[2]["room_id"] != rid:
+            return None
+        return self._row_to_event(transition[2])
 
     def _notify_change(self, *, min_interval: float = 0.0) -> None:
         with self._change_cond:

@@ -8,6 +8,7 @@ import sqlite3
 import time
 import uuid
 import weakref
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
@@ -136,6 +137,12 @@ def sandbox_writable_paths(room: Dict[str, Any]) -> List[str]:
             continue  # linked worktree, or clamped to read-only behind the primary writer
         return [workspace, *([] if isolated else list(room.get("extra_dirs") or []))]
     return []
+
+
+@dataclass
+class QuestionAppend:
+    """Return the immutable stored row to the transaction owner before publishing a change."""
+    row: Optional[sqlite3.Row] = None
 
 
 class EventLogRoomsMixin:
@@ -925,7 +932,8 @@ class EventLogRoomsMixin:
         # skipping `capture_rewind_base()` avoids 2 synchronous git subprocesses per note.
         base = capture_rewind_base(workspace) if clean_kind != "system_note" else None
         now = time.time()
-        with self._write(guard) as conn:
+        question = QuestionAppend() if clean_kind == "question" and author == "user" and guard is None else None
+        with self._write_impl(guard=guard, question=question) as conn:
             seq, _eid = insert_event(
                 conn,
                 room_id=rid,
@@ -941,6 +949,8 @@ class EventLogRoomsMixin:
                 conn.execute("INSERT INTO rewind_bases VALUES (?, ?, ?)", (seq, workspace, base))
             conn.execute("UPDATE rooms SET updated_at = ? WHERE room_id = ?", (now, rid))
             row = conn.execute("SELECT * FROM events WHERE seq = ?", (seq,)).fetchone()
+            if question is not None:
+                question.row = row
         return self._row_to_event(row)
 
     def event_before(self, room_id: str, seq: int) -> Optional[Dict[str, Any]]:
