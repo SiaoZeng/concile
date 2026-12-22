@@ -30,6 +30,8 @@ Mit **Concile** arbeitest du mit **Antigravity**, **ChatGPT / Codex**, **Claude 
 
 ![Beispiel für einen Gruppenchat in Matt mit geöffneter Aktivitätsleiste](docs/images/room-matte.png)
 
+**[Concile auf dem Desktop öffnen](docs/desktop-entrypoints.md)** geht je nach App über die Seitenleiste oder einen Tab im Chat. In Claude Desktop kannst du Claude bitten, Concile neben dem Chat zu öffnen. Prüfe vor dem Senden den Projektordner in der Kopfzeile. Ein Direktaufruf ohne Projekt öffnet den zuletzt aktualisierten aktiven Raum über alle Projekte hinweg.
+
 ### Welcher Modus passt?
 
 | Modus | Was geschieht nach dem Senden? |

@@ -1,8 +1,7 @@
 """MCP protocol surface of the Concile server: versions, capabilities, tools and the UI resource.
 
 Kept free of orchestration logic so the stdio proxy, the worker and the anti-recursion child
-stub all share one definition of what Concile advertises (SEP-1865 MCP Apps + Antigravity
-entrypoint extension).
+stub all share one definition of what Concile advertises (MCP Apps and host extensions).
 """
 
 from __future__ import annotations
@@ -57,6 +56,8 @@ def initialize_result(params: Dict[str, Any], *, tools_enabled: bool = True) -> 
 
 _APP_ONLY: Dict[str, Any] = {"ui": {"visibility": ["app"]}}
 _OBJECT_OUTPUT: Dict[str, Any] = {"type": "object"}
+# The MCP Apps draft and OpenAI extension use the same launch contract.
+_ENTRYPOINTS = [{"type": "global"}, {"type": "thread"}]
 
 TOOLS: List[Dict[str, Any]] = [
     {
@@ -71,7 +72,10 @@ TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "room_id": {"type": "string", "description": "Existing Concile room to open."},
-                "workspace": {"type": "string", "description": "Absolute path of the local project directory."},
+                "workspace": {"type": "string", "description": (
+                    "Absolute project directory. Alone, resume its latest active room or start a new one. "
+                    "With room_id, change that room's workspace."
+                )},
             },
             "additionalProperties": False,
         },
@@ -84,7 +88,8 @@ TOOLS: List[Dict[str, Any]] = [
             "openWorldHint": False,
         },
         "_meta": {
-            "ui": {"resourceUri": APP_URI},
+            "ui": {"resourceUri": APP_URI, "entrypoints": _ENTRYPOINTS},
+            "openai/ui": {"entrypoints": _ENTRYPOINTS},
             "openai/outputTemplate": APP_URI,
             "openai/widgetAccessible": True,
             "com.google.antigravity/ui": {
@@ -165,5 +170,10 @@ UI_RESOURCE: Dict[str, Any] = {
     "title": "Concile Multi-Provider Chat",
     "description": "Full-page multi-provider group chat (MCP App).",
     "mimeType": MIME_MCP_APP,
-    "_meta": {"ui": {"prefersBorder": False}},
+    "_meta": {
+        # Claude can open the side panel. Keep model calls inline on OpenAI hosts,
+        # which already render global and thread entrypoints fullscreen.
+        "ui": {"prefersBorder": False, "preferredDisplayMode": "fullscreen"},
+        "openai/ui": {"availableDisplayModes": ["inline", "fullscreen"], "preferredDisplayMode": "inline"},
+    },
 }

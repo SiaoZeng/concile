@@ -40,7 +40,7 @@ export function updateHeader(): void {
     sidebarOpen: S.sidebarOpen,
     showConfigPanel: S.showConfigPanel,
     customWsEditing: S.customWsEditing,
-    wsCount: ST.catalog?.workspaces?.length || 0,
+    workspaces: ST.catalog?.workspaces,
     bell: browserNotificationsOn(),
   });
   if (key === S.lastHeaderKey) return;
@@ -126,14 +126,20 @@ export function updateHeader(): void {
   } else {
     const wsSel = mk('select');
     wsSel.setAttribute('aria-label', t('header.chooseProject'));
+    wsSel.title = room.workspace_path || t('sidebar.noProjectTooltip');
     wsSel.add(new Option(t('header.chooseProject'), ''));
 
     const choices = new Set<string>(ST.catalog?.workspaces || []);
     if (room.workspace_path) choices.add(room.workspace_path);
+    const shortPath = (p: string) => p.split('/').slice(-2).join('/');
+    const labels = new Map<string, number>();
+    for (const p of choices) labels.set(shortPath(p), (labels.get(shortPath(p)) || 0) + 1);
     for (const p of choices) {
       const opt = mk('option');
       opt.value = p;
-      opt.textContent = `${p.split('/').slice(-2).join('/')}`;
+      opt.title = p;
+      const label = shortPath(p);
+      opt.textContent = labels.get(label) === 1 ? label : p;
       if (p === room.workspace_path) opt.selected = true;
       wsSel.appendChild(opt);
     }

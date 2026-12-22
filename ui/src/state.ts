@@ -26,7 +26,9 @@ declare const __CONCILE_VERSION__: string;
 /** Injected by `build.mjs` from `concile/__init__.py`; `'dev'` when bundled ad hoc (tests). */
 export const CONCILE_VERSION: string = typeof __CONCILE_VERSION__ === 'string' ? __CONCILE_VERSION__ : 'dev';
 
-export const app = new App({ name: 'Concile', version: CONCILE_VERSION }, {});
+export const app = new App({ name: 'Concile', version: CONCILE_VERSION }, {
+  availableDisplayModes: ['inline', 'fullscreen'],
+});
 
 export type StatusErrorSource = '' | 'poll' | 'action';
 

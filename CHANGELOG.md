@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ### Fixed
 
+- Opening Concile with a project path alone now resumes a room in that project or creates one. It preserves other rooms and their provider sessions. Empty launches and startup polls agree even when an older room is pinned.
+- [Desktop navigation](docs/desktop-entrypoints.md) now advertises global and thread entrypoints for OpenAI and MCP Apps hosts and requests the side panel in Claude Desktop. Antigravity retains its global and auxiliary views.
 - A confirmed Stop can release a cancelled Antigravity ACP goal after checkpoint review. The next regular chat can include the interrupted answer within the normal context budget. Seats stopped before their first turn no longer leave a reserved goal blocking recovery.
 
 ### Changed

@@ -146,11 +146,12 @@ class ConcileServer(ServerDispatchMixin):
         raw_ws = args.get("workspace")
         ws = str(raw_ws).strip() if isinstance(raw_ws, str) and raw_ws.strip() else None
         req_room = str(args.get("room_id") or "").strip()
-        # Opening addresses an existing room: an unknown id raises `RoomNotFoundError` (no resurrection).
+        # A project-only launch can create a room. A named room must already exist.
         room = self.orch.open_room(req_room or None, ws)
         snap = self.orch.get_snapshot(room["room_id"], event_limit=100)
         return {
-            "text": f"Concile opened ({room['title']}).",
+            # Preserve the resolved target even on hosts that forward only text to the view.
+            "text": json.dumps({"room_id": room["room_id"]}),
             "structured": snap,
         }
 

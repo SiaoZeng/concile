@@ -15,12 +15,14 @@ Call the MCP tool **`concile_open`**:
 
 | Argument | When to pass it |
 |---|---|
-| `workspace` | Absolute path of the project the user is working on (usually the active workspace). Omit it to reuse the last room. |
+| `workspace` | Absolute project directory. On its own this resumes the most recently updated active room in the project or starts one. |
 | `room_id` | Only when the user names an existing Concile room. |
 
-Both arguments are optional. Calling `concile_open` with `{}` opens the default view, just as
-the sidebar entrypoint does. In Antigravity the app opens in the side pane or as the full-page
-**Concile** sidebar tab, and calling the tool again updates the open pane.
+Pass both only for an intentional workspace change to the named room. Desktop shortcuts
+and `concile_open` with `{}` resume the latest active room across projects. A host thread
+does not identify a Concile room. Check the project in the header before sending.
+Supported OpenAI hosts offer global navigation and a thread tab. Antigravity offers the
+side pane and full-page sidebar tab. Local Claude Desktop can show a panel after a chat request.
 
 After it opens, tell the user what they can do there (see below). Don't paste room contents
 back into the conversation: the app result is not meant for the model.

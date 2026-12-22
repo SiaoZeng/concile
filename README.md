@@ -30,6 +30,8 @@ for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and
 
 ![Sample group chat in Matte with the activity panel open](docs/images/room-matte.png)
 
+**[Open Concile on desktop](docs/desktop-entrypoints.md)** from the sidebar or a thread tab where supported. In Claude Desktop, ask Claude to open Concile. The local app can appear beside your chat. Check the project in the header before sending. Desktop shortcuts open the most recently updated active room across projects.
+
 ### Which mode should I use?
 
 | Mode | What happens after I send? |

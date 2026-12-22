@@ -13,6 +13,7 @@ import hashlib
 import json
 import threading
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
 from concile.autopilot import legacy_pause_display
@@ -428,6 +429,14 @@ class CatalogService:
                     reason=f"Not supported on {cfg['provider']}",
                 )
 
+    def _selected_room(self, rooms: List[Dict[str, Any]], room_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        """Reuse the sidebar query unless pins can hide the latest room or the target is off-page."""
+        if room_id:
+            return next((r for r in rooms if r["room_id"] == room_id), None) or self.log.get_room(room_id)
+        if not rooms:
+            return None
+        return self.log.latest_room() if rooms[0].get("pinned") else rooms[0]
+
     def get_catalog(
         self,
         *,
@@ -448,11 +457,7 @@ class CatalogService:
         providers = self._get_providers(bool(force_refresh))
         rooms = self.log.list_rooms(limit=30)
         extra_ws = [r["workspace_path"] for r in rooms if r.get("workspace_path")]
-        active_room = (
-            next((r for r in rooms if r["room_id"] == room_id), None) or self.log.get_room(room_id)
-            if room_id
-            else (rooms[0] if rooms else None)
-        )
+        active_room = self._selected_room(rooms, room_id)
         ws_for_skills = str(workspace_path if workspace_path is not None else ((active_room or {}).get("workspace_path") or ""))
         with self._catalog_lock:
             refreshing = self._catalog_refreshing
@@ -487,21 +492,20 @@ class CatalogService:
         }
 
     def open_room(self, room_id: Optional[str], workspace: Optional[str] = None) -> Dict[str, Any]:
-        """Return the room `room_id` (switching its workspace when `workspace` differs).
-
-        An unknown `room_id` raises `RoomNotFoundError`: opening never creates a room under a given id,
-        so nothing that arrives after `delete_room` can resurrect the room. Only the first-run bootstrap
-        without a room id creates one; `create_room` is the explicit create path.
-        """
-        room = self.log.get_room(room_id) if room_id else self.log.latest_room()
+        """Only an explicit room id can rebind a room. Otherwise resume or bootstrap within the project."""
+        ws = normalize_workspace_path(workspace) if workspace and Path(workspace.removeprefix("file://")).is_absolute() else None
+        if workspace and not ws:
+            raise ValueError(t("dispatch.app.invalid_workspace", effective_locale(self.log)))
+        room = self.log.get_room(room_id) if room_id else self.log.latest_room(ws)
         if room_id and room is None:
             raise RoomNotFoundError(t("room.not_found", effective_locale(self.log), room=room_id))
-        if room and (workspace is None or normalize_workspace_path(workspace) == room["workspace_path"]):
+        if room and (ws is None or ws == room["workspace_path"]):
             return room
         with self.scheduler.admission.admit() as allowed:
             if not allowed:
                 raise RuntimeError(t("dispatch.app.draining", effective_locale(self.log)))
-            return self.log.ensure_room(room_id=room_id, workspace_path=workspace, must_exist=bool(room_id))
+            return self.log.ensure_room(room_id=room_id, workspace_path=ws, must_exist=bool(room_id),
+                                        bootstrap=not room_id)
 
     def _workspace_recovery_interactions(
         self,
@@ -561,14 +565,10 @@ class CatalogService:
     ) -> Dict[str, Any]:
         rooms = (self.log.list_rooms(limit=80, detail_room_id=room_id)
                  if compact_rooms and room_id else self.log.list_rooms(limit=80))
-        if room_id:
-            room = next((r for r in rooms if r["room_id"] == room_id), None) or self.log.get_room(room_id)
-            if room is None:
+        room = self._selected_room(rooms, room_id)
+        if room is None:
+            if room_id:
                 raise RoomNotFoundError(t("room.not_found", effective_locale(self.log), room=room_id))
-        elif rooms:
-            active_rooms = [r for r in rooms if not r.get("archived")]
-            room = active_rooms[0] if active_rooms else rooms[0]
-        else:
             room = self.open_room(None)
             rooms = self.log.list_rooms(limit=80)
 
