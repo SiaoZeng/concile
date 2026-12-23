@@ -62,7 +62,7 @@ logger = get_logger(__name__)
 # `TurnInput.extras` a Codex turn accepts (anything else is rejected before the turn starts).
 TURN_EXTRAS: FrozenSet[str] = frozenset({"slash_command", "output_schema", "goal_mode", "budget_tokens",
                                          "on_goal_event", "on_mutating_send", "automatic_compact",
-                                         "observe_continuation"})
+                                         "observe_continuation", "allow_error_recovery", "confirm_failed_turn"})
 
 
 def turn_extras(facts: Mapping[str, Any]) -> Dict[str, Any]:
@@ -72,6 +72,9 @@ def turn_extras(facts: Mapping[str, Any]) -> Dict[str, Any]:
                            "on_mutating_send": facts.get("on_mutating_send")}
     if facts.get("observe_continuation"):
         out["observe_continuation"] = True
+    elif facts.get("allow_error_recovery") is True and callable(facts.get("confirm_failed_turn")):
+        out["allow_error_recovery"] = True
+        out["confirm_failed_turn"] = facts["confirm_failed_turn"]
     if facts.get("output_schema"):
         out["output_schema"] = facts["output_schema"]
     if facts.get("on_goal_event") is not None:
@@ -189,6 +192,11 @@ class CodexSeatSession:
 
     def _turn_kwargs(self, inp: TurnInput) -> Dict[str, Any]:
         extras = dict(inp.extras)
+        # Our cancellation wrapper alone cannot establish ownership of the resumed session.
+        if (extras.get("allow_error_recovery") is not True or not callable(extras.get("on_mutating_send"))
+                or not callable(extras.get("confirm_failed_turn"))):
+            extras.pop("allow_error_recovery", None)
+            extras.pop("confirm_failed_turn", None)
         kwargs: Dict[str, Any] = {
             "room_id": inp.room_id, "seat_handle": inp.seat, "run_id": inp.run_id, "run_key": inp.run_key,
             "thread_id": inp.native_session_id, "workspace_path": inp.workspace_path, "model": inp.model,

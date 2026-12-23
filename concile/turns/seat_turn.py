@@ -220,6 +220,7 @@ class SeatTurnState:
     # the driver's classification of the error the provider turn raised (`TurnCallbacks.on_failure`)
     provider_failure: Optional[Tuple[BaseException, ProviderFailure]] = None
     trace: AttemptTrace = field(default_factory=AttemptTrace)
+    provider_attempts: int = 0  # Includes retries and a replacement session after a writer conflict.
     # accounting and outcome
     total_tokens: int = 0
     cost_usd: float = 0.0
@@ -1314,6 +1315,21 @@ class SeatTurn:
         if not wait_for_retry(retry.delay_s, st.cancel_ev, self.cancelled, clock=self.mono_clock):
             raise TurnCancelledError(t("retry.cancelled", w.run_locale))
 
+    def _allow_error_recovery(self, tid: Optional[str]) -> bool:
+        """Only the first attempt to deliver this wave's explicit user question may recover a failed thread."""
+        st, w, req = self.st, self.w, self.req
+        lease, question = st.leases.session_lease, w.question_ev
+        return bool(
+            tid and tid == st.thread_id and lease and lease["external_thread_id"] == tid
+            and st.leases.seat_fence and st.leases.session_fence and st.provider_attempts == 1
+            and not (st.mutating_sent or st.context_delivered or st.ephemeral or st.isolated_command)
+            and w.mode == "chat" and w.ap_round == 1 and not w.ap_prompt_override
+            and question and question.get("author_seat") == "user" and question.get("kind") == "question"
+            and question.get("seq") in st.projected_seqs and w.scheduled_limits is None
+            and not (st.goal_id or st.attempt_id or w.is_workflow_run or req.verifier or w.is_btw_slash
+                     or req.parsed_slash or w.command_entry or w.attachment_inputs)
+            and req.workflow_prompt is None and req.workflow_schema is None)
+
     def _invoke_once(self, prompt_text: str, tid: Optional[str]) -> Dict[str, Any]:
         st, w, host, req = self.st, self.w, self.host, self.req
         if w.work_check_id:
@@ -1346,6 +1362,11 @@ class SeatTurn:
         if (w.autopilot_active and w.ap_round > 1 and not w.question_ev and not st.projected_seqs
                 and not st.proj.get("projected_ranges") and not st.queued_notes and not req.parsed_slash and req.workflow_prompt is None):
             facts["observe_continuation"] = True
+        st.provider_attempts += 1
+        if self._allow_error_recovery(tid):
+            facts["allow_error_recovery"] = True
+            facts["confirm_failed_turn"] = lambda turn_id: host.log.confirm_failed_turn(
+                w.room_id, st.handle, tid, turn_id, w.run_id)
         st.provider_failure = None
         st.trace = AttemptTrace(native_session_id=str(tid or ""))
         session = inst.open_session(SeatRef(w.room_id, st.handle))
@@ -1786,6 +1807,11 @@ class SeatTurn:
         # canonical session.
         seat_patch: Dict[str, Any] = {"status": err.status, "error": err.message, "activity": "",
                                       "duration_ms": elapsed_ms}
+        if err.outcome_unknown:
+            # Checkpoint uncertainty together with the failed turn, even if the process stops before finish_run.
+            seat_patch["outcome_unknown"] = True
+            if not st.context_delivered and getattr(exc, "mutating_sent", st.mutating_sent):
+                seat_patch["mutating_sent"] = True
         if err.partial_text:
             seat_patch["partial_text"] = err.partial_text
         if err.partial_thinking:
