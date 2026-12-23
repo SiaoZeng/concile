@@ -145,7 +145,7 @@ New rooms start in **`Turbo / Full-Access`**. Existing rooms keep their saved mo
 
 - **Antigravity (`agy` CLI):** Gemini 4 / Claude models, `read-only` (stream-json sandbox rules and ACP live permissions differ), `turbo` Turn-1 warm `stream-json` pool, `--effort`, native `/goal` start (`workspace-edit` blocked without stdio approval bridge).
 - **ChatGPT / Codex (`codex app-server`):** GPT-5.x / 6.x, reasoning effort, native `/goal` lifecycle (clean `usage_limited` lease release on quota limits), `/compact`, `/review`, `/fork`, `/grill-me`, live `/steer`, attachments, Lean/Full MCP override routing (`full-access`).
-- **Claude Code (`claude` CLI):** Opus / Sonnet / Haiku, **verified `read-only`** (`--restricted --strict-mcp-config`), **verified bidirectional `workspace-edit`** approval bridge, `full-access`, native `/goal`, `--max-budget-usd`, `--fork-session`.
+- **Claude Code (`claude` CLI):** [Automatic or fixed model versions and per-reply model IDs](docs/PROVIDERS_AND_SLASH.md#claude-code-models), **verified `read-only`** (`--restricted --strict-mcp-config`), **verified bidirectional `workspace-edit`** approval bridge, `full-access`, native `/goal`, `--max-budget-usd`, `--fork-session`.
 - **Pi Coding Agent (`pi --mode rpc`):** **Verified `read-only`** (`--tools read,grep,find,ls --no-mcp --no-extensions`), persistent RPC stream, native live `/steer`, warm LRU+TTL pool.
 - **OpenCode / Antigravity / Hermes ACP (`* acp`):** ACP v1 capability-gated sessions, dynamic command discovery, single-use `session/request_permission` approvals.
 - **Hermes Agent (`hermes` CLI):** Optional profile & reasoning integration (`full-access`).

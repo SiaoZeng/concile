@@ -325,6 +325,17 @@ def test_finalize_acknowledges_only_what_the_provider_received(delivered: Option
     assert turn.st.result is not None and turn.st.result["ok"] and turn.st.result["event"]["seq"] == 7
 
 
+@pytest.mark.parametrize("reported", ["claude-opus-4-6", ""])
+def test_finalize_keeps_requested_and_reported_model_separate(reported: str) -> None:
+    turn, _ = _turn(provider="claude", instance=_instance("claude"))
+    turn.st.model = "opus"
+    turn.finalize({"response": "ok", "requested_model": "opus", "reported_model": reported,
+                   "model": reported or "claude-opus-4-5"})
+    assert turn.st.result is not None
+    meta = turn.st.result["event"]["metadata"]
+    assert meta["requested_model"] == "opus" and meta["reported_model"] == reported
+
+
 def test_finalize_of_a_sidecar_acknowledges_nothing() -> None:
     turn, host = _turn(instance=_instance(NATIVE_PROVIDER))
     turn.st.sidecar = True

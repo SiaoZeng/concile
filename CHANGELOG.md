@@ -14,6 +14,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ### Changed
 
+- [Claude Code](docs/PROVIDERS_AND_SLASH.md#claude-code-models) now shows the version behind each automatic alias and offers fixed IDs from the installed CLI. Replies show the model that answered. Unsupported effort choices and known CLI version conflicts are flagged.
+
 - Compact chat updates skip seat and provider settings for other rooms. Opening a room still loads its full configuration.
 
 ## [1.6.0] — 2026-12-17

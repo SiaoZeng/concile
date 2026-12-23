@@ -4,7 +4,6 @@ import { accessControls } from './header';
 import { avatar, roomDesign } from './visual';
 import { contextEditor, contextRows, type ContextRow, saveContextRows } from './context_profiles';
 import { getLocale, isSharedKey, localizedAccessModeOption, localizedProviderLabel, t } from './i18n';
-import { escapeHtml } from './markdown';
 import { D, H, S, ST, store } from './state';
 import {
   ALL_PROVIDERS,
@@ -13,6 +12,7 @@ import {
   type InstanceActionArgs,
   type InstanceEnvEntry,
   type ModelEntry,
+  type ProviderCatalog,
   type ProviderId,
   type ProviderInstance,
   type SeatConfig,
@@ -34,6 +34,29 @@ import {
 
 function hermesModelKey(m: Pick<ModelEntry, 'profile' | 'hermesProvider' | 'id'>): string {
   return JSON.stringify([m.profile || 'default', m.hermesProvider || '', m.id || '']);
+}
+
+// Keep the requested CLI token as the option value. Its current label can change on refresh.
+function claudeModelNote(m?: ModelEntry): string {
+  if (m?.verification === 'incompatible' && m.minCliVersion) {
+    return t('provider.modelIncompatible', { version: m.minCliVersion });
+  }
+  const mode = m?.selection === 'alias' ? t('provider.modelAuto') :
+    m?.selection === 'pinned' ? t('provider.modelPinned') : '';
+  return [mode, m?.verification !== 'listed' && t('provider.modelUnverified')].filter(Boolean).join(' · ');
+}
+
+function firstSelectable(cat?: ProviderCatalog): ModelEntry | undefined {
+  return cat?.models?.find(m => m.verification === 'listed') ||
+    cat?.models?.find(m => m.verification !== 'incompatible');
+}
+
+// Compact catalogs hoist repeated effort fields. An explicit empty list still means no effort control.
+function modelEffort(m: ModelEntry | undefined, cat: ProviderCatalog | undefined, fallback: string, current?: string): string {
+  const levels = m?.efforts ?? cat?.defaultEfforts;
+  const def = m?.defaultEffort || cat?.defaultEffort || fallback;
+  if (current && (!m || levels?.includes(current) || (!m.selection && !levels?.length))) return current;
+  return m?.selection && levels && !levels.includes(def) ? levels[0] || 'default' : def;
 }
 
 function findActiveModelEntry(cfg: SeatConfig, models: ModelEntry[]): ModelEntry | undefined {
@@ -878,6 +901,9 @@ export function updateProviderPanel(): void {
   if (ST.workTotal > 0) runtimeBar.append(archiveButton(room.room_id));
   const pbar = mk('div', 'provider-bar');
 
+  const claudeCat = ST.catalog?.providers?.claude;
+  const claudeDefault = firstSelectable(claudeCat);
+  const claudeBlocked = Boolean(claudeCat?.models?.length && !claudeDefault);
   const liveSeats = () => ST.currentRoom?.seat_configs || room.seat_configs;
   const seatAt = (handle: string, fallbackIdx: number) => {
     const seats = liveSeats();
@@ -888,7 +914,15 @@ export function updateProviderPanel(): void {
   room.seat_configs.forEach((cfg, idx) => {
     const provCat = ST.catalog?.providers?.[cfg.provider];
     const models = seatModels(cfg, provCat?.models || [], ST.catalog?.providerInstances || []);
-    const activeModel = findActiveModelEntry(cfg, models);
+    const isClaude = cfg.provider === 'claude';
+    const requested = cfg.model || (isClaude ? 'opus' : '');
+    const activeModel = isClaude ? models.find(m => m.id === requested) : findActiveModelEntry(cfg, models);
+    const note = isClaude ? claudeModelNote(activeModel) : '';
+    const effortModel = activeModel || models[0];
+    const efforts = [...(effortModel?.efforts ?? provCat?.defaultEfforts ?? ['low', 'medium', 'high', 'xhigh', 'max'])];
+    const noEffort = isClaude && (!activeModel || !efforts.length || activeModel.verification === 'incompatible');
+    const staleEffort = activeModel?.verification === 'listed' && !efforts.includes(cfg.effort);
+    const shownEffort = noEffort || staleEffort ? '—' : cfg.effort;
     const locked = lockedSeats[idx];
 
     const card = mk('div', `seat-cfg-card prov-${cfg.provider} ${cfg.enabled ? '' : 'disabled'}`);
@@ -1034,11 +1068,12 @@ export function updateProviderPanel(): void {
     access.appendChild(mk('small', '', seatPol?.blocked ? localizedAccessModeOption(cfg.provider, mode)
       : t(effective ? 'provider.effective' : 'provider.configured')));
     const expand = mk('button', 'seat-expand');
-    const model = mk('span', '', activeModel?.displayName || cfg.model || cfg.label);
-    model.title = model.textContent || '';
-    expand.append(model, mk('span', '', cfg.effort), access);
+    const model = mk('span', '', activeModel?.displayName || requested || cfg.label);
+    model.title = [model.textContent, note].filter(Boolean).join(' · ');
+    if (note) model.appendChild(mk('small', '', note));
+    expand.append(model, mk('span', '', shownEffort), access);
     expand.title = t('provider.details', { handle: cfg.handle });
-    expand.setAttribute('aria-label', [expand.title, model.title, cfg.effort, access.firstChild?.textContent,
+    expand.setAttribute('aria-label', [expand.title, model.title, shownEffort, access.firstChild?.textContent,
       access.lastChild?.textContent].join(', '));
     expand.setAttribute('aria-expanded', String(expandedSeat === idx));
     const details = mk('div', 'seat-details');
@@ -1053,6 +1088,12 @@ export function updateProviderPanel(): void {
     top.appendChild(expand);
     const grid = mk('div', 'seat-cfg-grid');
     details.appendChild(grid);
+    if (isClaude) {
+      const version = activeModel?.cliVersion || models[0]?.cliVersion;
+      const status = activeModel?.verification === 'listed' ? t('provider.modelListed') :
+        [t('provider.name.claude'), version, note].filter(Boolean).join(' · ');
+      details.appendChild(mk('small', '', activeModel?.verification === 'listed' && version ? `${status} ${version}` : status));
+    }
     if (locked) details.appendChild(mk('small', '', t('provider.handleLockedTitle')));
 
     if (room.seat_configs.length > 1) {
@@ -1094,17 +1135,24 @@ export function updateProviderPanel(): void {
       };
     };
 
+    function seatSelect(label: string, group?: string): HTMLSelectElement {
+      const field = mk('div', 'seat-cfg-field');
+      const caption = mk('span', '', group ? `${label} · ${group}` : label);
+      caption.title = caption.textContent || '';
+      const select = mk('select', 'cfg-select');
+      select.setAttribute('aria-label', `@${cfg.handle} ${label}`);
+      field.append(caption, select);
+      grid.appendChild(field);
+      return select;
+    }
+
     // Provider (CLI / Harness)
-    const provField = document.createElement('div');
-    provField.className = 'seat-cfg-field';
-    provField.innerHTML = `<span>${escapeHtml(t('provider.labelProvider'))}</span>`;
-    const provSel = document.createElement('select');
-    provSel.className = 'cfg-select';
+    const provSel = seatSelect(t('provider.labelProvider'));
     provSel.disabled = locked;
-    provSel.setAttribute('aria-label', `@${cfg.handle} ${t('provider.labelProvider')}`);
     for (const pKey of ALL_PROVIDERS) {
       const opt = document.createElement('option');
       opt.value = pKey;
+      opt.disabled = pKey === 'claude' && claudeBlocked;
       opt.textContent = localizedProviderLabel(pKey, ST.catalog?.providers?.[pKey]?.label || pKey);
       if (cfg.provider === pKey) {
         opt.selected = true;
@@ -1119,7 +1167,8 @@ export function updateProviderPanel(): void {
       const otherLow = new Set(seats.filter((_, j) => j !== i).map((x) => x.handle.toLowerCase()));
       const newProv = provSel.value as ProviderId;
       const newProvCat = ST.catalog?.providers?.[newProv];
-      const firstModel = newProvCat?.models?.[0];
+      if (newProv === 'claude' && claudeBlocked) return;
+      const firstModel = newProv === 'claude' ? claudeDefault : newProvCat?.models?.[0];
       const nextModel = firstModel?.id || '';
       const nextProfile = newProv === 'hermes' ? firstModel?.profile || 'default' : '';
       const nextHermesProv = newProv === 'hermes' ? firstModel?.hermesProvider || '' : '';
@@ -1133,7 +1182,7 @@ export function updateProviderPanel(): void {
                 provider: newProv,
                 instance: newProv,
                 model: nextModel,
-                effort: firstModel?.defaultEffort || newProvCat?.defaultEffort || 'high',
+                effort: modelEffort(firstModel, newProvCat, 'high'),
                 access_mode: requestedMode(newProv, s.access_mode),
                 profile: nextProfile,
                 hermes_provider: nextHermesProv,
@@ -1142,7 +1191,6 @@ export function updateProviderPanel(): void {
         ),
       );
     };
-    provField.appendChild(provSel);
 
     // Model (compact grouped dropdown when provider reports groups, e.g. Hermes / OpenCode)
     const isHermes = cfg.provider === 'hermes';
@@ -1150,14 +1198,8 @@ export function updateProviderPanel(): void {
       activeModel?.groupKind === 'profile'
         ? cfg.profile || 'default'
         : activeModel?.group || (isHermes ? cfg.hermes_provider || '' : '');
-    const modelField = document.createElement('div');
-    modelField.className = 'seat-cfg-field';
-    const modCaption = activeGrp ? `${t('provider.labelModel')} · ${activeGrp}` : t('provider.labelModel');
-    modelField.innerHTML = `<span title="${escapeHtml(modCaption)}">${escapeHtml(modCaption)}</span>`;
-    const modSel = document.createElement('select');
-    modSel.className = 'cfg-select';
+    const modSel = seatSelect(t('provider.labelModel'), activeGrp);
     modSel.disabled = locked;
-    modSel.setAttribute('aria-label', `@${cfg.handle} ${t('provider.labelModel')}`);
     const entryByVal = new Map<string, ModelEntry>();
     if (isHermes && models.length === 0) {
       const defEntry: ModelEntry = {
@@ -1182,7 +1224,9 @@ export function updateProviderPanel(): void {
       entryByVal.set(optVal, m);
       const opt = document.createElement('option');
       opt.value = optVal;
-      opt.textContent = m.displayName || stripModelPath(m.id);
+      if (isClaude) opt.title = m.id;
+      opt.disabled = m.verification === 'incompatible';
+      opt.textContent = [m.displayName || stripModelPath(m.id), isClaude && claudeModelNote(m)].filter(Boolean).join(' · ');
       if (activeModel === m) {
         opt.selected = true;
         foundModel = true;
@@ -1201,12 +1245,13 @@ export function updateProviderPanel(): void {
         modSel.appendChild(opt);
       }
     }
-    if (!foundModel && (cfg.model || (isHermes && cfg.profile && cfg.profile !== 'default'))) {
+    if (!foundModel && (requested || (isHermes && cfg.profile && cfg.profile !== 'default'))) {
       const curOpt = document.createElement('option');
       curOpt.value = isHermes
         ? hermesModelKey({ profile: cfg.profile || 'default', hermesProvider: cfg.hermes_provider || '', id: cfg.model })
-        : cfg.model;
-      curOpt.textContent = cfg.model ? stripModelPath(cfg.model) : t('provider.hermesProfileDefault', { profile: cfg.profile });
+        : requested;
+      curOpt.textContent = requested ? [stripModelPath(requested), note].filter(Boolean).join(' · ')
+        : t('provider.hermesProfileDefault', { profile: cfg.profile });
       curOpt.selected = true;
       modSel.appendChild(curOpt);
     }
@@ -1215,19 +1260,18 @@ export function updateProviderPanel(): void {
       ? t('provider.handleLockedTitle')
       : activeGrp && activeDisp
         ? `${activeGrp} / ${activeDisp}`
-        : activeDisp;
+        : isClaude ? model.title : activeDisp;
     modSel.onchange = () => {
       const { seats, i } = seatAt(cfg.handle, idx);
       const curSeat = seats[i];
       if (!curSeat || isSeatHandleLocked(curSeat.handle)) return;
       const otherLow = new Set(seats.filter((_, j) => j !== i).map((x) => x.handle.toLowerCase()));
       const chosen = entryByVal.get(modSel.value);
+      if (chosen?.verification === 'incompatible') return;
       const nextModel = chosen ? chosen.id : isHermes ? curSeat.model : modSel.value;
       const nextProfile = isHermes ? chosen?.profile || 'default' : chosen?.profile || curSeat.profile;
       const nextHermesProv = isHermes ? chosen?.hermesProvider || '' : '';
       const idPatch = autoIdentity(curSeat, otherLow, curSeat.provider, nextModel, nextProfile, chosen);
-      const chosenEfforts = chosen?.efforts || provCat?.defaultEfforts || [];
-      const chosenDefEffort = chosen?.defaultEffort || provCat?.defaultEffort || curSeat.effort;
       void H.saveSeats(
         seats.map((s, j) =>
           j === i
@@ -1235,7 +1279,7 @@ export function updateProviderPanel(): void {
                 ...s,
                 ...idPatch,
                 model: nextModel,
-                effort: chosen && chosenEfforts.length && !chosenEfforts.includes(s.effort) ? chosenDefEffort : s.effort,
+                effort: modelEffort(chosen, provCat, s.effort, s.effort),
                 profile: nextProfile,
                 hermes_provider: nextHermesProv,
               }
@@ -1243,19 +1287,17 @@ export function updateProviderPanel(): void {
         ),
       );
     };
-    modelField.appendChild(modSel);
 
     // Thinking
-    const effortModel = activeModel || models[0];
-    const efforts = [...(effortModel?.efforts || provCat?.defaultEfforts || ['low', 'medium', 'high', 'xhigh', 'max'])];
-    if (cfg.effort && !efforts.includes(cfg.effort)) efforts.push(cfg.effort);
-    const effField = document.createElement('div');
-    effField.className = 'seat-cfg-field';
-    effField.innerHTML = `<span>${escapeHtml(t('provider.labelThinking'))}</span>`;
-    const effSel = document.createElement('select');
-    effSel.className = 'cfg-select';
-    effSel.setAttribute('aria-label', `@${cfg.handle} ${t('provider.labelThinking')}`);
-    for (const e of efforts) {
+    if (cfg.effort && !staleEffort && !efforts.includes(cfg.effort)) efforts.push(cfg.effort);
+    const effSel = seatSelect(t('provider.labelThinking'));
+    effSel.disabled = noEffort;
+    if (noEffort || staleEffort) {
+      const missing = new Option('—', '', true, true);
+      missing.disabled = true;
+      effSel.add(missing);
+    }
+    for (const e of noEffort ? [] : efforts) {
       const opt = document.createElement('option');
       opt.value = e;
       opt.textContent = e;
@@ -1263,18 +1305,13 @@ export function updateProviderPanel(): void {
       effSel.appendChild(opt);
     }
     effSel.onchange = () => {
+      if (!effSel.value) return;
       const { seats, i } = seatAt(cfg.handle, idx);
       void H.saveSeats(seats.map((s, j) => (j === i ? { ...s, effort: effSel.value } : s)));
     };
-    effField.appendChild(effSel);
 
     // Access
-    const accField = document.createElement('div');
-    accField.className = 'seat-cfg-field';
-    accField.innerHTML = `<span>${escapeHtml(t('provider.labelAccess'))}</span>`;
-    const accSel = document.createElement('select');
-    accSel.className = 'cfg-select';
-    accSel.setAttribute('aria-label', `@${cfg.handle} ${t('provider.labelAccess')}`);
+    const accSel = seatSelect(t('provider.labelAccess'));
     const accChoices = [...(provCat?.accessModes || [
       { id: 'read-only', label: localizedAccessModeOption(cfg.provider, 'read-only') },
       { id: 'workspace-edit', label: localizedAccessModeOption(cfg.provider, 'workspace-edit') },
@@ -1322,9 +1359,7 @@ export function updateProviderPanel(): void {
       void H.saveSeats(seats.map((s, j) => (j === i ? { ...s, access_mode: next } : s)));
     };
     accSel.onchange = () => void changeAccess(accSel.value);
-    accField.appendChild(accSel);
 
-    grid.append(provField, modelField, effField, accField);
     const instField = buildSeatInstanceField(cfg, Boolean(locked), (instanceId) => {
       const { seats, i } = seatAt(cfg.handle, idx);
       if (isSeatHandleLocked(seats[i]?.handle || cfg.handle)) return;
@@ -1376,14 +1411,14 @@ export function updateProviderPanel(): void {
     const existingHandles = new Set(seats.map((s) => s.handle.toLowerCase()));
     const usedAgyModels = new Set(seats.filter((s) => s.provider === 'antigravity').map((s) => s.model));
     const hasClaude = seats.some((s) => s.provider === 'claude');
-    const isClaude = !hasClaude && Boolean(ST.catalog?.providers?.claude?.available);
+    const isClaude = !hasClaude && !claudeBlocked && Boolean(claudeCat?.available);
     const addProv: ProviderId = isClaude ? 'claude' : 'antigravity';
     const agyModels = ST.catalog?.providers?.antigravity?.models || [];
     const pickedAgy =
       agyModels.find((m) => !usedAgyModels.has(m.id)) ||
       agyModels.find((m) => m.id.includes('claude')) ||
       agyModels[0];
-    const pickedEntry = isClaude ? ST.catalog?.providers?.claude?.models?.[0] : pickedAgy;
+    const pickedEntry = isClaude ? claudeDefault : pickedAgy;
     const addModel = isClaude ? pickedEntry?.id || 'opus' : pickedAgy?.id || 'gemini-4-carbon';
     const handle = pickUniqueHandle(
       deriveModelHandleBase(addProv, addModel, { resolvedModel: pickedEntry?.resolvedModel }),
@@ -1396,7 +1431,7 @@ export function updateProviderPanel(): void {
         label: (pickedEntry?.displayName || stripModelPath(addModel) || handle).slice(0, 60),
         provider: addProv,
         model: addModel,
-        effort: pickedEntry?.defaultEffort || ST.catalog?.providers?.[addProv]?.defaultEffort || 'medium',
+        effort: modelEffort(pickedEntry, ST.catalog?.providers?.[addProv], 'medium'),
         access_mode: requestedMode(addProv, (ST.currentRoom || room).default_access_mode || 'read-only'),
         profile: '',
         // Review inherited access and model selection before joining a live room.

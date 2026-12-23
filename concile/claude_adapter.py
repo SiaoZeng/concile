@@ -30,6 +30,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from concile.providers import claude_models
 from concile.i18n import current_locale, t
 from concile.log import RateLimiter, get_logger
 from concile.proc_utils import run_probe, validate_resume_id
@@ -53,36 +54,6 @@ _DRIVER = "claude"  # credential-table driver for child_seat_env()/run_probe()
 
 DeltaCallback = Callable[[str, str], None]
 StatusCallback = Callable[[str], None]
-
-CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
-
-CLAUDE_MODELS: List[Dict[str, Any]] = [
-    {
-        "id": "opus",
-        "displayName": "Claude Opus (Latest)",
-        "defaultEffort": "high",
-        "efforts": list(CLAUDE_EFFORTS),
-    },
-    {
-        "id": "sonnet",
-        "displayName": "Claude Sonnet (Latest)",
-        "defaultEffort": "high",
-        "efforts": list(CLAUDE_EFFORTS),
-    },
-    {
-        "id": "fable",
-        "displayName": "Claude Fable (Latest)",
-        "defaultEffort": "high",
-        "efforts": list(CLAUDE_EFFORTS),
-    },
-    {
-        "id": "haiku",
-        "displayName": "Claude Haiku (Latest)",
-        "defaultEffort": "medium",
-        "efforts": ["low", "medium", "high"],
-    },
-]
-
 
 # Typed usage-limit refusals of the stream-json records (`assistant.api_error`, `result.api_error`): a plan limit
 # (session, weekly, per model) or an exhausted spend cap / usage credits. The SDK's `assistant.error` reports
@@ -208,6 +179,9 @@ class ClaudeCodeAdapter:
 
     def __init__(self, claude_bin: Optional[str] = None, *, approval_bridge_enabled: bool = False) -> None:
         self._claude_bin = claude_bin
+        self._catalog_binary = claude_bin or find_claude_bin()
+        self._model_snapshot: Tuple[str, str, Dict[str, Dict[str, Any]]] = ("", "", {})
+        self._model_lock = threading.Lock()
         self._approval_bridge_enabled = bool(approval_bridge_enabled)
         self._active_procs = ProcessTable()
 
@@ -246,15 +220,20 @@ class ClaudeCodeAdapter:
         return (Path.home() / ".claude" / "settings.json").resolve()
 
     def config_signature(self) -> str:
-        """Fast mtime+env signature for Claude Code's configured default model."""
-        env_model = (os.environ.get("ANTHROPIC_MODEL") or "").strip()
-        path = self._settings_path()
-        try:
-            st = path.stat()
-            stat_part = f"{st.st_mtime_ns}:{st.st_size}"
-        except OSError:
-            stat_part = "none"
-        return hashlib.sha256(f"{path}|{stat_part}|{env_model}".encode("utf-8")).hexdigest()[:12]
+        """Only stat known paths on the poll path. Include in-place upgrades and model overrides."""
+        def stamp(path: str) -> Tuple[int, int]:
+            try:
+                st = os.stat(path)
+                return st.st_mtime_ns, st.st_size
+            except OSError:
+                return 0, 0
+
+        path = str(self._settings_path())
+        binary = self._catalog_binary or ""
+        keys = ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL")
+        values = (path, stamp(path), binary, stamp(binary), *(os.environ.get(k, "") for k in keys))
+        return hashlib.sha256(repr(values).encode("utf-8")).hexdigest()[:12]
 
     def _configured_model_id(self) -> str:
         env_model = (os.environ.get("ANTHROPIC_MODEL") or "").strip()
@@ -273,27 +252,36 @@ class ClaudeCodeAdapter:
         return ""
 
     def list_models(self, *, force_refresh: bool = False) -> List[Dict[str, Any]]:
-        _ = force_refresh
-        models = [dict(m, efforts=list(m["efforts"])) for m in CLAUDE_MODELS]
-        configured = self._configured_model_id()
-        if configured:
-            known_ids = {m["id"].lower() for m in models}
-            try:
-                safe_id = validate_cli_token(configured, "model")
-            except ValueError:
-                safe_id = ""
-            if safe_id and safe_id.lower() not in known_ids:
-                models.insert(
-                    0,
-                    {
-                        "id": safe_id,
-                        "displayName": f"{safe_id} (Configured)",
-                        "defaultEffort": "high",
-                        "efforts": list(CLAUDE_EFFORTS),
-                    },
-                )
-        return models
+        # CatalogService owns TTL/background refresh. Serialize discovery and atomically publish
+        # capabilities for subsequent turns. Never keep the account part of the SDK response.
+        with self._model_lock:
+            binary = self._claude_bin or find_claude_bin()
+            self._catalog_binary = binary
+            signature = self.config_signature()
+            data = claude_models.discover(binary, subprocess.Popen) if binary else {}
+            models, version = claude_models.catalog(data, self._configured_model_id(),
+                                                     read_version=(lambda: self._cli_version(binary)) if binary else None)
+            self._model_snapshot = signature, version, {m["id"]: m for m in models}
+            return [dict(m, efforts=list(m["efforts"])) for m in models]
 
+    @staticmethod
+    def _cli_version(binary: str) -> str:
+        proc = run_probe([binary, "--version"], driver=_DRIVER, timeout=2.0, runner=subprocess.run)
+        return proc.stdout.strip() if proc and proc.returncode == 0 else ""
+
+    def _model_effort(self, binary: str, model: str, effort: str, locale: str) -> str:
+        signature, version, models = self._model_snapshot
+        if binary != self._catalog_binary or signature != self.config_signature():
+            version, models = "", {}
+        entry = models.get(model, {})
+        resolved = entry.get("resolvedModel") or model
+        if not version and claude_models.needs_version_check(resolved):
+            version = claude_models.cli_version(self._cli_version(binary))
+        minimum = claude_models.required_upgrade(resolved, version)
+        if minimum:
+            raise ClaudeTurnError(t("provider.model_upgrade", locale, version=minimum, model=resolved,
+                                    provider=claude_models.CLI_NAME))
+        return effort if effort in entry.get("efforts", claude_models.CLAUDE_EFFORTS) else ""
 
     def cancel(self, key: str) -> bool:
         return self._active_procs.cancel(key)
@@ -346,7 +334,7 @@ class ClaudeCodeAdapter:
         tool_name = str(inner.get("tool_name") or inner.get("tool") or "tool")
         tool_input = inner.get("input") if isinstance(inner.get("input"), dict) else {}
         req_info = {
-            "provider": "claude",
+            "provider": _DRIVER,
             "provider_request_id": req_id,
             "method": str(inner.get("subtype") or req_obj.get("type") or "permission_request"),
             "kind": "approval",
@@ -413,10 +401,8 @@ class ClaudeCodeAdapter:
 
         session_id = validate_resume_id(session_id, "Claude", locale=turn_locale) or None
         clean_prompt = redact_text(prompt)
-        clean_model = validate_cli_token(model, "model") if model else "opus"
-        clean_effort = (effort or "").strip().lower()
-        if clean_effort not in CLAUDE_EFFORTS:
-            clean_effort = ""
+        clean_model = validate_cli_token(model, "model") or "opus"
+        clean_effort = self._model_effort(binary, clean_model, (effort or "").strip().lower(), turn_locale)
 
         cwd = workspace_path if workspace_path and Path(workspace_path).is_dir() else None
         mode_norm = (access_mode or "read-only").strip().lower()
@@ -485,6 +471,9 @@ class _ClaudeStream:
         self.session_id = "" if fork_session else (session_id or "")
         self._bound_sid = ""
         self.model = model
+        self.requested_model = model
+        self._stream_message_id = ""
+        self.reported_model = ""
         self._text: List[str] = []
         self._messages: List[str] = []
         self._thoughts: List[str] = []
@@ -540,15 +529,19 @@ class _ClaudeStream:
             if obj.get("model"):
                 self.model = str(obj["model"])
         elif mtype == "stream_event":
-            self._stream_event(obj.get("event") if isinstance(obj.get("event"), dict) else {})
+            event = obj.get("event") if isinstance(obj.get("event"), dict) else {}
+            if event.get("type") == "message_start" and not obj.get("parent_tool_use_id"):
+                message = event.get("message")
+                self._record_model(message if isinstance(message, dict) else {}, start=True)
+            self._stream_event(event)
         elif mtype == "rate_limit_event":
             self._rate_limit_event(obj.get("rate_limit_info"))
         elif mtype == "assistant":
             self._mark_delivered()
             self._typed_refusal(obj)
             msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
-            if msg.get("model"):
-                self.model = str(msg["model"])
+            if not obj.get("parent_tool_use_id"):
+                self._record_model(msg, start=False)
             if isinstance(msg.get("usage"), dict):
                 self._usage = dict(msg["usage"])
             txt, th = _extract_content_blocks(msg.get("content"))
@@ -561,6 +554,14 @@ class _ClaudeStream:
         elif mtype == "result":
             self._result(obj)
         return mtype
+
+    def _record_model(self, message: Dict[str, Any], *, start: bool) -> None:
+        # An assistant envelope may omit the model already sent in its message_start.
+        # Never carry attribution across distinct messages or nested agent calls.
+        mid = message.get("id")
+        if start or message.get("model") or not mid or mid != self._stream_message_id:
+            self.reported_model = claude_models.versioned_id(message.get("model"))
+        self._stream_message_id = mid if start and isinstance(mid, str) else ""
 
     def _stream_event(self, ev: Dict[str, Any]) -> None:
         etype = str(ev.get("type") or "")
@@ -704,8 +705,11 @@ class _ClaudeStream:
             "transport": "claude_stream_json",
             "thread_id": sid,
             "session_id": sid,
-            "model": self.model,
+            "model": self.reported_model or self.model,
+            "requested_model": self.requested_model,
+            "reported_model": self.reported_model,
             "effort": effort,
+            **({"confirmed_effort": ""} if not effort else {}),
             "thinking": thinking,
             "response": partial,
             "usage": usage,

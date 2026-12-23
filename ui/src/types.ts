@@ -339,6 +339,10 @@ export interface Snapshot {
 
 export interface ModelEntry {
   id: string;
+  selection?: 'alias' | 'pinned' | 'custom';
+  verification?: 'listed' | 'unverified' | 'incompatible';
+  cliVersion?: string;
+  minCliVersion?: string;
   displayName?: string;
   defaultEffort?: string;
   efforts?: string[];

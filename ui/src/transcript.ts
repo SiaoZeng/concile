@@ -14,6 +14,29 @@ export function tokenHint(input: number, output: number, cached?: number): strin
   });
 }
 
+function appendModel(head: HTMLElement, ev: ConcileEvent, provider: string, cfg?: SeatConfig): void {
+  const meta = ev.metadata || {};
+  // Claude's init record can differ from the assistant reply. Never resolve past aliases from today's catalog.
+  if (provider === 'claude') {
+    const id = typeof meta.reported_model === 'string' ? meta.reported_model.trim() : '';
+    const requested = stripModelPath(String(meta.requested_model || meta.model || ''));
+    if (/-\d/.test(id)) {
+      const parts = /^claude-([a-z])([a-z]+)-(\d+)(?:[-.](\d{1,2}))?(?:-\d{8})?$/i.exec(id);
+      const label = parts ? parts[1].toUpperCase() + parts[2] + ' ' + parts[3] + (parts[4] ? '.' + parts[4] : '') : id;
+      const badge = mk('span', 'pill', label);
+      badge.title = requested && requested !== id ? `${requested} → ${id}` : id;
+      head.appendChild(badge);
+      return;
+    }
+    if (requested && (meta.reported_model !== undefined || ev.kind === 'system_note' || !/-\d/.test(requested))) {
+      head.appendChild(mk('span', 'pill', t('ctx.request', { value: requested })));
+      return;
+    }
+  }
+  const model = stripModelPath(String(meta.model || (provider !== 'claude' && cfg?.model) || ''));
+  if (model && model.toLowerCase() !== ev.author_seat.toLowerCase()) head.appendChild(mk('span', 'pill', model));
+}
+
 function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatConfig>): HTMLElement {
   if (ev.author_seat === 'user' && ev.kind === 'question') {
     const isLongDoc =
@@ -85,11 +108,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
       const badge = mk('span', 'pill warn', hasPartial ? t('msg.partialCheckpoint') : t('msg.terminalErrorNotice'));
       head.appendChild(badge);
 
-      const model = stripModelPath(String(ev.metadata?.model || cfg?.model || ''));
-      if (model && model.toLowerCase() !== ev.author_seat.toLowerCase()) {
-        const mp = mk('span', 'pill', model);
-        head.appendChild(mp);
-      }
+      appendModel(head, ev, prov, cfg);
       const rawTermStatus = String(ev.metadata?.terminal_status || '').trim().toLowerCase();
       const errNote = String(ev.metadata?.error || '').trim();
       const termStatus =
@@ -180,11 +199,7 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
     const dp = mk('span', 'pill decision', t('msg.decisionBadge'));
     head.appendChild(dp);
   }
-  const model = stripModelPath(String(ev.metadata?.model || cfg?.model || ''));
-  if (model && model.toLowerCase() !== ev.author_seat.toLowerCase()) {
-    const mp = mk('span', 'pill', model);
-    head.appendChild(mp);
-  }
+  appendModel(head, ev, prov, cfg);
   const eff = String(ev.metadata?.effort || '');
   if (eff) {
     const ep = mk('span', 'pill', t('msg.thinkingPill', { effort: eff }));
@@ -276,7 +291,9 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
     }
   }
   if (metaObj.requested_effort && !metaObj.effort) pill(t('ctx.request', { value: metaObj.requested_effort }));
-  if (metaObj.requested_model && metaObj.requested_model !== metaObj.model) pill(`${metaObj.requested_model} → ${metaObj.model}`);
+  if (prov !== 'claude' && metaObj.requested_model && metaObj.requested_model !== metaObj.model) {
+    pill(`${metaObj.requested_model} → ${metaObj.model}`);
+  }
   if (metaObj.forwarded_extra_dirs > 0) pill(t('ctx.dirs', { n: metaObj.forwarded_extra_dirs }));
   if (metaObj.btw_sidecar) pill(t('ctx.isolated'));
   if (metaObj.btw_fork) pill(t('ctx.fork'));
