@@ -37,7 +37,7 @@ PROVIDER_LITERAL_ALLOWLIST: Dict[str, int] = {
     # `codex_recovery.py` need none (3D: names live in `concile/providers/codex/`); `pi_adapter.py` takes its
     # names from `providers/pi/protocol.py` since 3E; the ACP adapter lives in `providers/acp/` since 3F.
     "concile/agy_adapter.py": 53,
-    "concile/claude_adapter.py": 25,
+    "concile/claude_adapter.py": 24,
     "concile/hermes_adapter.py": 35,
     # i18n catalog keys (`provider.<id>` labels, provider-specific notices and errors).
     "concile/i18n.py": 176,

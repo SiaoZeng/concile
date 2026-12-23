@@ -145,7 +145,7 @@ chmod +x scripts/install.sh
 
 - **Antigravity (`agy` CLI)：** Gemini 4 / Claude 模型、`read-only`（Stream-JSON 沙箱規則與 ACP 即時授權機制不同）、`turbo` 第一輪常駐 `stream-json` 預熱池、`--effort`、原生 `/goal` 啟動（無 stdio 核准橋接時 `workspace-edit` 維持封鎖）。
 - **ChatGPT / Codex (`codex app-server`)：** GPT-5.x / 6.x、推理強度、完整原生 `/goal` 生命週期（配額達上限時乾淨轉為 `usage_limited` 並釋放租約）、`/compact`、`/review`、`/fork`、`/grill-me`、即時 `/steer`、附件傳送與 Lean / Full MCP 路由（`full-access`）。
-- **Claude Code (`claude` CLI)：** Opus / Sonnet / Haiku、**經實測驗證之 `read-only`**（`--restricted --strict-mcp-config`）、**雙向核准橋接 `workspace-edit`**、`full-access`、原生 `/goal`、`--max-budget-usd`、`--fork-session`。
+- **Claude Code (`claude` CLI)：** [自動選擇或固定模型版本，並顯示每則回覆的模型 ID](docs/PROVIDERS_AND_SLASH.md#claude-code-models)、**經實測驗證之 `read-only`**（`--restricted --strict-mcp-config`）、**雙向核准橋接 `workspace-edit`**、`full-access`、原生 `/goal`、`--max-budget-usd`、`--fork-session`。
 - **Pi Coding Agent (`pi --mode rpc`)：** **經實測驗證之 `read-only`**（`--tools read,grep,find,ls --no-mcp --no-extensions`）、持久化 RPC 串流、原生即時 `/steer`、LRU+TTL 預熱池。
 - **OpenCode / Antigravity / Hermes ACP (`* acp`)：** ACP v1 能力閘控、動態指令探索與一次性 `session/request_permission` 權限核准。
 - **Hermes Agent (`hermes` CLI)：** 選用設定檔與 `--reasoning` 整合（`full-access`）。

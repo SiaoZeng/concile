@@ -489,11 +489,20 @@ export function updateMentionBar(): void {
   const enabledSeats = room.seat_configs.filter((c) => c.enabled);
   if (enabledSeats.length > 0) {
     const efforts = new Set(enabledSeats.map((c) => (c.effort || 'medium').toLowerCase()));
-    const commonEffort = efforts.size === 1 ? Array.from(efforts)[0] : '';
-    const effortLevels = ['low', 'medium', 'high', 'xhigh', 'max'];
+    let commonEffort = efforts.size === 1 ? Array.from(efforts)[0] : '';
+    let effortLevels = ['low', 'medium', 'high', 'xhigh', 'max'];
     if (commonEffort && !effortLevels.includes(commonEffort)) {
       effortLevels.push(commonEffort);
     }
+    // A room-wide choice must work on every enabled Claude seat, even when the list is empty.
+    const cat = ST.catalog?.providers?.claude;
+    for (const seat of enabledSeats) {
+      if (seat.provider !== 'claude' || !cat) continue;
+      const model = cat.models?.find(m => m.id === (seat.model || 'opus'));
+      const levels = model && model.verification !== 'incompatible' && (model.efforts ?? cat.defaultEfforts);
+      effortLevels = effortLevels.filter(e => levels && levels.includes(e));
+    }
+    if (!effortLevels.includes(commonEffort)) commonEffort = '';
     const effSel = document.createElement('select');
     const isHeavy = commonEffort === 'xhigh' || commonEffort === 'max' || commonEffort === 'ultra';
     effSel.className = `effort-quick-sel${isHeavy ? ' effort-heavy' : ''}`;
@@ -520,7 +529,7 @@ export function updateMentionBar(): void {
       const next = curRoom.seat_configs.map((s) => (s.enabled ? { ...s, effort: nextEffort } : s));
       void H.saveSeats(next);
     };
-    settings.appendChild(effSel);
+    if (effortLevels.length) settings.appendChild(effSel);
   }
 
   // Only show the conversation mode when the server provides it.

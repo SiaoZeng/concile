@@ -100,7 +100,7 @@ _LEGACY_CAPABILITY_SETS = {
     "attachments": {"codex"}, "usd_budget": {"claude"}, "room_steer": {"codex"}, "slash_payload": {"codex"},
     "structured_output": {"codex", "claude"}, "native_slash_expansion": {"antigravity"},
     "seat_profiles": {"hermes"}, "skill_discovery": {"codex"}, "agent_discovery": {"antigravity"},
-    "active_context_compaction": {"antigravity"}, "live_catalog": {"hermes", "claude", "acp", "hermes_acp"},
+    "active_context_compaction": {"antigravity"}, "live_catalog": {"hermes", "acp", "hermes_acp"},
 }
 _SECRET = "sk-test-0123456789abcdef0123456789"
 _STEER = "supports_mid_turn_steering"

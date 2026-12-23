@@ -427,7 +427,7 @@ class ClaudeDriver(DriverSpec):
             seat_profiles=False,
             skill_discovery=False,
             agent_discovery=False,
-            live_catalog=True,
+            live_catalog=False,
         )
 
 

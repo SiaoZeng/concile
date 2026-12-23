@@ -26,7 +26,7 @@ Concile enforces **fail-closed access policies**: restricted modes (`read-only`,
 |---|---|---|---|---|---|
 | **Antigravity** (`antigravity`) | `agy acp` (ACP v1, default); `stream-json` fallback (`transport` config or `CONCILE_AGY_TRANSPORT=stream-json`) | Protected Stream-JSON only, with `--sandbox` and session `--settings` deny rules. Restricted ACP prompts are blocked. | Blocked *(no stdio approval bridge)* | `turbo` (default for fresh rooms) | Gemini 4 / Claude models, `--effort`, native `/goal` start, live `/steer` and native `/compact` + Auto-Compact on `acp` only, warm streaming follow-ups on `stream-json`, live `transcript.jsonl` thinking & step-indexed tool telemetry, Lean/Full MCP settings |
 | **ChatGPT / Codex** (`codex`) | `codex app-server` (persistent stdio) | Blocked *(external MCP tools)* | Blocked *(external MCP tools)* | `full-access` (default for fresh rooms) | GPT-5.x / 6.x, reasoning effort, native `/goal` lifecycle (clean `usage_limited` lease release), `/compact`, `/review`, `/fork`, `/grill-me`, live `/steer`, attachments, Lean/Full MCP routing |
-| **Claude Code** (`claude`) | `claude` CLI (`stream-json` + host permission bridge) | **Verified** (`--restricted --strict-mcp-config`) | **Verified** (bidirectional approval bridge) | `full-access` | Rolling aliases (`opus`/`sonnet`/`fable`/`haiku`) + `~/.claude/settings.json` / `ANTHROPIC_MODEL` auto-discovery, `--effort`, native `/goal`, `--max-budget-usd`, `--add-dir`, `--fork-session` |
+| **Claude Code** (`claude`) | `claude` CLI (`stream-json` + host permission bridge) | **Verified** (`--restricted --strict-mcp-config`) | **Verified** (bidirectional approval bridge) | `full-access` | [CLI model discovery, automatic aliases and fixed versions](#claude-code-models), `--effort`, native `/goal`, `--max-budget-usd`, `--add-dir`, `--fork-session` |
 | **Pi Coding Agent** (`pi`) | `pi --mode rpc` | **Verified** (`--tools read,grep,find,ls --no-mcp --no-extensions`) | Blocked *(no path jail)* | `full-access` | Dynamic RPC model discovery, persistent RPC stream, native live `/steer`, warm LRU+TTL pool |
 | **OpenCode** (`opencode`) | `opencode acp` (ACP v1) | Blocked *(unbounded tools)* | Blocked *(unbounded tools)* | `full-access` | Automatic `opencode models` + ACP model discovery, dynamic `available_commands_update`, `session/request_permission` approval bridge, live `/steer` |
 | **Antigravity ACP** (`acp`) | `agy acp` (ACP v1) | Blocked | Blocked | `full-access` | Capability-gated ACP v1 session, runtime `availableModels`/`configOptions` discovery, permission prompts |
@@ -35,7 +35,32 @@ Concile enforces **fail-closed access policies**: restricted modes (`read-only`,
 
 > **Antigravity lean MCP isolation:** with the `Lean MCPs` profile, `agy acp` seats run on a private profile (`--gemini-dir`) and start none of your MCP servers (0 measured, agy 1.5.25). The `stream-json` fallback cannot be isolated this way: agy ≤ 1.5.25 ignores `GEMINI_HOME` in print/stream-json mode and has no `--gemini-dir` there, so every stream-json process starts the MCP servers configured for your agy (6 measured on the test machine). Their tools still cannot run: the session deny rule `mcp(*)` (lean profile and `read-only`) blocks every MCP tool call, and a recursive Concile server answers only as a passive stub (`CONCILE_CHILD_SEAT=1`). What remains is the start-up cost of those servers per process. Use `agy acp` (the default) when you want lean isolation. Opt-in live checks: `test_live_agy_acp_lean_profile_spawns_zero_child_mcp_servers` and `test_live_agy_stream_json_lean_profile_keeps_mcp_calls_denied` (`--run-live`).
 
-> **Claude Code model in `read-only`:** Concile runs a `read-only` Claude seat with `--permission-mode plan`. In live verification (Claude Code 2.1.330, 2026-12-07) such a turn was answered by Sonnet although Haiku was requested, while the CLI's `init` event still named Haiku. Concile reports the model of the answer (the assistant message's `model`), so the seat shows the model that actually ran; usage, cost and quota of these turns are those of that model, not of the one you picked.
+### Claude Code models
+
+Choose **Automatic** to keep the alias, for example `opus`. Claude Code resolves it each time it starts.
+Choose **Fixed version** to send the same full model ID on later turns, including after a CLI update.
+The picker shows the installed CLI version. Refresh the catalog after changing accounts or updating Claude Code.
+
+Concile asks the installed CLI for [SDK model information](https://platform.claude.com/docs/en/agent-sdk/typescript#modelinfo)
+with a stream-JSON initialization request. It runs in an empty directory with user settings, no tools,
+MCP servers, user hooks or session persistence, and sends no prompt. A fixed ID comes from the CLI's
+`value` or `resolvedModel`. The display text is never converted into an ID. The configured model
+(`ANTHROPIC_MODEL` or the Claude settings file) remains selectable even if the CLI cannot confirm it.
+
+**Listed** means the local CLI advertises that choice. Account, gateway and permission settings can
+still affect a turn. **Unverified** marks saved or configured choices missing from the catalog and
+the fallback aliases used when discovery fails. Concile keeps those selections intact. It blocks
+known incompatible versions, including Opus 5.6 and Sonnet 5.6 with Claude Code earlier than
+[2.1.354](https://code.claude.com/docs/en/model-config#model-aliases). The effort controls follow the
+levels reported by the CLI. A stale unsupported effort is omitted from the command.
+
+The reply badge uses the model ID from the top-level assistant message or its streaming start.
+Hover over it to compare the requested and reported IDs. Initialization alone cannot confirm which
+model answered. In particular, a restricted seat or a provider fallback can use a different model.
+Historical replies keep their own evidence when you change the seat or update the CLI.
+
+The optional installed-CLI check only initializes the protocol. Run it with
+`uv run --python 3.9 --no-project --with pytest pytest tests/test_claude_models.py --run-live -q`.
 
 > **Provider = CLI Harness, `@handle` = Selected Model:** Changing a seat's Provider or Model automatically updates its `@handle` (e.g. `@neon`, `@carbon`, `@gpt-6.2-astra`, `@qwen3.8-flash-next`, collision-safe `-2`/`-3`) while keeping the CLI badge visible across cards, mention chips, and transcript headers. Click any idle `@handle` to rename it manually (clear to re-enable model auto-sync); active runs, goals, workflows, approvals, and worktrees lock the seat cleanly (`🔒`). Model cards auto-sync in the UI whenever CLI background refreshes finish or local Hermes/Claude configs change (`catalog_revision`).
 

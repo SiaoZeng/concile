@@ -449,6 +449,10 @@ export async function fetchCatalog(forceRefresh = false, roomIdOverride?: string
         S.lastProviderKey = '';
         H.updateProviderPanel();
       }
+      if (ST.currentRoom?.seat_configs.some(s => s.provider === 'claude')) {
+        S.lastMentionKey = '';
+        H.updateMentionBar();
+      }
       if (S.slashPopupOpen) H.updateSlashPopup(true);
     }
   } catch (err: any) {
