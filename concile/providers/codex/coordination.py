@@ -3,9 +3,33 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from concile.codex_recovery import read_codex_turn_pages
+from concile.codex_recovery import read_codex_turn_pages, validate_turn_history
+
+
+FailedHistory = Tuple[Tuple[str, str], ...]
+
+
+def system_error(thread: Any) -> bool:
+    status = thread.get("status") if isinstance(thread, dict) else None
+    return isinstance(status, dict) and status.get("type") == "systemError"
+
+
+def failed_history(thread: Any, thread_id: str) -> FailedHistory:
+    """Evidence for a new chat input only. A sticky error is never a general idle signal."""
+    if (not system_error(thread) or thread.get("id") != thread_id
+            or thread["status"] != {"type": "systemError"}
+            or thread.get("historyMode", "legacy") not in ("legacy", "paginated")):
+        return ()
+    try:
+        turns = validate_turn_history(thread.get("turns"))
+    except ValueError:
+        return ()
+    if not turns or turns[-1]["status"] != "failed" or any(
+            tr["status"] not in ("completed", "interrupted", "failed") for tr in turns):
+        return ()
+    return tuple((tr["id"], tr["status"]) for tr in turns)
 
 
 def has_item(turn: Dict[str, Any], kind: str) -> bool:

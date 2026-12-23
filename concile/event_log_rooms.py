@@ -1125,6 +1125,39 @@ class EventLogRoomsMixin:
             return ""
         return str(seat.get("turn_id") or "")
 
+    def confirm_failed_turn(self, room_id: str, handle: str, thread: str, turn_id: str, run_id: str) -> bool:
+        """Match the native failed head to one local failed turn and its confirmed question.
+
+        A held follow-up has no native turn. Look through those, but never through a newer
+        submission with a missing ACK. Read the current binding and receipts in the same snapshot.
+        """
+        if not thread or not turn_id:
+            return False
+        with self._read() as conn:
+            rows = conn.execute(
+                """WITH attempts AS (
+                       SELECT r.round_id, r.created_at, r.run_id, json_extract(s.value,'$.turn_id') AS native_id,
+                              json_extract(s.value,'$.status') AS status, json_extract(s.value,'$.outcome_unknown') AS uncertain
+                       FROM runs r, json_each(r.seat_states_json) s
+                       WHERE r.room_id=:room AND r.run_id<>:run AND s.key=:seat AND s.type='object'
+                         AND json_extract(s.value,'$.thread_id')=:thread
+                         AND (json_extract(s.value,'$.turn_id')<>'' OR json_extract(s.value,'$.mutating_sent')=1
+                              OR json_extract(s.value,'$.provider_send') IS NOT NULL)
+                   ), latest AS (
+                       SELECT *, COUNT(*) OVER (PARTITION BY native_id) AS copies FROM attempts
+                       ORDER BY created_at DESC, run_id LIMIT 1
+                   )
+                   SELECT e.seq, ss.last_projected_seq, ss.delivered_seqs_json
+                   FROM latest a JOIN events e ON e.room_id=:room AND e.round_id=a.round_id
+                   JOIN seat_sessions ss ON ss.room_id=:room AND ss.seat_handle=:seat AND ss.external_thread_id=:thread
+                   WHERE a.native_id=:turn AND a.copies=1 AND a.status='error' AND COALESCE(a.uncertain,0)=0
+                     AND a.round_id<>'' AND e.author_seat='user' AND e.kind='question' LIMIT 2""",
+                {"room": room_id, "seat": handle, "thread": thread, "turn": turn_id, "run": run_id}).fetchall()
+        if len(rows) != 1:
+            return False
+        row = rows[0]
+        return row["seq"] <= row["last_projected_seq"] or row["seq"] in json.loads(row["delivered_seqs_json"])
+
     def adopt_verified_fork(self, room_id: str, handle: str, parent: str, child: str, *,
                             guard: Callable[[sqlite3.Connection], None], locale: str) -> None:
         """Swap the exact parent only. Its fork already contains all confirmed deliveries."""

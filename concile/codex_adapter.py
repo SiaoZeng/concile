@@ -27,9 +27,10 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from concile import __version__
 from concile.i18n import current_locale, t
@@ -58,7 +59,9 @@ from concile.providers.codex.cli import (
     find_codex_bin,
 )
 from concile.providers.base import SessionWriterConflict
-from concile.providers.codex.coordination import find_turn, has_item, occupancy, paginated_snapshot, working_turn
+from concile.providers.codex.coordination import (
+    FailedHistory, failed_history, find_turn, has_item, occupancy, paginated_snapshot, system_error, working_turn,
+)
 from concile.providers.codex.policy import map_access_to_sandbox, resolve_codex_access_policy
 from concile.providers.codex.protocol import (
     SPEND_LIMIT_ERROR_INFOS,
@@ -288,6 +291,8 @@ class _TurnTracker:
         self.on_turn_started = on_turn_started
         self.on_server_request = on_server_request
         self.interview = interview
+        self.checking_recovery = False
+        self.recovery_changed = False
         self.input_lock = threading.Lock()
         self.question_batches = 0
         self.answered_batches = 0
@@ -525,6 +530,7 @@ class CodexAppServerClient:
         self._turns_by_id: Dict[str, _TurnTracker] = {}
         self._compactions_by_thread: Dict[str, _CompactionTracker] = {}
         self._open_requests: Dict[str, ServerRequest] = {}  # bridged server requests awaiting an answer
+        self._admissions: Dict[Tuple[str, bool], object] = {}
         self._rate_limits: Dict[str, Any] = {}  # account rate-limit snapshot (merged sparse updates)
         self._stop_grace_seconds: float = 6.0
 
@@ -644,14 +650,19 @@ class CodexAppServerClient:
             raise RuntimeError("Codex app-server process is not running.")
         return conn
 
-    def _request(self, method: str, params: Optional[Dict[str, Any]], timeout: float = 30.0) -> Dict[str, Any]:
+    def _request(self, method: str, params: Optional[Dict[str, Any]], timeout: float = 30.0, *,
+                 expected_connection: Optional[JsonRpcConnection] = None) -> Dict[str, Any]:
         """Send a request (`params=None`: a method without params) and wait for its result object."""
         conn = self._live_connection()
+        if expected_connection is not None and conn is not expected_connection:
+            raise TurnExecutionError(t("error.thread_recovery_held", current_locale()), outcome_unknown=True)
         check_request(method, params)
         thread_id = str((params or {}).get("threadId") or "")
         hook = self._bind_ack_hook(thread_id) if method in ("turn/start", "review/start") else None
         try:
-            res = conn.request(method, params, timeout=timeout, on_response=hook)
+            # Drain prior notifications on the thread lane before accepting the final recovery probe.
+            barrier = {"key": thread_id} if expected_connection is not None and method == "thread/goal/get" else {}
+            res = conn.request(method, params, timeout=timeout, on_response=hook, **barrier)
         except RpcRemoteError as exc:
             raise CodexRpcRejectedError(method, exc.code, exc.rpc_message) from exc
         except RpcTimeout as exc:
@@ -669,13 +680,39 @@ class CodexAppServerClient:
             acknowledged = turn.get("id") if isinstance(turn, dict) else None
             with self._state_lock:
                 tracker = self._turns_by_thread.get(thread_id)
-                if tracker and acknowledged and not tracker.turn_id:
+                if (tracker and isinstance(acknowledged, str) and acknowledged.strip() and not tracker.turn_id
+                        and self._turns_by_id.get(acknowledged, tracker) is tracker):
                     tracker.turn_id = str(acknowledged)
                     self._turns_by_id[tracker.turn_id] = tracker
         return hook
 
+    @contextmanager
+    def _admission(self, thread_id: str, *, control: bool = False) -> Iterator[Callable[[], None]]:
+        """Reserve starts through ACK. Exclude goal updates only during failed-turn recovery."""
+        token = object()
+        key = (thread_id, control)
+        with self._state_lock:
+            if key in self._admissions:
+                raise TurnExecutionError(t("error.thread_unverified", current_locale()), thread_id=thread_id,
+                                         outcome_unknown=True)
+            if thread_id:
+                self._admissions[key] = token
+
+        def release() -> None:
+            with self._state_lock:
+                if self._admissions.get(key) is token:
+                    del self._admissions[key]
+
+        try:
+            yield release
+        finally:
+            release()
+
     def _register(self, tracker: Any, table: Dict[str, Any]) -> None:
         with self._state_lock:
+            if tracker.thread_id in self._turns_by_thread or tracker.thread_id in self._compactions_by_thread:
+                raise TurnExecutionError(t("error.thread_unverified", current_locale()), thread_id=tracker.thread_id,
+                                         outcome_unknown=True)
             tracker.conn = self._conn
             table[tracker.thread_id] = tracker
 
@@ -726,6 +763,12 @@ class CodexAppServerClient:
             return
         with self._state_lock:
             comp = self._compactions_by_thread.get(thread_id) if thread_id else None
+            pending = self._turns_by_thread.get(thread_id)
+            if pending and pending.checking_recovery:
+                if (turn_id or method in ("thread/goal/updated", "thread/closed")
+                        or (method == "thread/status/changed" and not system_error(params))):
+                    pending.recovery_changed = True
+                return
         if comp is not None:
             self._handle_compaction(comp, method, params, thread_id, turn_id)
             return
@@ -812,11 +855,13 @@ class CodexAppServerClient:
         tracker.terminal_turn_id = ""
         tracker.terminal_status = ""
         if new_tid:
+            with self._state_lock:
+                if self._turns_by_id.get(new_tid, tracker) is not tracker:
+                    return
+                self._turns_by_id[new_tid] = tracker
             tracker.turn_id = new_tid
             if new_tid not in tracker.turn_ids:
                 tracker.turn_ids.append(new_tid)
-            with self._state_lock:
-                self._turns_by_id[new_tid] = tracker
             if tracker.on_turn_started is not None:
                 try:
                     tracker.on_turn_started(tracker.thread_id, new_tid)
@@ -1003,6 +1048,10 @@ class CodexAppServerClient:
         req_turn = str(params.get("turnId") or "")
         with self._state_lock:
             tr = self._turns_by_id.get(req_turn) if req_turn else self._turns_by_thread.get(req_tid)
+            pending = self._turns_by_thread.get(req_tid)
+            if pending and pending.checking_recovery:
+                pending.recovery_changed = True
+                tr = None
             if tr and (tr.done.is_set() or (req_tid and req_tid != tr.thread_id)
                        or (req_turn and req_turn != tr.turn_id)):
                 tr = None
@@ -1146,11 +1195,13 @@ class CodexAppServerClient:
             params["status"] = str(status)
         if token_budget is not None:
             params["tokenBudget"] = int(token_budget)
-        return self._request("thread/goal/set", params, timeout=15.0)
+        with self._admission(thread_id, control=True):
+            return self._request("thread/goal/set", params, timeout=15.0)
 
     def clear_goal(self, thread_id: str, *, origin: str = "user") -> Dict[str, Any]:
         self.connect()
-        return self._request("thread/goal/clear", {"threadId": str(thread_id), "origin": origin}, timeout=15.0)
+        with self._admission(thread_id, control=True):
+            return self._request("thread/goal/clear", {"threadId": str(thread_id), "origin": origin}, timeout=15.0)
 
     def read_thread(self, thread_id: str, *, include_turns: bool = True, history_mode: str = "",
                     receipt: str = "", previous: Optional[set] = None) -> Dict[str, Any]:
@@ -1257,6 +1308,8 @@ class CodexAppServerClient:
         compaction_strategy: Optional[str] = None,
         model_context_window: Optional[int] = None,
         observe_continuation: bool = False,
+        allow_error_recovery: bool = False,
+        confirm_failed_turn: Optional[Callable[[str], bool]] = None,
         budget_tokens: Optional[int] = None,
         on_delta: Optional[DeltaCallback] = None,
         on_thinking: Optional[DeltaCallback] = None,
@@ -1277,6 +1330,7 @@ class CodexAppServerClient:
             output_schema=output_schema, slash_command=slash_command, goal_mode=goal_mode,
             automatic_compact=automatic_compact, compaction_strategy=compaction_strategy,
             model_context_window=model_context_window, observe_continuation=observe_continuation,
+            allow_error_recovery=allow_error_recovery, confirm_failed_turn=confirm_failed_turn,
             budget_tokens=budget_tokens, on_delta=on_delta, on_thinking=on_thinking, on_status=on_status,
             on_turn_started=on_turn_started, on_session_bound=on_session_bound, on_mutating_send=on_mutating_send,
             on_goal_event=on_goal_event, on_context_delivered=on_context_delivered,
@@ -1398,6 +1452,9 @@ class _TurnRun:
         self.interview_mode: Optional[Dict[str, Any]] = None
         self.slash_notes: List[str] = []
         self.restore_needed = False
+        self.recovery: FailedHistory = ()
+        self.bound_connection: Optional[JsonRpcConnection] = None
+        self.release_admission: Callable[[], None]
 
     # ------------------------------------------------------------------ phases
     def run(self) -> Dict[str, Any]:
@@ -1408,7 +1465,16 @@ class _TurnRun:
         self.transport = self.client.connect()
         if self.interview and not (self.use_on_request and self.client.supports_structured_interview()):
             raise ValueError(t(Msg.INTERVIEW_UNAVAILABLE, self.locale))
+        with self.client._admission(self.tid) as self.release_admission:
+            return self._run_admitted()
+
+    def _run_admitted(self) -> Dict[str, Any]:
+        with self.client._state_lock:
+            self.bound_connection = self.client._conn
         self._bind_thread()
+        if (self.resumed and system_error(self.thread_obj) and self.slash and not self.kw["automatic_compact"]
+                and not (self.slash_name == "goal" and self.slash_sub == "clear" and not self.slash_arg)):
+            raise self._recovery_error("not_new_chat")
         if self.interview:
             self._prepare_interview()
         early: Optional[Dict[str, Any]] = None
@@ -1710,6 +1776,65 @@ class _TurnRun:
         if self._cancel_requested():
             raise TurnCancelledError(t(Msg.CANCELLED, self.locale), thread_id=self.tid)
 
+    def _recovery_error(self, reason: str, *, sent: bool = False) -> CodexTurnError:
+        # Only fixed categories are safe to log. Never include the native snapshot, goal or identifiers.
+        logger.info("thread_recovery status=systemError result=held reason=%s history_verified=%s sent=%s",
+                    reason, bool(self.recovery), sent)
+        key = "error.thread_recovery_ack" if sent else "error.thread_recovery_held"
+        error = CodexTurnError(t(key, self.locale), thread_id=self.tid, outcome_unknown=True)
+        error.stage = "thread_recovery_" + reason
+        error.mutating_sent = sent
+        error.pause_autopilot = True
+        return error
+
+    def _begin_recovery(self, thread: Dict[str, Any]) -> None:
+        kw = self.kw
+        if (not kw["allow_error_recovery"] or not kw["on_mutating_send"] or not self.resumed
+                or kw["compaction_strategy"] is None or self.slash or kw["goal_mode"] or kw["automatic_compact"]
+                or kw["observe_continuation"] or kw["output_schema"] or kw["attachment_inputs"]):
+            raise self._recovery_error("not_new_chat")
+        self.recovery = failed_history(thread, self.tid)
+        if not self.recovery:
+            raise self._recovery_error("invalid_history")
+        confirm = kw["confirm_failed_turn"]
+        if not confirm or not confirm(self.recovery[-1][0]):
+            raise self._recovery_error("delivery_unverified")
+        self._status(t("status.thread_recovery", self.locale), "thread")
+
+    def _verify_recovery(self, tracker: _TurnTracker) -> None:
+        """Read again under the registered tracker, then drain this thread's notification lane."""
+        self._check_stop()
+        if self.bound_connection is None or tracker.conn is not self.bound_connection:
+            raise self._recovery_error("connection_changed")
+        latest = self._read_snapshot()
+        if (latest.get("historyMode", "legacy") != self.thread_obj.get("historyMode", "legacy")
+                or failed_history(latest, self.tid) != self.recovery):
+            raise self._recovery_error("history_changed")
+        try:
+            goal = self.client._request("thread/goal/get", {"threadId": self.tid}, timeout=15.0,
+                                        expected_connection=self.bound_connection)
+        except Exception:
+            logger.debug("Could not verify the goal for thread recovery", exc_info=True)
+            raise self._recovery_error("goal_unknown") from None
+        if (not isinstance(goal, dict) or goal.get("threadId", self.tid) != self.tid
+                or "goal" not in goal or goal["goal"] is not None):
+            raise self._recovery_error("goal_not_clear")
+        self._check_recovery_owner(tracker)
+
+    def _check_recovery_owner(self, tracker: _TurnTracker, *, sending: bool = False) -> None:
+        self._check_stop()
+        client = self.client
+        with client._state_lock:
+            conflict = (client._conn is not self.bound_connection or tracker.recovery_changed
+                        or tracker.turn_id or tracker.done.is_set() or not tracker.checking_recovery
+                        or client._turns_by_thread.get(self.tid) is not tracker
+                        or self.tid in client._compactions_by_thread
+                        or any(_lane_key(req.method, req.params) == self.tid for req in client._open_requests.values()))
+            if not conflict and sending:
+                tracker.checking_recovery = False
+        if conflict:
+            raise self._recovery_error("ownership_changed")
+
     def _admit_turn(self, thread: Any) -> str:
         """Wait outside the reader, with the existing seat, session and writer fences still held.
 
@@ -1762,13 +1887,15 @@ class _TurnRun:
         turns = thread.get("turns", [])
         busy_hint = not isinstance(turns, list) or any(
             isinstance(tr, dict) and tr.get("status") == "inProgress" for tr in turns)
-        if self.resumed and (managed or "status" in thread or self.kw["observe_continuation"] or busy_hint):
+        if self.resumed and system_error(thread):
+            self._begin_recovery(thread)
+        elif self.resumed and (managed or "status" in thread or self.kw["observe_continuation"] or busy_hint):
             active = self._admit_turn(thread)
         try:
             return self._run_tracked_turn(active)
         except TurnExecutionError as exc:
             cause = exc.__cause__
-            if (exc.outcome_unknown or self.slash or not isinstance(cause, CodexRpcRejectedError)
+            if (self.recovery or exc.outcome_unknown or self.slash or not isinstance(cause, CodexRpcRejectedError)
                     or cause.method not in ("turn/start", "turn/steer")
                     or not re.search(r"ActiveTurnNotSteerable\s*\{\s*turn_kind:\s*Compact\s*\}", cause.rpc_message)):
                 raise
@@ -1803,16 +1930,30 @@ class _TurnRun:
         primary_exc: Optional[BaseException] = None
         if active:
             tracker.turn_id = active
+        tracker.checking_recovery = bool(self.recovery)
         client._register(tracker, client._turns_by_thread)
         try:
             observing = bool(active and kw["observe_continuation"])
             if active:
                 turn_res, used_native_review = self._join_goal(tracker, active), False
+            elif self.recovery:
+                with client._admission(tid, control=True):
+                    self._verify_recovery(tracker)
+                    turn_res, used_native_review = self._send_turn(tracker)
             else:
-                turn_res, used_native_review = self._send_turn()
+                turn_res, used_native_review = self._send_turn(tracker)
             turn_obj = turn_res.get("turn") if isinstance(turn_res.get("turn"), dict) else {}
             turn_id = str(turn_obj.get("id") or turn_res.get("turnId") or "")
             with client._state_lock:
+                foreign = client._turns_by_id.get(turn_id, tracker) is not tracker
+                if self.recovery and (
+                        foreign or not isinstance(turn_obj.get("id"), str) or not turn_id.strip()
+                        or turn_res.get("turnId", turn_id) != turn_id or turn_res.get("threadId", tid) != tid
+                        or any(turn_id == prior for prior, _ in self.recovery)
+                        or (tracker.turn_id and tracker.turn_id != turn_id)):
+                    raise self._recovery_error("invalid_ack", sent=True)
+                if foreign:
+                    raise self._unverified()
                 # The reader may already have observed the next native goal turn.
                 # A late ACK belongs to the original send, not to the current child.
                 superseded = bool(tracker.turn_id and tracker.turn_id != turn_id)
@@ -1822,6 +1963,9 @@ class _TurnRun:
                     client._turns_by_id[turn_id] = tracker
                     if turn_id not in tracker.turn_ids:
                         tracker.turn_ids.append(turn_id)
+            self.release_admission()
+            if self.recovery:
+                logger.info("thread_recovery status=systemError result=accepted last=failed goal=none sent=True")
             # I7: only a confirmed start or steer carried the projection. Passive observation
             # and native review carry no room history.
             if not (observing or used_native_review) and kw["on_context_delivered"] is not None:
@@ -1863,7 +2007,7 @@ class _TurnRun:
                             exc_info=True,
                         )
 
-    def _send_turn(self) -> Tuple[Dict[str, Any], bool]:
+    def _send_turn(self, tracker: _TurnTracker) -> Tuple[Dict[str, Any], bool]:
         """`review/start` (native `/review`) or `turn/start`; returns the ACK and whether review ran natively."""
         kw, tid = self.kw, self.tid
         if self.slash_name == "review":
@@ -1905,13 +2049,18 @@ class _TurnRun:
         if kw["workspace_path"]:
             turn_params["cwd"] = kw["workspace_path"]
         self._mark_mutating("turn/start")
+        if self.recovery:
+            self._check_recovery_owner(tracker, sending=True)
         self.restore_needed = self.interview
         try:
-            return self.client._request("turn/start", turn_params, timeout=30.0), False
+            pin = {"expected_connection": self.bound_connection} if self.recovery else {}
+            return self.client._request("turn/start", turn_params, timeout=30.0, **pin), False
         except CodexRpcRejectedError as exc:
             self.restore_needed = False
             raise TurnExecutionError(f"Codex `turn/start` rejected: {exc}", thread_id=tid, outcome_unknown=False) from exc
         except Exception as exc:
+            if self.recovery:
+                raise self._recovery_error("ack_unknown", sent=True) from exc
             raise TurnExecutionError(f"Codex `turn/start` ACK lost / transport error: {exc}", thread_id=tid,
                                      outcome_unknown=True) from exc
 
@@ -2608,6 +2757,8 @@ class CodexAdapter:
         compaction_strategy: Optional[str] = None,
         model_context_window: Optional[int] = None,
         observe_continuation: bool = False,
+        allow_error_recovery: bool = False,
+        confirm_failed_turn: Optional[Callable[[str], bool]] = None,
         budget_tokens: Optional[int] = None,
         on_delta: Optional[DeltaCallback] = None,
         on_thinking: Optional[DeltaCallback] = None,
@@ -2668,6 +2819,8 @@ class CodexAdapter:
                 sandbox=effective_sandbox, timeout=timeout, idle_timeout=idle_timeout, max_timeout=max_timeout,
                 automatic_compact=automatic_compact, compaction_strategy=compaction_strategy,
                 model_context_window=model_context_window, observe_continuation=observe_continuation,
+                **({"allow_error_recovery": True, "confirm_failed_turn": confirm_failed_turn}
+                   if allow_error_recovery and on_mutating_send else {}),
                 **({"output_schema": output_schema} if output_schema else {}),
                 **({"attachment_inputs": attachment_inputs} if attachment_inputs else {}),
                 slash_command=slash_command, goal_mode=goal_mode, budget_tokens=budget_tokens,
