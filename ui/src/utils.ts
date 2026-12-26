@@ -223,7 +223,7 @@ export function showToast(message: string, key: string = message): void {
   D.elToast.classList.add('visible');
 }
 
-export async function copyTextToClipboard(text: string): Promise<boolean> {
+export async function copyTextToClipboard(text: string, container: HTMLElement = document.body): Promise<boolean> {
   if (!text) return false;
   try {
     if (navigator.clipboard?.writeText) {
@@ -233,18 +233,19 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   } catch {
     // Fallback for restricted iframe contexts
   }
+  // A modal makes the rest of the page inert, including a textarea appended to the body.
+  const ta = document.createElement('textarea');
   try {
-    const ta = document.createElement('textarea');
     ta.value = text;
     ta.style.position = 'fixed';
     ta.style.opacity = '0';
-    document.body.appendChild(ta);
+    container.appendChild(ta);
     ta.select();
-    const ok = document.execCommand('copy');
-    ta.remove();
-    return ok;
+    return document.execCommand('copy');
   } catch {
     return false;
+  } finally {
+    ta.remove();
   }
 }
 

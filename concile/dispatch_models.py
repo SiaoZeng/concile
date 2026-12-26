@@ -209,6 +209,18 @@ class CopyRoomRequest(DispatchRequest):
 
 
 @dataclass(frozen=True)
+class OpenChatFileRequest(DispatchRequest):
+    """Open a particular file link in a saved message."""
+
+    seq: int = 0
+    file_uri: str = ""
+
+    def check(self) -> None:
+        if not self.room_id.strip() or not 0 < self.seq < 2**63 - 1 or not 0 < len(self.file_uri) <= 8192:
+            raise DispatchInputError(t("dispatch.file.unavailable"))
+
+
+@dataclass(frozen=True)
 class UpdateSeatsRequest(DispatchRequest):
     """`update_seats`: replace the room's seat configurations."""
 
@@ -582,6 +594,7 @@ REQUEST_TYPES: Dict[str, Type[DispatchRequest]] = {
     "set_room_flags": SetRoomFlagsRequest,
     "fork_room": ForkRoomRequest,
     "copy_room": CopyRoomRequest,
+    "open_chat_file": OpenChatFileRequest,
     "confirm_goal": ConfirmGoalRequest,
     "request_context_gap": RequestContextGapRequest,
     "update_seats": UpdateSeatsRequest,

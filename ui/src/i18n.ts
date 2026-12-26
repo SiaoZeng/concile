@@ -145,7 +145,10 @@ const EN = {
   'empty.bodyHtml':
     'Choose your agents and check their access. Start with <code>@name</code> to pick who replies first. In <strong>Group chat</strong>, agents can call each other. Choose <strong>Manual</strong> for one round.',
   'canvas.jumpBottom': '↓ Latest output',
-  'canvas.pathCopied': 'Path copied: {path}',
+  'canvas.file': 'Local file',
+  'canvas.open': 'Open',
+  'canvas.pathCopied': 'Path copied',
+  'canvas.unsaved': 'Opening is available once the message is saved.',
 
   // Header
   'header.toggleSidebar': 'Toggle chat sidebar',
@@ -682,7 +685,10 @@ const ZH_TW: Record<UiKey, string> = {
   'empty.bodyHtml':
     '請選擇代理並檢查權限。以 <code>@name</code> 開頭可指定誰先回覆。<strong>群組對話</strong>中代理可互相呼叫。只需一輪請選<strong>手動</strong>。',
   'canvas.jumpBottom': '↓ 最新輸出',
-  'canvas.pathCopied': '已複製路徑：{path}',
+  'canvas.file': '本機檔案',
+  'canvas.open': '開啟',
+  'canvas.pathCopied': '已複製路徑',
+  'canvas.unsaved': '訊息儲存後即可開啟檔案。',
 
   // Header
   'header.toggleSidebar': '切換側邊欄',
@@ -1216,7 +1222,10 @@ const DE: Record<UiKey, string> = {
   'empty.bodyHtml':
     'Wähle die Agenten und prüfe ihre Rechte. Mit <code>@name</code> am Anfang bestimmst du, wer zuerst antwortet. Im <strong>Gruppenchat</strong> können Agenten einander aufrufen. Für eine Runde wähle <strong>Manuell</strong>.',
   'canvas.jumpBottom': '↓ Aktuelle Ausgabe',
-  'canvas.pathCopied': 'Pfad kopiert: {path}',
+  'canvas.file': 'Lokale Datei',
+  'canvas.open': 'Öffnen',
+  'canvas.pathCopied': 'Pfad kopiert',
+  'canvas.unsaved': 'Öffnen ist möglich, sobald die Nachricht gespeichert ist.',
 
   // Header
   'header.toggleSidebar': 'Chat-Liste ein-/ausblenden',

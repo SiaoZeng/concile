@@ -178,6 +178,7 @@ def test_typed_views_reproduce_the_legacy_normalization():
 
 # The smallest payload each action accepts (its required fields and action checks satisfied).
 _MINIMAL: Dict[str, Dict[str, Any]] = {
+    "open_chat_file": {"room_id": "r", "seq": 1, "file_uri": "file:///project/video.mp4"},
     "confirm_goal": {"goal_id": "goal_a", "expected_goal_revision": 2},
     "request_context_gap": {"seat_handle": "alpha", "seq": 2, "revision": "a"},
     "send": {"prompt": "x"}, "record_decision": {"prompt": "x"}, "update_seats": {"seat_configs": [{}]},

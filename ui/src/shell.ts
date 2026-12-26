@@ -7,7 +7,53 @@ import { ScrollController } from './scroll';
 import { app, CONCILE_VERSION, D, editDraft, H, jumpToBottom, S, ST } from './state';
 import { pickImportFile } from './room_io_ui';
 import { openSearch } from './search';
-import { copyTextToClipboard, mk } from './utils';
+import { copyTextToClipboard, mk, openModal, showToast } from './utils';
+
+function openFileDialog(chip: HTMLElement): void {
+  const uri = chip.dataset.fileUri!;
+  const room = ST.currentRoom?.room_id;
+  const seq = Number(chip.closest<HTMLElement>('[data-seq]')?.dataset.seq);
+  let path = uri;
+  if (/^file:\/\/\/(?!\/)/i.test(uri)) {
+    try {
+      // Do not turn an encoded newline or direction override into clipboard control text.
+      path = decodeURIComponent(uri.slice(7).split(/[?#]/, 1)[0])
+        .replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, encodeURIComponent);
+    } catch {
+      // A malformed escape must still leave the original URI visible and copyable.
+    }
+  }
+  openModal({
+    title: t('canvas.file'), className: 'file-dialog',
+    build(body, close) {
+      const status = mk('div', 'confirm-scope');
+      status.setAttribute('role', 'alert');
+      const actions = mk('div', 'confirm-actions');
+      const open = mk('button', 'btn btn-primary', t('canvas.open'));
+      const copy = mk('button', 'btn', t('menu.copy'));
+      actions.append(open, copy);
+      body.append(mk('div', 'confirm-body', path), status, actions);
+      if (!seq) {
+        open.disabled = true;
+        status.textContent = t('canvas.unsaved');
+      }
+      copy.onclick = async () => {
+        if (await copyTextToClipboard(path, body)) close(() => showToast(t('canvas.pathCopied')));
+        else status.textContent = t('toast.clipboardBlocked');
+      };
+      open.onclick = async () => {
+        open.disabled = true;
+        try {
+          await H.dispatch({ action: 'open_chat_file', room_id: room, seq, file_uri: uri });
+          close();
+        } catch (error) {
+          status.textContent = String(error instanceof Error ? error.message : error);
+          open.disabled = false;
+        }
+      };
+    },
+  });
+}
 
 function renderEmptyRoom(): void {
   D.elEmptyZone.innerHTML = `<h2>${escapeHtml(t('empty.title'))}</h2><p>${t('empty.bodyHtml')}</p>`;
@@ -186,6 +232,11 @@ export function mountShell(): void {
   S.scrollCtrl = new ScrollController(D.elCanvas, D.elCanvasContent, D.elJumpBtn);
 
   // Delegated click handler inside the transcript for external links (`app.openLink`) & file chips.
+  let downX = 0, downY = 0;
+  D.elCanvas.addEventListener('mousedown', e => {
+    downX = e.clientX;
+    downY = e.clientY;
+  });
   D.elCanvas.addEventListener('click', (e) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
@@ -202,14 +253,18 @@ export function mountShell(): void {
       }
       return;
     }
-    const fileChip = target.closest('.md-file-chip[data-file-uri]') as HTMLElement | null;
-    if (fileChip) {
-      const uri = fileChip.getAttribute('data-file-uri') || '';
-      const cleanPath = uri.replace(/^file:\/\//i, '');
-      if (cleanPath) {
-        void copyTextToClipboard(cleanPath);
-      }
-      fileChip.title = t('canvas.pathCopied', { path: cleanPath });
+    // A drag also emits click. A fresh click inside an existing selection must still work.
+    const chip = target.closest<HTMLElement>('.md-file-chip[data-file-uri]');
+    if (chip) {
+      const distance = Math.hypot(downX - e.clientX, downY - e.clientY);
+      if (!e.detail || !distance || (distance < 4 && window.getSelection()?.isCollapsed)) openFileDialog(chip);
+    }
+  });
+  D.elCanvas.addEventListener('keydown', e => {
+    const el = e.target;
+    if ((e.key === 'Enter' || e.key === ' ') && el instanceof HTMLElement && el.matches('.md-file-chip')) {
+      e.preventDefault();
+      if (!e.repeat) openFileDialog(el);
     }
   });
 
