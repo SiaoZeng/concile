@@ -12,6 +12,7 @@ import time
 import uuid
 from typing import Any, Callable, Dict, FrozenSet, Optional, Tuple, Type
 
+from concile.chat_files import ChatFileError, open_chat_file
 from concile.dispatch_models import (
     DISPATCH_ACTIONS,
     REQUEST_TYPES,
@@ -29,6 +30,7 @@ from concile.dispatch_models import (
     ForkRoomRequest,
     ImportRoomRequest,
     InstanceActionRequest,
+    OpenChatFileRequest,
     ReconcileGoalsRequest,
     RecordDecisionRequest,
     RequestStatusRequest,
@@ -163,7 +165,7 @@ class ServerDispatchMixin:
         try:
             reply = self._execute_app_dispatch(request, (request_id, scope))
         except (RoomDeletionRejected, RoomNotFoundError, InstanceRejected, RoomDocumentError, SearchQueryError,
-                SearchUnavailable) as exc:
+                SearchUnavailable, ChatFileError) as exc:
             # Refused before any state change: the outcome is known, so the journal records a failure.
             return self._fail_request(request_id, scope, exc)
         except Exception as exc:
@@ -412,6 +414,14 @@ class ServerDispatchMixin:
         copied = self._copied_text(rid, room, request.mode)
         return {"text": t("dispatch.app.copy"), "structured": {
             "action": request.action, "room_id": rid, "copy_mode": request.mode, "copied_text": copied}}
+
+    def _on_open_chat_file(self, request: OpenChatFileRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
+        rid = room["room_id"]
+        event = self.orch.log.event_before(rid, request.seq + 1)
+        if not event or event["seq"] != request.seq:
+            raise ChatFileError(t("dispatch.file.unavailable"))
+        open_chat_file(room["workspace_path"], event["content"], request.file_uri)
+        return {"text": t("dispatch.file.opened"), "structured": {"action": request.action, "room_id": rid}}
 
     def _on_confirm_goal(self, request: ConfirmGoalRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:
         rid = room["room_id"]
@@ -714,6 +724,7 @@ _HANDLERS: Dict[Type[DispatchRequest], Handler] = {
     SetRoomFlagsRequest: ServerDispatchMixin._on_set_room_flags,
     ForkRoomRequest: ServerDispatchMixin._on_fork_room,
     CopyRoomRequest: ServerDispatchMixin._on_copy_room,
+    OpenChatFileRequest: ServerDispatchMixin._on_open_chat_file,
     ConfirmGoalRequest: ServerDispatchMixin._on_confirm_goal,
     RequestContextGapRequest: ServerDispatchMixin._on_request_context_gap,
     UpdateSeatsRequest: ServerDispatchMixin._on_update_seats,

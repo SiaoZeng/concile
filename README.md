@@ -32,6 +32,8 @@ for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and
 
 **[Open Concile on desktop](docs/desktop-entrypoints.md)** from the sidebar or a thread tab where supported. In Claude Desktop, ask Claude to open Concile. The local app can appear beside your chat. Check the project in the header before sending. Desktop shortcuts open the most recently updated active room across projects.
 
+Click a local `file://` link to see the full path, then choose **Copy** or **Open**. Dragging selects the text. On the Mac running Concile, **Open** sends saved links inside the room’s project to Safari (HTML), QuickTime Player (video), TextEdit (text or Markdown) or Preview (PDF or images). Only open HTML you trust.
+
 ### Which mode should I use?
 
 | Mode | What happens after I send? |

@@ -2,6 +2,18 @@
  "description": "Task 4E compatibility corpus of `concile_app_dispatch` payloads: every payload the test suite sent through the pre-4E server (captured at the validator, `source: tests`) and one payload per UI call site in ui/src (`source: ui/...`). `legacy_validated` is the pre-4E validator's verdict.",
  "entries": [
   {
+   "source": "ui/src/shell.ts#openFileDialog",
+   "action": "open_chat_file",
+   "args": {
+    "action": "open_chat_file",
+    "room_id": "room_001",
+    "seq": 42,
+    "file_uri": "file:///project/Film%20V3.html"
+   },
+   "legacy_validated": false,
+   "expect": "accept"
+  },
+  {
    "source": "ui/src/actions.ts#sendPrompt",
    "action": "send",
    "args": {

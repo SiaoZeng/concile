@@ -162,8 +162,8 @@ function buildMarked(breaks: boolean): Marked {
         const inner = this.parser.parseInline(tokens);
         const trimmed = (href || '').trim();
         if (/^file:\/\//i.test(trimmed)) {
-          const cleanPath = trimmed.replace(/^file:\/\//i, '');
-          return `<span class="md-file-chip" data-file-uri="${escapeHtml(trimmed)}" title="${escapeHtml(cleanPath)}">${inner}</span>`;
+          // Keep the selectable text separate from the focusable wrapper, even at the first glyph.
+          return `<span class="md-file-chip" data-file-uri="${escapeHtml(trimmed)}" role="button" tabindex="0" aria-haspopup="dialog" title="${escapeHtml(trimmed.slice(7))}"><span>${inner}</span></span>`;
         }
         if (/^customization:\/\//i.test(trimmed)) {
           return `<span class="md-plugin-chip" title="${escapeHtml(trimmed)}">${inner}</span>`;

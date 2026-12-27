@@ -781,6 +781,64 @@ def test_send_to_an_unknown_seat_is_a_failed_request_not_an_uncertain_one(tmp_pa
         log.close()
 
 
+def test_open_chat_file_is_scoped_to_saved_link_and_deduplicated(tmp_path, monkeypatch):
+    from concile import chat_files
+
+    log = EventLog(tmp_path / "room.db")
+    orch = ConcileOrchestrator(event_log=log, agy=_FakeAgy(), codex=_FakeCodex())
+    srv = concile_server.ConcileServer(orch)
+    root = tmp_path.resolve() / "project"
+    root.mkdir()
+    calls = []
+    monkeypatch.setattr(chat_files, "IS_MAC", True)
+    monkeypatch.setattr(chat_files, "run", lambda argv, **kw: calls.append((argv, kw)))
+
+    def request(rid, seq, uri, key):
+        return srv.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "concile_app_dispatch", "arguments": {
+                "action": "open_chat_file", "room_id": rid, "seq": seq, "file_uri": uri,
+                "client_request_id": key}}})["result"]
+
+    try:
+        rid = log.create_room(workspace_path=str(root))["room_id"]
+        other = log.create_room(workspace_path=str(root))["room_id"]
+        player = root / "Film #1.html"
+        movie = root / "Movie.mp4"
+        outside = root.parent / "outside.mp4"
+        script = root / "run.command"
+        for path in (player, movie, outside, script):
+            path.touch()
+        (root / "link.mp4").symlink_to(outside)
+        (root / "sub").symlink_to(root.parent, target_is_directory=True)
+        invalid = [outside.as_uri(), (root / "link.mp4").as_uri(), (root / "sub/outside.mp4").as_uri(),
+                   script.as_uri(), root.as_uri() + "/%2e%2e/outside.mp4", "file://remote" + str(movie),
+                   root.as_uri() + "/missing.html", root.as_uri() + "/bad%00.mp4"]
+        seq = log.append_event(rid, author_seat="agent", kind="proposal",
+                               content=" ".join(f"[Test]({uri})" for uri in [player.as_uri(), *invalid]))["seq"]
+        for index, uri in enumerate([*invalid, movie.as_uri()]):
+            result = request(rid, seq, uri, f"reject-{index}")
+            assert result["isError"] and result["structuredContent"]["request_status"] == "failed"
+        assert request(other, seq, player.as_uri(), "wrong-room")["isError"]
+        assert request(rid, seq + 1, player.as_uri(), "wrong-event")["isError"]
+        assert calls == []
+        for _ in range(2):
+            assert not request(rid, seq, player.as_uri(), "one-click").get("isError")
+        assert len(calls) == 1
+        argv, kw = calls[0]
+        assert argv == ["/usr/bin/open", "-a", "/Applications/Safari.app", str(player)]
+        assert kw["timeout"] > 0 and kw["check"] and not kw.get("shell")
+        seq = log.append_event(rid, author_seat="agent", kind="proposal",
+                               content=f'[Movie]({movie.as_uri()}#t=10 "Preview")')["seq"]
+        assert not request(rid, seq, movie.as_uri() + "#t=10", "video").get("isError")
+        assert calls[-1][0][-2:] == ["/System/Applications/QuickTime Player.app", str(movie)]
+        monkeypatch.setattr(chat_files, "IS_MAC", False)
+        assert request(rid, seq, movie.as_uri() + "#t=10", "unsupported")["isError"]
+        assert len(calls) == 2
+    finally:
+        orch.close()
+        log.close()
+
+
 def test_old_rejected_chat_receipt_can_be_retried_without_replaying_uncertain_turns(tmp_path):
     from concile.execution_ledger import ExecutionLedger
     db = tmp_path / "legacy.db"
