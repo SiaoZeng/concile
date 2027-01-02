@@ -1,7 +1,7 @@
 """The Autopilot coordinator (plan task 4C, part b): one event-driven state machine per Autopilot session.
 
-`AutopilotCoordinator` runs the session's rounds. It merges the former synchronous round loop (single-seat and
-serial sessions) and the rolling-wave loop (multi-seat parallel sessions) into one state machine with one
+`AutopilotCoordinator` runs the session's rounds. It merges the synchronous round loop (single-seat,
+serial and explicit discussion sessions) and the rolling-wave loop (parallel work) into one state machine with one
 stop/progress evaluation (`_evaluate`, which calls `evaluate_autopilot_round`). No thread waits for it: it is
 re-entered (`kick`) by the events that can change its decision and steps until it has to wait again:
 
@@ -19,7 +19,7 @@ its `room.autopilot` effect settles (`turns.effects.autopilot_outcome`: `cancell
 executor is released.
 
 `LoopPolicy` keeps the one difference between a rolling session (streaming waves of a multi-seat parallel
-session) and a synchronous one (single-seat and serial sessions, batch waves) that is part of their behavior
+session) and a synchronous one (batch waves) that is part of their behavior
 (`ROLLING`, `ROUND`); every other step is the same for both (plan task 4C-d unified the rest; decision E-7
 removed the early room check, so `auto_mode=off` lets both evaluate the running round and show its note).
 

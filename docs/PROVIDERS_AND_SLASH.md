@@ -175,7 +175,8 @@ The Autopilot detects a usage limit when a seat's failure class is `usage_limit`
 - **Broadcast (no `@mention`):** Sent to all enabled seats in the room; every seat contributes to the shared room history.
 - **Targeted (`@codex`, `@antigravity`, `@claude`, `@pi`, etc.):** Only addressed seats reply, while the Q&A remains visible to all peers on their next turn.
 - **Consensus Rounds (`/discuss` or Discuss button):** Runs a structured peer-discussion round over prior answers with automatic dissent detection.
-- **Parallel Multi-Seat Execution & Opt-In Serial Mode:** Enabled seats run in parallel by default in both `chat` and `/discuss` (respecting active exclusive workspace leases from other runs); toggle `Serial` per room for strict sequential writes on a shared workspace, or enable `/worktree enable` to give each writer an isolated detached Git worktree.
+- **Shared workspace.** Parallel chat and discussion let participants work in the same checkout. Agree on who edits each file and hand off overlapping edits. Concile respects exclusive workspace leases from other runs but does not lock individual files. Choose `Serial` for sequential chat writes.
+- **Separate checkouts.** In a Git repository with commits, `/worktree enable` assigns a detached checkout to each seat. Its prompt and working directory point to that checkout. Uncommitted changes in the main checkout are absent. The provider still validates the selected access mode, including `full-access` and `turbo`. A worktree is not a sandbox. Full-access processes can reach other checkouts. Plan mode and read-only restrictions still apply. A missing binding blocks execution. Outside Git, the explicit single-writer fallback keeps other seats read-only. Use `/worktree disable` to return to the shared directory. Review and apply any wanted patches separately.
 
 ---
 

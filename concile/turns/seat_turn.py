@@ -1015,6 +1015,20 @@ class SeatTurn:
             self._finish_unstarted(False)
             raise LeaseExpiredNeedsRecoveryError(host.ledger.describe_expired_lease_recovery(writer_key, active_ws_lease))
 
+    def _build_projection(self, *, force_full_history: bool = False) -> Dict[str, Any]:
+        st, w = self.st, self.w
+        # The room points at the main checkout. Show the provider the same directory it runs in,
+        # including on a cold retry, without changing the snapshot shared by parallel seats.
+        room = w.room
+        if room.get("worktree_enabled") and not room.get("primary_writer"):
+            room = {**room, "workspace_path": st.workspace}
+        return self.host.log.build_projection(
+            w.room_id, target_seat=st.handle, mode=w.mode, current_round_id=w.round_id,
+            prompt_override=w.ap_prompt_override, extra_instruction=st.ap_instruction,
+            group_question_seq=w.ap_session.group_question_seq if w.group_chat and w.ap_session else 0,
+            group_inputs=w.group_sources() + w.addressed.get(st.handle, ()), parallel_writers=w.effective_parallel,
+            force_full_history=force_full_history, room=room)
+
     def _project_prompt(self) -> None:
         # Build the projection AFTER acquiring the seat lock so it sees the latest external_thread_id,
         # last_projected_seq and peer replies.
@@ -1034,11 +1048,7 @@ class SeatTurn:
             if not q_item.get("failed"):
                 st.queued_notes.append(q_item)
         st.ap_instruction = self._autopilot_instruction()
-        st.proj = host.log.build_projection(
-            w.room_id, target_seat=st.handle, mode=w.mode, current_round_id=w.round_id,
-            prompt_override=w.ap_prompt_override, extra_instruction=st.ap_instruction,
-            group_question_seq=w.ap_session.group_question_seq if w.group_chat and w.ap_session else 0,
-            group_inputs=w.group_sources() + w.addressed.get(st.handle, ()), parallel_writers=w.effective_parallel, room=w.room)
+        st.proj = self._build_projection()
         st.caps = host.instances.seat_caps(self.cfg)
         slash = req.parsed_slash
         st.native_slash = bool(slash is not None and expands_natively(slash.name, st.provider, st.caps)
@@ -1265,11 +1275,7 @@ class SeatTurn:
         host.log.coalescer.update_seat(w.run_id, st.handle, {"activity": t("status.session_reloading", w.run_locale)})
         # The rebuilt projection replaces the first one: its cold-start floor is what the retried turn's
         # acknowledgements (context delivered, reply) must start the cleared session's watermark from.
-        st.proj = host.log.build_projection(
-            w.room_id, target_seat=st.handle, mode=w.mode, current_round_id=w.round_id,
-            prompt_override=w.ap_prompt_override, extra_instruction=st.ap_instruction,
-            group_question_seq=w.ap_session.group_question_seq if w.group_chat and w.ap_session else 0,
-            group_inputs=w.group_sources() + w.addressed.get(st.handle, ()), parallel_writers=w.effective_parallel, force_full_history=True, room=w.room)
+        st.proj = self._build_projection(force_full_history=True)
         if not st.isolated_command and self.req.workflow_prompt is None:
             st.projected_seqs = list(st.proj.get("projected_seqs") or [])
             self._apply_queued_notes(st.proj, st.projected_seqs)

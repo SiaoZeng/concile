@@ -723,7 +723,7 @@ class EventLogRunsMixin:
 
     @staticmethod
     def _projection_header(room: Dict[str, Any], seat: str, decisions: List[Dict[str, Any]],
-                           parallel_writers: int, group_question_seq: int) -> List[str]:
+                           parallel_writers: int) -> List[str]:
         peers = [f"@{c['handle']} ({c['provider']}/{c['model'] or 'default'})" for c in room["seat_configs"] if c.get("enabled")]
         lines: List[str] = [
             f"[Concile Group Chat: {room['title']} | You are @{seat}]",
@@ -731,16 +731,12 @@ class EventLogRunsMixin:
         ]
         if room["workspace_path"]:
             lines.append(f"Workspace: {room['workspace_path']}")
-        if group_question_seq and parallel_writers > 1:
-            lines.append(
-                "Peers are working in parallel in this workspace. Edit only separate files. "
-                "If ownership overlaps, ask @user to assign files or switch to serial execution."
-            )
+        if room.get("worktree_enabled") and not room.get("primary_writer"):
+            lines.append("Work in your assigned Git worktree above. Leave the main checkout and peers' worktrees intact.")
         elif parallel_writers > 1:
             lines.append(
-                "Coordination note: multiple agents are answering this group turn in parallel. "
-                "Do not overwrite the same project files concurrently unless the user addressed you directly with @mention; "
-                "inspect freely and propose or clearly scope any edits."
+                "Coordination note: peers share this workspace. For requested changes, agree on file ownership "
+                "with peers, implement your part, and hand off overlapping edits. Preserve others' changes."
             )
 
         if decisions:
@@ -848,7 +844,7 @@ class EventLogRunsMixin:
                 e["kind"] != "question" and not e["metadata"].get("queued_guidance"))]
             cold_start_floor_seq = min(cold_start_floor_seq, group_question_seq - 1)
         relevant = self._pin_group_inputs(room_id, relevant, group_inputs)
-        lines = self._projection_header(room, seat, decisions, parallel_writers, group_question_seq)
+        lines = self._projection_header(room, seat, decisions, parallel_writers)
 
         max_chars = max(1500, int(budget_chars))
         header = truncate_text(redact_text("\n".join(lines)), max_chars // 3)

@@ -253,34 +253,33 @@ def parse_seat_signal(
     raw_text = control_text(str(text or ""))
     footer = _TRAILING_STATUS_TAG_RE.fullmatch(raw_text.rstrip().rpartition("\n")[2])
     fields = status_fields(footer.group()) if footer else {}
+    norm_status = _STATUS_ALIASES.get(fields.get("status", "").lower(), "")
     # Inspect the original opening, never a trimmed excerpt or an indented code example.
     direct = ()
     if mode == "chat" and raw_text.startswith("@"):
         try:
-            direct = recipients(handle, strip_control_footer(text), enabled_handles)
+            direct = recipients(handle, strip_control_footer(text), enabled_handles,
+                                explicit_request=norm_status in ("handoff", "continue"))
         except RoutingError:
             direct = ()
         if direct == ("user",):
             direct = ()
-    if fields:
-        raw_status = fields.get("status", "").lower()
-        norm_status = _STATUS_ALIASES.get(raw_status, "")
-        if norm_status:
-            targets = _resolve_peer_handles(fields.get("to", ""), enabled_handles, handle)
-            if direct and not fields.get("to") and norm_status in ("done", "handoff", "continue"):
-                targets = list(direct)
-                if norm_status == "done":
-                    # The sender is finished, but the opening address still requests a peer turn.
-                    norm_status = "handoff"
-            if norm_status == "handoff" and not targets:
-                return {"status": "need_human", "to": [], "reason": t("group.invalid_target"), "explicit": True}
-            reason = redact_text(fields.get("reason", ""))
-            return {
-                "status": norm_status,
-                "to": targets,
-                "reason": reason,
-                "explicit": True,
-            }
+    if norm_status:
+        targets = _resolve_peer_handles(fields.get("to", ""), enabled_handles, handle)
+        if direct and not fields.get("to") and norm_status in ("done", "handoff", "continue"):
+            targets = list(direct)
+            if norm_status == "done":
+                # The sender is finished, but the opening address still requests a peer turn.
+                norm_status = "handoff"
+        if norm_status == "handoff" and not targets:
+            return {"status": "need_human", "to": [], "reason": t("group.invalid_target"), "explicit": True}
+        reason = redact_text(fields.get("reason", ""))
+        return {
+            "status": norm_status,
+            "to": targets,
+            "reason": reason,
+            "explicit": True,
+        }
 
     # Deterministic heuristic fallback when a provider omits the machine footer.
     tail = raw_text[-1400:]

@@ -37,6 +37,10 @@ flowchart TD
 
 A peer request such as “@editor Please confirm the frame rate” goes to the editor. An explicit request for a human decision takes priority. Once the editor finishes, an opening address can pass a new question back. A plain acknowledgment closes that part of the conversation. New evidence in the response can sustain a review without local file edits. Repeated requests and changing only a round counter can pause it. A different answer alone cannot start another round.
 
+**Discuss together.** Use `/discuss` or the Discuss button to collect independent replies in parallel. The next round starts only after everyone in this round has finished. A slow reply is available to the next speakers even if a faster participant already requested another step. A request for your decision pauses the session before that step. The barrier applies throughout this discussion and leaves your selected round limit, including ∞, unchanged. Ordinary parallel Auto chat can still advance independent work while another participant is busy. [Discussion tests](../tests/test_discussion_rounds.py) cover both finish orders.
+
+**Acknowledge a peer.** In Auto chat, a short standalone thank-you such as “@editor Thanks!” or “@editor Danke, passt.” stays in the transcript without starting another turn. Adding a request or an explicit destination in the status line still addresses the peer. A leading name followed by a real assignment still works when the sender marks its own work done. These rules only affect agent replies. Your own opening address always selects the intended recipient.
+
 **Reply** on a pause focuses the composer. It leaves the draft intact. Select the recipient and use **Send** when ready. This is a new message in the room.
 
 ## Group chat
@@ -61,7 +65,7 @@ Existing targeted guidance still goes to the waiting speaker, and a supported li
 | Any other agent reply | Everyone can read it. No new speaker is requested. |
 | Invalid or disabled recipient | No fallback to all seats. Correct the address and resend. |
 
-An address must come first, followed by message text. Handles are case-insensitive and may end in a comma or colon. Later mentions, indented code and quotations in agent replies do not request a turn. Write “I agree with @beta” to acknowledge. Starting with “@beta is right” would request another reply. The parser has no language-specific interpretation of intent.
+An address must come first, followed by message text. Handles are case-insensitive and may end in a comma or colon. Later mentions, indented code and quotations in agent replies do not request a turn. A short [list of standalone courtesies](../concile/turns/group.py) also ends the exchange. For other acknowledgments write “I agree with @beta”. Starting with “@beta is right” would request another reply.
 
 The first round covers all initially selected seats. Each additional round calls one seat. Each call may incur provider charges. Explicit peer requests can continue until the queue empties, you press Stop, or a permission, provider or other error ends the run. Repeated requests can incur repeated charges. For a fixed limit choose 1, 3, 6, 12, 30, 60 or 120 before sending. The setting persists in the room and applies to the next run. A limit notice means that another turn was requested but did not start. Review the last message and send a new request if needed.
 

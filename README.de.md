@@ -11,7 +11,7 @@ für **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop** und
 [![Lizenz: MIT](https://img.shields.io/badge/Lizenz-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20nur%20Stdlib-3776AB)](#)
 [![Protokoll](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
-[![UI-Bundle](https://img.shields.io/badge/UI--Bundle-518.5%20KiB%20CSP--sicher-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc)
+[![UI-Bundle](https://img.shields.io/badge/UI--Bundle-518.9%20KiB%20CSP--sicher-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc)
 [![CI](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml)
 
 <p>
@@ -180,7 +180,7 @@ Vollständige Provider-Matrix, Provider-Instanzen, Wiederholungsrichtlinie und a
 
 | Kennzahl (Benchmark-Baseline von 1.3.0) | Wert |
 |---|---:|
-| Single-File-UI-Bundle (`ui/dist/concile.html`) | **`518.5 KiB`** (Budget `520 KiB`) |
+| Single-File-UI-Bundle (`ui/dist/concile.html`) | **`518.9 KiB`** (Budget `520 KiB`) |
 | 2-Seat-Parallel-Turn, Overhead (Mock-Provider) | **`4,0 ms`** / `25` Schreibtransaktionen |
 | 4-Seat-Parallel-Turn, Overhead (Mock-Provider) | **`7,8 ms`** / `46` Schreibtransaktionen |
 | Autopilot, 2 Seats × 2 Runden | **`10,0 ms`** / `52` Schreibtransaktionen |

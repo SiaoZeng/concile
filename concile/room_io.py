@@ -226,10 +226,12 @@ def _export_rows(conn: Any, coll_fields: Sequence[Field], table: str, where: str
 
 
 def export_room(log: Any, room_id: str, *, locale: Optional[str] = None,
-                exported_at: Optional[float] = None) -> Tuple[str, Dict[str, int]]:
+                exported_at: Optional[float] = None, include_history: bool = True) -> Tuple[str, Dict[str, int]]:
     """The room's export document (UTF-8 JSON text) and its record counts, read in one snapshot.
 
     `exported_at` pins the document's timestamp (default: now), so equal room states export to equal bytes.
+    With `include_history=False`, exports a reusable team template (room settings and seats, empty collections,
+    and no local workspace/extra-directory paths) that imports through the same quarantined `import_room` path.
     Raises `RoomDeletionRejected` for a room under its barrier and `RoomDocumentError` beyond the limits.
     """
     with log._read() as conn:
@@ -239,9 +241,14 @@ def export_room(log: Any, room_id: str, *, locale: Optional[str] = None,
         if not rooms:
             raise RoomNotFoundError(t("room.not_found", locale, room=room_id))
         seats_raw = conn.execute("SELECT seat_configs_json FROM rooms WHERE room_id = ?", (room_id,)).fetchone()[0]
-        collections = {c.name: _export_rows(conn, c.fields, c.table, c.where, c.order, room_id) for c in COLLECTIONS}
+        collections = {
+            c.name: (_export_rows(conn, c.fields, c.table, c.where, c.order, room_id) if include_history else [])
+            for c in COLLECTIONS
+        }
         conn.execute("COMMIT")
     room = rooms[0]
+    if not include_history:
+        room = {**room, "workspace_path": "", "extra_dirs": [], "primary_writer": ""}
     seats = sanitize_seat_configs(json.loads(seats_raw or "[]") or [])
     for name, records in collections.items():
         if len(records) > MAX_RECORDS[name]:
@@ -258,7 +265,8 @@ def export_room(log: Any, room_id: str, *, locale: Optional[str] = None,
 
 
 def export_room_chunk(log: Any, room_id: str, *, byte_offset: int = 0, chunk_bytes: int = MAX_CHUNK_BYTES,
-                      exported_at: Optional[float] = None, locale: Optional[str] = None) -> Dict[str, Any]:
+                      exported_at: Optional[float] = None, locale: Optional[str] = None,
+                      include_history: bool = True) -> Dict[str, Any]:
     """One byte range of the room's export document, for clients whose tool results are size-capped.
 
     The document is exported with `exported_at` (now for the first chunk), so a client that passes the first
@@ -270,7 +278,7 @@ def export_room_chunk(log: Any, room_id: str, *, byte_offset: int = 0, chunk_byt
     """
     chunk_bytes = max(MIN_CHUNK_BYTES, min(int(chunk_bytes), MAX_CHUNK_BYTES))
     stamp = time.time() if exported_at is None else float(exported_at)
-    text, counts = export_room(log, room_id, locale=locale, exported_at=stamp)
+    text, counts = export_room(log, room_id, locale=locale, exported_at=stamp, include_history=include_history)
     raw = text.encode("utf-8")
     total = len(raw)
     start = int(byte_offset)

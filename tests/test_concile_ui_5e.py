@@ -704,6 +704,19 @@ ui.store.set({ statusError: '', statusErrorSource: '' });
 await ui.exportRoom('A');
 assert.equal(ui.ST.statusError, '');
 assert.match(toast(), /Chat exported \(1 KiB\)/);
+
+const sent = [];
+ui.H.dispatch = async (args) => {
+  sent.push(args);
+  return { exported_at: 2, byte_offset: 0, chunk_length: doc.length, total_bytes: doc.length,
+    sha256: createHash('sha256').update(doc).digest('hex'), chunk_base64: doc.toString('base64'), next_offset: null,
+    filename: 'concile-team-A.json' };
+};
+const downloaded = [];
+ui.app.downloadFile = async (req) => { downloaded.push(req); return {}; };
+await ui.exportRoom('A', false);
+assert.equal(sent.at(-1).include_history, false);
+assert.equal(downloaded.at(-1).contents[0].resource.uri, 'file:///concile-team-A.json');
 """)
 
 

@@ -283,7 +283,7 @@ def test_static_tables_have_no_drift():
     assert {iid: registry.capabilities_for(iid).native_goal for iid in ("codex", "claude", "antigravity", "pi")} == {
         "codex": "thread_api", "claude": "slash_prompt", "antigravity": "none", "pi": "none"}
     assert slash_commands._PROVIDER_MIN_VERSIONS == {
-        "codex": "0.171.0", "antigravity": "1.5.19", "claude": "2.1.0", "hermes": "0.23.0", "opencode": "2.3.0",
+        "codex": "0.171.0", "antigravity": "1.5.28", "claude": "2.1.0", "hermes": "0.23.0", "opencode": "2.3.0",
         "pi": "1.6.0"}
 
 

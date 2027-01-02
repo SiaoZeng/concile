@@ -7,6 +7,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ### Fixed
 
+- Claude, Codex, Hermes and Pi publish a finished text block at once. Its end used to wait for the next text, so a live handoff sent before a long tool call arrived only after that call.
 - Selecting a local file link in chat preserves the selection. Clicking shows the full path and separate Copy and Open actions. On macOS, saved links to supported project files open in designated viewers.
 - A [new chat message after a failed Codex turn](docs/codex-error-recovery.md) can continue the same thread once Concile confirms the previous delivery and exclusive access. Recovery sends only the new projection.
 - Opening Concile with a project path alone now resumes a room in that project or creates one. It preserves other rooms and their provider sessions. Empty launches and startup polls agree even when an older room is pinned.
@@ -21,12 +22,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ### Changed
 
+- Agents work together with fewer built-in limits. Live handoffs have no session or pair cap, and one reply can send up to 64. Every new room starts without a round limit, whatever its mode. Stop, duplicate detection and the stagnation check still end a run. Existing rooms keep their saved limit.
+- Seats keep their selected access in a Git worktree instead of dropping to `workspace-edit`. The prompt names the worktree the seat runs in. In a shared folder, agents are asked to agree on file ownership and then implement their part.
+- A short thank-you addressed to a peer no longer starts another paid turn. A discussion waits for every reply before the next round.
+- The chat hides progress notes such as "Waiting for…" once newer messages follow. Requests, disagreements, errors and questions stay visible, and search can still reveal a hidden note.
+- Antigravity needs CLI 1.5.28 or later. Earlier versions can fail when several `agy acp` processes share one data folder.
+
 - [Claude Code](docs/PROVIDERS_AND_SLASH.md#claude-code-models) now shows the version behind each automatic alias and offers fixed IDs from the installed CLI. Replies show the model that answered. Unsupported effort choices and known CLI version conflicts are flagged.
 
 - Compact chat updates skip seat and provider settings for other rooms. Opening a room still loads its full configuration.
 
 ### Added
 
+- **Export team template** in the room menu saves seats and settings without history or local paths. Imports stay read-only until you raise access.
 - Parallel Until Done chats can dispatch an explicit handoff while the sender is still streaming. The transcript distinguishes pending requests, provider acknowledgements and unconfirmed delivery. Repeated markers and immediate return requests are suppressed.
 - [Codex failure diagnostics](docs/turn-failure-diagnostics.md) correlate a failed turn with the room messages prepared for it, delivery confirmation, recent protocol events and the provider error code. A later thread check has its own record.
 

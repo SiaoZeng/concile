@@ -20,7 +20,7 @@ def test_new_default_and_existing_mode(group):
     assert log.create_room(auto_max_rounds=False)["auto_max_rounds"] == 12
     for mode in ("off", "complete", "consensus", "group"):
         room = log.create_room(auto_mode=mode)
-        assert room["auto_max_rounds"] == (0 if mode in ("group", "complete") else 12)
+        assert room["auto_max_rounds"] == 0  # switching modes later must not bring back a cap nobody chose
         updated = log.ensure_room(room_id=room["room_id"], title="Renamed")
         forked = log.fork_room(room["room_id"])
         for saved in (updated, forked):
@@ -219,12 +219,20 @@ def test_unlimited_group_follows_explicit_requests_past_twelve_then_stops(group)
     assert sum(len(p.calls) for p in group.providers.values()) == 13
 
 
+def test_addressed_thanks_end_a_group_exchange_but_the_user_still_controls_routing(group):
+    group.providers["codex"].script(text="@pi Danke")
+    out = group.finish(group.send_async("@codex Danke"))
+    assert out["autopilot"]["stop_reason"] == "idle"
+    assert len(group.providers["codex"].calls) == 1
+    assert not group.providers["pi"].calls
+
+
 @pytest.mark.parametrize("cap", [1, 2, 12])
 def test_cycle_bound_and_recovery_by_normal_message(group, cap):
     h = group
     h.log.ensure_room(room_id=h.room_id, auto_max_rounds=cap)
-    h.providers["codex"].default_text = "@pi Danke"
-    h.providers["pi"].default_text = "@codex Gern"
+    h.providers["codex"].default_text = "@pi Please verify"
+    h.providers["pi"].default_text = "@codex Check again"
     out = h.finish(h.send_async("@codex Start"))
     assert out["autopilot"]["stop_reason"] == "max_rounds"
     assert sum(len(p.calls) for p in h.providers.values()) == cap

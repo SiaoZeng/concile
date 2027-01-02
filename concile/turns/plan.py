@@ -140,7 +140,7 @@ class AutopilotPlan:
     active: bool
     max_rounds: int
     session: str  # SESSION_*
-    rolling: bool  # round 1 of a multi-seat parallel session: the rolling-wave coordinator runs it
+    rolling: bool  # Start the session with per-seat completion events instead of a round barrier.
 
 
 @dataclass(frozen=True)
@@ -383,8 +383,10 @@ def _plan_autopilot(state: RoundState, cmd: SendCommand, workflow_cmd: bool, ser
         session = SESSION_NONE
     if session == SESSION_SUPPRESSED:
         active = False
-    rolling = bool(active and cmd.autopilot_round == 1 and not serial_chat and not workflow_cmd
-                   and n_targets >= 2)
+    # An explicit discussion starts everyone in parallel but evaluates their replies together.
+    # Its root wave selects ROUND for the whole session, including any follow-up work.
+    rolling = bool(active and cmd.autopilot_round == 1 and route.mode != "discuss"
+                   and not serial_chat and n_targets >= 2)
     return AutopilotPlan(mode=mode, active=active, max_rounds=max_rounds, session=session, rolling=rolling)
 
 

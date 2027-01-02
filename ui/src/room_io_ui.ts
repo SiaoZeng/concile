@@ -113,7 +113,7 @@ let exporting = false;
 /** Progress and result of one export/import share one toast line (updated in place, not stacked). */
 const TOAST_KEY = 'roomio';
 
-export async function exportRoom(roomId: string): Promise<void> {
+export async function exportRoom(roomId: string, includeHistory = true): Promise<void> {
   if (exporting) return;
   exporting = true;
   showToast(t('roomio.exporting', { percent: 0 }), TOAST_KEY);
@@ -125,6 +125,7 @@ export async function exportRoom(roomId: string): Promise<void> {
         byte_offset: offset,
         chunk_bytes: EXPORT_CHUNK_BYTES,
         ...(exportedAt !== undefined ? { exported_at: exportedAt } : {}),
+        ...(includeHistory ? {} : { include_history: false }),
       }) as Promise<ExportChunk>,
       (done, total) => showToast(t('roomio.exporting', { percent: Math.floor((done * 100) / Math.max(1, total)) }), TOAST_KEY),
     );

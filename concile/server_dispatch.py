@@ -361,11 +361,13 @@ class ServerDispatchMixin:
         field where it builds the document, so the reply is `pre_redacted`: regex redaction over the serialized JSON
         could cut through its syntax, and the document stays byte-identical to the one `export_room_chunk` sends."""
         rid = room["room_id"]
-        document, counts = export_room(self.orch.log, rid, locale=self.orch.effective_locale())
+        document, counts = export_room(self.orch.log, rid, locale=self.orch.effective_locale(),
+                                       include_history=request.include_history)
+        prefix = "concile-room" if request.include_history else "concile-team"
         return {"text": t("dispatch.app.room_exported", room=rid, size=counts["bytes"]),
                 "pre_redacted": True,
                 "structured": {"action": request.action, "room_id": rid, "document": document, "counts": counts,
-                               "filename": f"concile-room-{rid}.json"}}
+                               "filename": f"{prefix}-{rid}.json"}}
 
     def _on_export_room_chunk(self, request: ExportRoomChunkRequest, room: Dict[str, Any],
                               _reserved: Reserved) -> Reply:
@@ -373,12 +375,14 @@ class ServerDispatchMixin:
         redacted where it is built, and re-redacting base64 could corrupt it, so the reply is marked `pre_redacted`."""
         rid = room["room_id"]
         chunk = export_room_chunk(self.orch.log, rid, byte_offset=request.byte_offset, chunk_bytes=request.chunk_bytes,
-                                  exported_at=request.exported_at, locale=self.orch.effective_locale())
+                                  exported_at=request.exported_at, locale=self.orch.effective_locale(),
+                                  include_history=request.include_history)
         end = chunk["byte_offset"] + chunk["chunk_length"]
+        prefix = "concile-room" if request.include_history else "concile-team"
         return {"text": t("dispatch.app.room_export_chunk", room=rid, start=chunk["byte_offset"], end=end,
                           size=chunk["total_bytes"]),
                 "pre_redacted": True,
-                "structured": {"action": request.action, "room_id": rid, "filename": f"concile-room-{rid}.json",
+                "structured": {"action": request.action, "room_id": rid, "filename": f"{prefix}-{rid}.json",
                                **chunk}}
 
     def _on_update_room(self, request: UpdateRoomRequest, room: Dict[str, Any], _reserved: Reserved) -> Reply:

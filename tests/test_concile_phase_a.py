@@ -75,8 +75,8 @@ def test_multi_seat_writers_run_parallel_in_manual_chat_and_discuss(tmp_path):
             time.sleep(0.02)
         fin_chat = log.get_run(r_chat["run_id"])
         assert fin_chat["status"] == "completed"
-        assert "parallel" in prompts_seen["agy"].lower()
-        assert "parallel" in prompts_seen["codex"].lower()
+        assert "agree on file ownership" in prompts_seen["agy"]
+        assert "agree on file ownership" in prompts_seen["codex"]
 
         # 2. Even if `serial_writers=True` is opted in, `/discuss` stays parallel!
         log.ensure_room(room_id=room["room_id"], serial_writers=True)

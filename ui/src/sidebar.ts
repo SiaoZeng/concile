@@ -162,23 +162,15 @@ function openRoomContextMenu(room: RoomSummary, anchorBtn: HTMLElement): void {
         void H.setRoomLayout(room.room_id, nextLayout);
       },
     }),
-    mkItem('⑂', t('menu.forkStream'), {
-      onClick: () => {
-        closeRoomMenu();
-        void H.dispatch({ action: 'fork_room', room_id: room.room_id, layout: 'stream' })
-          .then(() => showToast(t('toast.chatForked')))
-          .catch(H.handleActionError);
-      },
-    }),
-    mkItem('⑂', t('menu.forkSplit'), {
-      onClick: () => {
-        closeRoomMenu();
-        void H.dispatch({ action: 'fork_room', room_id: room.room_id, layout: 'split' })
-          .then(() => showToast(t('toast.splitForked')))
-          .catch(H.handleActionError);
-      },
-    }),
+    mkItem('⑂', t('menu.forkStream'), { onClick: () => forkRoom('stream', 'toast.chatForked') }),
+    mkItem('⑂', t('menu.forkSplit'), { onClick: () => forkRoom('split', 'toast.splitForked') }),
   );
+  const forkRoom = (layout: 'stream' | 'split', toastKey: 'toast.chatForked' | 'toast.splitForked') => {
+    closeRoomMenu();
+    void H.dispatch({ action: 'fork_room', room_id: room.room_id, layout })
+      .then(() => showToast(t(toastKey)))
+      .catch(H.handleActionError);
+  };
 
   const clampMenuPosition = () => {
     const menuW = 216;
@@ -244,6 +236,12 @@ function openRoomContextMenu(room: RoomSummary, anchorBtn: HTMLElement): void {
       onClick: () => {
         closeRoomMenu();
         void exportRoom(room.room_id);
+      },
+    }),
+    mkItem('👥', t('menu.exportTemplate'), {
+      onClick: () => {
+        closeRoomMenu();
+        void exportRoom(room.room_id, false);
       },
     }),
     mkDivider(),

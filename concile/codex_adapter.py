@@ -312,6 +312,7 @@ class _TurnTracker:
         self.done = threading.Event()
         self._last_item_id: str = ""
         self._last_cb = 0.0
+        self._published = 0
         self._last_think_cb = 0.0
         self.last_activity = time.monotonic()
         self.stop_requested_turn = ""
@@ -389,17 +390,22 @@ class _TurnTracker:
         if item_id:
             self._last_item_id = item_id
         self.text.append(delta)
+        self._publish_text(delta)
+
+    def _publish_text(self, delta: str = "", *, force: bool = False) -> None:
         with self._cb_lock:
             cb = None if self._callbacks_detached else self.on_delta
-        if cb is not None:
-            now = time.monotonic()
-            if _snapshot_due(now, self._last_cb, _DELTA_INTERVAL_S, len(self.text)):
-                self._last_cb = now
-                try:
-                    cb(self.text.value(), delta)
-                except Exception:
-                    if _LOG_LIMITER.allow("Codex on_delta callback failed"):
-                        logger.debug("Codex on_delta callback failed", exc_info=True)
+        now = time.monotonic()
+        size = len(self.text)
+        if cb is None or self._published == size or not (force or _snapshot_due(now, self._last_cb, _DELTA_INTERVAL_S, size)):
+            return
+        self._last_cb = now
+        self._published = size
+        try:
+            cb(self.text.value(), delta)
+        except Exception:
+            if _LOG_LIMITER.allow("Codex on_delta callback failed"):
+                logger.debug("Codex on_delta callback failed", exc_info=True)
 
     def append_thinking(self, delta: str) -> None:
         if not delta:
@@ -418,6 +424,8 @@ class _TurnTracker:
                         logger.debug("Codex on_thinking callback failed", exc_info=True)
 
     def complete_item(self, item: Dict[str, Any]) -> None:
+        if item.get("type") == "agentMessage":
+            self._publish_text(force=True)  # the next command can run for minutes without new text
         if item.get("type") == "exitedReviewMode":
             value = item.get("review")
             if isinstance(value, str) and value.strip():
@@ -443,7 +451,7 @@ class _TurnTracker:
         self.text = _TextBuffer()
         if prior:
             self.text.append(prior + "\n\n")
-        self.turn_offset = len(self.text)
+        self.turn_offset = self._published = len(self.text)
         self.completed_item_text = self.review_text = self._last_item_id = ""
         self.review_conflict = False
 

@@ -55,7 +55,8 @@ class SeatScopeService:
             return workspace, mode if seat["handle"] == primary else "read-only"
         binding = self.log.worktree_binding(room["room_id"], seat["handle"])
         cwd = self.worktrees.dispatch_workspace(room["room_id"], seat["handle"], workspace, binding)
-        return cwd, "read-only" if mode == "read-only" else "workspace-edit"
+        # A linked checkout separates edits. The provider still enforces the selected access mode.
+        return cwd, mode
 
     def room_seat_policy(self, room: Dict[str, Any], seat: Dict[str, Any], locale: str) -> Dict[str, Any]:
         configured = seat.get("access_mode") or room.get("default_access_mode") or "read-only"
@@ -65,9 +66,12 @@ class SeatScopeService:
             return {"configured_access_mode": configured, "effective_access_mode": "unavailable",
                     "enforceable": False, "blocked": True, "enforcement": "none",
                     "blocks_file_writes": False, "blocks_shell": False, "blocks_mcp_mutations": False,
-                    "reason": t("worktree.reconfigure", locale)}
+                    "access_mode_locked": True, "reason": t("worktree.reconfigure", locale)}
         policy = self._instances.seat_access_policy(seat, mode, locale=locale)
         policy["configured_access_mode"] = configured
+        # Switching modes cannot fix a blocked reader behind a non-Git primary writer.
+        if room.get("worktree_enabled") and room.get("primary_writer") and seat["handle"] != room["primary_writer"]:
+            policy["access_mode_locked"] = True
         return policy
 
     def compute_seat_policy_hash(self, room_id: str, seat_handle: str, *, room=None) -> str:

@@ -3723,6 +3723,19 @@
    "expect": "accept"
   },
   {
+   "source": "ui/src/room_io_ui.ts:122",
+   "action": "export_room_chunk",
+   "args": {
+    "action": "export_room_chunk",
+    "room_id": "room_0a1b2c3d",
+    "byte_offset": 0,
+    "chunk_bytes": 524288,
+    "include_history": false
+   },
+   "legacy_validated": false,
+   "expect": "accept"
+  },
+  {
    "source": "ui/src/room_io_ui.ts:148",
    "action": "import_room",
    "args": {

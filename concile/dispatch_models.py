@@ -544,6 +544,9 @@ class SearchRequest(DispatchRequest):
 class ExportRoomRequest(DispatchRequest):
     """`export_room`: the room as a versioned JSON document (`concile/room_io.py`)."""
 
+    include_history: bool = field(default=True, metadata=_meta(
+        description="Include chat history and activity records (set false for a reusable team template)."))
+
     def check(self) -> None:
         if not self.room_id.strip():
             raise DispatchInputError(t("dispatch.app.id_invalid", field="room_id"))
@@ -561,6 +564,8 @@ class ExportRoomChunkRequest(DispatchRequest):
     chunk_bytes: int = field(default=MAX_CHUNK_BYTES, metadata=_meta(minimum=MIN_CHUNK_BYTES, maximum=MAX_CHUNK_BYTES))
     exported_at: Optional[float] = field(default=None, metadata=_meta(
         minimum=0, description="`exported_at` of the first chunk's reply; omit it for the first chunk."))
+    include_history: bool = field(default=True, metadata=_meta(
+        description="Include chat history and activity records (set false for a reusable team template)."))
 
     def check(self) -> None:
         if not self.room_id.strip():
