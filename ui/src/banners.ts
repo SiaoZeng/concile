@@ -559,10 +559,22 @@ export function updateBanners(): void {
   for (const inter of interactiveItems) {
     const p = inter.payload || {};
     const sc = inter.scope || {};
-    const titleKey = inter.kind === 'user_input' ? 'interaction.userInputTitle' : 'interaction.approvalTitle';
-    const methodLabel = String(p.method || p.params?.tool_name || '');
-    const meta = mk('div', 'recovery-meta');
     const params = p.params || {};
+    const schema = params.requestedSchema;
+    // A confirmation is an explicit, empty MCP object form with a visible message.
+    // Never infer consent from missing properties, unsupported fields or a different request mode.
+    const confirmOnly = inter.kind === 'user_input' && p.method === 'mcpServer/elicitation/request'
+      && params.mode === 'form' && typeof params.message === 'string' && params.message.trim().length > 0
+      && schema?.type === 'object' && schema.properties !== null && typeof schema.properties === 'object'
+      && !Array.isArray(schema.properties) && Object.keys(schema.properties).length === 0
+      && (schema.required === undefined || (Array.isArray(schema.required) && schema.required.length === 0))
+      && Object.keys(schema).every(key => ['type', 'properties', 'required'].includes(key))
+      && Array.isArray(sc.allowed_decisions) && sc.allowed_decisions.includes('submit')
+      && sc.allowed_decisions.includes('cancel');
+    const titleKey = inter.kind === 'user_input' && !confirmOnly ? 'interaction.userInputTitle' : 'interaction.approvalTitle';
+    const methodLabel = String(p.method || params.tool_name || '');
+    const meta = mk('div', 'recovery-meta');
+    if (confirmOnly) meta.appendChild(mk('p', undefined, params.message));
     meta.appendChild(mk('pre', undefined, JSON.stringify(params, null, 2)));
     const actions: Node[] = [];
     const resolvePayload = (decision: string, extra: Record<string, any> = {}) => ({
@@ -576,7 +588,12 @@ export function updateBanners(): void {
       ...extra,
     });
 
-    if (inter.kind === 'approval') {
+    if (confirmOnly) {
+      actions.push(
+        mkActionBtn(t('interaction.approveBtn'), 'primary', () => H.dispatch(resolvePayload('submit', { answers: {} })), { toastKey: 'interaction.resolvedToast' }),
+        mkActionBtn(t('interaction.cancelBtn'), '', () => H.dispatch(resolvePayload('cancel')), { toastKey: 'interaction.resolvedToast' }),
+      );
+    } else if (inter.kind === 'approval') {
       actions.push(
         mkActionBtn(t('interaction.approveBtn'), 'primary', () => H.dispatch(resolvePayload('approve')), { toastKey: 'interaction.resolvedToast' }),
         mkActionBtn(t('interaction.denyBtn'), '', () => H.dispatch(resolvePayload('deny')), { toastKey: 'interaction.resolvedToast' }),
@@ -585,14 +602,13 @@ export function updateBanners(): void {
       const form = mk('form');
       const answers: Record<string, () => unknown> = Object.create(null);
       const questions = Array.isArray(params.questions) ? params.questions : [];
-      const schema = params.requestedSchema || {};
       const fields: Array<{ id: string; title: string; choices?: string[]; type: string; required?: boolean; custom?: boolean; unsupported?: boolean }> =
         p.method === 'item/tool/requestUserInput'
         ? questions.map((q: any) => ({
             id: q.id, title: q.question, choices: q.options?.map((o: any) => o.label),
             custom: q.isOther, unsupported: q.isSecret, required: true, type: 'question',
           }))
-        : Object.entries(schema.properties || {}).map(([id, spec]: [string, any]) => ({
+        : Object.entries(schema?.properties || {}).map(([id, spec]: [string, any]) => ({
             id, title: spec.title || spec.description || id, choices: spec.enum,
             type: spec.type, required: schema.required?.includes(id),
             unsupported: !['string', 'number', 'integer', 'boolean'].includes(spec.type),

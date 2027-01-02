@@ -441,6 +441,11 @@ def _advertised_capabilities(adapter: Any) -> Optional[Mapping[str, Any]]:
     return caps if isinstance(caps, Mapping) else None
 
 
+def requires_local_steering_target(inst: Instance) -> bool:
+    """The native session is owned by a local turn and cannot be addressed from history."""
+    return inst.spec.driver == "antigravity"
+
+
 def native_steering(inst: Instance) -> bool:
     """The negotiated `mid_turn_steering` of a bound instance, right now."""
     caps = inst.capabilities

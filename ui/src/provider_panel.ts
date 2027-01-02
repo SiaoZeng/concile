@@ -1367,6 +1367,8 @@ export function updateProviderPanel(): void {
     });
     if (instField) grid.appendChild(instField);
     if (seatPol && seatPol.blocked) {
+      // Leave room for the selected mode and its localized availability warning.
+      accSel.parentElement!.style.gridColumn = '1 / -1';
       const warn = document.createElement('div');
       warn.className = 'seat-policy-warn';
       const msg = document.createElement('span');
@@ -1374,7 +1376,7 @@ export function updateProviderPanel(): void {
         reason: seatPol.reason || t('access.unavailable'),
       });
       warn.appendChild(msg);
-      const canModeSwitch = !cfg.plan_mode && !(room.worktree_enabled && !room.primary_writer);
+      const canModeSwitch = !cfg.plan_mode && !seatPol.access_mode_locked;
       const fix = canModeSwitch
         ? accChoices.find((a) => a.id === defaultMode(cfg.provider) && !(a as any).blocked) ||
           accChoices.find((a) => !(a as any).blocked)

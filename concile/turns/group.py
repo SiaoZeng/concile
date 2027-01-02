@@ -7,13 +7,20 @@ from typing import Any, Dict, List, Optional, Sequence
 from concile.i18n import t
 
 _ADDRESS = re.compile(r"@([a-zA-Z0-9_.-]+)(?:[:,])?(?=\s|$)[ \t]*")
+# Only whole, unambiguous courtesies. A question mark, an extra instruction or a finding
+# still requests the addressed peer. Do not try to infer intent from words within a reply.
+_THANKS = frozenset({
+    "thanks", "thank you", "many thanks", "you're welcome",
+    "danke", "vielen dank", "danke, passt", "danke, das passt", "gern", "gerne",
+    "謝謝", "感謝", "不客氣",
+})
 
 
 class RoutingError(ValueError):
     """The address was invalid. Do not turn it into a broadcast."""
 
 
-def recipients(author: str, text: str, seats: Sequence[str]) -> tuple[str, ...]:
+def recipients(author: str, text: str, seats: Sequence[str], *, explicit_request: bool = False) -> tuple[str, ...]:
     """Only an exact address at the start can request an agent response."""
     if not text.strip():
         raise RoutingError("empty")
@@ -34,6 +41,8 @@ def recipients(author: str, text: str, seats: Sequence[str]) -> tuple[str, ...]:
         text = text[match.end():]
     if not text.strip() or (author != "user" and len(targets) != 1):
         raise RoutingError("invalid_target")
+    if author != "user" and not explicit_request and text.strip().rstrip(".!。！").casefold() in _THANKS:
+        return ()
     return tuple(targets)
 
 

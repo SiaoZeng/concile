@@ -344,11 +344,14 @@ class _PiTurnTracker:
         if content:
             self.think_blocks[content_index] = [content]
 
-    def flush_callbacks(self) -> None:
+    def flush_text(self) -> None:
         full_text = self.current_text()
         if self.on_delta is not None and full_text and full_text != self._last_emitted_text:
             self._last_emitted_text = full_text
             self._callback(self.on_delta, "final on_delta", full_text, "")
+
+    def flush_callbacks(self) -> None:
+        self.flush_text()
         full_think = self.current_thinking()
         if self.on_thinking is not None and full_think and full_think != self._last_emitted_thinking:
             self._last_emitted_thinking = full_think
@@ -395,6 +398,7 @@ class _PiTurnTracker:
             self.append_text_delta(cidx, str(ev.get("delta") or ""))
         elif ev_type == "text_end":
             self.set_text_block(cidx, str(ev.get("content") or ""))
+            self.flush_text()  # the tool call after this block can run for minutes without new text
         elif ev_type == "thinking_delta":
             self.append_thinking_delta(cidx, str(ev.get("delta") or ""))
         elif ev_type == "thinking_end":

@@ -723,7 +723,6 @@ class EventLogRoomsMixin:
             final_title = clean_title or (Path(final_ws).name if final_ws else t("room.default_title", self._get_meta_conn(conn, "ui_locale") or None))
             final_access = clean_access or "full-access"
             new_auto_mode = clean_auto_mode or ("complete" if auto_mode is None else "off")
-            unlimited = new_auto_mode in ("group", "complete") and auto_max_rounds is None
             if clean_cfgs is not None:
                 final_cfgs = clean_cfgs
             else:
@@ -756,7 +755,7 @@ class EventLogRoomsMixin:
                     1 if bool(serial_writers) else 0,
                     clean_mcp or "lean",
                     new_auto_mode,
-                    UNLIMITED_AUTO_MAX_ROUNDS if unlimited else clamp_auto_max_rounds(auto_max_rounds),
+                    UNLIMITED_AUTO_MAX_ROUNDS if auto_max_rounds is None else clamp_auto_max_rounds(auto_max_rounds),
                     1 if (True if auto_compact is None else bool(auto_compact)) else 0,
                     now,
                     now,

@@ -197,6 +197,12 @@ def test_plan_round_native_single_step_table(prompt, seats, expect):
 
 @pytest.mark.parametrize("prompt, kw, room, expect", [
     ("@codex @pi go", {}, {"auto": "complete"}, {"active": True, "session": "start", "rolling": True}),
+    ("/discuss Review the change", {}, {"auto": "complete", "max_rounds": 0},
+     {"active": True, "session": "start", "rolling": False, "max_rounds": 0}),
+    ("Review the change", {"mode": "discuss"}, {"auto": "complete"},
+     {"active": True, "session": "start", "rolling": False}),
+    ("/discuss", {}, {"auto": "consensus"}, {"active": True, "session": "start", "rolling": False}),
+    ("/discuss", {}, {"auto": "group"}, {"active": False, "rolling": False}),
     ("@codex go", {}, {"auto": "complete"}, {"active": True, "session": "start", "rolling": False}),
     ("@codex @pi go", {}, {"auto": "consensus", "serial": True},
      {"active": True, "session": "start", "rolling": False}),  # serial writers: synchronous round loop

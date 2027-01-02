@@ -155,6 +155,31 @@ def test_leading_peer_request_can_return_with_sender_done(chat):
     assert "Missing track" in chat.providers["codex"].calls[-1]["prompt"]
 
 
+@pytest.mark.parametrize("body", ["@pi Danke", "@pi: Danke, das passt.", "@pi Danke, passt!",
+                                   "@pi, Thanks!", "@pi Thank you.", "@pi 謝謝！"])
+@pytest.mark.parametrize("footer", ["", "\n[CONCILE_STATUS status=done]"])
+def test_addressed_thanks_need_no_reply(chat, body, footer):
+    chat.providers["codex"].script(text=body + footer)
+    result = chat.finish(chat.send_async("@codex Review"))
+    assert result["autopilot"]["stop_reason"] == "quorum_done"
+    assert not chat.providers["pi"].calls
+    assert any(event["content"].startswith(body) for event in chat.log.list_events(chat.room_id))
+
+
+@pytest.mark.parametrize("body", [
+    "@pi Danke, prüfe bitte Teil B.\n[CONCILE_STATUS status=done]",
+    "@pi Danke!\nCheck B.",
+    "@pi Thanks?",
+    "@pi Thanks.\n[CONCILE_STATUS status=handoff reason=\"Check B.\"]",
+    "@pi Thanks.\n[CONCILE_STATUS status=handoff to=@pi reason=\"Check B.\"]",
+    "@pi Thanks.\n[CONCILE_STATUS status=done to=@pi]",
+])
+def test_followup_or_explicit_target_survives_thanks(chat, body):
+    chat.providers["codex"].script(text=body)
+    chat.finish(chat.send_async("@codex Review"))
+    assert len(chat.providers["pi"].calls) == 1
+
+
 def test_status_only_counter_bumps_cannot_extend_a_run(chat):
     for n in range(6):
         chat.providers["codex"].script(text=f'Attempt {n}.\n[CONCILE_STATUS status=continue reason="try {n}"]')

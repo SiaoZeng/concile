@@ -27,6 +27,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,6 +66,7 @@ from concile.providers.codex.coordination import (
 from concile.providers.codex.policy import map_access_to_sandbox, resolve_codex_access_policy
 from concile.providers.codex.protocol import (
     SPEND_LIMIT_ERROR_INFOS,
+    THREAD_ITEM_TYPES,
     USAGE_LIMIT_ERROR_INFOS,
     check_inbound,
     check_request,
@@ -304,10 +306,13 @@ class _TurnTracker:
         self.turn_offset = 0
         self.error: str = ""
         self.error_info: Any = None  # `codexErrorInfo` of the turn error, when Codex reported one
+        self.item_epoch = time.monotonic()
+        self.recent_items: deque = deque(maxlen=12)
         self.terminal_status: str = ""
         self.done = threading.Event()
         self._last_item_id: str = ""
         self._last_cb = 0.0
+        self._published = 0
         self._last_think_cb = 0.0
         self.last_activity = time.monotonic()
         self.stop_requested_turn = ""
@@ -385,17 +390,22 @@ class _TurnTracker:
         if item_id:
             self._last_item_id = item_id
         self.text.append(delta)
+        self._publish_text(delta)
+
+    def _publish_text(self, delta: str = "", *, force: bool = False) -> None:
         with self._cb_lock:
             cb = None if self._callbacks_detached else self.on_delta
-        if cb is not None:
-            now = time.monotonic()
-            if _snapshot_due(now, self._last_cb, _DELTA_INTERVAL_S, len(self.text)):
-                self._last_cb = now
-                try:
-                    cb(self.text.value(), delta)
-                except Exception:
-                    if _LOG_LIMITER.allow("Codex on_delta callback failed"):
-                        logger.debug("Codex on_delta callback failed", exc_info=True)
+        now = time.monotonic()
+        size = len(self.text)
+        if cb is None or self._published == size or not (force or _snapshot_due(now, self._last_cb, _DELTA_INTERVAL_S, size)):
+            return
+        self._last_cb = now
+        self._published = size
+        try:
+            cb(self.text.value(), delta)
+        except Exception:
+            if _LOG_LIMITER.allow("Codex on_delta callback failed"):
+                logger.debug("Codex on_delta callback failed", exc_info=True)
 
     def append_thinking(self, delta: str) -> None:
         if not delta:
@@ -414,6 +424,8 @@ class _TurnTracker:
                         logger.debug("Codex on_thinking callback failed", exc_info=True)
 
     def complete_item(self, item: Dict[str, Any]) -> None:
+        if item.get("type") == "agentMessage":
+            self._publish_text(force=True)  # the next command can run for minutes without new text
         if item.get("type") == "exitedReviewMode":
             value = item.get("review")
             if isinstance(value, str) and value.strip():
@@ -423,13 +435,23 @@ class _TurnTracker:
         elif item.get("type") == "agentMessage" and item.get("phase") != "commentary":
             self.completed_item_text = _extract_item_text(item) or self.completed_item_text
 
+    def record_item(self, item: Dict[str, Any], phase: str) -> None:
+        """Remember protocol events only. Never retain a command, output, path or item id."""
+        kind = item.get("type")
+        if kind in THREAD_ITEM_TYPES:
+            self.recent_items.append({"event": f"{kind}/{phase}",
+                                      "elapsed_ms": int((time.monotonic() - self.item_epoch) * 1000)})
+
     def begin_child(self) -> None:
+        self.recent_items.clear()
+        self.item_epoch = time.monotonic()
+        self.error_info = None
         # Freeze the parent's authoritative answer before a native goal streams its next turn.
         prior = self.final_text()
         self.text = _TextBuffer()
         if prior:
             self.text.append(prior + "\n\n")
-        self.turn_offset = len(self.text)
+        self.turn_offset = self._published = len(self.text)
         self.completed_item_text = self.review_text = self._last_item_id = ""
         self.review_conflict = False
 
@@ -477,9 +499,12 @@ class CodexTurnError(TurnExecutionError):
     so the seat session can classify usage limits and their reset time (`ProviderFailure.reset_at`)."""
 
     def __init__(self, message: str, *, error_info: Any = None, rate_limits: Optional[Dict[str, Any]] = None,
+                 stage: str = "turn_failed", recent_items: Tuple[Dict[str, Any], ...] = (),
                  **kwargs: Any) -> None:
         super().__init__(message, **kwargs)
         self.error_info = error_info
+        self.stage = stage
+        self.recent_items = recent_items
         self.rate_limits: Dict[str, Any] = dict(rate_limits or {})
 
 
@@ -876,8 +901,10 @@ class CodexAppServerClient:
     def _on_reasoning_delta(self, tracker: _TurnTracker, params: Dict[str, Any], *_ids: str) -> None:
         tracker.append_thinking(str(params.get("delta") or ""))
 
-    def _on_item_started(self, tracker: _TurnTracker, params: Dict[str, Any], *_ids: str) -> None:
+    def _on_item_started(self, tracker: _TurnTracker, params: Dict[str, Any], thread_id: str, turn_id: str) -> None:
         item = params.get("item") if isinstance(params.get("item"), dict) else {}
+        if turn_id and turn_id == tracker.turn_id and tracker.turn_in_flight:
+            tracker.record_item(item, "started")
         itype = str(item.get("type") or "")
         if itype in _TOOL_ITEM_TYPES:
             tracker.active_commands += 1
@@ -902,6 +929,7 @@ class CodexAppServerClient:
                 "command": item.get("command"), "cwd": item.get("cwd"), "exit_code": item["exitCode"],
             })
         if turn_id and turn_id == tracker.turn_id and tracker.turn_in_flight:
+            tracker.record_item(item, "completed")
             tracker.complete_item(item)
 
     def _on_goal_updated(self, tracker: _TurnTracker, params: Dict[str, Any], *_ids: str) -> None:
@@ -1002,7 +1030,9 @@ class CodexAppServerClient:
         err = turn.get("error")
         if err:
             tracker.error = redact_text(_error_message(err))
-            tracker.error_info = err.get("codexErrorInfo") if isinstance(err, dict) else None
+            # A final message-only envelope must not erase a preceding structured error.
+            if isinstance(err, dict) and err.get("codexErrorInfo") is not None:
+                tracker.error_info = err["codexErrorInfo"]
         elif turn_status == "failed" and not tracker.error:
             tracker.error = "Codex turn failed"
         if not tracker.error and turn_status not in ("failed", *_STOPPED_STATUSES):
@@ -1035,8 +1065,8 @@ class CodexAppServerClient:
         err_msg = _error_message(err) if isinstance(err, dict) else str(params.get("message") or err or "")
         if err_msg and not params.get("willRetry", False):
             tracker.error = redact_text(err_msg)
-            if isinstance(err, dict):
-                tracker.error_info = err.get("codexErrorInfo")
+        if not params.get("willRetry") and isinstance(err, dict) and err.get("codexErrorInfo") is not None:
+            tracker.error_info = err["codexErrorInfo"]
 
     # ------------------------------------------------------------------ server requests
     def _on_server_request(self, sreq: ServerRequest) -> Any:
@@ -1144,14 +1174,33 @@ class CodexAppServerClient:
                 self._interview_supported = supported
         return supported
 
+    def _model_rows(self, *, include_hidden: bool) -> List[Dict[str, Any]]:
+        """Read one bounded catalog from this server, independently of the UI's cache."""
+        params: Dict[str, Any] = {"includeHidden": include_hidden}
+        rows: List[Dict[str, Any]] = []
+        seen = set()
+        deadline = time.monotonic() + 15.0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Codex model listing timed out")
+            page = self._request("model/list", params, timeout=remaining)
+            data = page.get("data")
+            if not isinstance(data, list):
+                raise ValueError("Invalid Codex model list")
+            rows.extend(item for item in data if isinstance(item, dict))
+            cursor = page.get("nextCursor")
+            if cursor is None:
+                return rows
+            if not isinstance(cursor, str) or not cursor or cursor in seen or len(seen) >= 64:
+                raise ValueError("Invalid or excessive Codex model pagination")
+            seen.add(cursor)
+            params = {**params, "cursor": cursor}
+
     def list_models(self) -> List[Dict[str, Any]]:
         self.connect()
-        res = self._request("model/list", {"includeHidden": False}, timeout=15.0)
-        data = res.get("data") if isinstance(res.get("data"), list) else []
         models: List[Dict[str, Any]] = []
-        for item in data:
-            if not isinstance(item, dict):
-                continue
+        for item in self._model_rows(include_hidden=False):
             mid = str(item.get("id") or item.get("model") or "").strip()
             if not mid:
                 continue
@@ -1465,6 +1514,9 @@ class _TurnRun:
         self.transport = self.client.connect()
         if self.interview and not (self.use_on_request and self.client.supports_structured_interview()):
             raise ValueError(t(Msg.INTERVIEW_UNAVAILABLE, self.locale))
+        if (self.resolved_model and _window_override(self.kw["model_context_window"]) is not None
+                and not (self.slash_name == "goal" and self.slash_sub == "clear" and not self.slash_arg)):
+            self._verify_window_model()
         with self.client._admission(self.tid) as self.release_admission:
             return self._run_admitted()
 
@@ -1483,6 +1535,22 @@ class _TurnRun:
         elif self.slash_name == "compact":
             early = self._compact()
         return early if early is not None else self._coordinate_turn()
+
+    def _verify_window_model(self) -> None:
+        """Codex clamps even explicit overrides to synthetic limits for unknown models."""
+        self._check_stop()
+        try:
+            rows = self.client._model_rows(include_hidden=True)
+        except Exception:
+            logger.warning("Codex could not verify the context model", exc_info=True)
+            rows = []
+        self._check_stop()
+        if any((row.get("model") or row.get("id")) == self.resolved_model for row in rows):
+            return
+        error = CodexTurnError(t("error.window_model_unverified", self.locale),
+                               thread_id=self.tid, stage="model_catalog_unverified", outcome_unknown=False)
+        error.pause_autopilot = True
+        raise error
 
     def _thread_params(self) -> Dict[str, Any]:
         p: Dict[str, Any] = {"sandbox": self.kw["sandbox"], "approvalPolicy": "on-request" if self.use_on_request else "never"}
@@ -1506,7 +1574,7 @@ class _TurnRun:
                 self.resolved_model = str(res.get("model") or self.resolved_model)
                 self.thread_obj = res.get("thread")
                 if isinstance(self.thread_obj, dict) and self.thread_obj.get("id") not in (None, self.tid):
-                    raise self._unverified()
+                    raise self._unverified("resume_mismatch")
             except CodexRpcRejectedError as exc:
                 # A transport error may include unrelated stderr. Only a response to this
                 # resume request can authorize rebuilding the room on a different thread.
@@ -1525,7 +1593,7 @@ class _TurnRun:
                 try:
                     self.thread_obj = paginated_snapshot(client._request, self.thread_obj, self.tid)
                 except Exception as exc:
-                    raise self._unverified() from exc
+                    raise self._unverified("history_unverified") from exc
         if not self.tid:
             res = client._request("thread/start", {**self._thread_params(), "ephemeral": False}, timeout=25.0)
             self.thread_res = res
@@ -1629,8 +1697,9 @@ class _TurnRun:
             self._status(t(Msg.GOAL_ACTIVE, self.locale), "goal")
         return None
 
-    def _unverified(self) -> TurnExecutionError:
-        return TurnExecutionError(t("error.thread_unverified", self.locale), thread_id=self.tid, outcome_unknown=True)
+    def _unverified(self, stage: str) -> CodexTurnError:
+        return CodexTurnError(t("error.thread_unverified", self.locale), thread_id=self.tid,
+                              stage=stage, outcome_unknown=True)
 
     def _read_snapshot(self, comp: Optional[_CompactionTracker] = None) -> Dict[str, Any]:
         self._status(t("status.thread_check", self.locale), "thread")
@@ -1721,7 +1790,7 @@ class _TurnRun:
         if isinstance(self.thread_obj, dict) and "status" in self.thread_obj:
             self.thread_obj = self._read_snapshot()
             if not self.thread_obj:
-                raise self._unverified()
+                raise self._unverified("post_compact_unverified")
         self.slash_notes.append(note)
         return None
 
@@ -1846,7 +1915,7 @@ class _TurnRun:
         while True:
             self._check_stop()
             if time.monotonic() >= deadline:
-                raise self._unverified()
+                raise self._unverified("admission_timeout")
             state = occupancy(thread, self.tid)
             activity = "status.thread_check"
             if state == "idle":
@@ -1868,12 +1937,12 @@ class _TurnRun:
                 activity = "status.compact_wait" if compact else "status.queued_waiting"
             failures = failures + 1 if state == "unknown" else 0
             if failures >= 3:
-                raise self._unverified()
+                raise self._unverified("thread_state_unknown")
             self._status(t(activity, self.locale), "waiting")
             for _ in range(delay * 2):
                 self._check_stop()
                 if time.monotonic() >= deadline:
-                    raise self._unverified()
+                    raise self._unverified("admission_timeout")
                 time.sleep(0.5)
             delay = min(30, delay * 2)
             thread = self._read_snapshot()
@@ -1908,7 +1977,7 @@ class _TurnRun:
         thread = self._read_snapshot()
         if (occupancy(thread, self.tid) != "active" or working_turn(thread) != active
                 or tracker.done.is_set() or (tracker.turn_id and tracker.turn_id != active)):
-            raise self._unverified()
+            raise self._unverified("goal_changed")
         self._check_stop()
         self._status(t("status.goal_observing", self.locale), "goal")
         if not self.kw["observe_continuation"]:
@@ -1917,7 +1986,7 @@ class _TurnRun:
                 "input": [{"type": "text", "text": redact_text(self.prompt)}],
             }, 15.0, lost="ACK lost / transport error")
             if result.get("turnId") != active:
-                raise self._unverified()
+                raise self._unverified("steer_ack_mismatch")
         return {"turnId": active}
 
     def _run_tracked_turn(self, active: str = "") -> Dict[str, Any]:
@@ -2178,6 +2247,7 @@ class _TurnRun:
         limited = (isinstance(tracker.error_info, str) and tracker.error_info in USAGE_LIMIT_ERROR_INFOS
                    and tracker.error_info not in SPEND_LIMIT_ERROR_INFOS)
         failure = {"partial_text": redacted_text, "partial_thinking": redacted_thinking, "thread_id": tid,
+                   "recent_items": tuple(tracker.recent_items),
                    "turn_id": final_turn, "error_info": tracker.error_info, "usage": tracker.usage_snapshot(),
                    "rate_limits": self.client._read_rate_limits() if limited else self.client.rate_limits()}
         if stopped and not tracker.budget_exceeded:
@@ -2643,6 +2713,17 @@ class CodexAdapter:
             prof = self._thread_profiles.get(str(thread_id or ""), "lean")
         return self._client_for_profile(prof)
 
+    def is_thread_unloaded(self, thread_id: str, model: str, mcp_profile: str) -> bool:
+        """Only an exact cold thread can apply a fresh window on the upcoming resume."""
+        client = self._client_for_profile(mcp_profile)
+        try:
+            thread = client.read_thread(thread_id, include_turns=False).get("thread")
+        except Exception:
+            logger.debug("Codex cold thread check unavailable", exc_info=True)
+            return False
+        return bool(isinstance(thread, dict) and thread.get("id") == thread_id and thread.get("model") == model
+                    and isinstance(thread.get("status"), dict) and thread["status"].get("type") == "notLoaded")
+
     def set_approval_bridge_enabled(self, enabled: bool) -> None:
         self._approval_bridge_enabled = bool(enabled)
         self._client._approval_bridge_enabled = bool(enabled)
@@ -2831,7 +2912,7 @@ class CodexAdapter:
                 cancellation_requested=cancellation_requested,
             )
         except Exception as exc:
-            if not attempt.can_fallback(exc) or native_only:
+            if not attempt.can_fallback(exc) or native_only or (model and _window_override(model_context_window) is not None):
                 raise
             logger.debug("Codex app-server unavailable before send, checking exec admission", exc_info=True)
             result = attempt.run_exec()

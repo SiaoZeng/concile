@@ -483,6 +483,7 @@ class _ClaudeStream:
         self._started = False
         self._delivered = False
         self._last_delta = 0.0
+        self._published = 0
         self._last_think = 0.0
         self._usage: Dict[str, Any] = {}
         self._cost: Optional[float] = None
@@ -563,6 +564,16 @@ class _ClaudeStream:
             self.reported_model = claude_models.versioned_id(message.get("model"))
         self._stream_message_id = mid if start and isinstance(mid, str) else ""
 
+    def _publish_text(self, chunk: str = "", *, force: bool = False) -> None:
+        """Throttle snapshots, but never hold back a finished block. The tool call after it can run for minutes,
+        and a live handoff in its last line would wait for the next text."""
+        now = time.monotonic()
+        if self._on_delta is None or self._published == len(self._text) or (not force and now - self._last_delta < 0.15):
+            return
+        self._last_delta = now
+        self._published = len(self._text)
+        self._call(self._on_delta, "on_delta", "".join(self._text), chunk)
+
     def _stream_event(self, ev: Dict[str, Any]) -> None:
         etype = str(ev.get("type") or "")
         if etype == "content_block_delta":
@@ -571,10 +582,7 @@ class _ClaudeStream:
             dtype = str(delta.get("type") or "")
             if dtype == "text_delta" and isinstance(delta.get("text"), str) and delta["text"]:
                 self._text.append(delta["text"])
-                now = time.monotonic()
-                if self._on_delta is not None and now - self._last_delta >= 0.15:
-                    self._last_delta = now
-                    self._call(self._on_delta, "on_delta", "".join(self._text), delta["text"])
+                self._publish_text(delta["text"])
             elif dtype == "thinking_delta" and isinstance(delta.get("thinking"), str) and delta["thinking"]:
                 self._thoughts.append(delta["thinking"])
                 now = time.monotonic()
@@ -586,6 +594,8 @@ class _ClaudeStream:
             block = ev.get("content_block") if isinstance(ev.get("content_block"), dict) else {}
             if block.get("type") == "tool_use":
                 self._call(self._on_status, "tool status", f"Claude: {block.get('name') or 'tool'}")
+        elif etype == "content_block_stop":
+            self._publish_text(force=True)
         elif etype == "message_stop" and self._text and not "".join(self._text[-2:]).endswith("\n\n"):
             self._text.append("\n\n")
 

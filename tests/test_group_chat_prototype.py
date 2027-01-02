@@ -96,7 +96,7 @@ def test_bad_target_and_cycle_stop_without_more_billed_calls():
 
 def test_a_single_turn_at_a_time_does_not_bound_a_chain_of_direct_addresses():
     def reply(author, prompt):
-        return "@beta Danke" if author == "alpha" else "@alpha Gern"
+        return "@beta Please check" if author == "alpha" else "@alpha Check again"
 
     chat = Chat(("alpha", "beta"), reply)
     assert chat.send("@alpha Hallo", limit=4) == "limit"

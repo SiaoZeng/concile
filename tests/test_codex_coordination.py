@@ -206,6 +206,7 @@ def test_managed_chat_never_sends_on_unknown_or_foreign_thread(client, monkeypat
     with pytest.raises(TurnExecutionError) as err:
         client.run_turn("hello", **KW, compaction_strategy="hybrid")
     assert err.value.outcome_unknown and set(calls) <= {"thread/resume", "thread/read"}
+    assert err.value.stage == ("resume_mismatch" if state["id"] == "other" else "thread_state_unknown")
 
 
 def test_busy_wait_cancellation_never_starts_another_turn(client, monkeypatch):

@@ -120,6 +120,86 @@ def test_themes_navigation_and_turn_identity():
     """)
 
 
+def test_antigravity_steer_readiness_and_delayed_failure_preserves_drafts():
+    _browser(r"""
+    const html = fs.readFileSync(file, 'utf8');
+    const seat = {handle:'neon', provider:'antigravity', instance:'custom-agy', enabled:true, model:'example'};
+    const room = {room_id:'r', layout:'stream', title:'Test', workspace_path:'', seat_configs:[seat]};
+    const state = {provider:seat.provider, status:'queued', queued_note_mode:'both'};
+    const active = {status:'running', run_id:'a', seat_states:{neon:state}};
+    const catalog = {providers:{}, slashCommands:[{name:'steer',seat_capabilities:{neon:{available:true}}}]};
+    const actions = [];
+    let rejectSteer;
+    await page.route('**/*', route => {
+      const req = route.request();
+      if (req.resourceType() === 'document') return route.fulfill({contentType:'text/html',body:html});
+      if (!req.url().endsWith('/api/tool')) return route.abort();
+      const {name,arguments:a} = req.postDataJSON();
+      if (a.action) actions.push(a);
+      if (a.action === 'steer_seat') {
+        rejectSteer = () => route.fulfill({json:{isError:true,structuredContent:{error:'Turn expired'}}});
+        return;
+      }
+      return route.fulfill({json:{structuredContent:name==='concile_app_catalog' ? catalog
+        : {room,rooms:[room],events:[],runs:[],active_runs:[active],locale:'en'}}});
+    });
+    await page.goto(url);
+    const input = page.locator('.steer-row input');
+    const toggle = page.locator('.steer-toggle');
+    const box = page.locator('#concile-composer');
+    const advance = async (activity, patch) => {
+      Object.assign(state,patch,{activity});
+      await page.locator('.live-zone .activity-line').filter({hasText:activity}).waitFor();
+    };
+    await input.fill('queued note');
+    await advance('Starting', {status:'running',queued_note_mode:''});
+    assert.equal(await box.inputValue(),'@neon queued note');
+    assert.equal(await toggle.isVisible(),false);
+    await advance('Bound', {transport:'agy_acp_stdio',thread_id:'sid'});
+    assert.equal(await toggle.isVisible(),false);
+    await advance('Fallback', {status:'streaming',transport:'agy_stream_json'});
+    assert.equal(await toggle.isVisible(),false);
+    await box.fill('@neon new request');
+    assert.match(await page.locator('#route').innerText(),/if possible/);
+    await advance('Sidecar', {transport:'agy_acp_stdio',thread_id:''});
+    assert.equal(await toggle.isVisible(),false);
+    await advance('Ready', {thread_id:'sid'});
+    await toggle.click();
+    assert.equal(await page.locator('.composer-actions .btn-primary').innerText(),'Steer');
+    await box.fill('Original  ');
+    const send = async text => {
+      await input.fill(text);
+      const request = page.waitForRequest(r => r.url().endsWith('/api/tool')
+        && r.postDataJSON().arguments.prompt === text);
+      await input.press('Enter');
+      await request;
+    };
+    const recovered = value => page.waitForFunction(v => document.querySelector('#concile-composer').value === v, value);
+    await send('first');
+    await input.fill('second');
+    await rejectSteer();
+    await recovered('Original  \n@neon first');
+    assert.equal(await input.inputValue(),'second');
+    await send('second');
+    await toggle.click();
+    assert.equal(await input.isVisible(),false);
+    await rejectSteer();
+    await recovered('Original  \n@neon first\n@neon second');
+    assert.equal(await input.inputValue(),'');
+    assert.deepEqual(actions.map(a=>[a.action,a.run_id,a.seat_handle,a.prompt]),
+      [['steer_seat','a','neon','first'],['steer_seat','a','neon','second']]);
+
+    // The standalone ACP driver uses a different transport tag for an AGY-flavor instance.
+    Object.assign(seat,{provider:'acp',instance:'custom-acp'});
+    Object.assign(state,{provider:'acp',status:'running',transport:'acp_stdio:agy_acp'});
+    await page.reload();
+    await advance('Connecting', {});
+    assert.equal(await toggle.isVisible(),false);
+    await advance('Receiving', {status:'streaming'});
+    await toggle.waitFor();
+    """)
+
+
 def test_embedded_host_theme_updates_with_storage_disabled():
     _browser(r"""
     const html = fs.readFileSync(file, 'utf8');

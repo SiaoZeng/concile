@@ -36,6 +36,7 @@ from concile.orchestrator_common import detect_dissent
 from concile.redaction import redact_text
 
 from concile.turns.plan import CommandRoute, SendCommand
+from concile.turns.live_signals import LiveSignal, LiveSignalScanner
 from concile.turns.seat_turn import Fence, SeatTurn, SeatTurnRequest
 
 logger = get_logger(__name__)
@@ -255,6 +256,8 @@ class WaveContext:
     group_inputs: Tuple[int, ...] = ()
     addressed: Dict[str, Tuple[int, ...]] = field(default_factory=dict)
     deadline_timer: Optional[threading.Timer] = None
+    live_signal: Optional[Callable[[str, LiveSignal, LiveSignalScanner], None]] = None
+    live_receipts: Dict[str, Callable[[str, str, Sequence[int]], None]] = field(default_factory=dict)
     queue_order: int = field(default_factory=lambda: next(_WAVE_ORDER))  # FIFO position of this run's seat turns
     results: List[Dict[str, Any]] = field(default_factory=list)
     res_lock: threading.Lock = field(default_factory=threading.Lock)

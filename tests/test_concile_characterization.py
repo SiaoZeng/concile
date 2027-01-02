@@ -879,6 +879,28 @@ def test_send_message_unresolvable_seat_scope_marks_request_failed(harness_facto
     assert h.log.list_events(h.room_id) == [] and h.log.list_runs(h.room_id) == []
 
 
+def test_slash_steer_finished_agy_while_peer_is_busy(harness_factory, monkeypatch):
+    monkeypatch.setattr(ScriptedProvider, "supports_acp_transport", True, raising=False)
+    monkeypatch.setattr(ScriptedProvider, "run_acp_turn", ScriptedProvider.run_turn, raising=False)
+    h = harness_factory(gates=["peer"], seats=[_seat("beta", "antigravity", "gemini-4-neon", "turbo"),
+                                               _seat("codex", "codex", "test")])
+    h.finish(h.send_async("@beta Initial request"))
+    h.providers["codex"].script("reply", text="second", gate="peer")
+    box = h.send_async("@codex Follow up")
+    h.gates.wait_reached("peer", timeout=5)
+    request = SendRequest(room_id=h.room_id, prompt="@beta /steer Later", client_request_id="idle-steer")
+    try:
+        with pytest.raises(ValueError, match="@beta.*Nothing was sent"):
+            h.orch.send_message(request)
+        assert h.orch.ledger.get_request("idle-steer", scope_room_id=h.room_id)["status"] == "failed"
+        assert h.orch.send_message(request)["request_status"] == "failed"
+        assert not h.providers["agy"].steers
+        assert not any(e["metadata"].get("steer") for e in h.log.list_events(h.room_id))
+    finally:
+        h.gates.release("peer")
+        h.finish(box)
+
+
 def test_manual_steer_rejects_previous_run_on_reused_session(harness_factory, monkeypatch):
     monkeypatch.setattr(ScriptedProvider, "supports_acp_transport", True, raising=False)
     monkeypatch.setattr(ScriptedProvider, "run_acp_turn", ScriptedProvider.run_turn, raising=False)
@@ -897,9 +919,39 @@ def test_manual_steer_rejects_previous_run_on_reused_session(harness_factory, mo
     assert not any(e["metadata"].get("steer") for e in h.log.list_events(h.room_id))
     result = h.orch.steer_seat(h.room_id, "Current", seat_handle="beta", run_id=current)
     assert result["run_id"] == current
-    assert [s["text"] for s in adapter.steers] == ["Current"]
+    manual = h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@beta /steer Follow up"))
+    assert manual["steer"]["run_id"] == current
+    assert [s["text"] for s in adapter.steers] == ["Current", "Follow up"]
     h.gates.release("active")
     h.finish(box)
+
+
+def test_steer_busy_agy_distinguishes_local_refusal_from_lost_ack(harness_factory, monkeypatch):
+    from concile.providers.base import SteerUnavailable
+
+    monkeypatch.setattr(ScriptedProvider, "supports_acp_transport", True, raising=False)
+    monkeypatch.setattr(ScriptedProvider, "run_acp_turn", ScriptedProvider.run_turn, raising=False)
+    h = harness_factory(gates=["active"], seats=[_seat("beta", "antigravity", "gemini-4-neon", "turbo")])
+    adapter = h.providers["agy"]
+    adapter.script("reply", text="running", gate="active")
+    box = h.send_async("Initial")
+    h.gates.wait_reached("active", timeout=5)
+    errors = iter([SteerUnavailable("already settled"), RuntimeError("lost acknowledgement")])
+
+    def reject(*args, **kwargs):
+        raise next(errors)
+
+    monkeypatch.setattr(adapter, "steer_turn", reject)
+    try:
+        with pytest.raises(ValueError, match="@beta.*Nothing was sent"):
+            h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@beta /steer Late", client_request_id="late"))
+        assert h.orch.ledger.get_request("late", scope_room_id=h.room_id)["status"] == "failed"
+        with pytest.raises(RuntimeError, match="lost acknowledgement"):
+            h.orch.send_message(SendRequest(room_id=h.room_id, prompt="@beta Follow up", wait_seconds=0))
+        assert not any(e["metadata"].get("steer") for e in h.log.list_events(h.room_id))
+    finally:
+        h.gates.release("active")
+        h.finish(box)
 
 
 def test_autopilot_honors_only_the_final_status_in_long_replies(harness_factory):

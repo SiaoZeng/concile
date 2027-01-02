@@ -18,7 +18,7 @@
         "goal_mode": false,
         "mode": "reply",
         "model": "gpt-6.2-sol",
-        "prompt": "[Concile Group Chat: Characterization | You are @codex]\nParticipants: @codex (codex/gpt-6.2-sol), @pi (pi/anthropic/claude-sonnet-4-5)\nWorkspace: <workspace>\nCoordination note: multiple agents are answering this group turn in parallel. Do not overwrite the same project files concurrently unless the user addressed you directly with @mention; inspect freely and propose or clearly scope any edits.\n\n## Group Chat History (includes @-addressed exchanges with other participants so you stay fully in sync)\n[User -> @codex, @pi]: @codex @pi Compare both approaches\n\n## Turn Instruction\nRespond naturally, concisely, and directly as part of this shared project chat.",
+        "prompt": "[Concile Group Chat: Characterization | You are @codex]\nParticipants: @codex (codex/gpt-6.2-sol), @pi (pi/anthropic/claude-sonnet-4-5)\nWorkspace: <workspace>\nCoordination note: peers share this workspace. For requested changes, agree on file ownership with peers, implement your part, and hand off overlapping edits. Preserve others' changes.\n\n## Group Chat History (includes @-addressed exchanges with other participants so you stay fully in sync)\n[User -> @codex, @pi]: @codex @pi Compare both approaches\n\n## Turn Instruction\nRespond naturally, concisely, and directly as part of this shared project chat.",
         "run_key": "<room#1>:codex"
       }
     ],
@@ -35,7 +35,7 @@
         "effort": "medium",
         "mode": "reply",
         "model": "anthropic/claude-sonnet-4-5",
-        "prompt": "[Concile Group Chat: Characterization | You are @pi]\nParticipants: @codex (codex/gpt-6.2-sol), @pi (pi/anthropic/claude-sonnet-4-5)\nWorkspace: <workspace>\nCoordination note: multiple agents are answering this group turn in parallel. Do not overwrite the same project files concurrently unless the user addressed you directly with @mention; inspect freely and propose or clearly scope any edits.\n\n## Group Chat History (includes @-addressed exchanges with other participants so you stay fully in sync)\n[User -> @codex, @pi]: @codex @pi Compare both approaches\n\n## Turn Instruction\nRespond naturally, concisely, and directly as part of this shared project chat.",
+        "prompt": "[Concile Group Chat: Characterization | You are @pi]\nParticipants: @codex (codex/gpt-6.2-sol), @pi (pi/anthropic/claude-sonnet-4-5)\nWorkspace: <workspace>\nCoordination note: peers share this workspace. For requested changes, agree on file ownership with peers, implement your part, and hand off overlapping edits. Preserve others' changes.\n\n## Group Chat History (includes @-addressed exchanges with other participants so you stay fully in sync)\n[User -> @codex, @pi]: @codex @pi Compare both approaches\n\n## Turn Instruction\nRespond naturally, concisely, and directly as part of this shared project chat.",
         "run_key": "<room#1>:pi"
       }
     ]

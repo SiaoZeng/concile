@@ -541,3 +541,68 @@ def test_export_document_is_redacted_field_by_field_and_both_export_paths_agree(
         return _call(srv, args)["structuredContent"]
 
     assert _download(fetch, MIN_CHUNK_BYTES) == single == text.encode("utf-8")
+
+
+def test_team_template_export_omits_history_and_paths_and_imports_quarantined(log, tmp_path):
+    """`include_history=False` exports a reusable team template (seats + room layout/settings, zero history,
+    zero local machine paths) that imports cleanly through the same quarantined `import_room` path."""
+    rid = _populate(log, tmp_path)
+    log.ensure_room(
+        room_id=rid,
+        default_access_mode="turbo",
+        auto_mode="complete",
+        seat_configs=[
+            {"handle": "codex", "label": "Astra", "provider": "codex", "model": "gpt-6.3-astra",
+             "effort": "high", "access_mode": "full-access", "enabled": True},
+            {"handle": "claude", "label": "Opus", "provider": "claude", "model": "opus",
+             "effort": "max", "access_mode": "turbo", "enabled": True},
+        ],
+    )
+    with log._write() as conn:
+        conn.execute("UPDATE rooms SET extra_dirs_json = ?, primary_writer = 'codex' WHERE room_id = ?",
+                     (json.dumps([str(tmp_path)]), rid))
+    text, counts = export_room(log, rid, exported_at=1234.5, include_history=False)
+    doc = json.loads(text)
+    assert set(doc) == room_io.TOP_LEVEL_KEYS
+    assert (doc["format"], doc["schema_version"]) == (FORMAT, SCHEMA_VERSION)
+    assert all(doc[c.name] == [] for c in room_io.COLLECTIONS)
+    assert all(counts[c.name] == 0 for c in room_io.COLLECTIONS)
+    assert doc["room"]["workspace_path"] == ""
+    assert doc["room"]["extra_dirs"] == []
+    assert doc["room"]["primary_writer"] == ""
+    assert str(tmp_path) not in text
+    assert [s["handle"] for s in doc["seats"]] == ["codex", "claude"]
+    assert [(s["model"], s["effort"], s["label"]) for s in doc["seats"]] == [
+        ("gpt-6.3-astra", "high", "Astra"),
+        ("opus", "max", "Opus"),
+    ]
+
+    # Single-reply and chunked dispatch paths produce the same bytes and use the `concile-team-*` filename.
+    srv = concile_server.ConcileServer(ConcileOrchestrator(event_log=log))
+    single_reply = _call(srv, {"action": "export_room", "room_id": rid, "include_history": False})
+    assert not single_reply.get("isError"), single_reply
+    single_sc = single_reply["structuredContent"]
+    assert single_sc["filename"] == f"concile-team-{rid}.json"
+    assert json.loads(single_sc["document"])["events"] == []
+
+    chunk_reply = _call(srv, {"action": "export_room_chunk", "room_id": rid, "include_history": False})
+    assert not chunk_reply.get("isError"), chunk_reply
+    chunk_sc = chunk_reply["structuredContent"]
+    assert chunk_sc["filename"] == f"concile-team-{rid}.json"
+    assert chunk_sc["next_offset"] is None
+    chunk_doc = json.loads(base64.b64decode(chunk_sc["chunk_base64"]).decode("utf-8"))
+    assert chunk_doc["events"] == [] and chunk_doc["room"]["workspace_path"] == ""
+
+    # Importing the template creates a fresh quarantined room with the team's seats and zero history.
+    imported = import_room(log, text)
+    new_rid = imported["room_id"]
+    assert new_rid != rid and all(v == 0 for v in imported["counts"].values())
+    new_room = log.get_room(new_rid)
+    assert (new_room["workspace_path"], new_room["mcp_profile"], new_room["default_access_mode"],
+            new_room["auto_mode"], new_room["worktree_enabled"]) == ("", "lean", "read-only", "off", False)
+    assert {s["access_mode"] for s in new_room["seat_configs"]} == {"read-only"}
+    assert [(s["handle"], s["model"], s["effort"]) for s in new_room["seat_configs"]] == [
+        ("codex", "gpt-6.3-astra", "high"),
+        ("claude", "opus", "max"),
+    ]
+    assert log.list_events(new_rid) == []

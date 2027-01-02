@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from concile.providers.acp.adapter import AcpClient, ContinuationCallback
 from concile.agy_profile import prepare_agy_lean_gemini_dir, split_agy_model_effort
+from concile.providers.base import SteerUnavailable
 from concile.providers.pool import GROUP_AGY, GROUP_AGY_ACP, Lease, PoolBinding, SessionBusyError, SessionPool
 from concile.i18n import current_locale, t
 from concile.log import RateLimiter, get_logger
@@ -663,6 +664,18 @@ _FALLBACK_MODELS: List[Dict[str, Any]] = [
         },
     },
     {
+        "id": "gemini-helium",
+        "displayName": "Gemini Helium",
+        "defaultEffort": "high",
+        "efforts": ["low", "medium", "high", "xhigh"],
+        "effortModelMap": {
+            "low": "gemini-helium-low",
+            "medium": "gemini-helium-medium",
+            "high": "gemini-helium-high",
+            "xhigh": "gemini-helium-xhigh",
+        },
+    },
+    {
         "id": "gemini-3.8-flash",
         "displayName": "Gemini 3.8 Flash",
         "defaultEffort": "medium",
@@ -712,18 +725,27 @@ def find_agy_bin() -> Optional[str]:
 
 
 def parse_agy_models_output(raw: str) -> List[Dict[str, Any]]:
-    """Group `agy models` rows like `gemini-4-neon-xhigh\\tGemini 4 Neon (XHigh)` by base model."""
+    """Group tab-separated or space-aligned model rows by base model."""
     grouped: Dict[str, Dict[str, Any]] = {}
     order: List[str] = []
 
     for line in (raw or "").splitlines():
         line = line.strip()
-        if not line or "\t" not in line:
-            continue
-        raw_id, raw_name = [p.strip() for p in line.split("\t", 1)]
+        raw_id, tab, raw_name = line.partition("\t")
+        if not tab:
+            # Skip headers and CLI status messages in space-aligned output.
+            row = re.fullmatch(r"([a-zA-Z0-9][a-zA-Z0-9._-]*) {2,}(.+)", line)
+            if not row:
+                continue
+            raw_id, raw_name = row.groups()
+        raw_id, raw_name = raw_id.strip(), raw_name.strip()
         if not raw_id:
             continue
         m = _EFFORT_SUFFIX_RE.match(raw_id)
+        if not tab:
+            label = _DISPLAY_EFFORT_RE.search(raw_name)
+            if not m or not label or label[1].lower() != m[2]:
+                continue
         if m:
             base_id = m.group(1)
             effort = m.group(2).lower()
@@ -1155,7 +1177,7 @@ class AgyAdapter:
     def steer_turn(self, text: str, *, run_key: str = "", session_id: str = "") -> Dict[str, Any]:
         """Mid-turn steering for an active Antigravity ACP turn (`steersWithPrompt`, zero `session/cancel`)."""
         if not self._prefer_acp:
-            raise RuntimeError("Antigravity mid-turn steering requires native ACP transport.")
+            raise SteerUnavailable("Antigravity mid-turn steering requires native ACP transport.")
         clean_key = str(run_key or "").strip()
         clean_sid = str(session_id or "").strip()
         client: Optional[AcpClient] = None
@@ -1168,7 +1190,7 @@ class AgyAdapter:
         if key and target_sid:
             client = self._acp.peek(key)
         if client is None or not target_sid or (clean_sid and clean_sid != target_sid):
-            raise RuntimeError("No active Antigravity ACP turn matching target to steer.")
+            raise SteerUnavailable("No active Antigravity ACP turn matching target to steer.")
         return client.steer_session(target_sid, text)
 
     def list_agents(self) -> List[Dict[str, Any]]:

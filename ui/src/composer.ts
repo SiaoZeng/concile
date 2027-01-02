@@ -14,6 +14,7 @@ import {
   seatSupportsLiveSteer,
   showToast,
   stripModelPath,
+  turnReadyForLiveSteer,
 } from './utils';
 
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
@@ -263,7 +264,8 @@ export function updateRoutePreview(): void {
       return r.status === 'running' && (status === 'running' || status === 'streaming');
     })
   );
-  const willLiveSteer = guidanceRun && !allTargetsQueued;
+  const liveCandidate = guidanceRun && !allTargetsQueued;
+  const willLiveSteer = liveCandidate && turnReadyForLiveSteer(targets[0].handle, guidanceRun.seat_states[targets[0].handle]);
   const draft = roomDraft(ST.currentRoom.room_id);
   const bound = bindings.get(draft);
   const key = guidanceRun ? JSON.stringify([guidanceRun.run_id, allTargetsQueued,
@@ -278,8 +280,8 @@ export function updateRoutePreview(): void {
     r.status === 'running' && Object.values(r.seat_states || {}).some((st) => st.auto_mode === 'group'));
   const statusSuffix = allTargetsQueued
     ? t('composer.routeQueuedNoteSuffix', { queued: names })
-    : willLiveSteer
-      ? t('composer.routeLiveSteerSuffix', { seat: names })
+    : liveCandidate
+      ? t(willLiveSteer ? 'composer.routeLiveSteerSuffix' : 'composer.routeSteerPending', { seat: names })
       : groupQueued
         ? t('composer.groupQueued')
         : !skipBusy && busyTargets.length > 0
@@ -292,6 +294,7 @@ export function updateRoutePreview(): void {
   submitLabel = reviewRoute ? t('composer.recheck')
     : allTargetsQueued ? t('msg.queuedNoteBtn')
     : willLiveSteer ? t('msg.steerBtn')
+    : liveCandidate ? t('composer.send')
     : !activeSlash && (groupQueued || busyTargets.length) ? t('composer.enqueue') : t('composer.send');
   const button = D.elComposerActions.querySelector('.btn-primary');
   if (button && !S.dispatching && button.textContent !== submitLabel) button.textContent = submitLabel;

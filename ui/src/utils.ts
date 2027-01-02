@@ -1,6 +1,6 @@
 import { getLocale, localizedAccessBadge, t } from './i18n';
 import { D, H, ST } from './state';
-import type { ModelEntry, ProviderId, SeatConfig } from './types';
+import type { ModelEntry, ProviderId, SeatConfig, SeatRunState } from './types';
 
 export function mk<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -467,6 +467,17 @@ export function seatSupportsLiveSteer(handle: string, provider?: string): boolea
   const cap = steerCmd?.seat_capabilities?.[handle];
   if (cap !== undefined) return cap.available !== false;
   return provider === 'codex' || provider === 'pi';
+}
+
+/** A catalog capability is not a live prompt. AGY binds before session/prompt and may fall back to stream-json. */
+export function turnReadyForLiveSteer(handle: string, st: SeatRunState): boolean {
+  const provider = st.provider || handle;
+  const streaming = st.status === 'streaming' && !!st.thread_id && st.slash !== 'btw';
+  if (provider === 'antigravity' || provider === 'agy') return streaming && st.transport === 'agy_acp_stdio';
+  // For custom ACP instances the bound transport identifies the actual adapter.
+  if (st.transport === 'acp_stdio:agy_acp') return streaming;
+  if (provider === 'acp' || provider === 'agy_acp') return !!st.transport?.startsWith('acp_stdio:');
+  return true;
 }
 
 export function deferPanelRefreshOnBlur(container: HTMLElement | null, refreshFn: () => void): boolean {

@@ -176,6 +176,7 @@ export interface ConcileRun {
 export interface EffectiveSeatPolicy {
   configured_access_mode: string;
   effective_access_mode: string;
+  access_mode_locked?: boolean;
   enforceable: boolean;
   blocked: boolean;
   enforcement?: string;

@@ -775,6 +775,7 @@ class _HermesStream:
         self._started = False
         self._delivered = False
         self._last_delta = 0.0
+        self._published = 0
         self._last_think = 0.0
 
     def _mark_delivered(self) -> None:
@@ -807,6 +808,14 @@ class _HermesStream:
             if cand:
                 self._bind(cand)
 
+    def _publish_text(self, chunk: str = "", *, force: bool = False) -> None:
+        now = time.monotonic()
+        if self._on_delta is None or self._published == len(self._text) or (not force and now - self._last_delta < 0.15):
+            return
+        self._last_delta = now
+        self._published = len(self._text)
+        self._call(self._on_delta, "on_delta", "".join(self._text), chunk)
+
     def handle(self, obj: Dict[str, Any]) -> None:
         mtype = str(obj.get("type") or "")
         if obj.get("session_id"):
@@ -818,10 +827,7 @@ class _HermesStream:
             chunk = str(obj.get("text") or "")
             if chunk:
                 self._text.append(chunk)
-                now = time.monotonic()
-                if self._on_delta is not None and now - self._last_delta >= 0.15:
-                    self._last_delta = now
-                    self._call(self._on_delta, "on_delta", "".join(self._text), chunk)
+                self._publish_text(chunk)
         elif mtype in ("thinking", "reasoning"):
             self._mark_delivered()
             chunk = str(obj.get("text") or obj.get("thinking") or "")
@@ -833,6 +839,7 @@ class _HermesStream:
                     self._call(self._on_thinking, "on_thinking", "".join(self._thoughts), chunk)
         elif "tool" in mtype:
             self._mark_delivered()
+            self._publish_text(force=True)  # the tool can run for minutes without new text
             self._call(self._on_status, "tool status", f"Hermes: {obj.get('name') or obj.get('tool') or mtype}")
         elif mtype == "error":
             self._error = str(obj.get("error") or obj.get("message") or obj.get("text") or "Hermes error")

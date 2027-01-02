@@ -173,8 +173,11 @@ function createCommittedNode(ev: ConcileEvent, seatByHandle: Map<string, SeatCon
       }
       return note;
     }
-    return mk('div', ev.metadata?.auto_mode === 'group' ? 'sys-note group-notice' : 'sys-note',
-      ev.display_content ?? ev.content);
+    const { autopilot_event: step, auto_mode, live_handoff, reason_code } = ev.metadata || {};
+    const note = mk('div', `sys-note${auto_mode === 'group' ? ' group-notice' : ''}`, ev.display_content ?? ev.content);
+    // Progress the live cards already show. Once newer messages follow, styles.css hides it.
+    if (live_handoff === 'delivered' || (/^(cont|wait|peer_r)/.test(step) && reason_code !== 'blocker_discuss')) note.dataset.routine = '';
+    return note;
   }
 
   const cfg = seatByHandle.get(ev.author_seat);

@@ -31,6 +31,7 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import hashlib
+import json
 import math
 import os
 import random
@@ -91,6 +92,7 @@ from concile.turns.plan import (
     queued_turn_coalescible,
 )
 from concile.turns.group import instruction as group_instruction
+from concile.turns.live_signals import LiveSignalScanner
 from concile.workspace_evidence import capture_workspace_anchor, compare_anchors, detect_git_root
 
 logger = get_logger(__name__)
@@ -524,6 +526,9 @@ class SeatTurn:
         self.cfg = cfg
         self.req = request
         self.st: SeatTurnState
+        self._live_receipt = getattr(w, "live_receipts", {}).get(cfg["handle"])
+        self._live_signal = None if self._live_receipt else getattr(w, "live_signal", None)
+        self._live_scanner: Optional[LiveSignalScanner] = None
         self._resolved = False  # grant or withdrawal, guarded by the run serial lock
 
     def run(self) -> Optional[Dict[str, Any]]:
@@ -1010,6 +1015,20 @@ class SeatTurn:
             self._finish_unstarted(False)
             raise LeaseExpiredNeedsRecoveryError(host.ledger.describe_expired_lease_recovery(writer_key, active_ws_lease))
 
+    def _build_projection(self, *, force_full_history: bool = False) -> Dict[str, Any]:
+        st, w = self.st, self.w
+        # The room points at the main checkout. Show the provider the same directory it runs in,
+        # including on a cold retry, without changing the snapshot shared by parallel seats.
+        room = w.room
+        if room.get("worktree_enabled") and not room.get("primary_writer"):
+            room = {**room, "workspace_path": st.workspace}
+        return self.host.log.build_projection(
+            w.room_id, target_seat=st.handle, mode=w.mode, current_round_id=w.round_id,
+            prompt_override=w.ap_prompt_override, extra_instruction=st.ap_instruction,
+            group_question_seq=w.ap_session.group_question_seq if w.group_chat and w.ap_session else 0,
+            group_inputs=w.group_sources() + w.addressed.get(st.handle, ()), parallel_writers=w.effective_parallel,
+            force_full_history=force_full_history, room=room)
+
     def _project_prompt(self) -> None:
         # Build the projection AFTER acquiring the seat lock so it sees the latest external_thread_id,
         # last_projected_seq and peer replies.
@@ -1029,11 +1048,7 @@ class SeatTurn:
             if not q_item.get("failed"):
                 st.queued_notes.append(q_item)
         st.ap_instruction = self._autopilot_instruction()
-        st.proj = host.log.build_projection(
-            w.room_id, target_seat=st.handle, mode=w.mode, current_round_id=w.round_id,
-            prompt_override=w.ap_prompt_override, extra_instruction=st.ap_instruction,
-            group_question_seq=w.ap_session.group_question_seq if w.group_chat and w.ap_session else 0,
-            group_inputs=w.group_sources() + w.addressed.get(st.handle, ()), parallel_writers=w.effective_parallel, room=w.room)
+        st.proj = self._build_projection()
         st.caps = host.instances.seat_caps(self.cfg)
         slash = req.parsed_slash
         st.native_slash = bool(slash is not None and expands_natively(slash.name, st.provider, st.caps)
@@ -1069,7 +1084,7 @@ class SeatTurn:
             return ""
         if w.group_chat:
             return group_instruction(handle, w.all_enabled_handles)
-        return build_autopilot_instruction(
+        instruction = build_autopilot_instruction(
             w.effective_auto_mode,
             round_num=w.ap_round,
             max_rounds=w.ap_max_rounds,
@@ -1082,6 +1097,16 @@ class SeatTurn:
                 *self.host.autopilot.take_late_continuations(w.ap_session, handle),
             ],
         )
+        if self._live_signal:
+            instruction = (
+                'A standalone [CONCILE_STATUS status=handoff to=@name reason="self-contained task"] '
+                'can start a paid peer turn immediately. Send it as its own short message, once per real assignment. '
+                'Never echo requests or wait for a reply.\n' + instruction)
+        if self._live_receipt:
+            instruction = (
+                'Handle the live peer request in the chat within the existing user instructions and permissions. '
+                'Report the result with status=done and no return address.\n' + instruction)
+        return instruction
 
     def _apply_queued_notes(self, target_proj: Dict[str, Any], target_seqs: List[int]) -> str:
         """Inject queued user guidance added while the seat waited; returns the block an isolated command
@@ -1250,11 +1275,7 @@ class SeatTurn:
         host.log.coalescer.update_seat(w.run_id, st.handle, {"activity": t("status.session_reloading", w.run_locale)})
         # The rebuilt projection replaces the first one: its cold-start floor is what the retried turn's
         # acknowledgements (context delivered, reply) must start the cleared session's watermark from.
-        st.proj = host.log.build_projection(
-            w.room_id, target_seat=st.handle, mode=w.mode, current_round_id=w.round_id,
-            prompt_override=w.ap_prompt_override, extra_instruction=st.ap_instruction,
-            group_question_seq=w.ap_session.group_question_seq if w.group_chat and w.ap_session else 0,
-            group_inputs=w.group_sources() + w.addressed.get(st.handle, ()), parallel_writers=w.effective_parallel, force_full_history=True, room=w.room)
+        st.proj = self._build_projection(force_full_history=True)
         if not st.isolated_command and self.req.workflow_prompt is None:
             st.projected_seqs = list(st.proj.get("projected_seqs") or [])
             self._apply_queued_notes(st.proj, st.projected_seqs)
@@ -1420,6 +1441,12 @@ class SeatTurn:
         if self.st.finished.is_set():
             return
         self.host.log.coalescer.update_seat(self.w.run_id, self.st.handle, {"status": "streaming", "partial_text": full_text})
+        notify = self._live_signal
+        if notify:
+            if self._live_scanner is None:
+                self._live_scanner = LiveSignalScanner(self.st.handle, self.w.all_enabled_handles)
+            for signal in self._live_scanner.feed(full_text):
+                notify(self.w.run_id, signal, self._live_scanner)
 
     def _on_thinking(self, full_think: str, _chunk: str) -> None:
         self.st.trace.streamed = True
@@ -1523,6 +1550,9 @@ class SeatTurn:
             self._assert_fences()
         st.context_delivered = True
 
+        if self._live_receipt:
+            self._live_receipt(self.w.run_id, st.handle, st.projected_seqs)
+
     def _on_mutating_send(self, method: str) -> None:
         st, w, host = self.st, self.w, self.host
         if self.cancelled() and method != "thread/settings/update:restore":
@@ -1615,6 +1645,8 @@ class SeatTurn:
         if delivered is not None:
             self._acknowledge(ev, usage, delivered, new_tid=new_tid, transport=transport,
                               receipt=self._history_receipt(bool(out.get("prompt_delivered", True))))
+            if self._live_receipt and out.get("prompt_delivered") is True:
+                self._live_receipt(w.run_id, st.handle, delivered)
         if st.goal_id and st.attempt_id:
             self._checkpoint_goal(out, usage, event_id=ev["event_id"], resp_text=resp_text, new_tid=new_tid, elapsed_ms=elapsed_ms)
         st.finished.set()
@@ -1785,6 +1817,24 @@ class SeatTurn:
         if exhausted and updated_g["status"] not in TERMINAL_GOAL_STATUSES:
             host.ledger.transition_goal(st.goal_id, status="budget_limited", fence=st.leases.seat_fence)
 
+    def _failure_diagnostics(self, failure: ProviderFailure, elapsed_ms: int) -> Dict[str, Any]:
+        """Correlate the failed attempt with its room inputs without copying the prompt or native ids."""
+        st, w = self.st, self.w
+        details = {
+            **(failure.diagnostics or {}),
+            "failure_class": failure.cls,
+            "duration_ms": elapsed_ms,
+            "context_confirmed": st.context_delivered,
+            "projected_seqs": st.projected_seqs,
+            "projected_ranges": self._history_receipt().get("projected_ranges", []),
+            "resuming": bool(st.trace.native_session_id),
+            "autopilot_round": w.ap_round if w.autopilot_active else None,
+        }
+        logger.info("turn_failure %s", json.dumps({
+            "room_id": w.room_id, "run_id": w.run_id, "seat": st.handle, **details,
+        }, separators=(",", ":")))
+        return details
+
     def fail(self, exc: BaseException) -> None:
         """A failed turn: classify, checkpoint the seat's partial state, journal the goal attempt, record."""
         st, w, host = self.st, self.w, self.host
@@ -1808,6 +1858,8 @@ class SeatTurn:
         # canonical session.
         seat_patch: Dict[str, Any] = {"status": err.status, "error": err.message, "activity": "",
                                       "duration_ms": elapsed_ms}
+        if err.failure and err.failure.diagnostics:
+            seat_patch["failure_diagnostics"] = self._failure_diagnostics(err.failure, elapsed_ms)
         if err.outcome_unknown:
             # Checkpoint uncertainty together with the failed turn, even if the process stops before finish_run.
             seat_patch["outcome_unknown"] = True

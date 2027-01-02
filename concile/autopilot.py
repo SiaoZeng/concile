@@ -253,34 +253,33 @@ def parse_seat_signal(
     raw_text = control_text(str(text or ""))
     footer = _TRAILING_STATUS_TAG_RE.fullmatch(raw_text.rstrip().rpartition("\n")[2])
     fields = status_fields(footer.group()) if footer else {}
+    norm_status = _STATUS_ALIASES.get(fields.get("status", "").lower(), "")
     # Inspect the original opening, never a trimmed excerpt or an indented code example.
     direct = ()
     if mode == "chat" and raw_text.startswith("@"):
         try:
-            direct = recipients(handle, strip_control_footer(text), enabled_handles)
+            direct = recipients(handle, strip_control_footer(text), enabled_handles,
+                                explicit_request=norm_status in ("handoff", "continue"))
         except RoutingError:
             direct = ()
         if direct == ("user",):
             direct = ()
-    if fields:
-        raw_status = fields.get("status", "").lower()
-        norm_status = _STATUS_ALIASES.get(raw_status, "")
-        if norm_status:
-            targets = _resolve_peer_handles(fields.get("to", ""), enabled_handles, handle)
-            if direct and not fields.get("to") and norm_status in ("done", "handoff", "continue"):
-                targets = list(direct)
-                if norm_status == "done":
-                    # The sender is finished, but the opening address still requests a peer turn.
-                    norm_status = "handoff"
-            if norm_status == "handoff" and not targets:
-                return {"status": "need_human", "to": [], "reason": t("group.invalid_target"), "explicit": True}
-            reason = redact_text(fields.get("reason", ""))
-            return {
-                "status": norm_status,
-                "to": targets,
-                "reason": reason,
-                "explicit": True,
-            }
+    if norm_status:
+        targets = _resolve_peer_handles(fields.get("to", ""), enabled_handles, handle)
+        if direct and not fields.get("to") and norm_status in ("done", "handoff", "continue"):
+            targets = list(direct)
+            if norm_status == "done":
+                # The sender is finished, but the opening address still requests a peer turn.
+                norm_status = "handoff"
+        if norm_status == "handoff" and not targets:
+            return {"status": "need_human", "to": [], "reason": t("group.invalid_target"), "explicit": True}
+        reason = redact_text(fields.get("reason", ""))
+        return {
+            "status": norm_status,
+            "to": targets,
+            "reason": reason,
+            "explicit": True,
+        }
 
     # Deterministic heuristic fallback when a provider omits the machine footer.
     tail = raw_text[-1400:]
@@ -940,6 +939,17 @@ def _safe_num(val: Any) -> float:
     except (TypeError, ValueError):
         logger.debug("non-numeric autopilot metric; using 0", exc_info=True)
         return 0.0
+
+
+def recheck_on_cold_resume(usage: Dict[str, Any], profile: ContextProfile) -> bool:
+    """A cold provider can renegotiate when the entire old window fits below the requested
+    trigger. An explicit cap or emergency pressure always takes precedence."""
+    window = _safe_num(usage.get("modelContextWindow") or usage.get("context_window"))
+    last = usage.get("last")
+    used = _safe_num(last.get("totalTokens", last.get("inputTokens"))) if isinstance(last, dict) else 0
+    return bool(profile.window_tokens and 0 < window * 100 < profile.window_tokens * profile.compact_percent
+                and 0 < used * 100 < window * DEFAULT_COMPACT_EMERGENCY_PCT
+                and (not profile.active_tokens or used < profile.active_tokens))
 
 
 def should_auto_compact(

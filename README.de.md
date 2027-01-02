@@ -11,7 +11,7 @@ für **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop** und
 [![Lizenz: MIT](https://img.shields.io/badge/Lizenz-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20nur%20Stdlib-3776AB)](#)
 [![Protokoll](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
-[![UI-Bundle](https://img.shields.io/badge/UI--Bundle-513.9%20KiB%20CSP--sicher-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc)
+[![UI-Bundle](https://img.shields.io/badge/UI--Bundle-518.9%20KiB%20CSP--sicher-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc)
 [![CI](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml)
 
 <p>
@@ -42,7 +42,9 @@ Ein Klick auf einen lokalen `file://`-Link zeigt den vollständigen Pfad und die
 | **Gruppenchat** | Die aktiven Agenten antworten parallel oder nacheinander. Mit einem exakten `@Namen` am Anfang wählst du den Empfänger. Beginnt eine Antwort mit der Adresse eines anderen Agenten, kommt dieser zu Wort. Ist die Warteschlange leer, endet der Austausch auch bei ∞. |
 | **Manuell** | Die ausgewählten Agenten antworten eine Runde lang. |
 
-Wähle in den Agenteneinstellungen **Parallel** für unabhängige Aufgaben. Alle gewählten Agenten starten mit derselben Frage. Eine direkte Übergabe an einen anderen Agenten folgt nach der Runde und kann einen weiteren Aufruf kosten. Wähle **Seriell**, wenn die Agenten frühere Antworten brauchen oder dieselben Dateien bearbeiten. Im gemeinsamen Ordner sind parallele Änderungen nicht voneinander isoliert.
+Wähle in den Agenteneinstellungen **Parallel** für unabhängige Aufgaben. Alle gewählten Agenten starten mit derselben Frage. Im Gruppenchat erfolgt die direkte Übergabe an einen anderen Agenten nach der Runde und kann einen weiteren Aufruf kosten. Wähle **Seriell**, wenn die Agenten frühere Antworten brauchen oder dieselben Dateien bearbeiten. Im gemeinsamen Ordner sind parallele Änderungen nicht voneinander isoliert.
+
+**Live-Übergaben.** Im Modus **Bis fertig** mit mindestens zwei parallel gestarteten Agenten kann ein Agent während seiner Antwort eine eigene Zeile wie `[CONCILE_STATUS status=handoff to=@astra reason="Migration prüfen"]` senden. Verwende den exakten Namen des aktiven Agenten. Ist er frei, kann er sofort starten. Ist er beschäftigt, erhält er wartende Anfragen gebündelt im nächsten Durchgang. Der Chat bestätigt die Zustellung, sobald der Provider den Kontext angenommen hat. Eine Antwort kann noch ausstehen. Zusätzliche Aufrufe können Kosten verursachen und zählen zum Rundenlimit. Doppelte Marker und sofortige Rückläufer werden unterdrückt; Stopp beendet offene Live-Übergaben sauber.
 
 Im Gruppenchat warten neue Nachrichten in der Reihenfolge ihres Eingangs. Die aktuelle Runde endet zuerst. Danach hat deine nächste Nachricht Vorrang vor weiteren automatischen Übergaben. Bei einer direkten Ansprache zeigt das Eingabefeld an, ob der Text als Hinweis an einen wartenden oder aktiven Agenten geht.
 
@@ -63,7 +65,7 @@ Bei einer Pause öffnet **Antworten** die Eingabe mit deinem Entwurf. Prüfe die
 - **Keine externen Python-Laufzeitabhängigkeiten:** Läuft vollständig auf der **Python 3.9+ Standardbibliothek** und liefert ein vorgebautes, netzwerkfreies Single-File-UI-Bundle (`ui/dist/concile.html`, strikte CSP `default-src 'none'`).
 - **Kontextverwaltung** umfasst die automatische Komprimierung langer Sitzungen. Codex verwendet standardmäßig die [hybride Komprimierung](docs/compaction-strategies.md). Concile prüft den Thread vor der Zustellung und verfolgt laufende native Goals.
 - Frühere Einträge findest du im jeweiligen Raum im schreibgeschützten **Aufgabenarchiv** der Anbieter-Einstellungen. Sie blockieren keinen Lauf. Das Ende eines externen Prozesses allein startet keine neue Runde.
-- **Modellkontext** — Pro Instanz und Modell lassen sich das angefragte Codex-Fenster, ein lokales Budget für Antigravity ACP und die [Komprimierungsschwellen](docs/compaction-strategies.md) einstellen. Die Kontextanzeige zeigt die zuletzt gemeldete Fenstergröße.
+- **Modellkontext** — Pro Instanz und Modell lassen sich das angefragte Codex-Fenster, ein lokales Budget für Antigravity ACP und die [Komprimierungsschwellen](docs/compaction-strategies.md) einstellen. Wenn Modell und Fenster vorgegeben sind, prüft Concile vor dem Senden die Modell-ID beim aktiven Codex-Server. Die Kontextanzeige zeigt die zuletzt gemeldete Fenstergröße.
 - Bei interaktiven ACP-Autopilot-Runden erscheint nach fünf Minuten ohne Fortschritt ein Hinweis. Nach 15 Minuten pausiert der Autopilot. Laufende Werkzeuge und offene Freigaben sind ausgenommen. Mit `CONCILE_IDLE_TIMEOUT=0` ist längere Stille erlaubt.
 - Bei einer ausdrücklichen Bitte um Diskussion oder Übergabe an einen beschäftigten Seat aus einer anderen Runde versucht der Autopilot nach Möglichkeit Live-Steering. Nach 15 Minuten meldet er die Verzögerung oder erlaubt dem fragenden Seat einen unabhängigen Schritt innerhalb des Rundenlimits. Der laufende Turn bleibt aktiv. Mit `CONCILE_AUTOPILOT_DISCUSS_WAIT_S=0` lässt sich diese Frist abschalten.
 - **Live-Mehrsprachigkeit (`EN` / `DE` / `zh-TW`):** Sofort umschaltbar im Header (`EN` / `DE` / `繁中`), über `?lang=de|en|zh-TW`, in Hermes per `/concile lang de` oder per Umgebungsvariable `CONCILE_LANG=de`.
@@ -145,7 +147,7 @@ Details zu `CONCILE_CODEX_MCP_ALLOWLIST`, `Lean / Full MCPs` und dem Raum-Modus 
 
 Neue Räume starten mit **`Turbo / Full-Access`**. Bestehende Räume behalten ihre gespeicherten Einstellungen. Ein Providerwechsel übernimmt die gewählte Zugriffsstufe. Kann der neue Provider sie laut Richtlinie nicht durchsetzen, bleibt der Seat gesperrt. Mehr Rechte erfordern einen separaten Schritt.
 
-- **Antigravity (`agy` CLI):** Gemini 4 / Claude, `read-only` (Sandbox-Regeln für Stream-JSON und Live-Freigaben bei ACP unterscheiden sich), Turn-1 Warm-Streaming-Pool (`stream-json`, `turbo`), `--effort`, nativer `/goal`-Start (`workspace-edit` ohne Stdio-Approval-Bridge blockiert).
+- **Antigravity (`agy` CLI):** Gemini 4 / Gemini Helium / Claude, `read-only` (Sandbox-Regeln für Stream-JSON und Live-Freigaben bei ACP unterscheiden sich), Turn-1 Warm-Streaming-Pool (`stream-json`, `turbo`), `--effort`, nativer `/goal`-Start (`workspace-edit` ohne Stdio-Approval-Bridge blockiert).
 - **ChatGPT / Codex (`codex app-server`):** GPT-5.x / 6.x, Reasoning-Effort, nativer `/goal`-Lifecycle (saubere `usage_limited`-Lease-Freigabe bei Quota-Limits), `/compact`, `/review`, `/fork`, `/grill-me`, Live-`/steer`, Anhänge, Lean/Full MCP-Routing (`full-access`).
 - **Claude Code (`claude` CLI):** [Automatische oder feste Modellversionen und Modell-ID pro Antwort](docs/PROVIDERS_AND_SLASH.md#claude-code-models), **verifiziertes `read-only`** (`--restricted --strict-mcp-config`), **verifizierte bidirektionale `workspace-edit`-Freigabebrücke**, `full-access`, nativer `/goal`-Start, `--max-budget-usd`, `--fork-session`.
 - **Pi Coding Agent (`pi --mode rpc`):** **Verifiziertes `read-only`** (`--tools read,grep,find,ls --no-mcp --no-extensions`), persistenter RPC-Stream, natives Live-`/steer`, Warm-Pool mit LRU+TTL.
@@ -164,6 +166,7 @@ Vollständige Provider-Matrix, Provider-Instanzen, Wiederholungsrichtlinie und a
   - Langlaufende Ziele: `/goal`, `/goal status|pause|resume|budget|clear`
   - Session & Verlauf: `/fork`, `/rewind [seq] [chat|files]`, `/clear`, `/compact`, `/btw`
   - Steuerung & Automation: `/steer`, `/schedule list|once|cron|pause|resume|delete`, `/review`, `/discuss`, `/stop`
+  - Mit `@antigravity /steer <Hinweis>` steuerst du einen laufenden ACP-Turn. Ist Antigravity fertig, starte die nächste Antwort mit einer normalen Nachricht an `@antigravity`. Ein anderer aktiver Seat hält diesen Turn nicht offen.
   - Inspektion & Konfiguration: `/plan`, `/grill-me`, `/boost`, `/diff`, `/context`, `/usage`, `/tasks`, `/add-dir`, `/worktree`, `/model`, `/effort`, `/mode`, `/skills`, `/agents`, `/mcp`, `/hooks`
   - Strukturierte Workflows: `/teamwork`, `/swarm`, `/research`, `/brainstorm`, `/learn`, `/alien-science`
 - **Per-Seat Git-Worktree-Isolation:** Parallele Schreib-Seats arbeiten in isolierten detached Git-Worktrees auf demselben `base_commit` — inkl. SHA-256-verifiziertem `preview_patch` → `apply_patch` mit Drift-Schutz und sauberem Prunen.
@@ -177,7 +180,7 @@ Vollständige Provider-Matrix, Provider-Instanzen, Wiederholungsrichtlinie und a
 
 | Kennzahl (Benchmark-Baseline von 1.3.0) | Wert |
 |---|---:|
-| Single-File-UI-Bundle (`ui/dist/concile.html`) | **`513.9 KiB`** (Budget `520 KiB`) |
+| Single-File-UI-Bundle (`ui/dist/concile.html`) | **`518.9 KiB`** (Budget `520 KiB`) |
 | 2-Seat-Parallel-Turn, Overhead (Mock-Provider) | **`4,0 ms`** / `25` Schreibtransaktionen |
 | 4-Seat-Parallel-Turn, Overhead (Mock-Provider) | **`7,8 ms`** / `46` Schreibtransaktionen |
 | Autopilot, 2 Seats × 2 Runden | **`10,0 ms`** / `52` Schreibtransaktionen |

@@ -49,7 +49,7 @@ from concile.providers.base import (
     resolve_negotiable,
     run_turn,
 )
-from concile.providers.codex.protocol import SPEND_LIMIT_ERROR_INFOS, USAGE_LIMIT_ERROR_INFOS
+from concile.providers.codex.protocol import ERROR_INFOS, SPEND_LIMIT_ERROR_INFOS, USAGE_LIMIT_ERROR_INFOS
 from concile.providers.context_policy import context_profile
 from concile.providers.drivers import compaction_strategy
 from concile.providers.failure import classify_failure, failure_message
@@ -106,6 +106,19 @@ def usage_limit_reset_at(rate_limits: Mapping[str, Any]) -> Optional[float]:
 
 
 def codex_failure(exc: BaseException) -> ProviderFailure:
+    """Retain protocol evidence independently of retry and usage-limit decisions."""
+    failure = _classify_codex_failure(exc)
+    if not isinstance(exc, CodexTurnError):
+        return failure
+    info = _error_info_name(exc.error_info)
+    code = info if info in ERROR_INFOS else ("unknown" if exc.error_info is not None else "unreported")
+    return dataclasses.replace(failure, diagnostics={
+        "stage": exc.stage, "provider_code": code, "turn_identified": bool(exc.turn_id),
+        "recent_items": list(exc.recent_items),
+    })
+
+
+def _classify_codex_failure(exc: BaseException) -> ProviderFailure:
     """Classify structured Codex limits. Only an exhausted quota with a known reset allows a retry."""
     failure = classify_failure(exc)
     if not isinstance(exc, CodexTurnError) or failure.cls not in ("usage_limit", "provider_error"):
@@ -284,6 +297,11 @@ class CodexSeatSession:
         """One native context compaction (`thread/compact/start`) in the seat's current thread (`/compact`)."""
         if not self.caps.native_compact:
             raise ValueError(f"`{self._inst.instance_id}` has no native context compaction")
+        # A cold resume can replace a historical fallback window. Leave the actual usage
+        # untouched until the normal turn reports its own window on this connection.
+        if (inp.extras.get("recheck_window") and inp.native_session_id and inp.model
+                and self._adapter.is_thread_unloaded(inp.native_session_id, inp.model, inp.mcp_profile) is True):
+            return {"thread_id": inp.native_session_id, "compact_skipped": True, "prompt_delivered": False}
         extras = {"slash_command": dict(slash_payload or {}), "on_mutating_send": before_send,
                   "automatic_compact": True}
         return run_turn(self, dataclasses.replace(inp, prompt="/compact", attachments=(), extras=extras), callbacks)

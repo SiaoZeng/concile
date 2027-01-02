@@ -1,5 +1,6 @@
 """Evidence boundaries for goals, session counters and context requests."""
 
+import json
 import sys
 from pathlib import Path
 
@@ -7,6 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from concile.codex_adapter import CodexTurnError
 from concile.dispatch_models import SendRequest
 from concile.event_log import EventLog
 from concile.orchestrator import ConcileOrchestrator
@@ -73,6 +75,32 @@ def test_session_costs_and_failed_attempt(room):
     checkpoint = next(e for e in orch.log.list_events(rid) if e["metadata"].get("partial_checkpoint"))
     assert checkpoint["metadata"]["cost_usd"] == pytest.approx(0.1)
     assert orch.log.get_seat_session(rid, "alpha")["last_usage"]["session_cost_usd"] == 0.5
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_failed_turn_evidence_distinguishes_projection_and_receipt(room, confirmed, monkeypatch):
+    orch, rid, _ = room
+    records = []
+    monkeypatch.setattr("concile.turns.seat_turn.logger.info", lambda fmt, *args: records.append(fmt % args))
+
+    def fail(*args, **kw):
+        if confirmed:
+            kw["on_context_delivered"]()
+        raise CodexTurnError("declined", error_info={"cyberPolicy": {"detail": "private"}},
+                             partial_text="private", turn_id="private" if confirmed else "")
+
+    orch.codex.run_turn = fail
+    result = orch.send_message(SendRequest(room_id=rid, prompt="@beta private", wait_seconds=5))
+    run = orch.log.get_run(result["run"]["run_id"])
+    diag = run["seat_states"]["beta"]["failure_diagnostics"]
+    question = next(e for e in orch.log.list_events(rid) if e["kind"] == "question")
+    assert diag["projected_seqs"] == [question["seq"]]
+    assert diag["context_confirmed"] is confirmed
+    assert diag["turn_identified"] is confirmed
+    assert diag["provider_code"] == "cyberPolicy"
+    record, = [r for r in records if r.startswith("turn_failure ")]
+    assert "private" not in record and "private" not in json.dumps(diag)
+    assert json.loads(record.split(" ", 1)[1])["run_id"] == run["run_id"]
 
 
 def test_native_goal_counts_only_its_own_tokens(room):
