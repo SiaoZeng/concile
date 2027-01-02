@@ -406,6 +406,7 @@ const EN = {
   'composer.routeGroup': '{slashTag}To {names}',
   'composer.routeBusySuffix': ' · ⏳ {busy} still working (will queue)',
   'composer.routeLiveSteerSuffix': ' · ⚡ live-steers {seat}',
+  'composer.routeSteerPending': ' · Reaches {seat} in the current turn if possible, otherwise in a follow-up',
   'composer.routeGoalSerialWarn': ' · ⏳ serial in shared folder (/worktree enable for parallel)',
   'composer.routeQueuedNoteSuffix': ' · 📝 attaches as pre-turn note for queued {queued}',
   'composer.slashGoalClear': '⚡ /goal clear (Codex thread/goal/clear) · ',
@@ -445,7 +446,7 @@ const EN = {
   'msg.queuedNoteTag': '📝 Queued note',
   'msg.queuedNoteAdded': 'Queued note attached for @{seat}',
   'msg.steerSent': 'Live steering sent to @{seat}',
-  'msg.draftMovedToComposer': '@{seat} started — draft moved to composer',
+  'msg.draftMovedToComposer': 'Draft for @{seat} moved to the message field',
 
   // Markdown
   'md.imageFallback': 'Image',
@@ -946,6 +947,7 @@ const ZH_TW: Record<UiKey, string> = {
   'composer.routeGroup': '{slashTag}傳送給 {names}',
   'composer.routeBusySuffix': ' · ⏳ {busy} 執行中（將自動排隊）',
   'composer.routeLiveSteerSuffix': ' · ⚡ 即時引導 {seat}',
+  'composer.routeSteerPending': ' · 若可行，將在本回合送達 {seat}，否則將於後續回合送達',
   'composer.routeGoalSerialWarn': ' · ⏳ 共用資料夾將依序執行（/worktree enable 可平行）',
   'composer.routeQueuedNoteSuffix': ' · 📝 將附加為 {queued} 回合開始前的補充說明',
   'composer.slashGoalClear': '⚡ /goal clear（Codex thread/goal/clear）· ',
@@ -985,7 +987,7 @@ const ZH_TW: Record<UiKey, string> = {
   'msg.queuedNoteTag': '📝 預先補充',
   'msg.queuedNoteAdded': '已附加 @{seat} 的預先補充',
   'msg.steerSent': '已即時引導 @{seat}',
-  'msg.draftMovedToComposer': '@{seat} 已開始執行 — 草稿已移至輸入框',
+  'msg.draftMovedToComposer': '給 @{seat} 的草稿已移至輸入框',
 
   // Markdown
   'md.imageFallback': '圖片',
@@ -1483,6 +1485,7 @@ const DE: Record<UiKey, string> = {
   'composer.routeGroup': '{slashTag}An {names}',
   'composer.routeBusySuffix': ' · ⏳ {busy} arbeitet noch (wird eingereiht)',
   'composer.routeLiveSteerSuffix': ' · ⚡ steuert {seat} live',
+  'composer.routeSteerPending': ' · Wenn möglich im laufenden Turn an {seat}, sonst als Folgenachricht',
   'composer.routeGoalSerialWarn': ' · ⏳ seriell im gemeinsamen Ordner (/worktree enable für parallel)',
   'composer.routeQueuedNoteSuffix': ' · 📝 wird als Hinweis vor Turn-Start an {queued} angehängt',
   'composer.slashGoalClear': '⚡ /goal clear (Codex thread/goal/clear) · ',
@@ -1522,7 +1525,7 @@ const DE: Record<UiKey, string> = {
   'msg.queuedNoteTag': '📝 Vorgemerkter Hinweis',
   'msg.queuedNoteAdded': 'Hinweis für @{seat} vorgemerkt',
   'msg.steerSent': 'Live-Steer an @{seat} gesendet',
-  'msg.draftMovedToComposer': '@{seat} gestartet — Entwurf ins Eingabefeld verschoben',
+  'msg.draftMovedToComposer': 'Entwurf für @{seat} ins Eingabefeld verschoben',
 
   // Markdown
   'md.imageFallback': 'Bild',

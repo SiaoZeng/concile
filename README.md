@@ -11,7 +11,7 @@ for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-3776AB)](#)
 [![Protocol](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
-[![UI Bundle](https://img.shields.io/badge/UI%20bundle-513.9%20KiB%20CSP--safe-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc)
+[![UI Bundle](https://img.shields.io/badge/UI%20bundle-518.5%20KiB%20CSP--safe-orange)](docs/ARCHITECTURE.md#8-frontend-uisrc)
 [![CI](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SiaoZeng/concile/actions/workflows/ci.yml)
 
 <p>
@@ -42,7 +42,9 @@ Click a local `file://` link to see the full path, then choose **Copy** or **Ope
 | **Group chat** | Active agents reply in parallel or in sequence. Start with an exact `@handle` to choose the recipient. A reply starting with one peer address requests another turn. Once the queue is empty the chat goes idle, even at ∞. |
 | **Manual** | The selected agents answer for one round. |
 
-In the agent settings, choose **Parallel** for independent tasks. Each selected agent starts from the same question. A leading peer request is delivered after the round and can cost another call. Choose **Serial** when agents need earlier replies or edit the same files. Parallel execution does not isolate edits in a shared folder.
+In the agent settings, choose **Parallel** for independent tasks. Each selected agent starts from the same question. In Group chat, a leading peer request is delivered after the round and can cost another call. Choose **Serial** when agents need earlier replies or edit the same files. Parallel execution does not isolate edits in a shared folder.
+
+**Live handoffs.** In **Until Done** with two or more agents in parallel chat, an agent can send a standalone line such as `[CONCILE_STATUS status=handoff to=@astra reason="Review the migration"]` while still writing. Use the exact enabled handle. A free agent can start immediately. A busy agent receives pending requests together on its next turn. Chat shows the request and confirms when its provider accepts the context. Delivery does not guarantee an answer. Live requests can incur charges and count toward the round limit. Duplicate markers and immediate bounce-backs are suppressed; Stop ends pending live handoffs cleanly.
 
 New Group chat messages wait in room order. The current round finishes before the next message starts. A new message takes priority over further automatic handoffs. The composer shows when a targeted message will instead guide a waiting or active agent.
 
@@ -63,7 +65,7 @@ When Auto pauses, choose **Reply** to edit your message and check the recipients
 - **Zero External Python Runtime Dependencies:** Runs cleanly on pure **Python 3.9+ stdlib** and ships a pre-built, single-file, zero-network UI (`ui/dist/concile.html`, strict CSP `default-src 'none'`).
 - **Context management** includes native auto-compaction for long sessions. Codex defaults to [hybrid compaction](docs/compaction-strategies.md). Concile checks the thread before sending waiting input and follows active native goals.
 - Rooms with older records show a read-only **Work archive** in provider settings. Archived entries cannot pause a run. Finishing an external process alone does not restart an idle conversation.
-- **Model context** — Set the requested Codex window, an Antigravity ACP budget and [automatic compaction thresholds](docs/compaction-strategies.md) by provider instance and model. The context indicator shows the last window reported by the provider.
+- **Model context** — Set the requested Codex window, an Antigravity ACP budget and [automatic compaction thresholds](docs/compaction-strategies.md) by provider instance and model. When both model and window are specified, Concile checks the model ID with the active Codex server before sending. The context indicator shows the last window reported by the provider.
 - Interactive ACP Autopilot turns warn after five quiet minutes and pause after fifteen without progress. Active tools and pending approvals are exempt. Set `CONCILE_IDLE_TIMEOUT=0` to allow extended silence.
 - When a seat explicitly requests discussion or hands work to a busy peer in a different round, Autopilot tries live steering where supported. After 15 minutes it reports the delay or lets the requester take one independent step within the round limit. The busy turn keeps running. Set `CONCILE_AUTOPILOT_DISCUSS_WAIT_S=0` to disable this deadline.
 - **Built-in Live Multilingual UI (`EN` / `DE` / `zh-TW`):** Instant language switching in the header (`EN` / `DE` / `繁中`), via `?lang=en|de|zh-TW`, Hermes `/concile lang <locale>`, or `CONCILE_LANG`.
@@ -145,7 +147,7 @@ See [docs/INSTALLATION.md](docs/INSTALLATION.md#5-runtime-tuning-lean-mcp-diet--
 
 New rooms start in **`Turbo / Full-Access`**. Existing rooms keep their saved modes. Switching providers preserves the requested access level. If the policy blocks that mode, the seat stays blocked until you choose a supported mode. Granting more access requires a separate edit.
 
-- **Antigravity (`agy` CLI):** Gemini 4 / Claude models, `read-only` (stream-json sandbox rules and ACP live permissions differ), `turbo` Turn-1 warm `stream-json` pool, `--effort`, native `/goal` start (`workspace-edit` blocked without stdio approval bridge).
+- **Antigravity (`agy` CLI):** Gemini 4 / Gemini Helium / Claude models, `read-only` (stream-json sandbox rules and ACP live permissions differ), `turbo` Turn-1 warm `stream-json` pool, `--effort`, native `/goal` start (`workspace-edit` blocked without stdio approval bridge).
 - **ChatGPT / Codex (`codex app-server`):** GPT-5.x / 6.x, reasoning effort, native `/goal` lifecycle (clean `usage_limited` lease release on quota limits), `/compact`, `/review`, `/fork`, `/grill-me`, live `/steer`, attachments, Lean/Full MCP override routing (`full-access`).
 - **Claude Code (`claude` CLI):** [Automatic or fixed model versions and per-reply model IDs](docs/PROVIDERS_AND_SLASH.md#claude-code-models), **verified `read-only`** (`--restricted --strict-mcp-config`), **verified bidirectional `workspace-edit`** approval bridge, `full-access`, native `/goal`, `--max-budget-usd`, `--fork-session`.
 - **Pi Coding Agent (`pi --mode rpc`):** **Verified `read-only`** (`--tools read,grep,find,ls --no-mcp --no-extensions`), persistent RPC stream, native live `/steer`, warm LRU+TTL pool.
@@ -164,6 +166,7 @@ Full provider capability matrix, provider instances, retry policy and every slas
   - Goals: `/goal`, `/goal status|pause|resume|budget|clear`
   - Session & History: `/fork`, `/rewind [seq] [chat|files]`, `/clear`, `/compact`, `/btw`
   - Control & Automation: `/steer`, `/schedule list|once|cron|pause|resume|delete`, `/review`, `/discuss`, `/stop`
+  - Use `@antigravity /steer <hint>` during a live ACP turn. Once that seat finishes, send a regular `@antigravity` message to start a follow-up. A busy peer does not keep the turn open.
   - Inspection & Config: `/plan`, `/grill-me`, `/boost`, `/diff`, `/context`, `/usage`, `/tasks`, `/add-dir`, `/worktree`, `/model`, `/effort`, `/mode`, `/skills`, `/agents`, `/mcp`, `/hooks`
   - Structured Workflows: `/teamwork`, `/swarm`, `/research`, `/brainstorm`, `/learn`, `/alien-science`
 - **Per-Seat Git Worktree Isolation:** Parallel writers work in detached Git worktrees on identical `base_commit`, with SHA-256 verified `preview_patch` → `apply_patch` drift protection and clean-only pruning.
@@ -177,7 +180,7 @@ Full provider capability matrix, provider instances, retry policy and every slas
 
 | Metric (benchmark baseline of 1.3.0) | Value |
 |---|---:|
-| Single-file UI bundle (`ui/dist/concile.html`) | **`513.9 KiB`** (budget `520 KiB`) |
+| Single-file UI bundle (`ui/dist/concile.html`) | **`518.5 KiB`** (budget `520 KiB`) |
 | 2-seat parallel turn overhead (mock providers) | **`4.0 ms`** / `25` write transactions |
 | 4-seat parallel turn overhead (mock providers) | **`7.8 ms`** / `46` write transactions |
 | Autopilot, 2 seats × 2 rounds | **`10.0 ms`** / `52` write transactions |

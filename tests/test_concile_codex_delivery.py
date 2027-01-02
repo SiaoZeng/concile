@@ -23,6 +23,53 @@ def client_with_tracker(*, budget=None):
     return client, tracker
 
 
+@pytest.mark.parametrize("info,expected", [
+    ("cyberPolicy", "cyberPolicy"), ({"cyberPolicy": {"detail": "private"}}, "cyberPolicy"),
+    ("private", "unknown"), ({"private": {}}, "unknown"), (None, "unreported"),
+])
+def test_failed_turn_keeps_only_correlated_protocol_evidence(info, expected):
+    client = CodexAppServerClient(codex_bin="/bin/false")
+    client.connect = lambda: "fake"
+    client._request = lambda method, params, timeout: {"thread": {"id": "th"}} if method == "thread/start" else {
+        "turn": {"id": "t"}}
+
+    def finish(thread, turn):
+        frame = {"threadId": thread, "turnId": turn}
+        for _ in range(20):
+            client._handle_notification("item/started", {**frame, "item": {"type": "agentMessage"}})
+        client._handle_notification("item/completed", {**frame, "item": {
+            "type": "commandExecution", "command": "private", "aggregatedOutput": "private"}})
+        client._handle_notification("item/started", {**frame, "item": {"type": "private"}})
+        client._handle_notification("item/started", {**frame, "turnId": "other", "item": {"type": "fileChange"}})
+        client._handle_notification("error", {**frame, "error": {"message": "failed", "codexErrorInfo": info}})
+        client._handle_notification("turn/completed", {**frame, "turn": {
+            "id": turn, "status": "failed", "error": {"message": "failed"}}})
+
+    with pytest.raises(CodexTurnError) as caught:
+        client.run_turn("private", sandbox="danger-full-access", on_turn_started=finish, timeout=2)
+    evidence = codex_failure(caught.value).diagnostics
+    assert evidence["provider_code"] == expected
+    assert evidence["stage"] == "turn_failed"
+    assert len(evidence["recent_items"]) == 12
+    assert evidence["recent_items"][-1]["event"] == "commandExecution/completed"
+    assert evidence["recent_items"][-1]["elapsed_ms"] >= 0
+    assert "private" not in json.dumps(evidence)
+
+
+def test_diagnostics_do_not_mix_retries_or_native_goal_children():
+    client, tracker = client_with_tracker()
+    frame = {"threadId": "th", "turnId": "t"}
+    client._handle_notification("error", {**frame, "willRetry": True,
+                                         "error": {"message": "retry", "codexErrorInfo": "serverOverloaded"}})
+    assert tracker.error_info is None
+    client._handle_notification("item/started", {**frame, "item": {"type": "agentMessage"}})
+    assert tracker.recent_items
+    client._handle_notification("turn/completed", {"threadId": "th", "turn": {"id": "t", "status": "completed"}})
+    client._handle_notification("turn/started", {"threadId": "th", "turn": {"id": "child"}})
+    client._handle_notification("item/completed", {**frame, "item": {"type": "agentMessage"}})
+    assert tracker.turn_id == "child" and not tracker.recent_items
+
+
 def test_account_telemetry_cannot_keep_an_idle_turn_alive(monkeypatch):
     now = [1.0]
     monkeypatch.setattr(codex_adapter, "time", types.SimpleNamespace(monotonic=lambda: now[0]))
@@ -81,7 +128,7 @@ def test_codex_model_reroute_requires_a_matching_turn():
     assert out["model_reroute_reason"] == "policy"
 
 
-@pytest.mark.parametrize("version", ["0.171.0", "0.177.3"])
+@pytest.mark.parametrize("version", ["0.171.0", "0.177.3", "0.179.0"])
 def test_codex_supported_protocol_fixtures(version):
     path = Path(__file__).parent / "fixtures" / f"codex-{version}.json"
     fixture = json.loads(path.read_text())
@@ -89,6 +136,9 @@ def test_codex_supported_protocol_fixtures(version):
     for method, required in fixture["required"].items():
         assert method in protocol.CLIENT_REQUESTS
         assert protocol.schema.CLIENT_REQUESTS_PARAMS[method][0] == tuple(required)
+    for method, required in fixture.get("server_requests", {}).items():
+        assert method in protocol.SERVER_REQUESTS
+        assert protocol.schema.SERVER_REQUESTS_PARAMS[method][0] == tuple(required)
     for method, required in fixture.get("notifications", {}).items():
         assert method in protocol.SERVER_NOTIFICATIONS
         assert protocol.schema.SERVER_NOTIFICATIONS_PARAMS[method][0] == tuple(required)

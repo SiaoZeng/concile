@@ -55,6 +55,79 @@ def _compact_notes(log, rid):
     return [e["metadata"] for e in log.list_events(rid) if "auto_compact" in e["metadata"]]
 
 
+@pytest.mark.parametrize("state,used,cap,should_compact", [
+    ("notLoaded", 216802, 0, False),
+    ("idle", 216802, 0, True),
+    ("notLoaded", 232560, 0, True),  # emergency threshold
+    ("notLoaded", 216802, 200000, True),
+])
+def test_window_after_restart_waits_for_fresh_measurement_only_when_safe(tmp_path, monkeypatch, state, used, cap, should_compact):
+    from concile.codex_adapter import CodexAdapter
+
+    model = "gpt-6.3-astra"
+    adapter = CodexAdapter(codex_bin="/bin/false")
+    log = EventLog(tmp_path / "room.db")
+    orch = ConcileOrchestrator(log, codex=adapter)
+    client = adapter._client
+    calls = []
+    catalog_ready = should_compact
+    monkeypatch.setattr(client, "connect", lambda: "codex_app_server_stdio")
+
+    def rpc(method, params, timeout):
+        calls.append(method)
+        if method == "model/list":
+            return {"data": [{"model": model}] if catalog_ready else []}
+        if method == "thread/read":
+            return {"thread": {"id": "th", "model": model, "status": {"type": state}}}
+        if method == "thread/resume":
+            assert params["config"] == {"model_context_window": 872000}
+            return {"thread": {"id": "th", "status": {"type": "idle"}, "turns": []}}
+        if method == "thread/goal/get":
+            return {"goal": None}
+        assert method in ("thread/compact/start", "turn/start")
+        compact = method == "thread/compact/start"
+        tid = "compaction" if compact else "reply"
+        item = {"type": "contextCompaction"} if compact else {"type": "agentMessage", "text": "ok"}
+        turn = {"id": tid, "status": "completed", "items": [item]}
+        client._handle_notification("turn/started", {"threadId": "th", "turn": {"id": tid}})
+        if not compact:
+            if not should_compact:
+                assert params["input"][0]["text"].count("Original pending question") == 1
+            assert log.get_seat_session(rid, "astra")["last_usage"]["modelContextWindow"] == 258400
+            client._handle_notification("thread/tokenUsage/updated", {"threadId": "th", "turnId": tid,
+                                        "tokenUsage": {"modelContextWindow": 828400, "last": {"totalTokens": 220000}}})
+        client._handle_notification("item/completed", {"threadId": "th", "turnId": tid, "item": item})
+        client._handle_notification("turn/completed", {"threadId": "th", "turn": turn})
+        return {"turn": turn}
+
+    monkeypatch.setattr(client, "_request", rpc)
+    try:
+        orch.save_provider_instance(instance_id="codex", driver="codex", config={
+            "context_profiles": {model: {"window_tokens": 872000, "active_tokens": cap}}})
+        rid = log.create_room(title="Window", workspace_path=str(tmp_path), seat_configs=[
+            {"handle": "astra", "provider": "codex", "model": model, "access_mode": "full-access", "enabled": True}],
+            default_access_mode="full-access", auto_compact=True)["room_id"]
+        log.upsert_seat_session(rid, "astra", external_thread_id="th", transport="codex_app_server_stdio")
+        log.update_seat_session_meta(rid, "astra", last_usage={"modelContextWindow": 258400, "last": {"totalTokens": used}})
+        if not catalog_ready:
+            blocked = orch.send_message(SendRequest(room_id=rid, prompt="Original pending question", wait_seconds=10))["run"]
+            assert blocked["status"] == "error"
+            assert not log.get_seat_session(rid, "astra")["delivered_seqs"]
+            assert calls == ["thread/read", "model/list"]
+            catalog_ready = True
+        run = orch.send_message(SendRequest(room_id=rid, prompt="Continue", wait_seconds=10))["run"]
+        assert run["status"] == "completed"
+        assert calls.count("thread/compact/start") == int(should_compact)
+        assert calls.count("turn/start") == 1
+        usage = log.get_seat_session(rid, "astra")["last_usage"]
+        assert usage["modelContextWindow"] == 828400
+        assert ("compact_baseline" in usage) == should_compact
+        assert "compact_failed_at" not in usage
+    finally:
+        orch.close()
+        log.close()
+
+
 @pytest.mark.parametrize("error", [
     TurnTimeoutError("compaction deadline", thread_id="thread", turn_id="compact-turn", outcome_unknown=True),
     TurnExecutionError("compact ACK lost", thread_id="thread", outcome_unknown=True),

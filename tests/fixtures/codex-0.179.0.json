@@ -1,0 +1,59 @@
+{
+  "version": "codex-cli 0.179.0",
+  "source": "https://github.com/openai/codex/tree/rust-v0.179.0/codex-rs/app-server-protocol/schema/json",
+  "required": {
+    "account/rateLimits/read": [],
+    "account/read": [],
+    "initialize": ["clientInfo"],
+    "model/list": [],
+    "review/start": ["target", "threadId"],
+    "skills/list": [],
+    "thread/compact/start": ["threadId"],
+    "thread/fork": ["threadId"],
+    "thread/goal/clear": ["threadId"],
+    "thread/goal/get": ["threadId"],
+    "thread/goal/set": ["threadId"],
+    "thread/items/list": ["threadId"],
+    "thread/read": ["threadId"],
+    "thread/resume": ["threadId"],
+    "thread/start": [],
+    "thread/turns/list": ["threadId"],
+    "turn/interrupt": ["threadId", "turnId"],
+    "turn/start": ["input", "threadId"],
+    "turn/steer": ["expectedTurnId", "input", "threadId"]
+  },
+  "server_requests": {
+    "item/commandExecution/requestApproval": ["itemId", "startedAtMs", "threadId", "turnId"],
+    "item/fileChange/requestApproval": ["itemId", "startedAtMs", "threadId", "turnId"],
+    "item/permissions/requestApproval": ["cwd", "itemId", "permissions", "startedAtMs", "threadId", "turnId"],
+    "item/tool/requestUserInput": ["isBlocking", "itemId", "questions", "threadId", "turnId"],
+    "mcpServer/elicitation/request": ["serverName", "threadId"]
+  },
+  "limit_errors": [
+    "usageLimitExceeded",
+    "apiKeySpendLimitExceeded",
+    "projectSpendLimitExceeded",
+    "organizationSpendLimitExceeded",
+    "gatewaySpendLimitExceeded",
+    "rateLimitExceeded"
+  ],
+  "notifications": {
+    "account/rateLimits/updated": ["rateLimits"],
+    "error": ["error", "threadId", "turnId", "willRetry"],
+    "item/agentMessage/delta": ["delta", "itemId", "threadId", "turnId"],
+    "item/completed": ["completedAtMs", "item", "threadId", "turnId"],
+    "item/reasoning/summaryTextDelta": ["delta", "itemId", "summaryIndex", "threadId", "turnId"],
+    "item/reasoning/textDelta": ["contentIndex", "delta", "itemId", "threadId", "turnId"],
+    "item/started": ["item", "startedAtMs", "threadId", "turnId"],
+    "model/rerouted": ["fromModel", "reason", "threadId", "toModel", "turnId"],
+    "serverRequest/resolved": ["requestId", "threadId"],
+    "thread/goal/cleared": ["threadId"],
+    "thread/goal/updated": ["goal", "threadId"],
+    "thread/status/changed": ["status", "threadId"],
+    "thread/tokenUsage/updated": ["threadId", "tokenUsage", "turnId"],
+    "turn/completed": ["threadId", "turn"],
+    "turn/diff/updated": ["diff", "threadId", "turnId"],
+    "turn/plan/updated": ["plan", "threadId", "turnId"],
+    "turn/started": ["threadId", "turn"]
+  }
+}

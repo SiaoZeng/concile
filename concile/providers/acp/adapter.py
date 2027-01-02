@@ -56,7 +56,7 @@ from concile.providers.acp.policy import (
     tool_call_of,
 )
 from concile.providers.acp.wire import ACP_PROTOCOL_VERSION
-from concile.providers.base import QuietActivity
+from concile.providers.base import QuietActivity, SteerUnavailable
 from concile.providers.drivers import ACP_FLAVORS
 from concile.providers.pool import GROUP_ACP, Lease, PoolBinding, SessionBusyError, SessionPool
 from concile.providers.transport.rpc_connection import (
@@ -1217,16 +1217,16 @@ class AcpClient:
             tracker = self._turns_by_session.get(clean_sid)
             post_settle = self._flavor.post_settle_continuation
         if not steering:
-            raise RuntimeError(f"ACP provider `{self._provider_id}` does not support mid-turn steering "
+            raise SteerUnavailable(f"ACP provider `{self._provider_id}` does not support mid-turn steering "
                                "(`_meta.steering.supported` is False).")
         if not self.is_connected():
-            raise RuntimeError(f"ACP provider `{self._provider_id}` is not connected.")
+            raise SteerUnavailable(f"ACP provider `{self._provider_id}` is not connected.")
         if not clean_sid:
             raise ValueError("session_id is required for ACP steering.")
         if tracker is None and (steering == "prompt" or post_settle):
             # A steering prompt only belongs to a running turn: sent after settlement it would be a detached new
             # prompt whose reply no turn owns (and, for post-settle flavors, would read as a continuation).
-            raise RuntimeError(f"No active ACP ({self._provider_id}) turn on session `{clean_sid}` to steer.")
+            raise SteerUnavailable(f"No active ACP ({self._provider_id}) turn on session `{clean_sid}` to steer.")
         if steering == "prompt" and tracker is not None:
             self._send_prompt(clean_sid, tracker, text)
             tracker.touch()
@@ -1252,7 +1252,7 @@ class AcpClient:
         slot = _PromptSlot()
         with self._state_lock:
             if self._turns_by_session.get(sid) is not tracker:
-                raise RuntimeError(f"ACP ({self._provider_id}) turn on session `{sid}` settled before it could be steered.")
+                raise SteerUnavailable(f"ACP ({self._provider_id}) turn on session `{sid}` settled before it could be steered.")
             previous = tracker.swap_slot(slot)
             conn = self._conn
         try:

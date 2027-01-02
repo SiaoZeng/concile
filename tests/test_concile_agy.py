@@ -47,6 +47,35 @@ def test_parse_agy_models_groups_efforts():
     assert neon["effortModelMap"]["xhigh"] == "gemini-4-neon-xhigh"
 
 
+def test_helium_aligned_catalog_matches_offline_efforts_and_acp_ids(tmp_path):
+    from concile.agy_profile import split_agy_model_effort
+
+    # Google documents space-aligned columns as well as the tabbed output used above.
+    raw = (
+        "MODEL                      DISPLAY NAME\n"
+        "Fetching models...  Please wait\n"
+        "invalid-high               Example (Low)\n"
+        "gemini-helium-xhigh        Gemini Helium (XHigh)\n"
+        "gemini-helium-high         Gemini Helium (High)\n"
+        "gemini-helium-medium       Gemini Helium (Medium)\n"
+        "gemini-helium-low          Gemini Helium (Low)\n"
+    )
+    helium, = parse_agy_models_output(raw)
+    assert helium["id"] == "gemini-helium"
+    assert helium["displayName"] == "Gemini Helium"
+    assert helium["defaultEffort"] == "high"
+    assert helium["efforts"] == ["low", "medium", "high", "xhigh"]
+    adapter = AgyAdapter(agy_bin=str(tmp_path / "missing-agy"))
+    try:
+        assert helium in adapter.list_models()
+        for effort in helium["efforts"]:
+            full_id = adapter.resolve_model_id("gemini-helium", effort)
+            assert full_id == f"gemini-helium-{effort}"
+            assert split_agy_model_effort(full_id) == ("gemini-helium", effort)
+    finally:
+        adapter.close()
+
+
 def test_agy_adapter_streams_text_thinking_and_turbo_flags(tmp_path):
     fake_bin = tmp_path / "fake_agy"
     fake_bin.write_text(f"#!{sys.executable}\n{FAKE_AGY_SCRIPT}", encoding="utf-8")

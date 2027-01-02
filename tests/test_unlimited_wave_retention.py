@@ -17,7 +17,7 @@ def _wave(kind, number, handles=("a",)):
         targets=[{"handle": h, "enabled": True} for h in handles], all_enabled_handles=handles,
         ap_session=AutopilotSession(threading.Event(), threading.Event(), list(handles)),
         seat_scopes={h: ("",) for h in handles}, cancel_ev=threading.Event(), writers=[],
-        res_lock=threading.Lock(), results=[],
+        res_lock=threading.Lock(), results=[], strict_serial=False, addressed={}, live_receipts={},
     )
     wave = WaveRunner(Mock(), ctx, kind)
     wave.finalize = Mock()

@@ -596,10 +596,36 @@ def _fake_cli(tmp_path: Path, name: str, version_line: str) -> Path:
     return path
 
 
+@pytest.mark.parametrize(("key", "output", "version"), [
+    ("antigravity", "1.6.1", "1.6.1"),
+    ("codex", "codex-cli 0.177.3", "0.177.3"),
+    ("claude", "2.1.330 (Claude Code)", "2.1.330"),
+    ("pi", "1.10.0", "1.10.0"),
+    ("opencode", "opencode v2.5.1", "2.5.1"),
+    ("opencode", "2.3.0", "2.3.0"),
+    ("opencode", "v2.3.0", "2.3.0"),
+    ("hermes", "Hermes Agent v1.0.0+458.gc2d01ea (2026.9.24) · upstream c2d01eaf", "1.0.0"),
+])
+def test_compat_cli_version_output(key, output, version):
+    rating = compat.rate(key, output)
+    assert rating.status == "supported" and rating.version == version
+
+
+def test_compat_opencode_prefixed_version_enforces_minimum(tmp_path, monkeypatch):
+    cli = _fake_cli(tmp_path, "opencode", "opencode v2.2.9")
+    monkeypatch.setenv("CONCILE_OPENCODE_BIN", str(cli))
+    spec = default_instance_spec("opencode")
+    old = build_instance(spec, probe=True)
+    assert isinstance(old, Unavailable) and "unsupported" in old.reason and "2.3.0" in old.reason
+    _fake_cli(tmp_path, "opencode", "opencode v2.3.0")
+    current = build_instance(spec, probe=True)
+    assert isinstance(current, Instance) and current.probe.version == "2.3.0"
+    assert compat.rate("opencode", "other v2.5.1").status == "unknown"
+
+
 def test_compat_rating_and_min_versions():
     assert compat.bundled_min_versions() == slash_commands._PROVIDER_MIN_VERSIONS
     assert compat.rate("codex", "codex-cli 0.171.0").status == "supported"
-    assert compat.rate("claude", "2.1.330 (Claude Code)").version == "2.1.330"
     assert compat.rate("hermes", "0.23.0+14676.gd8601da").status == "supported"
     low = compat.rate("codex", "codex-cli 0.150.0")
     assert low.status == "unsupported" and not low.startable and "0.171.0" in low.reason

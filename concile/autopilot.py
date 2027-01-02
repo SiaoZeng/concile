@@ -942,6 +942,17 @@ def _safe_num(val: Any) -> float:
         return 0.0
 
 
+def recheck_on_cold_resume(usage: Dict[str, Any], profile: ContextProfile) -> bool:
+    """A cold provider can renegotiate when the entire old window fits below the requested
+    trigger. An explicit cap or emergency pressure always takes precedence."""
+    window = _safe_num(usage.get("modelContextWindow") or usage.get("context_window"))
+    last = usage.get("last")
+    used = _safe_num(last.get("totalTokens", last.get("inputTokens"))) if isinstance(last, dict) else 0
+    return bool(profile.window_tokens and 0 < window * 100 < profile.window_tokens * profile.compact_percent
+                and 0 < used * 100 < window * DEFAULT_COMPACT_EMERGENCY_PCT
+                and (not profile.active_tokens or used < profile.active_tokens))
+
+
 def should_auto_compact(
     provider: Union[str, Capabilities],
     last_usage: Optional[Dict[str, Any]],

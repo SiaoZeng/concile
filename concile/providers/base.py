@@ -51,6 +51,7 @@ __all__ = [
     "SeatRef",
     "SeatSession",
     "SessionBound",
+    "SteerUnavailable",
     "SteerUnsupported",
     "SteerUpdated",
     "TextSnapshot",
@@ -260,6 +261,8 @@ class ProviderFailure:
     code: Optional[str] = None
     retryable: bool = False
     reset_at: Optional[float] = None  # epoch seconds when a usage limit resets, if the provider said so
+    # Only driver-owned enums and counters. Never include provider payloads or user content.
+    diagnostics: Optional[Mapping[str, Any]] = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.cls not in FAILURE_CLASSES:
@@ -406,6 +409,10 @@ class SessionWriterConflict(RuntimeError):
         super().__init__(message)
         self.session_id = session_id
         self.fork_completed = fork_completed
+
+
+class SteerUnavailable(RuntimeError):
+    """The native turn cannot take guidance. No steering request was written."""
 
 
 class SteerUnsupported(ValueError):

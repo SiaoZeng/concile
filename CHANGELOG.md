@@ -13,11 +13,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - [Desktop navigation](docs/desktop-entrypoints.md) now advertises global and thread entrypoints for OpenAI and MCP Apps hosts and requests the side panel in Claude Desktop. Antigravity retains its global and auxiliary views.
 - A confirmed Stop can release a cancelled Antigravity ACP goal after checkpoint review. The next regular chat can include the interrupted answer within the normal context budget. Seats stopped before their first turn no longer leave a reserved goal blocking recovery.
 
+- Antigravity steering checks the active seat and ACP turn even while a peer is busy. A local refusal records a failed request, and the inline editor preserves the hint if the turn ends during submission.
+- The OpenCode version check accepts prefixed output such as `opencode v2.6.6`. The Antigravity model parser handles aligned tables and includes Gemini Helium in the offline catalog.
+- The Codex app-server contract now covers 0.179.0. Concile treats `gatewaySpendLimitExceeded` as a usage limit and avoids retrying it as a transient failure.
+
+- Codex seats with an explicit model and context window check the active server's model catalog before sending. On a cold resume, Concile can defer an early automatic compaction caused by a much smaller historical window. [Context checks](docs/compaction-strategies.md#model-profiles)
+
 ### Changed
 
 - [Claude Code](docs/PROVIDERS_AND_SLASH.md#claude-code-models) now shows the version behind each automatic alias and offers fixed IDs from the installed CLI. Replies show the model that answered. Unsupported effort choices and known CLI version conflicts are flagged.
 
 - Compact chat updates skip seat and provider settings for other rooms. Opening a room still loads its full configuration.
+
+### Added
+
+- Parallel Until Done chats can dispatch an explicit handoff while the sender is still streaming. The transcript distinguishes pending requests, provider acknowledgements and unconfirmed delivery. Repeated markers and immediate return requests are suppressed.
+- [Codex failure diagnostics](docs/turn-failure-diagnostics.md) correlate a failed turn with the room messages prepared for it, delivery confirmation, recent protocol events and the provider error code. A later thread check has its own record.
 
 ## [1.6.0] — 2026-12-17
 

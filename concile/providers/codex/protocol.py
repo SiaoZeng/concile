@@ -30,6 +30,7 @@ ERROR_INFOS: Tuple[str, ...] = schema.ERROR_INFOS
 # `codexErrorInfo` values that mean the account hit a quota or rate limit (`ProviderFailure.cls == "usage_limit"`).
 SPEND_LIMIT_ERROR_INFOS: FrozenSet[str] = frozenset({
     "apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded",
+    "gatewaySpendLimitExceeded",
 })
 USAGE_LIMIT_ERROR_INFOS: FrozenSet[str] = SPEND_LIMIT_ERROR_INFOS | {"usageLimitExceeded", "rateLimitExceeded"}
 

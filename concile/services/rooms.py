@@ -18,6 +18,7 @@ from concile.i18n import keyed_error, t
 from concile.log import RateLimiter, get_logger
 from concile.orchestrator_common import strip_leading_target_mentions
 from concile.providers import registry
+from concile.providers.base import SteerUnavailable, SteerUnsupported
 from concile.providers.registry import Instance
 from concile.redaction import normalize_seat_handle, redact_text
 from concile.services.ports import AutopilotSessions, Instances, RoomWork
@@ -395,22 +396,27 @@ class RoomControlService:
                 expected_turn_id=expected_turn_id,
                 instance=inst,
             )
-        sess = self.log.get_seat_session(room_id, norm_h) or {} if norm_h else {}
-        ext_tid = str(sess.get("external_thread_id") or "")
         run_key = f"{room_id}:{norm_h}" if norm_h else ""
         # Negotiated steering is answered by the agent itself; a provider that never steers fails here.
         if not isinstance(inst, Instance) or inst.capabilities.mid_turn_steering == "never":
-            raise keyed_error(ValueError, "steer.err.unsupported", provider=provider)
-        if run_id:
-            with self._runs.steering_target(run_key, norm_h, run_id) as instance_id:
-                if not instance_id or instance_id != inst.instance_id:
-                    raise keyed_error(ValueError, "steer.err.stale_run")
+            raise keyed_error(SteerUnsupported, "steer.err.unsupported", provider=provider)
+        # Pin a manual /steer to its seat even when a peer keeps the room busy.
+        if not run_id and registry.requires_local_steering_target(inst):
+            with self._runs.lock:
+                run_id = (self._runs.active_seats.get(run_key) or {}).get("run_id", "")
+            if not run_id:
+                raise keyed_error(SteerUnsupported, "steer.err.unavailable", seat=norm_h)
+        target = (self._runs.steering_target(run_key, norm_h, run_id) if run_id
+                  else contextlib.nullcontext(inst.instance_id))
+        with target as instance_id:
+            if not instance_id or instance_id != inst.instance_id:
+                raise keyed_error(SteerUnsupported, "steer.err.stale_run")
+            sess = (self.log.get_seat_session(room_id, norm_h) or {}) if norm_h else {}
+            try:
                 res = registry.steer(inst, clean, room_id=room_id, seat=norm_h, run_id=run_id,
-                                     run_key=run_key, session_id=ext_tid)
-        else:
-            # A manual /steer without a run id addresses the current native session.
-            res = registry.steer(inst, clean, room_id=room_id, seat=norm_h, run_id="", run_key=run_key,
-                                 session_id=ext_tid)
+                                     run_key=run_key, session_id=str(sess.get("external_thread_id") or ""))
+            except SteerUnavailable as exc:
+                raise keyed_error(SteerUnsupported, "steer.err.unavailable", seat=norm_h) from exc
         ev = self.log.append_event(
             room_id,
             author_seat="user",

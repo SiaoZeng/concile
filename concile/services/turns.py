@@ -22,6 +22,7 @@ from operator import attrgetter
 from typing import Any, Callable, Dict, List, NoReturn, Optional, Sequence, Tuple, Union
 
 from concile.autopilot import (
+    recheck_on_cold_resume,
     should_auto_compact,
     with_compact_baseline,
     with_compact_failure_cooldown,
@@ -41,7 +42,7 @@ from concile.ledger_common import check_goal_budget_exhausted
 from concile.work_checks import WorkItemError, verify_check
 from concile.orchestrator_common import strip_leading_target_mentions
 from concile.providers import registry
-from concile.providers.base import SeatRef, TurnCallbacks, TurnInput
+from concile.providers.base import SeatRef, SteerUnsupported, TurnCallbacks, TurnInput
 from concile.providers.context_policy import context_profile
 from concile.providers.registry import Instance
 from concile.redaction import TurnCancelledError, redact_text
@@ -204,6 +205,7 @@ class TurnService:
                              effort=str(cfg.get("effort") or "medium"), native_session_id=ext_tid,
                              timeout_s=compact_timeout, idle_timeout_s=compact_timeout,
                              mcp_profile=str(room.get("mcp_profile") or "lean"),
+                             extras={"recheck_window": recheck_on_cold_resume(prev_usage, profile)},
                              cancellation_requested=cancellation_requested)
             comp_out = inst.open_session(SeatRef(room_id, handle)).compact(
                 turn, TurnCallbacks(on_status=on_status), before_send=_on_compact_send, slash_payload=compact_slash_dict)
@@ -503,7 +505,10 @@ class TurnService:
                 "steer": steer_res,
                 "run": self.log.get_run(steered_run),
             }
-        except (RuntimeError, ValueError):
+        except (RuntimeError, ValueError) as exc:
+            # A lost acknowledgement or persistence failure after injection must not start a second turn.
+            if registry.requires_local_steering_target(tgt_inst) and not isinstance(exc, SteerUnsupported):
+                raise
             # Turn ended or not yet steerable (e.g., pre-turn_id Codex window): fall through cleanly.
             logger.debug("live steer not possible; dispatching a regular turn instead", exc_info=True)
             return None
@@ -517,7 +522,10 @@ class TurnService:
         if slash is None:
             return None
         if slash.name != "goal":
-            return self._prepare_slash(spec, explicit_targets)
+            try:
+                return self._prepare_slash(spec, explicit_targets)
+            except SteerUnsupported as exc:
+                self._reject_send(spec.request, exc)
         return self._prepare_goal(spec)
 
     def _resolve_attachments(self, spec: WaveSpec) -> None:

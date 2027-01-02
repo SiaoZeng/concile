@@ -347,7 +347,7 @@ def test_enums_the_adapter_branches_on_exist() -> None:
     assert codex_adapter._HALTED_CODEX_GOAL_STATUSES <= {s.lower() for s in protocol.GOAL_STATUSES}
     assert protocol.USAGE_LIMIT_ERROR_INFOS == {"usageLimitExceeded", "rateLimitExceeded",
                                                 "apiKeySpendLimitExceeded", "projectSpendLimitExceeded",
-                                                "organizationSpendLimitExceeded"}
+                                                "organizationSpendLimitExceeded", "gatewaySpendLimitExceeded"}
     assert protocol.USAGE_LIMIT_ERROR_INFOS <= set(protocol.ERROR_INFOS)
 
 

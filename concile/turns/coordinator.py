@@ -51,6 +51,7 @@ from concile.autopilot import (
     normalize_auto_mode,
     parked_seat_note,
     result_signal,
+    round_cap_reached,
     round_cap_label,
     usage_limit_stop_decision,
 )
@@ -61,6 +62,9 @@ from concile.services.runtime import OrchestratorClosedError
 from concile.redaction import redact_text
 from concile.turns.done_relay import DoneRelay
 from concile.turns.effects import RoomDeletionRejected
+from concile.turns.group import permits_peer
+from concile.turns.live_handoff import LiveHandoffs, SETTLE_SECONDS
+from concile.turns.live_signals import LiveSignal, LiveSignalScanner
 from concile.turns.peer import PeerRequest, PeerWait, requests_from
 from concile.turns.waves import AutopilotSession, AutopilotSummary, WaveKind, WaveLaunch, WaveRunner, WaveSubmitError
 from concile.workspace_evidence import (
@@ -284,6 +288,8 @@ class AutopilotCoordinator:
         # Only streaming waves need fallback finalization at shutdown. Keeping settled
         # waves here would retain every reply and Future for an unlimited session.
         self._waves: Dict[str, WaveRunner] = {}
+        self.live = LiveHandoffs(host.log, self.room_id, self.locale)
+        self._signals: List[Tuple[float, str, LiveSignal, LiveSignalScanner]] = []
         self._stepping = True  # `start` owns the coordinator until the root wave runs
         self._dirty = False
 
@@ -323,8 +329,13 @@ class AutopilotCoordinator:
 
     def start_wave(self, wave: WaveRunner) -> None:
         """Register `wave` with the session, then start it. Raises what `WaveRunner.start` raises."""
+        if self.live.requests:
+            self.live.bind(wave.ctx)
         if wave.kind is WaveKind.STREAMING:
             wave.on_seat_done = self._on_seat_done
+            if (self.auto_mode == "complete" and wave.ctx.mode == "chat" and not wave.ctx.strict_serial
+                    and not wave.ctx.room.get("serial_writers") and not round_cap_reached(wave.round_num, self.max_rounds)):
+                wave.ctx.live_signal = self._on_signal
         else:
             wave.on_settled = self._on_wave_settled
         # Ownership first: an ultra-fast seat or a partial submit failure must never race the registration.
@@ -381,6 +392,73 @@ class AutopilotCoordinator:
 
     # ------------------------------------------------------------------ stepping
 
+    def _on_signal(self, run_id: str, signal: LiveSignal, scanner: LiveSignalScanner) -> None:
+        """The stream callback never waits for a database or a provider."""
+        deadline = time.monotonic() + SETTLE_SECONDS
+        with self._lock:
+            if self._active.get(signal.source) != run_id or self.phase in (Phase.DRAINING, Phase.DONE):
+                return
+            self._signals.append((deadline, run_id, signal, scanner))
+        ref = weakref.ref(self)
+        CLOCK.call_at(deadline, lambda: _wake_peer_wait(ref))
+
+    def _live_step(self) -> bool:
+        """Only the stepper can turn a stable marker into a wake, never a second root session."""
+        st = self.state
+        with self._lock:
+            if not self._signals or self._completed:
+                return False
+            now = time.monotonic()
+            due = [s for s in self._signals if s[0] <= now]
+            self._signals = [s for s in self._signals if s[0] > now]
+            active = dict(self._active)
+        if (not due or st.pending_terminal or st.pending_discuss or self._user_stopped()
+                or self.session.superseded_ev.is_set() or round_cap_reached(st.round, self.max_rounds)):
+            return False
+        room = self.host.log.get_room(self.room_id)
+        if (not room or room.get("serial_writers") or any(self._stop_flags(room))
+                or (not self.explicit_auto_mode and room.get("auto_mode") != self.auto_mode)):
+            return False
+        ready: List[str] = []
+        for _, run_id, signal, scanner in due:
+            source, target = signal.source, signal.target
+            wave = self._waves.get(run_id)
+            if (not wave or active.get(source) != run_id or target in st.parked
+                    or wave.ctx.seat_cancelled(source) or not scanner.contains(signal)
+                    or not all(permits_peer(self.root.ctx.room, room, h, self.root.handles) for h in (source, target))):
+                continue
+            with self._lock:
+                if self._active.get(source) != run_id:
+                    continue
+            try:
+                seq = self.live.admit(signal, run_id)
+            except Exception:
+                logger.warning("could not persist live handoff, skipping dispatch", exc_info=True)
+                continue
+            if not seq:
+                continue
+            st.addressed.setdefault(target, []).append(seq)
+            self._add_wakes([target])
+            if target in active:
+                # Never retire this wake on the strength of an older recipient turn.
+                st.deferred_wakes.pop(target, None)
+            elif target not in ready:
+                ready.append(target)
+        if not ready:
+            return False
+        with self._lock:
+            if self._completed:
+                return True  # the ordinary batch evaluation consumes these pending wakes
+        st.done_seats.difference_update(ready)
+        st.pending_wakes = [h for h in st.pending_wakes if h not in ready]
+        decision: RoundDecision = {
+            "action": "continue_work", "next_mode": "chat", "next_targets": ready,
+            "reason_code": "live_handoff", "reason_text": "", "done_seats": st.done_seats,
+            "no_progress_streak": st.no_progress_streak, "stance_key": st.stance_key,
+            "pending_wakes": st.pending_wakes,
+        }
+        return self._launch_next(decision, ready, room, active, False)
+
     def wake(self) -> None:
         """Re-enter from a foreign thread (Stop, supersession, `close()`, the grace clock) without stepping on it."""
         try:
@@ -430,6 +508,8 @@ class AutopilotCoordinator:
             batch, inflight_turns = self._take_batch()
         else:
             self._finalize_ready()
+            if self.phase is Phase.COLLECTING and self._live_step():
+                return True
             taken = self._collect()
             if taken is None:
                 if self.phase is Phase.COLLECTING and self.state.peer_waits:
@@ -469,7 +549,8 @@ class AutopilotCoordinator:
         """The window ends at its deadline, without running peers, or at once on an explicit stop (Stop, close,
         drain: `_user_stopped`) or a supersession; the stop then drains the session at the top of the step."""
         with self._lock:
-            if not self._active:
+            if not self._active or any(due <= time.monotonic() and self._active.get(signal.source) == run_id
+                                       for due, run_id, signal, _ in self._signals):
                 return True
         return bool(time.monotonic() >= self._grace_deadline or self._user_stopped()
                     or self.session.superseded_ev.is_set())
@@ -730,7 +811,10 @@ class AutopilotCoordinator:
         # Track rolled-past long-runners only when independent work advances past them (never on a pure
         # `late_result_sync` wave: no sync ping-pong).
         if live_inflight and decision["reason_code"] != "late_result_sync":
-            st.rolled_past.update(live_inflight.items())
+            # An assignment to a peer does not itself create another paid sync for its sender.
+            live_sources = {self.live.requests[seq].signal.source for h in next_targets
+                            for seq in st.addressed.get(h, ()) if seq in self.live.requests}
+            st.rolled_past.update((h, rid) for h, rid in live_inflight.items() if h not in live_sources)
         wave_late_sources: List[str] = []
         wave_handoff_hints: List[str] = []
         for h in next_targets:
@@ -942,8 +1026,13 @@ class AutopilotCoordinator:
         assignment = st.active_relays.pop((sender, run_id), None)
         path = assignment or DoneRelay()
         if not result.get("ok"):
+            self.live.consumed(sender, run_id, None)
             return completion
         signal = result_signal({**result, "handle": sender}, mention_universe=st.room_enabled, phase=st.phase_mode)
+        if self.live.consumed(sender, run_id, signal):
+            return completion._replace(result={**result, "signal": {
+                **signal, "status": "continue" if signal["status"] == "continue" else "done",
+                "to": [], "explicit": False}})
         targets = signal.get("to") or ()
         if signal["status"] != "done" or not signal.get("explicit"):
             if signal["status"] in ("handoff", "continue", "discuss"):
@@ -1191,6 +1280,7 @@ class AutopilotCoordinator:
                     continue
                 wave.finalized = True
             try:
+                self.live.settled(wave.run_id)
                 wave.finalize()
             except Exception:
                 logger.warning("rolling wave finalization failed", exc_info=True)
@@ -1199,6 +1289,7 @@ class AutopilotCoordinator:
         """DONE: finalize the session's streaming waves, then release the session (`_end_autopilot_session`)."""
         self.phase = Phase.DONE
         try:
+            self.live.settled()
             self._finalize_ready()
             with self._lock:
                 pending = list(self._waves.values())

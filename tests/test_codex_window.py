@@ -40,6 +40,8 @@ def transport(monkeypatch):
     def request(method, params, timeout):
         calls.append((method, params))
         assert not request_problems(method, params)
+        if method == "model/list":
+            return {"data": [{"id": "gpt-test", "model": "gpt-test"}], "nextCursor": None}
         if method == "thread/fork":
             return {"thread": {"id": "child"}}
         if method in ("thread/start", "thread/resume", "thread/read"):
@@ -70,6 +72,68 @@ def test_window_only_on_configured_thread_start_and_resume(transport):
     assert all(p["sandbox"] == "danger-full-access" and p["approvalPolicy"] == "never"
                for p in (start, other, resume))
     assert all("config" not in p for m, p in calls if m == "turn/start")
+    assert [m for m, _ in calls if m in ("model/list", "thread/start", "thread/resume")] == [
+        "model/list", "thread/start", "thread/start", "model/list", "thread/resume",
+    ]
+
+
+@pytest.mark.parametrize("thread_id", [None, "existing"])
+@pytest.mark.parametrize("failure", ["missing", "invalid", "loop", "disconnect"])
+def test_unverified_model_cannot_silently_shrink_window_or_send(transport, monkeypatch, failure, thread_id):
+    adapter, calls = transport
+    client = adapter._client
+    original = client._request
+    model = "gpt-6.3-astra"
+    # A previous UI listing does not prove the current app-server knows the model.
+    monkeypatch.setattr(adapter, "list_models", lambda **kw: [{"id": model}])
+    monkeypatch.setattr(codex_adapter, "_run_exec_process", lambda *a: pytest.fail("unexpected exec fallback"))
+    probes = []
+
+    def request(method, params, timeout):
+        if method != "model/list":
+            return original(method, params, timeout)
+        probes.append(params)
+        assert len(probes) <= 3
+        if failure == "disconnect":
+            raise RuntimeError("transport closed")
+        if failure == "loop":
+            return {"data": [], "nextCursor": "same"}
+        if failure == "invalid":
+            return {"data": {"id": model}}
+        return {"data": [{"id": model + "-other"}], "nextCursor": None}
+
+    monkeypatch.setattr(client, "_request", request)
+    sent = []
+    with pytest.raises(codex_adapter.CodexTurnError) as caught:
+        adapter.run_turn("question", thread_id=thread_id, model=model, access_mode="full-access",
+                         model_context_window=872000, on_mutating_send=sent.append)
+    assert caught.value.stage == "model_catalog_unverified"
+    assert not caught.value.outcome_unknown and caught.value.pause_autopilot
+    assert not calls and not sent and probes
+
+
+def test_window_probe_uses_active_server_and_all_pages(transport, monkeypatch):
+    adapter, calls = transport
+    client = adapter._client
+    original = client._request
+    pages = []
+
+    def request(method, params, timeout):
+        if method != "model/list":
+            return original(method, params, timeout)
+        assert params["includeHidden"] is True
+        pages.append(params.get("cursor"))
+        if "cursor" not in params:
+            return {"data": [{"id": "another"}], "nextCursor": "next"}
+        return {"data": [{"id": "gpt-test", "model": "gpt-test"}], "nextCursor": None}
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(adapter, "_full_client", client)
+    monkeypatch.setattr(adapter, "_client", Mock())
+    adapter.run_turn("question", model="gpt-test", model_context_window=872000, access_mode="full-access",
+                     mcp_profile="full")
+    assert pages == [None, "next"]
+    assert [m for m, _ in calls].count("turn/start") == 1
 
 
 @pytest.mark.parametrize("thread_id", [None, "thread_123"])

@@ -4,13 +4,13 @@ import { getLocale, localizedSeatStatus, t } from './i18n';
 import { escapeHtml, StreamingMarkdownView } from './markdown';
 import { D, editDraft, H, pruneStoppingRoom, reportDraftError, S, ST } from './state';
 import type { LiveCardRefs, Room, SeatRunState } from './types';
-import { mk, announce, formatElapsed, providerBadgeMeta, providerClass, seatSupportsLiveSteer, showToast, stripModelPath } from './utils';
+import { mk, announce, formatElapsed, providerBadgeMeta, providerClass, seatSupportsLiveSteer, showToast, stripModelPath, turnReadyForLiveSteer } from './utils';
 
 function rescueDraftToComposer(roomId: string, handle: string, draft: string): void {
   const clean = draft.trim();
   const current = S.drafts.get(roomId);
   if (!clean || !current) return;
-  const cur = current.text.trim();
+  const cur = current.text;
   const entry = `@${handle} ${clean}`;
   editDraft(cur ? `${cur}\n${entry}` : entry, roomId);
   if (ST.currentRoom?.room_id !== roomId) return;
@@ -142,13 +142,12 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
     }
   });
 
-  const supportsLiveSteer = seatSupportsLiveSteer(handle, prov);
   const steerRow = mk('div', 'steer-row');
   const inp = mk('input');
   inp.placeholder = prov === 'codex' ? t('msg.steerPlaceholder') : t('msg.steerProviderPlaceholder', { seat: handle });
   const btn = mk('button', 'btn', t('msg.steerBtn'));
   const sendSteer = () => {
-    if (refs.steerBusy) return;
+    if (refs.steerBusy || steerRow.style.display === 'none') return;
     const txt = inp.value.trim();
     if (!txt) return;
     const wasQueued = Boolean(refs.isQueued);
@@ -171,9 +170,11 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
         showToast(t(queuedAck ? 'msg.queuedNoteAdded' : 'msg.steerSent', { seat: handle }));
       })
       .catch((err) => {
-        if ((wasQueued && !supportsLiveSteer) || !inp.isConnected) {
+        // A delayed failure may outlive the field, its turn or even another draft.
+        if (inp.value || !inp.isConnected || !inp.getClientRects().length || wasQueued !== refs.isQueued
+            || (payload.expected_turn_id && payload.expected_turn_id !== refs.lastTurnId)) {
           rescueDraftToComposer(roomId, handle, txt);
-        } else if (!inp.value) {
+        } else {
           inp.value = txt;
         }
         reportDraftError(roomId, err);
@@ -202,7 +203,6 @@ function createLiveCard(handle: string, st: SeatRunState, roomId: string, runId:
   refs.steerRow = steerRow;
   refs.steerInput = inp;
   refs.steerBtn = btn;
-  refs.supportsLiveSteer = supportsLiveSteer;
   refs.isQueued = st.status === 'queued';
   refs.steerBusy = false;
   refs.steerModeKey = '';
@@ -298,7 +298,7 @@ export function reconcileLiveZone(room: Room): void {
     }
     refs.lastTurnId = st.turn_id || refs.lastTurnId;
     refs.lastRawStatus = st.status || refs.lastRawStatus;
-    refs.supportsLiveSteer = seatSupportsLiveSteer(handle, st.provider || handle);
+    refs.supportsLiveSteer = seatSupportsLiveSteer(handle, st.provider || handle) && turnReadyForLiveSteer(handle, st);
     const stopIds = S.stoppingRooms.get(room.room_id);
     const isStopping = S.stoppingSeats.has(key) || Boolean(stopIds && (!stopIds.size || stopIds.has(runId)));
     const effectiveStatusKey = isStopping ? `${st.status}:stopping` : st.status;

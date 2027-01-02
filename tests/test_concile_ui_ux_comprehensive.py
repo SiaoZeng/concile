@@ -858,6 +858,7 @@ def test_browser_comprehensive_ui_ux_surfaces_end_to_end(tmp_path: Path, monkeyp
         ctrl_dir = tmp_path / "ux_ctrl"
         ctrl_dir.mkdir()
         stop_ctrl = threading.Event()
+        decisions: Dict[str, Dict[str, Any]] = {}
 
         def _ctrl_loop() -> None:
             while not stop_ctrl.is_set():
@@ -917,6 +918,29 @@ def test_browser_comprehensive_ui_ux_surfaces_end_to_end(tmp_path: Path, monkeyp
                     ev_w2 = threading.Event()
                     with orch.interactions._waiters_lock:
                         orch.interactions._waiters[inter_ui["interaction_id"]] = (ev_w2, {})
+
+                    # Empty object forms require an explicit human decision. A missing schema
+                    # or unsupported field set must never become a one-click approval.
+                    for key, schema in (
+                        ("explicit", {"type": "object", "properties": {}}),
+                        ("missing", {"type": "object"}),
+                        ("restricted", {"type": "object", "properties": {}}),
+                        ("incomplete", {"type": "object", "properties": {}, "required": ["absent"]}),
+                        ("unsupported", {"type": "object", "properties": {"nested": {"type": "object"}}}),
+                    ):
+                        request_id = "form-" + key
+                        pending = orch.ledger.create_interaction(
+                            room_id=rid1, seat_handle="astra", kind="user_input", provider_request_id=request_id,
+                            payload={"method": "mcpServer/elicitation/request", "params": {
+                                "mode": "form", "message": "Fixture decision " + key, "requestedSchema": schema,
+                            }},
+                            scope={"seat_handle": "astra", "policy_hash": pol_hash, "provider_request_id": request_id,
+                                   "allowed_decisions": ["cancel"] if key == "restricted" else ["submit", "cancel"]},
+                            ttl_seconds=120.0,
+                        )
+                        with orch.interactions._waiters_lock:
+                            decisions[key] = {}
+                            orch.interactions._waiters[pending["interaction_id"]] = (threading.Event(), decisions[key])
 
                     # 3. Rewind confirm interaction (git_verified=False -> chat_and_files disabled)
                     evs = log.list_events(rid1, limit=200)
@@ -1260,6 +1284,19 @@ function signalAndWait(trigger, ack, timeoutMs = 8000) {
   await page.locator('.banner.interaction.approval .btn.primary').click();
   await page.waitForFunction(() => !document.querySelector('.banner.interaction.approval'), undefined, { timeout: 6000 });
 
+  const formBanner = key => page.locator('.banner.interaction.user-input').filter({hasText: 'Fixture decision ' + key});
+  const consent = formBanner('explicit');
+  assert.equal(await consent.locator('.btn.primary').isEnabled(), true, 'A fieldless MCP form must offer an explicit decision');
+  for (const key of ['missing', 'incomplete', 'unsupported', 'restricted']) {
+    const invalid = formBanner(key);
+    assert.equal(await invalid.locator('.btn.primary').isDisabled(), true, key);
+    await invalid.locator('.recovery-actions .btn').last().click();
+    await invalid.waitFor({state:'detached'});
+  }
+  assert.equal(await consent.count(), 1, 'No implicit approval on another dialog action');
+  await consent.locator('.btn.primary').click();
+  await consent.waitFor({state:'detached', timeout:6000});
+
   // Multi-question user_input (F-11c): whitespace-only input is rejected; Enter submits trimmed answers
   await page.locator('.banner.interaction.user-input select.interaction-input').selectOption('Canary');
   const q2Input = page.locator('.banner.interaction.user-input input.interaction-input');
@@ -1300,6 +1337,10 @@ function signalAndWait(trigger, ack, timeoutMs = 8000) {
             pytest.skip(f"Chromium binary unavailable: {proc.stderr[:200]}")
         assert proc.returncode == 0, f"Comprehensive UX E2E failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         assert "COMPREHENSIVE_UX_E2E_OK" in proc.stdout
+        assert decisions["explicit"]["response"]["decision"] == "submit"
+        assert decisions["explicit"]["response"]["answers"] == {}
+        for key in ("missing", "incomplete", "unsupported", "restricted"):
+            assert decisions[key]["response"]["decision"] == "cancel"
     finally:
         httpd.shutdown()
         httpd.server_close()
