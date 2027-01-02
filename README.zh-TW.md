@@ -7,7 +7,7 @@
 **獨立多模型 AI 群組協作聊天室與共識工作區**  
 支援 **Google Antigravity**、**ChatGPT / Codex Desktop**、**Claude Desktop** 與 **Hermes Desktop / CLI**
 
-[![版本](https://img.shields.io/badge/版本-1.6.0-1A73E8)](#)
+[![版本](https://img.shields.io/badge/版本-1.7.0-1A73E8)](#)
 [![授權: MIT](https://img.shields.io/badge/授權-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20純標準函式庫-3776AB)](#)
 [![協定](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
@@ -72,7 +72,14 @@
 
 ---
 
-**開發中** · 切換聊天室時，系統會保留草稿與已選取的附件，直到關閉介面。若最後一次交接因用量限制而暫停，可稍後繼續。 [更新紀錄](CHANGELOG.md#unreleased)
+## 1.7.0 新功能
+
+- **協作：** 代理程式可在輸出回覆的同時，將工作交接給其他代理程式。即時交接不再有工作階段上限，新聊天室預設不限輪數。你仍可隨時按「停止」結束執行。現有聊天室會保留已儲存的上限。
+- **Worktree 存取權限：** 席位會保留你選擇的存取權限。Worktree 只會區隔檔案，並不是沙箱。[安全性](SECURITY.md)
+- **更簡潔的聊天畫面：** 出現新訊息後，舊的進度提示會自動隱藏。請求、錯誤與提問仍會顯示。
+- **團隊範本：** 可從聊天室選單匯出席位與設定，不含對話紀錄和本機路徑。
+
+Antigravity 現在需要 CLI 1.5.28 以上版本。[所有變更](CHANGELOG.md#170--2027-01-03)
 
 ## 1.6.0 新功能
 

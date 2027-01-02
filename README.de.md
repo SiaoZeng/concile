@@ -7,7 +7,7 @@
 **Eigenständiger Multi-Provider-KI-Gruppenchat & Konsens-Arbeitsbereich**  
 für **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop** und **Hermes Desktop / CLI**
 
-[![Version](https://img.shields.io/badge/Version-1.6.0-1A73E8)](#)
+[![Version](https://img.shields.io/badge/Version-1.7.0-1A73E8)](#)
 [![Lizenz: MIT](https://img.shields.io/badge/Lizenz-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20nur%20Stdlib-3776AB)](#)
 [![Protokoll](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
@@ -72,7 +72,14 @@ Bei einer Pause öffnet **Antworten** die Eingabe mit deinem Entwurf. Prüfe die
 
 ---
 
-**In Entwicklung** · Beim Raumwechsel bleiben Entwürfe und ausgewählte Anhänge bis zum Schließen der Oberfläche erhalten. Blockiert ein Kontingent die letzte Übergabe, kannst du die Sitzung nach der Pause fortsetzen. [Änderungen](CHANGELOG.md#unreleased)
+## Neu in 1.7.0
+
+- **Zusammenarbeit:** Ein Agent kann Arbeit an einen anderen übergeben, während er noch schreibt. Für Live-Übergaben gibt es keine Obergrenze pro Sitzung mehr, und neue Räume starten ohne Rundenlimit. Stopp beendet einen Lauf weiterhin. Bestehende Räume behalten ihr gespeichertes Limit.
+- **Zugriff in Worktrees:** Seats behalten die gewählten Zugriffsrechte. Ein Worktree trennt Dateien, ist aber keine Sandbox. [Sicherheit](SECURITY.md)
+- **Ruhigerer Chat:** Alte Fortschrittshinweise verschwinden, sobald neuere Nachrichten folgen. Anfragen, Fehler und Rückfragen bleiben sichtbar.
+- **Team-Vorlagen:** Über das Raummenü exportierst du Seats und Einstellungen ohne Verlauf und lokale Pfade.
+
+Antigravity benötigt jetzt CLI 1.5.28 oder neuer. [Alle Änderungen](CHANGELOG.md#170--2027-01-03)
 
 ## Neu in 1.6.0
 

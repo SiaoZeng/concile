@@ -7,7 +7,7 @@
 **Standalone Multi-Provider AI Group Chat & Consensus Workspace**  
 for **Google Antigravity**, **ChatGPT / Codex Desktop**, **Claude Desktop**, and **Hermes Desktop / CLI**
 
-[![Version](https://img.shields.io/badge/version-1.6.0-1A73E8)](#)
+[![Version](https://img.shields.io/badge/version-1.7.0-1A73E8)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-3776AB)](#)
 [![Protocol](https://img.shields.io/badge/MCP%20Apps-SEP--1865-00A86B)](#)
@@ -72,7 +72,14 @@ When Auto pauses, choose **Reply** to edit your message and check the recipients
 
 ---
 
-**Unreleased** · Switching rooms preserves drafts and selected attachments until you close the UI. A quota-blocked final handoff offers a pause you can resume. [Changelog](CHANGELOG.md#unreleased)
+## What's new in 1.7.0
+
+- **Working together:** An agent can hand work to a peer while it is still writing. Live handoffs have no session cap, and new rooms start without a round limit. Stop still ends a run. Existing rooms keep their saved limit.
+- **Access in worktrees:** Seats keep the access you selected. A worktree separates files but is not a sandbox. [Security](SECURITY.md)
+- **Calmer chat:** Old progress notes disappear once newer messages follow. Requests, errors and questions stay visible.
+- **Team templates:** Export seats and settings from the room menu without history or local paths.
+
+Antigravity now needs CLI 1.5.28 or later. [All changes](CHANGELOG.md#170--2027-01-03)
 
 ## What's new in 1.6.0
 

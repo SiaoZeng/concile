@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [1.7.0] — 2027-01-03
+
 ### Fixed
 
 - Claude, Codex, Hermes and Pi publish a finished text block at once. Its end used to wait for the next text, so a live handoff sent before a long tool call arrived only after that call.
